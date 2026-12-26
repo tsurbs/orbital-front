@@ -140,24 +140,24 @@ fn sample_terrain_vertex(x: f32, z: f32, seed_phase: f32) -> Vertex {
     let rock_band = strata * 0.055 * (w[1] + 0.35 * w[2]);
     let slope_shade = clamp(0.88 + n.y * 0.14, 0.85, 1.04);
 
-    // Subtle warmer tone near sunlit ridges, slightly cooler on outer curved rim
+    // Smoothly harmonize the outer curved planetary apron (`r > 1650m`) with the sunlit
+    // canyon ochre top cap of `PlanetSphere` so orbital/re-entry views avoid a dark rim ring.
     let dist = (x * x + z * z).sqrt();
-    let far_fade = clamp((dist - 2200.0) / 3400.0, 0.0, 1.0);
-    r = clamp(
-        (r + rock_band + macro_var) * slope_shade - far_fade * 0.05,
+    let apron_blend = clamp((dist - 1650.0) / 2100.0, 0.0, 1.0);
+    let r_raw = clamp((r + rock_band + macro_var) * slope_shade, 0.05, 0.98);
+    let g_raw = clamp(
+        (g + rock_band * 0.72 + macro_var * 0.85) * slope_shade,
         0.05,
         0.98,
     );
-    g = clamp(
-        (g + rock_band * 0.72 + macro_var * 0.85) * slope_shade - far_fade * 0.03,
+    let b_raw = clamp(
+        (b + rock_band * 0.52 + macro_var * 0.65) * slope_shade,
         0.05,
         0.98,
     );
-    b = clamp(
-        (b + rock_band * 0.52 + macro_var * 0.65) * slope_shade + far_fade * 0.02,
-        0.05,
-        0.98,
-    );
+    r = lerp(r_raw, dust[0], apron_blend * 0.78);
+    g = lerp(g_raw, dust[1], apron_blend * 0.78);
+    b = lerp(b_raw, dust[2], apron_blend * 0.78);
 
     Vertex::new(
         [x, y, z],
