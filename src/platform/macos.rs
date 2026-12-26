@@ -373,8 +373,8 @@ impl PlatformWindow {
         let px = (loc.x as f32) * scale;
         let py = (self.drawable_h as f32) - (loc.y as f32) * scale;
         input.mouse_pos = Vec2::new(
-            px.clamp(0.0, self.drawable_w as f32),
-            py.clamp(0.0, self.drawable_h as f32),
+            crate::math::clamp(px, 0.0, self.drawable_w as f32),
+            crate::math::clamp(py, 0.0, self.drawable_h as f32),
         );
     }
 

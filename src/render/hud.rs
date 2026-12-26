@@ -255,7 +255,7 @@ pub fn build_hud_quads(
         return;
     }
 
-    let s = (height / 720.0).clamp(0.75, 2.5);
+    let s = clamp(height / 720.0, 0.75, 2.5);
     let mut b = HudBuilder::new(out);
 
     match hud.game_phase {
@@ -1395,6 +1395,58 @@ fn draw_kill_feed(b: &mut HudBuilder<'_>, hud: &HudState, width: f32, s: f32) {
     }
 }
 
+/// Formats a finite `f32` with 0, 1, or 2 decimal places right-aligned to `min_width`
+/// without pulling `core::num::flt2dec` into the release binary.
+#[inline(never)]
+fn push_hud_fixed(out: &mut String, val: f32, decimals: u8, min_width: usize) {
+    let mut tmp = [0u8; 24];
+    let mut len = 0usize;
+    let scale: u64 = match decimals {
+        0 => 1,
+        1 => 10,
+        _ => 100,
+    };
+    let clean = if val.is_finite() { val } else { 0.0 };
+    let negative = clean < 0.0;
+    let scaled = ((clean.abs() as f64) * (scale as f64)).round() as u64;
+    let mut int_part = scaled / scale;
+    let frac = scaled % scale;
+
+    if decimals >= 2 {
+        tmp[len] = b'0' + (frac % 10) as u8;
+        len += 1;
+        tmp[len] = b'0' + ((frac / 10) % 10) as u8;
+        len += 1;
+        tmp[len] = b'.';
+        len += 1;
+    } else if decimals == 1 {
+        tmp[len] = b'0' + (frac % 10) as u8;
+        len += 1;
+        tmp[len] = b'.';
+        len += 1;
+    }
+
+    loop {
+        tmp[len] = b'0' + (int_part % 10) as u8;
+        len += 1;
+        int_part /= 10;
+        if int_part == 0 {
+            break;
+        }
+    }
+    if negative && scaled > 0 {
+        tmp[len] = b'-';
+        len += 1;
+    }
+    for _ in len..min_width {
+        out.push(' ');
+    }
+    while len > 0 {
+        len -= 1;
+        out.push(tmp[len] as char);
+    }
+}
+
 fn draw_telemetry_card(b: &mut HudBuilder<'_>, hud: &HudState, s: f32) {
     let t = &hud.telemetry_snapshot;
     let x = 16.0 * s;
@@ -1424,27 +1476,32 @@ fn draw_telemetry_card(b: &mut HudBuilder<'_>, hud: &HudState, s: f32) {
     let step = 16.5 * s;
 
     b.buf.clear();
-    let _ = write!(b.buf, "FPS {:>5.1}   FRAME {:>5.2} MS", t.fps, t.frame_ms);
+    b.buf.push_str("FPS ");
+    push_hud_fixed(&mut b.buf, t.fps, 1, 5);
+    b.buf.push_str("   FRAME ");
+    push_hud_fixed(&mut b.buf, t.frame_ms, 2, 5);
+    b.buf.push_str(" MS");
     let l1 = b.buf.clone();
     b.text(x + 10.0 * s, row_y, sc, TEXT_WHITE, &l1);
     row_y += step;
 
     b.buf.clear();
-    let _ = write!(
-        b.buf,
-        "P50 {:>4.1}  P95 {:>4.1}  P99 {:>4.1}",
-        t.p50_ms, t.p95_ms, t.p99_ms
-    );
+    b.buf.push_str("P50 ");
+    push_hud_fixed(&mut b.buf, t.p50_ms, 1, 4);
+    b.buf.push_str("  P95 ");
+    push_hud_fixed(&mut b.buf, t.p95_ms, 1, 4);
+    b.buf.push_str("  P99 ");
+    push_hud_fixed(&mut b.buf, t.p99_ms, 1, 4);
     let l2 = b.buf.clone();
     b.text(x + 10.0 * s, row_y, sc, TEXT_MUTED, &l2);
     row_y += step;
 
     b.buf.clear();
-    let _ = write!(
-        b.buf,
-        "SIM {:>4.2} MS   RND {:>4.2} MS",
-        t.sim_ms, t.render_ms
-    );
+    b.buf.push_str("SIM ");
+    push_hud_fixed(&mut b.buf, t.sim_ms, 2, 4);
+    b.buf.push_str(" MS   RND ");
+    push_hud_fixed(&mut b.buf, t.render_ms, 2, 4);
+    b.buf.push_str(" MS");
     let l3 = b.buf.clone();
     b.text(x + 10.0 * s, row_y, sc, TEXT_MUTED, &l3);
     row_y += step;
@@ -1460,17 +1517,22 @@ fn draw_telemetry_card(b: &mut HudBuilder<'_>, hud: &HudState, s: f32) {
     row_y += step;
 
     b.buf.clear();
-    let _ = write!(b.buf, "ALT {:>5.0}M   [{}]", t.altitude_m, t.regime.label());
+    b.buf.push_str("ALT ");
+    push_hud_fixed(&mut b.buf, t.altitude_m, 0, 5);
+    b.buf.push_str("M   [");
+    b.buf.push_str(t.regime.label());
+    b.buf.push(']');
     let l5 = b.buf.clone();
     b.text(x + 10.0 * s, row_y, sc, regime_badge_color(t.regime), &l5);
     row_y += step;
 
     b.buf.clear();
-    let _ = write!(
-        b.buf,
-        "POS {:.0}, {:.0}, {:.0}",
-        t.player_pos.x, t.player_pos.y, t.player_pos.z
-    );
+    b.buf.push_str("POS ");
+    push_hud_fixed(&mut b.buf, t.player_pos.x, 0, 0);
+    b.buf.push_str(", ");
+    push_hud_fixed(&mut b.buf, t.player_pos.y, 0, 0);
+    b.buf.push_str(", ");
+    push_hud_fixed(&mut b.buf, t.player_pos.z, 0, 0);
     let l6 = b.buf.clone();
     b.text(x + 10.0 * s, row_y, sc, TEXT_MUTED, &l6);
 }
@@ -1663,7 +1725,9 @@ fn draw_respawn_overlay(b: &mut HudBuilder<'_>, hud: &HudState, width: f32, heig
     let cta_y = py + 188.0 * s;
     if hud.respawn_timer > 0.05 {
         b.buf.clear();
-        let _ = write!(b.buf, "REDEPLOY READY IN {:.1}S", hud.respawn_timer);
+        b.buf.push_str("REDEPLOY READY IN ");
+        push_hud_fixed(&mut b.buf, hud.respawn_timer, 1, 0);
+        b.buf.push('S');
         let wait_str = b.buf.clone();
         b.text_centered(cx, cta_y + 8.0 * s, 1.75 * s, AMBER_ACCENT, &wait_str);
     } else {
@@ -1888,5 +1952,27 @@ mod tests {
             }
         }
         assert!(inside_glyphs >= 20, "expected CTA button glyphs");
+    }
+
+    #[test]
+    fn push_hud_fixed_matches_standard_width_and_decimals() {
+        let mut s = String::new();
+        push_hud_fixed(&mut s, 451.4, 1, 5);
+        assert_eq!(s, "451.4");
+        s.clear();
+        push_hud_fixed(&mut s, 2.202, 2, 5);
+        assert_eq!(s, " 2.20");
+        s.clear();
+        push_hud_fixed(&mut s, 0.05, 2, 4);
+        assert_eq!(s, "0.05");
+        s.clear();
+        push_hud_fixed(&mut s, 128.0, 0, 5);
+        assert_eq!(s, "  128");
+        s.clear();
+        push_hud_fixed(&mut s, -42.4, 0, 0);
+        assert_eq!(s, "-42");
+        s.clear();
+        push_hud_fixed(&mut s, f32::NAN, 1, 4);
+        assert_eq!(s, " 0.0");
     }
 }
