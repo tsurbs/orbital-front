@@ -154,7 +154,7 @@ pub const fn landing_pad_coords() -> [LandingPadSpec; 6] {
 }
 
 /// Fast deterministic smooth value-like trigonometric fBM (zero heap allocations, `C^inf`).
-#[inline]
+#[inline(never)]
 fn analytical_fbm(x: f32, z: f32) -> f32 {
     let mut sum = 0.0f32;
     let mut amp = 0.52f32;
@@ -180,7 +180,7 @@ fn analytical_fbm(x: f32, z: f32) -> f32 {
 }
 
 /// Ridged canyon noise in `[0.0, 1.0]`.
-#[inline]
+#[inline(never)]
 fn canyon_ridge(x: f32, z: f32) -> f32 {
     let a = (x * 0.0026 + (z * 0.0019).sin() * 1.1).sin().abs();
     let b = (z * 0.0021 - (x * 0.0017).cos() * 0.9).cos().abs();
@@ -189,6 +189,7 @@ fn canyon_ridge(x: f32, z: f32) -> f32 {
 }
 
 /// Deterministic analytical heightfield shared identically by `procgen` and `world`/`sim`.
+#[inline(never)]
 pub fn terrain_height(x: f32, z: f32) -> f32 {
     let dist_center = (x * x + z * z).sqrt();
 
@@ -259,6 +260,7 @@ pub fn terrain_height(x: f32, z: f32) -> f32 {
 }
 
 /// Surface unit normal of the analytical terrain heightfield at `(x, z)`.
+#[inline(never)]
 pub fn terrain_normal(x: f32, z: f32) -> Vec3 {
     let eps = 0.75;
     let h_l = terrain_height(x - eps, z);
@@ -269,6 +271,7 @@ pub fn terrain_normal(x: f32, z: f32) -> Vec3 {
 }
 
 /// Returns normalized terrain surface biome weights `[valley_dust, canyon_rock, highland_basalt, pad_concrete]`.
+#[inline(never)]
 pub fn terrain_biome_weights(x: f32, z: f32) -> [f32; 4] {
     let h = terrain_height(x, z);
     let n = terrain_normal(x, z);

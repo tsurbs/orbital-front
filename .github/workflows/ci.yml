@@ -34,7 +34,9 @@ jobs:
         run: |
           BIN="target/release/orbital-front"
           SIZE=$(stat -f%z "$BIN")
-          echo "Release binary: $BIN ($SIZE bytes / $((SIZE / 1024)) KB)"
+          GZIP_SIZE=$(gzip -c "$BIN" | wc -c | tr -d ' ')
+          echo "Release binary: $BIN ($SIZE bytes / $((SIZE / 1024)) KiB; gzipped: $GZIP_SIZE bytes / $((GZIP_SIZE / 1024)) KiB)"
           if [ "$SIZE" -gt 512000 ]; then
-            echo "::warning::Release binary exceeded 500 KB budget ($SIZE bytes)"
+            echo "::error::Release binary exceeded 500 KiB budget ($SIZE bytes)"
+            exit 1
           fi

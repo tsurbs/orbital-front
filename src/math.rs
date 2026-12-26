@@ -564,7 +564,7 @@ impl Quat {
         Self { x, y, z, w }
     }
 
-    #[inline]
+    #[inline(never)]
     pub fn from_axis_angle(axis: Vec3, angle_rad: f32) -> Self {
         let n = axis.normalize_or_zero();
         let half = angle_rad * 0.5;
@@ -591,12 +591,13 @@ impl Quat {
     }
 
     /// Intrinsic Y (yaw) -> X (pitch) -> Z (roll) rotation.
-    #[inline]
+    #[inline(never)]
     pub fn from_euler_yxz(yaw: f32, pitch: f32, roll: f32) -> Self {
         Self::from_rotation_y(yaw) * Self::from_rotation_x(pitch) * Self::from_rotation_z(roll)
     }
 
     /// Builds an orientation quaternion whose local `-Z` axis points along `forward`.
+    #[inline(never)]
     pub fn looking_to(forward: Vec3, up: Vec3) -> Self {
         let f = forward.normalize_or_zero();
         if f.length_sq() < 1e-6 {
@@ -614,6 +615,7 @@ impl Quat {
         Self::from_rotation_axes(r, u, b)
     }
 
+    #[inline(never)]
     pub fn from_rotation_axes(x_axis: Vec3, y_axis: Vec3, z_axis: Vec3) -> Self {
         let m00 = x_axis.x;
         let m10 = x_axis.y;
@@ -677,7 +679,7 @@ impl Quat {
         }
     }
 
-    #[inline]
+    #[inline(never)]
     pub fn slerp(self, mut rhs: Self, t: f32) -> Self {
         let mut dot = self.dot(rhs);
         if dot < 0.0 {
@@ -705,7 +707,7 @@ impl Quat {
         )
     }
 
-    #[inline]
+    #[inline(never)]
     pub fn mul_vec3(self, v: Vec3) -> Vec3 {
         let qv = Vec3::new(self.x, self.y, self.z);
         let t = qv.cross(v) * 2.0;
@@ -735,7 +737,7 @@ impl Quat {
 
 impl Mul<Quat> for Quat {
     type Output = Self;
-    #[inline]
+    #[inline(never)]
     fn mul(self, rhs: Self) -> Self {
         Self::new(
             self.w * rhs.x + self.x * rhs.w + self.y * rhs.z - self.z * rhs.y,
@@ -821,7 +823,7 @@ impl Mat4 {
         }
     }
 
-    #[inline]
+    #[inline(never)]
     pub fn from_rotation_x(angle: f32) -> Self {
         let (s, c) = angle.sin_cos();
         Self {
@@ -834,7 +836,7 @@ impl Mat4 {
         }
     }
 
-    #[inline]
+    #[inline(never)]
     pub fn from_rotation_y(angle: f32) -> Self {
         let (s, c) = angle.sin_cos();
         Self {
@@ -847,7 +849,7 @@ impl Mat4 {
         }
     }
 
-    #[inline]
+    #[inline(never)]
     pub fn from_rotation_z(angle: f32) -> Self {
         let (s, c) = angle.sin_cos();
         Self {
@@ -860,7 +862,7 @@ impl Mat4 {
         }
     }
 
-    #[inline]
+    #[inline(never)]
     pub fn from_quat(q: Quat) -> Self {
         let q = q.normalize();
         let x2 = q.x + q.x;
@@ -886,7 +888,7 @@ impl Mat4 {
         }
     }
 
-    #[inline]
+    #[inline(never)]
     pub fn from_scale_rotation_translation(scale: Vec3, rot: Quat, translation: Vec3) -> Self {
         let r = Self::from_quat(rot);
         Self {
@@ -915,6 +917,7 @@ impl Mat4 {
     }
 
     /// Right-handed camera view matrix looking from `eye` toward `target`.
+    #[inline(never)]
     pub fn look_at_rh(eye: Vec3, target: Vec3, up: Vec3) -> Self {
         let f = (target - eye).normalize_or_zero();
         let mut s = f.cross(up);
@@ -936,6 +939,7 @@ impl Mat4 {
     }
 
     /// Right-handed Metal reversed-Z perspective projection (`z_ndc`: near -> 1.0, far -> 0.0).
+    #[inline(never)]
     pub fn perspective_rev_z(fov_y_rad: f32, aspect: f32, near: f32, far: f32) -> Self {
         let f = 1.0 / (fov_y_rad * 0.5).tan();
         let a = near / (far - near);
@@ -1017,7 +1021,7 @@ impl Mat4 {
         }
     }
 
-    #[inline]
+    #[inline(never)]
     pub fn mul_vec4(self, v: Vec4) -> Vec4 {
         let c = self.cols;
         Vec4::new(
@@ -1028,7 +1032,7 @@ impl Mat4 {
         )
     }
 
-    #[inline]
+    #[inline(never)]
     pub fn mul_mat4(self, rhs: Self) -> Self {
         let mut out = Self::ZERO;
         for col in 0..4 {
@@ -1072,6 +1076,7 @@ impl Mat4 {
     }
 
     /// General 4x4 matrix inverse via Gauss-Jordan elimination (returns `None` if singular).
+    #[inline(never)]
     pub fn inverse(self) -> Option<Self> {
         // Build [M | I] in row-major order for straightforward pivoting
         let mut a = [[0.0f32; 8]; 4];
@@ -1142,6 +1147,7 @@ impl Mul<Vec4> for Mat4 {
 
 /// Projects a world-space point into top-left pixel coordinates `[x, y, ndc_z]`.
 /// Returns `None` if the point is behind the camera (`clip.w <= 0`).
+#[inline(never)]
 pub fn world_to_screen(view_proj: &Mat4, world_pos: Vec3, width: f32, height: f32) -> Option<Vec3> {
     let clip = view_proj.mul_vec4(world_pos.extend(1.0));
     if clip.w <= 1e-4 {
