@@ -1,0 +1,740 @@
+use crate::math::{Aabb, Quat, Vec3, clamp};
+use crate::terrain_math::{CommandPostSpec, LandingPadSpec};
+use crate::types::{Faction, InfantryClass, MeshId, SubsystemKind};
+
+pub const CAPITAL_SHIELD_MAX: f32 = 800.0;
+pub const CAPITAL_HULL_MAX: f32 = 2000.0;
+
+#[derive(Debug, Clone)]
+pub struct CommandPostState {
+    pub spec: CommandPostSpec,
+    pub position: Vec3,
+    pub owner: Faction,
+    /// `-1.0` = Dominion, `0.0` = Neutral, `+1.0` = Vanguard.
+    pub capture_progress: f32,
+    pub contested: bool,
+    pub capture_tick_accum: f32,
+}
+
+#[derive(Debug, Clone)]
+pub struct LandingPadState {
+    pub spec: LandingPadSpec,
+    pub position: Vec3,
+    pub yaw: f32,
+}
+
+#[derive(Debug, Clone)]
+pub struct StructureProp {
+    pub mesh: MeshId,
+    pub position: Vec3,
+    pub rotation: Quat,
+    pub scale: Vec3,
+    pub color: [f32; 4],
+    pub material: [f32; 4],
+    pub aabb: Aabb,
+    pub blocks_movement: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct CloudBank {
+    pub position: Vec3,
+    pub scale: Vec3,
+    pub rotation: Quat,
+    pub drift_vel: Vec3,
+    pub color: [f32; 4],
+}
+
+#[derive(Debug, Clone)]
+pub struct AsteroidProp {
+    pub position: Vec3,
+    pub scale: Vec3,
+    pub rotation: Quat,
+    pub spin_axis: Vec3,
+    pub spin_speed: f32,
+    pub radius: f32,
+    pub color: [f32; 4],
+}
+
+#[derive(Debug, Clone)]
+pub struct SubsystemState {
+    pub kind: SubsystemKind,
+    pub faction: Faction,
+    pub local_offset: Vec3,
+    pub scale: Vec3,
+    pub radius: f32,
+    pub health: f32,
+    pub max_health: f32,
+    pub destroyed: bool,
+    pub hit_flash: f32,
+    pub smoke_timer: f32,
+}
+
+#[derive(Debug, Clone)]
+pub struct CapitalShip {
+    pub id: usize,
+    pub name: &'static str,
+    pub faction: Faction,
+    pub position: Vec3,
+    pub rotation: Quat,
+    pub hull: f32,
+    pub max_hull: f32,
+    pub shield: f32,
+    pub max_shield: f32,
+    pub shield_regen_delay: f32,
+    pub shield_flash: f32,
+    pub subsystems: [SubsystemState; 4],
+    pub hangar_local_min: Vec3,
+    pub hangar_local_max: Vec3,
+    pub hangar_deck_local_y: f32,
+    pub broadside_cooldown: f32,
+    pub flak_cooldown: f32,
+    pub destroyed_notified: bool,
+}
+
+impl CapitalShip {
+    pub fn new(
+        id: usize,
+        name: &'static str,
+        faction: Faction,
+        position: Vec3,
+        target: Vec3,
+    ) -> Self {
+        let mut flat_dir = target - position;
+        flat_dir.y = 0.0;
+        let rotation = Quat::looking_to(flat_dir.normalize_or_zero(), Vec3::UP);
+
+        let subsystems = [
+            SubsystemState {
+                kind: SubsystemKind::ShieldGenerator,
+                faction,
+                local_offset: Vec3::new(0.0, 36.0, 26.0),
+                scale: Vec3::splat(1.15),
+                radius: 22.0,
+                health: 400.0,
+                max_health: 400.0,
+                destroyed: false,
+                hit_flash: 0.0,
+                smoke_timer: 0.0,
+            },
+            SubsystemState {
+                kind: SubsystemKind::Bridge,
+                faction,
+                local_offset: Vec3::new(0.0, 56.0, 104.0),
+                scale: Vec3::splat(1.25),
+                radius: 24.0,
+                health: 450.0,
+                max_health: 450.0,
+                destroyed: false,
+                hit_flash: 0.0,
+                smoke_timer: 0.0,
+            },
+            SubsystemState {
+                kind: SubsystemKind::Engines,
+                faction,
+                local_offset: Vec3::new(0.0, 4.0, 198.0),
+                scale: Vec3::splat(1.35),
+                radius: 28.0,
+                health: 420.0,
+                max_health: 420.0,
+                destroyed: false,
+                hit_flash: 0.0,
+                smoke_timer: 0.0,
+            },
+            SubsystemState {
+                kind: SubsystemKind::Turrets,
+                faction,
+                local_offset: Vec3::new(0.0, 24.0, -76.0),
+                scale: Vec3::splat(1.05),
+                radius: 22.0,
+                health: 360.0,
+                max_health: 360.0,
+                destroyed: false,
+                hit_flash: 0.0,
+                smoke_timer: 0.0,
+            },
+        ];
+
+        Self {
+            id,
+            name,
+            faction,
+            position,
+            rotation,
+            hull: CAPITAL_HULL_MAX,
+            max_hull: CAPITAL_HULL_MAX,
+            shield: CAPITAL_SHIELD_MAX,
+            max_shield: CAPITAL_SHIELD_MAX,
+            shield_regen_delay: 0.0,
+            shield_flash: 0.0,
+            subsystems,
+            hangar_local_min: Vec3::new(-28.0, -20.0, -24.0),
+            hangar_local_max: Vec3::new(28.0, 8.0, 68.0),
+            hangar_deck_local_y: -15.5,
+            broadside_cooldown: 0.6 + (id as f32) * 0.45,
+            flak_cooldown: 1.2,
+            destroyed_notified: false,
+        }
+    }
+
+    #[inline]
+    pub fn local_to_world(&self, local: Vec3) -> Vec3 {
+        self.position + self.rotation.mul_vec3(local)
+    }
+
+    #[inline]
+    pub fn world_to_local(&self, world: Vec3) -> Vec3 {
+        self.rotation.conjugate().mul_vec3(world - self.position)
+    }
+
+    #[inline]
+    pub fn subsystem_world_pos(&self, idx: usize) -> Vec3 {
+        self.local_to_world(self.subsystems[idx].local_offset)
+    }
+
+    #[inline]
+    pub fn hangar_center_world(&self) -> Vec3 {
+        self.local_to_world(Vec3::new(0.0, self.hangar_deck_local_y + 2.4, 22.0))
+    }
+
+    #[inline]
+    pub fn is_in_hangar(&self, world_pos: Vec3) -> bool {
+        let local = self.world_to_local(world_pos);
+        local.x >= self.hangar_local_min.x
+            && local.x <= self.hangar_local_max.x
+            && local.y >= self.hangar_local_min.y
+            && local.y <= self.hangar_local_max.y
+            && local.z >= self.hangar_local_min.z
+            && local.z <= self.hangar_local_max.z
+    }
+
+    #[inline]
+    pub fn hangar_deck_world_y(&self, world_pos: Vec3) -> Option<f32> {
+        let local = self.world_to_local(world_pos);
+        if local.x >= self.hangar_local_min.x - 2.0
+            && local.x <= self.hangar_local_max.x + 2.0
+            && local.z >= self.hangar_local_min.z - 2.0
+            && local.z <= self.hangar_local_max.z + 2.0
+            && local.y >= self.hangar_deck_local_y - 6.0
+            && local.y <= self.hangar_local_max.y + 4.0
+        {
+            Some(self.position.y + self.hangar_deck_local_y)
+        } else {
+            None
+        }
+    }
+
+    #[inline]
+    pub fn shield_generator_alive(&self) -> bool {
+        !self.subsystems[0].destroyed
+    }
+
+    #[inline]
+    pub fn bridge_alive(&self) -> bool {
+        !self.subsystems[1].destroyed
+    }
+
+    #[inline]
+    pub fn engines_alive(&self) -> bool {
+        !self.subsystems[2].destroyed
+    }
+
+    #[inline]
+    pub fn turrets_alive(&self) -> bool {
+        !self.subsystems[3].destroyed
+    }
+
+    #[inline]
+    pub fn all_subsystems_destroyed(&self) -> bool {
+        self.subsystems.iter().all(|s| s.destroyed)
+    }
+
+    #[inline]
+    pub fn living_subsystem_count(&self) -> usize {
+        self.subsystems.iter().filter(|s| !s.destroyed).count()
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InfantryAiState {
+    AdvanceToObjective,
+    CapturePost,
+    EngageTarget,
+    TakeCoverStrafe,
+}
+
+#[derive(Debug, Clone)]
+pub struct Trooper {
+    pub id: u32,
+    pub is_player: bool,
+    pub faction: Faction,
+    pub class: InfantryClass,
+    pub alive: bool,
+    pub respawn_timer: f32,
+    pub position: Vec3,
+    pub velocity: Vec3,
+    pub yaw: f32,
+    pub pitch: f32,
+    pub grounded: bool,
+    pub health: f32,
+    pub max_health: f32,
+    pub shield: f32,
+    pub max_shield: f32,
+    pub shield_regen_delay: f32,
+    pub weapon_heat: f32,
+    pub overheated: bool,
+    pub fire_cooldown: f32,
+    pub secondary_cooldown: f32,
+    pub ammo: i32,
+    pub dodge_timer: f32,
+    pub dodge_dir: Vec3,
+    pub sprinting: bool,
+    pub aiming: bool,
+    pub jet_fuel: f32,
+    pub walk_phase: f32,
+    pub hit_flash: f32,
+    pub in_ship_id: Option<u32>,
+    pub on_cruiser_hangar: Option<usize>,
+    // AI fields
+    pub ai_state: InfantryAiState,
+    pub target_cp: usize,
+    pub strafe_sign: f32,
+    pub decision_timer: f32,
+    pub burst_remaining: u8,
+    pub burst_pause: f32,
+    pub patrol_offset: Vec3,
+}
+
+impl Trooper {
+    pub fn new(
+        id: u32,
+        is_player: bool,
+        faction: Faction,
+        class: InfantryClass,
+        pos: Vec3,
+    ) -> Self {
+        Self {
+            id,
+            is_player,
+            faction,
+            class,
+            alive: true,
+            respawn_timer: 0.0,
+            position: pos,
+            velocity: Vec3::ZERO,
+            yaw: if faction == Faction::Vanguard {
+                core::f32::consts::PI
+            } else {
+                0.0
+            },
+            pitch: 0.0,
+            grounded: true,
+            health: class.max_health(),
+            max_health: class.max_health(),
+            shield: class.max_shield(),
+            max_shield: class.max_shield(),
+            shield_regen_delay: 0.0,
+            weapon_heat: 0.0,
+            overheated: false,
+            fire_cooldown: 0.0,
+            secondary_cooldown: 0.0,
+            ammo: 4,
+            dodge_timer: 0.0,
+            dodge_dir: Vec3::ZERO,
+            sprinting: false,
+            aiming: false,
+            jet_fuel: 1.0,
+            walk_phase: 0.0,
+            hit_flash: 0.0,
+            in_ship_id: None,
+            on_cruiser_hangar: None,
+            ai_state: InfantryAiState::AdvanceToObjective,
+            target_cp: 2,
+            strafe_sign: if id.is_multiple_of(2) { 1.0 } else { -1.0 },
+            decision_timer: 0.1 * ((id % 7) as f32),
+            burst_remaining: 4,
+            burst_pause: 0.0,
+            patrol_offset: Vec3::ZERO,
+        }
+    }
+
+    pub fn apply_class(&mut self, class: InfantryClass) {
+        self.class = class;
+        self.max_health = class.max_health();
+        self.max_shield = class.max_shield();
+        self.health = self.max_health;
+        self.shield = self.max_shield;
+        self.weapon_heat = 0.0;
+        self.overheated = false;
+        self.fire_cooldown = 0.0;
+        self.ammo = match class {
+            InfantryClass::Trooper => 4,
+            InfantryClass::Heavy => 3,
+            InfantryClass::Marksman => 5,
+            InfantryClass::Engineer => 6,
+        };
+    }
+
+    #[inline]
+    pub fn forward_horizontal(&self) -> Vec3 {
+        let (s, c) = self.yaw.sin_cos();
+        Vec3::new(-s, 0.0, -c)
+    }
+
+    #[inline]
+    pub fn right_horizontal(&self) -> Vec3 {
+        let (s, c) = self.yaw.sin_cos();
+        Vec3::new(c, 0.0, -s)
+    }
+
+    #[inline]
+    pub fn aim_dir(&self) -> Vec3 {
+        let rot = Quat::from_euler_yxz(self.yaw, self.pitch, 0.0);
+        rot.forward()
+    }
+
+    #[inline]
+    pub fn eye_pos(&self) -> Vec3 {
+        self.position + Vec3::new(0.0, 1.62, 0.0)
+    }
+
+    #[inline]
+    pub fn move_speed(&self) -> f32 {
+        let base = match self.class {
+            InfantryClass::Trooper => 12.0,
+            InfantryClass::Heavy => 9.8,
+            InfantryClass::Marksman => 12.8,
+            InfantryClass::Engineer => 12.4,
+        };
+        if self.aiming {
+            base * 0.62
+        } else if self.sprinting {
+            base * 1.48
+        } else {
+            base
+        }
+    }
+
+    /// Applies damage to shields first, then health. Returns `(shield_hit, killed)`.
+    pub fn take_damage(&mut self, amount: f32) -> (bool, bool) {
+        if !self.alive {
+            return (false, false);
+        }
+        self.shield_regen_delay = 3.2;
+        self.hit_flash = 0.22;
+        let mut remaining = amount;
+        let mut shield_hit = false;
+        if self.shield > 0.0 {
+            shield_hit = true;
+            let absorbed = self.shield.min(remaining);
+            self.shield -= absorbed;
+            remaining -= absorbed;
+        }
+        if remaining > 0.0 {
+            self.health = (self.health - remaining).max(0.0);
+        }
+        if self.health <= 0.0 {
+            self.alive = false;
+            self.respawn_timer = if self.is_player { 3.5 } else { 4.5 };
+            (shield_hit, true)
+        } else {
+            (shield_hit, false)
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PilotKind {
+    Parked,
+    Player,
+    Ai,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FighterAiRole {
+    OrbitalDogfight,
+    CruiserAssault,
+    GroundStrafe,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LockTarget {
+    Starfighter(u32),
+    CruiserSubsystem(usize, usize),
+    HoverTank(u32),
+}
+
+#[derive(Debug, Clone)]
+pub struct Starfighter {
+    pub id: u32,
+    pub faction: Faction,
+    pub pilot: PilotKind,
+    pub alive: bool,
+    pub respawn_timer: f32,
+    pub home_pad: Option<usize>,
+    pub home_cruiser: Option<usize>,
+    pub position: Vec3,
+    pub velocity: Vec3,
+    pub rotation: Quat,
+    pub yaw: f32,
+    pub pitch: f32,
+    pub roll: f32,
+    pub visual_bank: f32,
+    pub throttle: f32,
+    pub speed: f32,
+    pub boost: f32,
+    pub boosting: bool,
+    pub dodge_roll_timer: f32,
+    pub dodge_roll_dir: f32,
+    pub health: f32,
+    pub max_health: f32,
+    pub shield: f32,
+    pub max_shield: f32,
+    pub shield_regen_delay: f32,
+    pub weapon_heat: f32,
+    pub overheated: bool,
+    pub fire_cooldown: f32,
+    pub missile_cooldown: f32,
+    pub missile_lock: f32,
+    pub locked_target: Option<LockTarget>,
+    pub reentry_intensity: f32,
+    pub hit_flash: f32,
+    pub gun_side: f32,
+    // AI fields
+    pub ai_role: FighterAiRole,
+    pub orbit_angle: f32,
+    pub strafe_cp: usize,
+    pub decision_timer: f32,
+    pub evade_timer: f32,
+}
+
+impl Starfighter {
+    pub fn new_parked(
+        id: u32,
+        faction: Faction,
+        pos: Vec3,
+        rotation: Quat,
+        home_pad: Option<usize>,
+        home_cruiser: Option<usize>,
+    ) -> Self {
+        let fwd = rotation.forward();
+        let yaw = (-fwd.x).atan2(-fwd.z);
+        Self {
+            id,
+            faction,
+            pilot: PilotKind::Parked,
+            alive: true,
+            respawn_timer: 0.0,
+            home_pad,
+            home_cruiser,
+            position: pos,
+            velocity: Vec3::ZERO,
+            rotation,
+            yaw,
+            pitch: 0.0,
+            roll: 0.0,
+            visual_bank: 0.0,
+            throttle: 0.0,
+            speed: 0.0,
+            boost: 1.0,
+            boosting: false,
+            dodge_roll_timer: 0.0,
+            dodge_roll_dir: 1.0,
+            health: 220.0,
+            max_health: 220.0,
+            shield: 120.0,
+            max_shield: 120.0,
+            shield_regen_delay: 0.0,
+            weapon_heat: 0.0,
+            overheated: false,
+            fire_cooldown: 0.0,
+            missile_cooldown: 0.0,
+            missile_lock: 0.0,
+            locked_target: None,
+            reentry_intensity: 0.0,
+            hit_flash: 0.0,
+            gun_side: 1.0,
+            ai_role: FighterAiRole::OrbitalDogfight,
+            orbit_angle: 0.0,
+            strafe_cp: 2,
+            decision_timer: 0.0,
+            evade_timer: 0.0,
+        }
+    }
+
+    pub fn new_ai(
+        id: u32,
+        faction: Faction,
+        pos: Vec3,
+        role: FighterAiRole,
+        orbit_angle: f32,
+        strafe_cp: usize,
+    ) -> Self {
+        let mut f = Self::new_parked(id, faction, pos, Quat::IDENTITY, None, None);
+        f.pilot = PilotKind::Ai;
+        f.ai_role = role;
+        f.orbit_angle = orbit_angle;
+        f.strafe_cp = strafe_cp;
+        f.throttle = 0.72;
+        f.speed = 125.0;
+        let dir = Vec3::new(-orbit_angle.sin(), 0.0, orbit_angle.cos()).normalize_or_zero();
+        f.rotation = Quat::looking_to(dir, Vec3::UP);
+        f.velocity = f.rotation.forward() * f.speed;
+        f.yaw = (-dir.x).atan2(-dir.z);
+        f
+    }
+
+    #[inline]
+    pub fn mesh_id(&self) -> MeshId {
+        match self.faction {
+            Faction::Dominion => MeshId::DominionFighter,
+            _ => MeshId::VanguardFighter,
+        }
+    }
+
+    pub fn take_damage(&mut self, amount: f32) -> (bool, bool) {
+        if !self.alive {
+            return (false, false);
+        }
+        self.shield_regen_delay = 3.5;
+        self.hit_flash = 0.25;
+        let mut remaining = amount;
+        let mut shield_hit = false;
+        if self.shield > 0.0 {
+            shield_hit = true;
+            let absorbed = self.shield.min(remaining);
+            self.shield -= absorbed;
+            remaining -= absorbed;
+        }
+        if remaining > 0.0 {
+            self.health = (self.health - remaining).max(0.0);
+        }
+        if self.health <= 0.0 {
+            self.alive = false;
+            self.respawn_timer = if self.pilot == PilotKind::Parked {
+                12.0
+            } else {
+                8.0
+            };
+            (shield_hit, true)
+        } else {
+            (shield_hit, false)
+        }
+    }
+
+    pub fn repair(&mut self, amount: f32) {
+        self.health = clamp(self.health + amount, 0.0, self.max_health);
+        self.shield = clamp(self.shield + amount * 0.75, 0.0, self.max_shield);
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct HoverTank {
+    pub id: u32,
+    pub faction: Faction,
+    pub alive: bool,
+    pub respawn_timer: f32,
+    pub position: Vec3,
+    pub velocity: Vec3,
+    pub yaw: f32,
+    pub turret_yaw: f32,
+    pub health: f32,
+    pub max_health: f32,
+    pub shield: f32,
+    pub max_shield: f32,
+    pub shield_regen_delay: f32,
+    pub fire_cooldown: f32,
+    pub patrol_phase: f32,
+    pub hit_flash: f32,
+}
+
+impl HoverTank {
+    pub fn new(id: u32, faction: Faction, pos: Vec3, patrol_phase: f32) -> Self {
+        Self {
+            id,
+            faction,
+            alive: true,
+            respawn_timer: 0.0,
+            position: pos,
+            velocity: Vec3::ZERO,
+            yaw: if faction == Faction::Vanguard {
+                core::f32::consts::PI
+            } else {
+                0.0
+            },
+            turret_yaw: 0.0,
+            health: 480.0,
+            max_health: 480.0,
+            shield: 180.0,
+            max_shield: 180.0,
+            shield_regen_delay: 0.0,
+            fire_cooldown: 0.9,
+            patrol_phase,
+            hit_flash: 0.0,
+        }
+    }
+
+    pub fn take_damage(&mut self, amount: f32) -> (bool, bool) {
+        if !self.alive {
+            return (false, false);
+        }
+        self.shield_regen_delay = 4.0;
+        self.hit_flash = 0.25;
+        let mut remaining = amount;
+        let mut shield_hit = false;
+        if self.shield > 0.0 {
+            shield_hit = true;
+            let absorbed = self.shield.min(remaining);
+            self.shield -= absorbed;
+            remaining -= absorbed;
+        }
+        if remaining > 0.0 {
+            self.health = (self.health - remaining).max(0.0);
+        }
+        if self.health <= 0.0 {
+            self.alive = false;
+            self.respawn_timer = 16.0;
+            (shield_hit, true)
+        } else {
+            (shield_hit, false)
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProjectileKind {
+    InfantryBlaster,
+    HeavyBolt,
+    SniperBolt,
+    Grenade,
+    Rocket,
+    FighterLaser,
+    Missile,
+    TankShell,
+    Turbolaser,
+}
+
+#[derive(Debug, Clone)]
+pub struct Projectile {
+    pub position: Vec3,
+    pub velocity: Vec3,
+    pub faction: Faction,
+    pub kind: ProjectileKind,
+    pub owner_is_player: bool,
+    pub damage: f32,
+    pub splash_radius: f32,
+    pub ttl: f32,
+    pub max_ttl: f32,
+    pub scale: Vec3,
+    pub color: [f32; 4],
+    pub homing_target: Option<LockTarget>,
+}
+
+#[derive(Debug, Clone)]
+pub struct Explosion {
+    pub position: Vec3,
+    pub age: f32,
+    pub duration: f32,
+    pub max_radius: f32,
+    pub color: [f32; 4],
+    pub light_intensity: f32,
+}
