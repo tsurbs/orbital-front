@@ -1,0 +1,40 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  build-and-test:
+    runs-on: macos-15
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - name: Check formatting
+        run: cargo fmt --check
+
+      - name: Run unit tests
+        run: cargo test
+
+      - name: Run Clippy
+        run: cargo clippy --all-targets -- -D warnings
+
+      - name: Build release binary
+        run: cargo build --release
+
+      - name: Report release binary size
+        run: |
+          BIN="target/release/orbital-front"
+          SIZE=$(stat -f%z "$BIN")
+          echo "Release binary: $BIN ($SIZE bytes / $((SIZE / 1024)) KB)"
+          if [ "$SIZE" -gt 512000 ]; then
+            echo "::warning::Release binary exceeded 500 KB budget ($SIZE bytes)"
+          fi
