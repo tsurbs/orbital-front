@@ -1,5 +1,5 @@
 use std::fs::File;
-use std::io::{BufWriter, Write};
+use std::io::Write;
 use std::path::PathBuf;
 
 use crate::math::Vec3;
@@ -49,7 +49,8 @@ impl Config {
     }
 
     pub fn from_env() -> Result<Self, String> {
-        Self::from_args(std::env::args().skip(1))
+        let args: Vec<String> = std::env::args().skip(1).collect();
+        parse_args_slice(&args)
     }
 
     pub fn from_args<I, S>(args: I) -> Result<Self, String>
@@ -57,81 +58,99 @@ impl Config {
         I: IntoIterator<Item = S>,
         S: Into<String>,
     {
-        let mut cfg = Self::default();
-        let mut iter = args.into_iter().map(Into::into);
-
-        while let Some(arg) = iter.next() {
-            match arg.as_str() {
-                "-h" | "--help" => {
-                    cfg.show_help = true;
-                }
-                "--capture-dir" => {
-                    let val = iter
-                        .next()
-                        .ok_or_else(|| "missing value for --capture-dir".to_string())?;
-                    cfg.capture_dir = Some(PathBuf::from(val));
-                }
-                "--bench-frames" => {
-                    let val = iter
-                        .next()
-                        .ok_or_else(|| "missing value for --bench-frames".to_string())?;
-                    let parsed: u32 = val
-                        .parse()
-                        .map_err(|_| format!("invalid --bench-frames value: {val}"))?;
-                    if parsed == 0 {
-                        return Err("--bench-frames must be >= 1".to_string());
-                    }
-                    cfg.bench_frames = Some(parsed);
-                }
-                "--telemetry-log" => {
-                    let val = iter
-                        .next()
-                        .ok_or_else(|| "missing value for --telemetry-log".to_string())?;
-                    cfg.telemetry_log = Some(PathBuf::from(val));
-                }
-                "--seed" => {
-                    let val = iter
-                        .next()
-                        .ok_or_else(|| "missing value for --seed".to_string())?;
-                    cfg.seed = val
-                        .parse()
-                        .map_err(|_| format!("invalid --seed value: {val}"))?;
-                }
-                "--width" => {
-                    let val = iter
-                        .next()
-                        .ok_or_else(|| "missing value for --width".to_string())?;
-                    let w: u32 = val
-                        .parse()
-                        .map_err(|_| format!("invalid --width value: {val}"))?;
-                    if !(64..=7680).contains(&w) {
-                        return Err(format!("--width out of range (64..=7680): {w}"));
-                    }
-                    cfg.width = w;
-                }
-                "--height" => {
-                    let val = iter
-                        .next()
-                        .ok_or_else(|| "missing value for --height".to_string())?;
-                    let h: u32 = val
-                        .parse()
-                        .map_err(|_| format!("invalid --height value: {val}"))?;
-                    if !(64..=4320).contains(&h) {
-                        return Err(format!("--height out of range (64..=4320): {h}"));
-                    }
-                    cfg.height = h;
-                }
-                unknown => {
-                    return Err(format!("unknown argument: {unknown}"));
-                }
-            }
-        }
-        Ok(cfg)
+        let owned: Vec<String> = args.into_iter().map(Into::into).collect();
+        parse_args_slice(&owned)
     }
 
     pub fn is_headless(&self) -> bool {
         self.capture_dir.is_some() || self.bench_frames.is_some()
     }
+}
+
+#[inline(never)]
+fn err_msg(prefix: &str, detail: &str) -> String {
+    let mut s = String::with_capacity(prefix.len() + detail.len());
+    s.push_str(prefix);
+    s.push_str(detail);
+    s
+}
+
+#[inline(never)]
+fn parse_u64_decimal(s: &str) -> Option<u64> {
+    if s.is_empty() {
+        return None;
+    }
+    let mut acc: u64 = 0;
+    for &b in s.as_bytes() {
+        if !b.is_ascii_digit() {
+            return None;
+        }
+        acc = acc.checked_mul(10)?.checked_add((b - b'0') as u64)?;
+    }
+    Some(acc)
+}
+
+#[inline(never)]
+fn parse_args_slice(args: &[String]) -> Result<Config, String> {
+    let mut cfg = Config::default();
+    let mut i = 0;
+
+    while i < args.len() {
+        let arg = args[i].as_str();
+        i += 1;
+        let next_val = |idx: &mut usize, flag: &str| -> Result<&str, String> {
+            if *idx < args.len() {
+                let v = args[*idx].as_str();
+                *idx += 1;
+                Ok(v)
+            } else {
+                Err(err_msg("missing value for ", flag))
+            }
+        };
+
+        match arg {
+            "-h" | "--help" => cfg.show_help = true,
+            "--capture-dir" => cfg.capture_dir = Some(PathBuf::from(next_val(&mut i, arg)?)),
+            "--telemetry-log" => cfg.telemetry_log = Some(PathBuf::from(next_val(&mut i, arg)?)),
+            "--bench-frames" => {
+                let val = next_val(&mut i, arg)?;
+                let parsed = parse_u64_decimal(val)
+                    .and_then(|v| u32::try_from(v).ok())
+                    .ok_or_else(|| err_msg("invalid --bench-frames value: ", val))?;
+                if parsed == 0 {
+                    return Err("--bench-frames must be >= 1".to_string());
+                }
+                cfg.bench_frames = Some(parsed);
+            }
+            "--seed" => {
+                let val = next_val(&mut i, arg)?;
+                cfg.seed =
+                    parse_u64_decimal(val).ok_or_else(|| err_msg("invalid --seed value: ", val))?;
+            }
+            "--width" => {
+                let val = next_val(&mut i, arg)?;
+                let w = parse_u64_decimal(val)
+                    .and_then(|v| u32::try_from(v).ok())
+                    .ok_or_else(|| err_msg("invalid --width value: ", val))?;
+                if !(64..=7680).contains(&w) {
+                    return Err(err_msg("--width out of range (64..=7680): ", val));
+                }
+                cfg.width = w;
+            }
+            "--height" => {
+                let val = next_val(&mut i, arg)?;
+                let h = parse_u64_decimal(val)
+                    .and_then(|v| u32::try_from(v).ok())
+                    .ok_or_else(|| err_msg("invalid --height value: ", val))?;
+                if !(64..=4320).contains(&h) {
+                    return Err(err_msg("--height out of range (64..=4320): ", val));
+                }
+                cfg.height = h;
+            }
+            unknown => return Err(err_msg("unknown argument: ", unknown)),
+        }
+    }
+    Ok(cfg)
 }
 
 #[derive(Debug, Clone, Copy, Default)]
@@ -198,18 +217,28 @@ impl FrameHistogram {
         }
     }
 
+    /// Compact insertion sort over <= 240 samples (zero heap alloc, avoids quicksort code bloat).
+    #[inline(never)]
     pub fn percentiles(&self) -> (f32, f32, f32) {
         if self.len == 0 {
             return (0.0, 0.0, 0.0);
         }
         let mut scratch = [0.0f32; HIST_CAPACITY];
-        scratch[..self.len].copy_from_slice(&self.samples[..self.len]);
-        let slice = &mut scratch[..self.len];
-        slice.sort_unstable_by(|a, b| a.total_cmp(b));
+        let n = self.len;
+        scratch[..n].copy_from_slice(&self.samples[..n]);
+        for i in 1..n {
+            let key = scratch[i];
+            let mut j = i;
+            while j > 0 && scratch[j - 1] > key {
+                scratch[j] = scratch[j - 1];
+                j -= 1;
+            }
+            scratch[j] = key;
+        }
 
         let pick = |q: f32| -> f32 {
-            let idx = (((self.len - 1) as f32) * q).round() as usize;
-            slice[idx.min(self.len - 1)]
+            let idx = (((n - 1) as f32) * q).round() as usize;
+            scratch[idx.min(n - 1)]
         };
         (pick(0.50), pick(0.95), pick(0.99))
     }
@@ -253,7 +282,9 @@ impl FrameHistogram {
 }
 
 /// Escapes a string into a JSON-safe literal (without surrounding quotes).
+#[inline(never)]
 pub fn escape_json(input: &str, out: &mut String) {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
     for ch in input.chars() {
         match ch {
             '"' => out.push_str("\\\""),
@@ -262,36 +293,82 @@ pub fn escape_json(input: &str, out: &mut String) {
             '\r' => out.push_str("\\r"),
             '\t' => out.push_str("\\t"),
             c if (c as u32) < 0x20 => {
-                use core::fmt::Write as _;
-                let _ = write!(out, "\\u{:04x}", c as u32);
+                let code = c as usize;
+                out.push_str("\\u00");
+                out.push(HEX[(code >> 4) & 0xf] as char);
+                out.push(HEX[code & 0xf] as char);
             }
             c => out.push(c),
         }
     }
 }
 
+#[inline(never)]
+fn push_u64(out: &mut String, mut v: u64) {
+    let mut digits = [0u8; 20];
+    let mut len = 0usize;
+    loop {
+        digits[len] = b'0' + (v % 10) as u8;
+        len += 1;
+        v /= 10;
+        if v == 0 {
+            break;
+        }
+    }
+    while len > 0 {
+        len -= 1;
+        out.push(digits[len] as char);
+    }
+}
+
+/// Appends a finite `f32` formatted with fixed decimal places (`1` or `3`) without `flt2dec` overhead.
+#[inline(never)]
+fn push_fixed(out: &mut String, val: f32, decimals: u8) {
+    if !val.is_finite() {
+        out.push_str("0.0");
+        return;
+    }
+    let scale: u64 = if decimals >= 3 { 1000 } else { 10 };
+    let negative = val < 0.0;
+    let scaled = ((val.abs() as f64) * (scale as f64)).round() as u64;
+    if negative && scaled > 0 {
+        out.push('-');
+    }
+    push_u64(out, scaled / scale);
+    out.push('.');
+    let frac = scaled % scale;
+    if decimals >= 3 {
+        out.push((b'0' + ((frac / 100) % 10) as u8) as char);
+        out.push((b'0' + ((frac / 10) % 10) as u8) as char);
+        out.push((b'0' + (frac % 10) as u8) as char);
+    } else {
+        out.push((b'0' + (frac % 10) as u8) as char);
+    }
+}
+
 /// Structured JSONL telemetry logger and live HUD telemetry provider.
 pub struct Telemetry {
-    writer: Option<BufWriter<File>>,
+    writer: Option<File>,
     histogram: FrameHistogram,
     latest: FrameMetrics,
     frame_seq: u64,
     log_every_n_frames: u64,
-    line_buf: String,
+    out_buf: String,
 }
 
 impl Telemetry {
+    #[inline(never)]
     pub fn new(log_path: Option<&PathBuf>, log_every_n_frames: u64) -> Result<Self, String> {
         let writer = if let Some(path) = log_path {
             if let Some(parent) = path.parent()
                 && !parent.as_os_str().is_empty()
             {
                 std::fs::create_dir_all(parent)
-                    .map_err(|e| format!("failed to create telemetry directory: {e}"))?;
+                    .map_err(|_| err_msg("failed to create telemetry directory: ", ""))?;
             }
-            let file = File::create(path)
-                .map_err(|e| format!("failed to create telemetry log {}: {e}", path.display()))?;
-            Some(BufWriter::new(file))
+            let file =
+                File::create(path).map_err(|_| err_msg("failed to create telemetry log", ""))?;
+            Some(file)
         } else {
             None
         };
@@ -302,10 +379,27 @@ impl Telemetry {
             latest: FrameMetrics::default(),
             frame_seq: 0,
             log_every_n_frames: log_every_n_frames.max(1),
-            line_buf: String::with_capacity(256),
+            out_buf: String::with_capacity(4096),
         })
     }
 
+    fn flush_if_large(&mut self) {
+        if self.out_buf.len() >= 3584 {
+            self.flush_buf();
+        }
+    }
+
+    #[inline(never)]
+    fn flush_buf(&mut self) {
+        if !self.out_buf.is_empty()
+            && let Some(file) = &mut self.writer
+        {
+            let _ = file.write_all(self.out_buf.as_bytes());
+        }
+        self.out_buf.clear();
+    }
+
+    #[inline(never)]
     pub fn record_frame(&mut self, sim_time: f32, metrics: FrameMetrics) {
         self.frame_seq += 1;
         self.latest = metrics;
@@ -318,49 +412,48 @@ impl Telemetry {
             } else {
                 0.0
             };
-            self.line_buf.clear();
-            use core::fmt::Write as _;
-            let _ = writeln!(
-                self.line_buf,
-                "{{\"kind\":\"frame\",\"seq\":{},\"t\":{:.3},\"frame_ms\":{:.3},\"sim_ms\":{:.3},\"render_ms\":{:.3},\"fps\":{:.1},\"draw_calls\":{},\"instances\":{},\"altitude_m\":{:.1},\"regime\":\"{}\"}}",
-                self.frame_seq,
-                sim_time,
-                metrics.frame_ms,
-                metrics.sim_ms,
-                metrics.render_ms,
-                fps,
-                metrics.draw_calls,
-                metrics.instances,
-                metrics.altitude_m,
-                metrics.regime.telemetry_key()
-            );
-            if let Some(writer) = &mut self.writer {
-                let _ = writer.write_all(self.line_buf.as_bytes());
-            }
+            let b = &mut self.out_buf;
+            b.push_str("{\"kind\":\"frame\",\"seq\":");
+            push_u64(b, self.frame_seq);
+            b.push_str(",\"t\":");
+            push_fixed(b, sim_time, 3);
+            b.push_str(",\"frame_ms\":");
+            push_fixed(b, metrics.frame_ms, 3);
+            b.push_str(",\"sim_ms\":");
+            push_fixed(b, metrics.sim_ms, 3);
+            b.push_str(",\"render_ms\":");
+            push_fixed(b, metrics.render_ms, 3);
+            b.push_str(",\"fps\":");
+            push_fixed(b, fps, 1);
+            b.push_str(",\"draw_calls\":");
+            push_u64(b, metrics.draw_calls as u64);
+            b.push_str(",\"instances\":");
+            push_u64(b, metrics.instances as u64);
+            b.push_str(",\"altitude_m\":");
+            push_fixed(b, metrics.altitude_m, 1);
+            b.push_str(",\"regime\":\"");
+            b.push_str(metrics.regime.telemetry_key());
+            b.push_str("\"}\n");
+            self.flush_if_large();
         }
     }
 
+    #[inline(never)]
     pub fn record_event(&mut self, sim_time: f32, category: &str, name: &str, detail: &str) {
         if self.writer.is_none() {
             return;
         }
-        self.line_buf.clear();
-        use core::fmt::Write as _;
-        let _ = write!(
-            self.line_buf,
-            "{{\"kind\":\"event\",\"t\":{:.3},\"category\":\"",
-            sim_time
-        );
-        escape_json(category, &mut self.line_buf);
-        self.line_buf.push_str("\",\"name\":\"");
-        escape_json(name, &mut self.line_buf);
-        self.line_buf.push_str("\",\"detail\":\"");
-        escape_json(detail, &mut self.line_buf);
-        self.line_buf.push_str("\"}\n");
-
-        if let Some(writer) = &mut self.writer {
-            let _ = writer.write_all(self.line_buf.as_bytes());
-        }
+        let b = &mut self.out_buf;
+        b.push_str("{\"kind\":\"event\",\"t\":");
+        push_fixed(b, sim_time, 3);
+        b.push_str(",\"category\":\"");
+        escape_json(category, b);
+        b.push_str("\",\"name\":\"");
+        escape_json(name, b);
+        b.push_str("\",\"detail\":\"");
+        escape_json(detail, b);
+        b.push_str("\"}\n");
+        self.flush_if_large();
     }
 
     pub fn snapshot(&self) -> TelemetrySnapshot {
@@ -381,25 +474,36 @@ impl Telemetry {
         }
     }
 
+    #[inline(never)]
     pub fn summary_json(&self) -> String {
         let (p50, p95, p99) = self.histogram.percentiles();
-        format!(
-            "{{\"kind\":\"summary\",\"frames\":{},\"p50_ms\":{:.3},\"p95_ms\":{:.3},\"p99_ms\":{:.3},\"avg_fps\":{:.1},\"max_instances\":{},\"avg_draw_calls\":{:.1}}}",
-            self.histogram.total_frames(),
-            p50,
-            p95,
-            p99,
-            self.histogram.lifetime_avg_fps(),
-            self.histogram.max_instances(),
-            self.histogram.avg_draw_calls(),
-        )
+        let mut s = String::with_capacity(160);
+        s.push_str("{\"kind\":\"summary\",\"frames\":");
+        push_u64(&mut s, self.histogram.total_frames());
+        s.push_str(",\"p50_ms\":");
+        push_fixed(&mut s, p50, 3);
+        s.push_str(",\"p95_ms\":");
+        push_fixed(&mut s, p95, 3);
+        s.push_str(",\"p99_ms\":");
+        push_fixed(&mut s, p99, 3);
+        s.push_str(",\"avg_fps\":");
+        push_fixed(&mut s, self.histogram.lifetime_avg_fps(), 1);
+        s.push_str(",\"max_instances\":");
+        push_u64(&mut s, self.histogram.max_instances() as u64);
+        s.push_str(",\"avg_draw_calls\":");
+        push_fixed(&mut s, self.histogram.avg_draw_calls(), 1);
+        s.push('}');
+        s
     }
 
+    #[inline(never)]
     pub fn flush_summary(&mut self) {
         let line = self.summary_json();
-        if let Some(writer) = &mut self.writer {
-            let _ = writeln!(writer, "{line}");
-            let _ = writer.flush();
+        self.out_buf.push_str(&line);
+        self.out_buf.push('\n');
+        self.flush_buf();
+        if let Some(file) = &mut self.writer {
+            let _ = file.flush();
         }
     }
 }
