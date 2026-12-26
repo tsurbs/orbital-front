@@ -615,80 +615,101 @@ pub const fn subsystem_target_name(faction: Faction, kind: SubsystemKind) -> &'s
     }
 }
 
+#[allow(clippy::too_many_arguments)]
+#[inline(never)]
+pub fn build_target_info(
+    origin_pos: Vec3,
+    origin_vel: Vec3,
+    target_pos: Vec3,
+    target_vel: Vec3,
+    name: &'static str,
+    faction: Faction,
+    health: f32,
+    max_health: f32,
+    shield: f32,
+    max_shield: f32,
+    is_subsystem: bool,
+) -> TargetInfoHud {
+    let delta = target_pos - origin_pos;
+    let dist = delta.length();
+    let dir = if dist > 1e-4 {
+        delta / dist
+    } else {
+        Vec3::NEG_Z
+    };
+    TargetInfoHud {
+        name,
+        faction,
+        health_frac: clamp(health / max_health.max(1.0), 0.0, 1.0),
+        shield_frac: clamp(shield / max_shield.max(1.0), 0.0, 1.0),
+        distance_m: dist,
+        closing_speed: (origin_vel - target_vel).dot(dir),
+        is_subsystem,
+    }
+}
+
 /// Builds live target telemetry (`TargetInfoHud`) for a starfighter's currently locked target.
 pub fn compute_locked_target_info(world: &World, ship: &Starfighter) -> Option<TargetInfoHud> {
     let target = ship.locked_target?;
     match target {
         LockTarget::Starfighter(id) => {
             let other = world.fighter_by_id(id).filter(|s| s.alive)?;
-            let delta = other.position - ship.position;
-            let dist = delta.length();
-            let dir = if dist > 1e-4 {
-                delta / dist
-            } else {
-                Vec3::NEG_Z
+            let name = match other.faction {
+                Faction::Dominion => "DOMINION INTERCEPTOR",
+                Faction::Vanguard => "VANGUARD STARFIGHTER",
+                Faction::Neutral => "STARFIGHTER",
             };
-            let closing_speed = (ship.velocity - other.velocity).dot(dir);
-            Some(TargetInfoHud {
-                name: match other.faction {
-                    Faction::Dominion => "DOMINION INTERCEPTOR",
-                    Faction::Vanguard => "VANGUARD STARFIGHTER",
-                    Faction::Neutral => "STARFIGHTER",
-                },
-                faction: other.faction,
-                health_frac: clamp(other.health / other.max_health.max(1.0), 0.0, 1.0),
-                shield_frac: clamp(other.shield / other.max_shield.max(1.0), 0.0, 1.0),
-                distance_m: dist,
-                closing_speed,
-                is_subsystem: false,
-            })
+            Some(build_target_info(
+                ship.position,
+                ship.velocity,
+                other.position,
+                other.velocity,
+                name,
+                other.faction,
+                other.health,
+                other.max_health,
+                other.shield,
+                other.max_shield,
+                false,
+            ))
         }
         LockTarget::CruiserSubsystem(ci, si) => {
             let cruiser = world.capital_ships.get(ci)?;
             let sub = cruiser.subsystems.get(si).filter(|s| !s.destroyed)?;
-            let spos = cruiser.subsystem_world_pos(si);
-            let delta = spos - ship.position;
-            let dist = delta.length();
-            let dir = if dist > 1e-4 {
-                delta / dist
-            } else {
-                Vec3::NEG_Z
-            };
-            let closing_speed = ship.velocity.dot(dir);
-            Some(TargetInfoHud {
-                name: subsystem_target_name(cruiser.faction, sub.kind),
-                faction: cruiser.faction,
-                health_frac: clamp(sub.health / sub.max_health.max(1.0), 0.0, 1.0),
-                shield_frac: clamp(cruiser.shield / cruiser.max_shield.max(1.0), 0.0, 1.0),
-                distance_m: dist,
-                closing_speed,
-                is_subsystem: true,
-            })
+            Some(build_target_info(
+                ship.position,
+                ship.velocity,
+                cruiser.subsystem_world_pos(si),
+                Vec3::ZERO,
+                subsystem_target_name(cruiser.faction, sub.kind),
+                cruiser.faction,
+                sub.health,
+                sub.max_health,
+                cruiser.shield,
+                cruiser.max_shield,
+                true,
+            ))
         }
         LockTarget::HoverTank(id) => {
             let tank = world.hover_tanks.iter().find(|t| t.id == id && t.alive)?;
-            let tpos = tank.position + Vec3::new(0.0, 1.5, 0.0);
-            let delta = tpos - ship.position;
-            let dist = delta.length();
-            let dir = if dist > 1e-4 {
-                delta / dist
-            } else {
-                Vec3::NEG_Z
+            let name = match tank.faction {
+                Faction::Dominion => "DOMINION HOVER TANK",
+                Faction::Vanguard => "VANGUARD HOVER TANK",
+                Faction::Neutral => "HOVER TANK",
             };
-            let closing_speed = (ship.velocity - tank.velocity).dot(dir);
-            Some(TargetInfoHud {
-                name: match tank.faction {
-                    Faction::Dominion => "DOMINION HOVER TANK",
-                    Faction::Vanguard => "VANGUARD HOVER TANK",
-                    Faction::Neutral => "HOVER TANK",
-                },
-                faction: tank.faction,
-                health_frac: clamp(tank.health / tank.max_health.max(1.0), 0.0, 1.0),
-                shield_frac: clamp(tank.shield / tank.max_shield.max(1.0), 0.0, 1.0),
-                distance_m: dist,
-                closing_speed,
-                is_subsystem: false,
-            })
+            Some(build_target_info(
+                ship.position,
+                ship.velocity,
+                tank.position + Vec3::new(0.0, 1.5, 0.0),
+                tank.velocity,
+                name,
+                tank.faction,
+                tank.health,
+                tank.max_health,
+                tank.shield,
+                tank.max_shield,
+                false,
+            ))
         }
     }
 }

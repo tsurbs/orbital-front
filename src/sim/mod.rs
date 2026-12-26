@@ -18,7 +18,7 @@ use crate::world::{
 
 use combat::{MatchState, step_conquest, step_projectiles_and_explosions};
 use flight::{
-    compute_locked_target_info, compute_target_screen_pips, locked_target_pos,
+    build_target_info, compute_locked_target_info, compute_target_screen_pips, locked_target_pos,
     step_player_starfighter, try_board_starfighter,
 };
 
@@ -2154,117 +2154,108 @@ fn compute_infantry_target_info(
     player: &Trooper,
 ) -> Option<TargetInfoHud> {
     let mut best: Option<(f32, TargetInfoHud)> = None;
+    let mut consider = |pos: Vec3,
+                        vel: Vec3,
+                        name: &'static str,
+                        faction: Faction,
+                        hp: f32,
+                        max_hp: f32,
+                        sh: f32,
+                        max_sh: f32,
+                        max_dist: f32,
+                        min_align: f32| {
+        let delta = pos - cam_eye;
+        let dist = delta.length();
+        if dist < 1.0 || dist > max_dist {
+            return;
+        }
+        let align = (delta / dist).dot(cam_fwd);
+        if align <= min_align {
+            return;
+        }
+        let score = align * 3.0 - dist * 0.0018;
+        if best.is_none_or(|(bs, _)| score > bs) {
+            best = Some((
+                score,
+                build_target_info(
+                    player.position,
+                    player.velocity,
+                    pos,
+                    vel,
+                    name,
+                    faction,
+                    hp,
+                    max_hp,
+                    sh,
+                    max_sh,
+                    false,
+                ),
+            ));
+        }
+    };
 
     for t in &world.troopers {
-        if !t.alive || t.in_ship_id.is_some() || t.faction == player.faction {
-            continue;
-        }
-        let chest = t.position + Vec3::new(0.0, 1.1, 0.0);
-        let delta = chest - cam_eye;
-        let dist = delta.length();
-        if !(1.0..=220.0).contains(&dist) {
-            continue;
-        }
-        let dir = delta / dist;
-        let align = dir.dot(cam_fwd);
-        if align > 0.965 {
-            let score = align * 3.0 - dist * 0.002;
-            if best.is_none_or(|(bs, _)| score > bs) {
-                let p_to_t = (chest - player.position).normalize_or_zero();
-                let closing_speed = (player.velocity - t.velocity).dot(p_to_t);
-                best = Some((
-                    score,
-                    TargetInfoHud {
-                        name: trooper_target_name(t.faction, t.class),
-                        faction: t.faction,
-                        health_frac: clamp(t.health / t.max_health.max(1.0), 0.0, 1.0),
-                        shield_frac: clamp(t.shield / t.max_shield.max(1.0), 0.0, 1.0),
-                        distance_m: player.position.distance(chest),
-                        closing_speed,
-                        is_subsystem: false,
-                    },
-                ));
-            }
+        if t.alive && t.in_ship_id.is_none() && t.faction != player.faction {
+            consider(
+                t.position + Vec3::new(0.0, 1.1, 0.0),
+                t.velocity,
+                trooper_target_name(t.faction, t.class),
+                t.faction,
+                t.health,
+                t.max_health,
+                t.shield,
+                t.max_shield,
+                220.0,
+                0.965,
+            );
         }
     }
-
     for tank in &world.hover_tanks {
-        if !tank.alive || tank.faction == player.faction {
-            continue;
-        }
-        let center = tank.position + Vec3::new(0.0, 1.5, 0.0);
-        let delta = center - cam_eye;
-        let dist = delta.length();
-        if !(2.0..=300.0).contains(&dist) {
-            continue;
-        }
-        let dir = delta / dist;
-        let align = dir.dot(cam_fwd);
-        if align > 0.955 {
-            let score = align * 2.9 - dist * 0.0015;
-            if best.is_none_or(|(bs, _)| score > bs) {
-                let p_to_t = (center - player.position).normalize_or_zero();
-                let closing_speed = (player.velocity - tank.velocity).dot(p_to_t);
-                best = Some((
-                    score,
-                    TargetInfoHud {
-                        name: match tank.faction {
-                            Faction::Dominion => "DOMINION HOVER TANK",
-                            Faction::Vanguard => "VANGUARD HOVER TANK",
-                            Faction::Neutral => "HOVER TANK",
-                        },
-                        faction: tank.faction,
-                        health_frac: clamp(tank.health / tank.max_health.max(1.0), 0.0, 1.0),
-                        shield_frac: clamp(tank.shield / tank.max_shield.max(1.0), 0.0, 1.0),
-                        distance_m: player.position.distance(center),
-                        closing_speed,
-                        is_subsystem: false,
-                    },
-                ));
-            }
+        if tank.alive && tank.faction != player.faction {
+            let name = match tank.faction {
+                Faction::Dominion => "DOMINION HOVER TANK",
+                Faction::Vanguard => "VANGUARD HOVER TANK",
+                Faction::Neutral => "HOVER TANK",
+            };
+            consider(
+                tank.position + Vec3::new(0.0, 1.5, 0.0),
+                tank.velocity,
+                name,
+                tank.faction,
+                tank.health,
+                tank.max_health,
+                tank.shield,
+                tank.max_shield,
+                300.0,
+                0.955,
+            );
         }
     }
-
     for ship in &world.starfighters {
-        if !ship.alive
-            || ship.faction == player.faction
-            || ship.faction == Faction::Neutral
-            || ship.position.y > 900.0
+        if ship.alive
+            && ship.faction != player.faction
+            && ship.faction != Faction::Neutral
+            && ship.position.y <= 900.0
         {
-            continue;
-        }
-        let delta = ship.position - cam_eye;
-        let dist = delta.length();
-        if !(5.0..=380.0).contains(&dist) {
-            continue;
-        }
-        let dir = delta / dist;
-        let align = dir.dot(cam_fwd);
-        if align > 0.96 {
-            let score = align * 2.8 - dist * 0.0012;
-            if best.is_none_or(|(bs, _)| score > bs) {
-                let p_to_t = (ship.position - player.position).normalize_or_zero();
-                let closing_speed = (player.velocity - ship.velocity).dot(p_to_t);
-                best = Some((
-                    score,
-                    TargetInfoHud {
-                        name: match ship.faction {
-                            Faction::Dominion => "DOMINION INTERCEPTOR",
-                            Faction::Vanguard => "VANGUARD STARFIGHTER",
-                            Faction::Neutral => "STARFIGHTER",
-                        },
-                        faction: ship.faction,
-                        health_frac: clamp(ship.health / ship.max_health.max(1.0), 0.0, 1.0),
-                        shield_frac: clamp(ship.shield / ship.max_shield.max(1.0), 0.0, 1.0),
-                        distance_m: player.position.distance(ship.position),
-                        closing_speed,
-                        is_subsystem: false,
-                    },
-                ));
-            }
+            let name = match ship.faction {
+                Faction::Dominion => "DOMINION INTERCEPTOR",
+                Faction::Vanguard => "VANGUARD STARFIGHTER",
+                Faction::Neutral => "STARFIGHTER",
+            };
+            consider(
+                ship.position,
+                ship.velocity,
+                name,
+                ship.faction,
+                ship.health,
+                ship.max_health,
+                ship.shield,
+                ship.max_shield,
+                380.0,
+                0.96,
+            );
         }
     }
-
     best.map(|(_, info)| info)
 }
 
@@ -2705,5 +2696,570 @@ mod tests {
                 .iter()
                 .any(|b| b.kind == RadarBlipKind::CapitalShip)
         );
+    }
+
+    #[test]
+    fn bearing_and_offscreen_angle_conventions_match_prd007() {
+        // Facing North (-Z): right is East (+X)
+        let fwd_n = Vec3::NEG_Z;
+        let right_n = Vec3::X;
+        assert!(relative_bearing_xz(Vec2::new(0.0, -1.0), fwd_n, right_n).abs() < 1e-4);
+        assert!((relative_bearing_xz(Vec2::new(1.0, 0.0), fwd_n, right_n) - PI * 0.5).abs() < 1e-4);
+        assert!(
+            (relative_bearing_xz(Vec2::new(-1.0, 0.0), fwd_n, right_n) + PI * 0.5).abs() < 1e-4
+        );
+        assert!((relative_bearing_xz(Vec2::new(0.0, 1.0), fwd_n, right_n).abs() - PI).abs() < 1e-4);
+
+        // Camera compass yaw: N=0, E=+PI/2, W=-PI/2, S=+-PI
+        let mut sim = Simulation::new(101);
+        sim.game_phase = GamePhase::Playing;
+        sim.first_person = true;
+        for (yaw, expected_compass) in [
+            (0.0f32, 0.0f32),
+            (-PI * 0.5, PI * 0.5),
+            (PI * 0.5, -PI * 0.5),
+            (PI, PI),
+        ] {
+            sim.world.player_mut().yaw = yaw;
+            sim.world.player_mut().pitch = 0.0;
+            let snap = sim.build_snapshot(&TelemetrySnapshot::default(), 16.0 / 9.0);
+            let diff = (snap.hud.camera_yaw_rad - expected_compass)
+                .sin()
+                .atan2((snap.hud.camera_yaw_rad - expected_compass).cos());
+            assert!(
+                diff.abs() < 1e-3,
+                "yaw {yaw}: got {}, expected {expected_compass}",
+                snap.hud.camera_yaw_rad
+            );
+        }
+
+        // Off-screen angle checks: on-screen returns None; right=+PI/2, left=-PI/2, top=0, behind=+-PI
+        let eye = Vec3::ZERO;
+        let target = Vec3::NEG_Z;
+        let view = Mat4::look_at_rh(eye, target, Vec3::UP);
+        let proj = Mat4::perspective_rev_z(deg_to_rad(65.0), 16.0 / 9.0, 0.25, 1000.0);
+        let vp = proj * view;
+        assert!(
+            offscreen_angle(&vp, eye, Vec3::X, Vec3::NEG_Z, Vec3::new(0.0, 0.0, -50.0)).is_none()
+        );
+        let a_right =
+            offscreen_angle(&vp, eye, Vec3::X, Vec3::NEG_Z, Vec3::new(200.0, 0.0, -20.0)).unwrap();
+        assert!((a_right - PI * 0.5).abs() < 0.05, "got {a_right}");
+        let a_left = offscreen_angle(
+            &vp,
+            eye,
+            Vec3::X,
+            Vec3::NEG_Z,
+            Vec3::new(-200.0, 0.0, -20.0),
+        )
+        .unwrap();
+        assert!((a_left + PI * 0.5).abs() < 0.05, "got {a_left}");
+        let a_top =
+            offscreen_angle(&vp, eye, Vec3::X, Vec3::NEG_Z, Vec3::new(0.0, 200.0, -20.0)).unwrap();
+        assert!(a_top.abs() < 0.05, "got {a_top}");
+        let a_behind =
+            offscreen_angle(&vp, eye, Vec3::X, Vec3::NEG_Z, Vec3::new(0.0, 0.0, 100.0)).unwrap();
+        assert!((a_behind.abs() - PI).abs() < 0.05, "got {a_behind}");
+    }
+
+    #[test]
+    fn damage_indicators_track_attacker_bearing_rotate_with_camera_and_fade() {
+        let mut sim = Simulation::new(102);
+        sim.game_phase = GamePhase::Playing;
+        sim.first_person = true;
+
+        // Place player in a quiet corner facing North (-Z) so AI crossfire doesn't re-trigger decay
+        let px = -900.0;
+        let pz = -900.0;
+        let py = terrain_height(px, pz);
+        {
+            let p = sim.world.player_mut();
+            p.position = Vec3::new(px, py, pz);
+            p.yaw = 0.0;
+            p.pitch = 0.0;
+        }
+        // Spawn Dominion bolt coming from the East (+X) flying West (-X) into player's chest
+        sim.world.spawn_projectile(Projectile {
+            position: Vec3::new(px + 2.0, py + 1.05, pz),
+            velocity: Vec3::new(-220.0, 0.0, 0.0),
+            faction: Faction::Dominion,
+            kind: ProjectileKind::InfantryBlaster,
+            owner_is_player: false,
+            damage: 15.0,
+            splash_radius: 0.0,
+            ttl: 1.0,
+            max_ttl: 1.0,
+            scale: Vec3::ONE,
+            color: [1.0, 0.2, 0.2, 1.0],
+            homing_target: None,
+        });
+
+        let idle = InputState::default();
+        sim.step(1.0 / 60.0, &idle);
+
+        let snap = sim.build_snapshot(&TelemetrySnapshot::default(), 16.0 / 9.0);
+        assert_eq!(snap.hud.damage_indicators.len(), 1);
+        assert!(
+            (snap.hud.damage_indicators[0].rel_angle_rad - PI * 0.5).abs() < 0.08,
+            "East attacker while facing North should be +PI/2 (right), got {}",
+            snap.hud.damage_indicators[0].rel_angle_rad
+        );
+        assert!(snap.hud.damage_indicators[0].intensity > 0.9);
+
+        // Turn player right to face East (yaw = -PI/2) -> indicator dynamically rotates to Front (0 rad)!
+        sim.world.player_mut().yaw = -PI * 0.5;
+        let snap_turned = sim.build_snapshot(&TelemetrySnapshot::default(), 16.0 / 9.0);
+        assert!(
+            snap_turned.hud.damage_indicators[0].rel_angle_rad.abs() < 0.08,
+            "turning to face attacker must rotate damage arc to 0, got {}",
+            snap_turned.hud.damage_indicators[0].rel_angle_rad
+        );
+
+        // Advance past 1.4s duration -> indicator fades out completely
+        for _ in 0..95 {
+            sim.step(1.0 / 60.0, &idle);
+        }
+        let snap_faded = sim.build_snapshot(&TelemetrySnapshot::default(), 16.0 / 9.0);
+        assert!(snap_faded.hud.damage_indicators.is_empty());
+    }
+
+    #[test]
+    fn score_popups_trigger_on_kills_subsystems_and_expire() {
+        let mut sim = Simulation::new(103);
+        sim.game_phase = GamePhase::Playing;
+
+        // Spawn a lethal player shot into a Dominion trooper
+        let enemy_pos = sim
+            .world
+            .troopers
+            .iter()
+            .find(|t| t.alive && t.faction == Faction::Dominion)
+            .expect("living Dominion trooper")
+            .position;
+        sim.world.spawn_projectile(Projectile {
+            position: enemy_pos + Vec3::new(0.0, 1.05, -2.0),
+            velocity: Vec3::new(0.0, 0.0, 300.0),
+            faction: Faction::Vanguard,
+            kind: ProjectileKind::SniperBolt,
+            owner_is_player: true,
+            damage: 300.0,
+            splash_radius: 0.0,
+            ttl: 1.0,
+            max_ttl: 1.0,
+            scale: Vec3::ONE,
+            color: [0.3, 0.9, 1.0, 1.0],
+            homing_target: None,
+        });
+
+        // Also hit IDS SOVEREIGN Bridge subsystem with a non-lethal shot then lethal shots
+        let bridge_pos = sim.world.capital_ships[1].subsystem_world_pos(1);
+        sim.world.spawn_projectile(Projectile {
+            position: bridge_pos + Vec3::new(0.0, 0.0, -4.0),
+            velocity: Vec3::new(0.0, 0.0, 400.0),
+            faction: Faction::Vanguard,
+            kind: ProjectileKind::FighterLaser,
+            owner_is_player: true,
+            damage: 60.0,
+            splash_radius: 0.0,
+            ttl: 1.0,
+            max_ttl: 1.0,
+            scale: Vec3::ONE,
+            color: [0.3, 0.9, 1.0, 1.0],
+            homing_target: None,
+        });
+        sim.world.spawn_projectile(Projectile {
+            position: bridge_pos + Vec3::new(0.0, 0.0, -8.0),
+            velocity: Vec3::new(0.0, 0.0, 400.0),
+            faction: Faction::Vanguard,
+            kind: ProjectileKind::Missile,
+            owner_is_player: true,
+            damage: 600.0,
+            splash_radius: 5.0,
+            ttl: 1.0,
+            max_ttl: 1.0,
+            scale: Vec3::ONE,
+            color: [1.0, 0.8, 0.2, 1.0],
+            homing_target: None,
+        });
+
+        let idle = InputState::default();
+        for _ in 0..4 {
+            sim.step(1.0 / 60.0, &idle);
+        }
+
+        let snap = sim.build_snapshot(&TelemetrySnapshot::default(), 16.0 / 9.0);
+        assert!(
+            snap.hud
+                .score_popups
+                .iter()
+                .any(|p| p.text == "ELIMINATION" && p.points == 100),
+            "expected +100 ELIMINATION popup, got {:?}",
+            snap.hud.score_popups
+        );
+        assert!(
+            snap.hud
+                .score_popups
+                .iter()
+                .any(|p| p.text == "SUBSYSTEM HIT" && p.points == 25),
+            "expected +25 SUBSYSTEM HIT popup, got {:?}",
+            snap.hud.score_popups
+        );
+        assert!(
+            snap.hud
+                .score_popups
+                .iter()
+                .any(|p| p.text == "SUBSYSTEM DESTROYED" && p.points == 250),
+            "expected +250 SUBSYSTEM DESTROYED popup, got {:?}",
+            snap.hud.score_popups
+        );
+
+        // Expire after > 2.4s
+        for _ in 0..160 {
+            sim.step(1.0 / 60.0, &idle);
+        }
+        let snap_after = sim.build_snapshot(&TelemetrySnapshot::default(), 16.0 / 9.0);
+        assert!(snap_after.hud.score_popups.is_empty());
+    }
+
+    #[test]
+    fn infantry_stamina_ads_bloom_active_capture_and_nearest_pad_work() {
+        let mut sim = Simulation::new(104);
+        sim.game_phase = GamePhase::Playing;
+
+        // Place player on Central Citadel with 1 friendly and 1 enemy inside 28m
+        let citadel = sim.world.command_posts[2].position;
+        sim.world.command_posts[2].owner = Faction::Neutral;
+        sim.world.command_posts[2].capture_progress = 0.55;
+        sim.world.player_mut().position = citadel + Vec3::new(4.0, 0.0, 4.0);
+        if let Some(enemy) = sim
+            .world
+            .troopers
+            .iter_mut()
+            .find(|t| t.faction == Faction::Dominion)
+        {
+            enemy.alive = true;
+            enemy.position = citadel + Vec3::new(-5.0, 0.0, 3.0);
+        }
+
+        // Fire primary -> fire_bloom spikes, ADS (RMB) -> ads_factor rises
+        let mut fire_ads = InputState::default();
+        fire_ads.set_mouse_left(true);
+        fire_ads.set_mouse_right(true);
+        fire_ads.cursor_locked = true;
+        for _ in 0..12 {
+            sim.step(1.0 / 60.0, &fire_ads);
+        }
+        let snap = sim.build_snapshot(&TelemetrySnapshot::default(), 16.0 / 9.0);
+        assert!(snap.hud.fire_bloom > 0.1, "expected fire_bloom spike");
+        assert!(snap.hud.ads_factor > 0.5, "expected smooth ADS ramp");
+        assert!(snap.hud.cursor_locked);
+        assert_eq!(snap.hud.secondary_name, "THERMAL FRAG");
+        assert!(
+            snap.hud.nearest_pad_dist.is_some(),
+            "infantry on ground should see nearest starfighter pad distance"
+        );
+        let cap = snap
+            .hud
+            .active_capture
+            .expect("player inside Central Citadel must populate active_capture");
+        assert_eq!(cap.cp_id, 2);
+        assert_eq!(cap.name, "CENTRAL CITADEL");
+        assert!(cap.friendly_count >= 1);
+        assert!(cap.enemy_count >= 1);
+        assert!(cap.contested);
+        assert!(
+            !snap.hud.can_switch_class,
+            "Neutral CP should not allow switch hint"
+        );
+
+        // Sprint + dodge roll drains stamina, then idle regens it
+        let mut sprint = InputState::default();
+        sprint.set_key(Key::W, true);
+        sprint.set_key(Key::Shift, true);
+        sprint.set_key(Key::C, true);
+        sim.step(1.0 / 60.0, &sprint);
+        sprint.begin_frame();
+        for _ in 0..45 {
+            sim.step(1.0 / 60.0, &sprint);
+        }
+        assert!(sim.stamina < 0.65, "sprinting/dodging must drain stamina");
+        let low_stamina = sim.stamina;
+        let idle = InputState::default();
+        for _ in 0..60 {
+            sim.step(1.0 / 60.0, &idle);
+        }
+        assert!(sim.stamina > low_stamina, "resting must regenerate stamina");
+
+        // Stand at friendly Vanguard CP 0 -> can_switch_class becomes true
+        let van_cp = sim.world.command_posts[0].position;
+        sim.world.player_mut().position = van_cp + Vec3::new(3.0, 0.0, 3.0);
+        let snap_friendly = sim.build_snapshot(&TelemetrySnapshot::default(), 16.0 / 9.0);
+        assert!(snap_friendly.hud.can_switch_class);
+    }
+
+    #[test]
+    fn combat_alerts_trigger_contextually_for_all_conditions() {
+        let mut sim = Simulation::new(105);
+        sim.game_phase = GamePhase::Playing;
+
+        // Put player in starfighter
+        let ship_idx = sim
+            .world
+            .starfighters
+            .iter()
+            .position(|s| s.faction == Faction::Vanguard && s.pilot == PilotKind::Parked)
+            .unwrap();
+        let ship_id = sim.world.starfighters[ship_idx].id;
+        sim.world.starfighters[ship_idx].pilot = PilotKind::Player;
+        sim.world.player_mut().in_ship_id = Some(ship_id);
+
+        // 1. PULL UP + WEAPON OVERHEAT + SHIELD LOW
+        let gy = sim.world.ground_support_y(0.0, 0.0);
+        {
+            let s = &mut sim.world.starfighters[ship_idx];
+            s.position = Vec3::new(0.0, gy + 70.0, 0.0);
+            s.velocity = Vec3::new(0.0, -75.0, -120.0);
+            s.overheated = true;
+            s.shield = 5.0;
+            s.health = 160.0;
+        }
+        let snap = sim.build_snapshot(&TelemetrySnapshot::default(), 16.0 / 9.0);
+        assert!(
+            snap.hud
+                .combat_alerts
+                .iter()
+                .any(|a| a.text == "PULL UP" && a.severity == AlertSeverity::Critical)
+        );
+        assert!(
+            snap.hud
+                .combat_alerts
+                .iter()
+                .any(|a| a.text == "WEAPON OVERHEAT" && a.severity == AlertSeverity::Critical)
+        );
+        assert!(
+            snap.hud
+                .combat_alerts
+                .iter()
+                .any(|a| a.text == "SHIELD LOW" && a.severity == AlertSeverity::Warning)
+        );
+
+        // 2. ATMOSPHERIC RE-ENTRY + TICKET BLEED
+        for cp in &mut sim.world.command_posts {
+            cp.owner = Faction::Dominion;
+        }
+        {
+            let s = &mut sim.world.starfighters[ship_idx];
+            s.position = Vec3::new(0.0, 2100.0, 0.0);
+            s.velocity = Vec3::new(0.0, -210.0, -100.0);
+            s.reentry_intensity = 0.8;
+            s.overheated = false;
+            s.shield = s.max_shield;
+            s.health = s.max_health;
+        }
+        let snap_re = sim.build_snapshot(&TelemetrySnapshot::default(), 16.0 / 9.0);
+        assert!(snap_re.hud.vanguard_ticket_bleed);
+        assert!(!snap_re.hud.dominion_ticket_bleed);
+        assert!(
+            snap_re
+                .hud
+                .combat_alerts
+                .iter()
+                .any(|a| a.text == "ATMOSPHERIC RE-ENTRY" && a.severity == AlertSeverity::Warning)
+        );
+        assert!(
+            snap_re
+                .hud
+                .combat_alerts
+                .iter()
+                .any(|a| a.text == "TICKET BLEED" && a.severity == AlertSeverity::Warning)
+        );
+
+        // 3. ORBIT ACHIEVED + HANGAR APPROACH - [E] LAND
+        for cp in &mut sim.world.command_posts {
+            cp.owner = Faction::Vanguard;
+        }
+        let hangar = sim.world.capital_ships[0].hangar_center_world();
+        {
+            let s = &mut sim.world.starfighters[ship_idx];
+            s.position = hangar;
+            s.velocity = Vec3::ZERO;
+            s.speed = 5.0;
+            s.reentry_intensity = 0.0;
+        }
+        sim.world.player_mut().position = hangar;
+        let idle = InputState::default();
+        sim.step(1.0 / 60.0, &idle);
+        let snap_orb = sim.build_snapshot(&TelemetrySnapshot::default(), 16.0 / 9.0);
+        assert!(snap_orb.hud.in_hangar);
+        assert!(snap_orb.hud.dominion_ticket_bleed);
+        assert!(!snap_orb.hud.vanguard_ticket_bleed);
+        assert!(
+            snap_orb.hud.combat_alerts.iter().any(
+                |a| a.text == "HANGAR APPROACH - [E] LAND" && a.severity == AlertSeverity::Info
+            )
+        );
+        assert!(
+            snap_orb
+                .hud
+                .combat_alerts
+                .iter()
+                .any(|a| a.text == "ORBIT ACHIEVED" && a.severity == AlertSeverity::Info)
+        );
+    }
+
+    #[test]
+    fn capture_tour_showcases_dynamic_hud_contract_across_all_shots() {
+        let mut sim = Simulation::new(42);
+        let shots = sim.build_capture_tour(1280.0 / 720.0);
+        assert_eq!(shots.len(), 7);
+
+        // Verify all dynamic HUD text strings fit the ASCII 32..=95 bitmap font range
+        for shot in &shots {
+            let h = &shot.snapshot.hud;
+            assert!(h.secondary_name.bytes().all(|b| (32..=95).contains(&b)));
+            for a in &h.combat_alerts {
+                assert!(
+                    a.text.bytes().all(|b| (32..=95).contains(&b)),
+                    "non-font char in {}",
+                    a.text
+                );
+            }
+            for p in &h.score_popups {
+                assert!(
+                    p.text.bytes().all(|b| (32..=95).contains(&b)),
+                    "non-font char in {}",
+                    p.text
+                );
+            }
+            for m in &h.offscreen_markers {
+                assert!(
+                    m.label.bytes().all(|b| (32..=95).contains(&b)),
+                    "non-font char in {}",
+                    m.label
+                );
+            }
+            if let Some(ti) = h.target_info {
+                assert!(
+                    ti.name.bytes().all(|b| (32..=95).contains(&b)),
+                    "non-font char in {}",
+                    ti.name
+                );
+            }
+        }
+
+        // Shot 2: Infantry combat -> active capture, flank damage indicator, +100 ELIMINATION, pad cue, THERMAL FRAG
+        let h2 = &shots[1].snapshot.hud;
+        let cap2 = h2
+            .active_capture
+            .expect("Shot 2 must showcase active capture of Central Citadel");
+        assert_eq!(cap2.name, "CENTRAL CITADEL");
+        assert!((cap2.progress - 0.64).abs() < 0.05);
+        assert!(cap2.contested);
+        assert!(cap2.friendly_count >= 1 && cap2.enemy_count >= 1);
+        assert!(
+            !h2.damage_indicators.is_empty(),
+            "Shot 2 needs live damage indicator"
+        );
+        assert!(
+            h2.score_popups
+                .iter()
+                .any(|p| p.text == "ELIMINATION" && p.points == 100),
+            "Shot 2 needs +100 ELIMINATION score popup"
+        );
+        assert!(
+            h2.nearest_pad_dist.is_some(),
+            "Shot 2 needs nearest starfighter pad distance"
+        );
+        assert_eq!(h2.secondary_name, "THERMAL FRAG");
+        assert!(h2.cursor_locked);
+
+        // Shot 3: Starfighter takeoff -> ~16 deg bank, ~10 deg pitch, prograde vector, DOMINION INTERCEPTOR, +58 m/s, LOW ATMO
+        let h3 = &shots[2].snapshot.hud;
+        assert_eq!(h3.regime, AltitudeRegime::LowAtmosphere);
+        assert!(
+            (0.22..=0.34).contains(&h3.ship_roll_rad.abs()),
+            "Shot 3 bank should be ~16 deg, got {} rad",
+            h3.ship_roll_rad
+        );
+        assert!(
+            (0.12..=0.24).contains(&h3.camera_pitch_rad),
+            "Shot 3 pitch should be ~10 deg, got {} rad",
+            h3.camera_pitch_rad
+        );
+        assert!(
+            h3.velocity_screen_pos.is_some(),
+            "Shot 3 needs prograde velocity pip"
+        );
+        let ti3 = h3
+            .target_info
+            .expect("Shot 3 needs locked DOMINION INTERCEPTOR");
+        assert_eq!(ti3.name, "DOMINION INTERCEPTOR");
+        assert!(
+            (45.0..=70.0).contains(&h3.vertical_speed),
+            "Shot 3 vertical speed should be ~+58 m/s, got {}",
+            h3.vertical_speed
+        );
+        assert!(h3.dominion_ticket_bleed);
+
+        // Shot 4: Cloud deck ascent -> ~34 deg climb, ~+225 m/s, boosting, CLOUD DECK
+        let h4 = &shots[3].snapshot.hud;
+        assert_eq!(h4.regime, AltitudeRegime::CloudDeck);
+        assert!(h4.is_boosting);
+        assert!(
+            (0.52..=0.68).contains(&h4.camera_pitch_rad),
+            "Shot 4 climb pitch should be ~34 deg, got {} rad",
+            h4.camera_pitch_rad
+        );
+        assert!(
+            (205.0..=245.0).contains(&h4.vertical_speed),
+            "Shot 4 vertical speed should be ~+225 m/s, got {}",
+            h4.vertical_speed
+        );
+
+        // Shot 5: Orbital battle -> IDS SOVEREIGN SHIELD GEN target info, LOW ORBIT, off-screen fighter chevron
+        let h5 = &shots[4].snapshot.hud;
+        assert_eq!(h5.regime, AltitudeRegime::LowOrbit);
+        let ti5 = h5
+            .target_info
+            .expect("Shot 5 needs IDS SOVEREIGN SHIELD GEN target info");
+        assert_eq!(ti5.name, "IDS SOVEREIGN SHIELD GEN");
+        assert!(ti5.is_subsystem);
+        assert!(ti5.closing_speed > 0.0);
+        assert!(
+            h5.offscreen_markers
+                .iter()
+                .any(|m| m.kind == OffscreenMarkerKind::LockedTarget
+                    && m.faction == Faction::Dominion),
+            "Shot 5 needs off-screen hostile fighter chevron, got {:?}",
+            h5.offscreen_markers
+        );
+
+        // Shot 6: Re-entry dive -> ~-48 deg pitch, ~-265 m/s, ATMOSPHERIC RE-ENTRY alert
+        let h6 = &shots[5].snapshot.hud;
+        assert_eq!(h6.regime, AltitudeRegime::UpperAtmosphere);
+        assert!(
+            (-0.96..=-0.74).contains(&h6.camera_pitch_rad),
+            "Shot 6 dive pitch should be ~-48 deg, got {} rad",
+            h6.camera_pitch_rad
+        );
+        assert!(
+            (-290.0..=-240.0).contains(&h6.vertical_speed),
+            "Shot 6 vertical speed should be ~-265 m/s, got {}",
+            h6.vertical_speed
+        );
+        assert!(
+            h6.combat_alerts
+                .iter()
+                .any(|a| a.text == "ATMOSPHERIC RE-ENTRY" && a.severity == AlertSeverity::Warning),
+            "Shot 6 needs ATMOSPHERIC RE-ENTRY warning alert"
+        );
+
+        // Shot 7: Telemetry + full strafing HUD
+        let h7 = &shots[6].snapshot.hud;
+        assert!(h7.show_telemetry);
+        assert!(h7.in_ship);
+        assert!(h7.velocity_screen_pos.is_some());
+        assert_eq!(h7.target_info.map(|t| t.name), Some("DOMINION HOVER TANK"));
+        assert!(!h7.score_popups.is_empty());
     }
 }

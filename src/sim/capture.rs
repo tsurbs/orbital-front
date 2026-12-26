@@ -100,21 +100,16 @@ pub fn build_capture_tour(sim: &mut Simulation, aspect: f32) -> Vec<CaptureShot>
         sim.fire_bloom = 0.34;
 
         // Keep Central Citadel contested Neutral at 64% Vanguard capture for the live capture widget
-        sim.world.command_posts[0].owner = Faction::Vanguard;
-        sim.world.command_posts[0].capture_progress = 1.0;
-        sim.world.command_posts[0].contested = false;
-        sim.world.command_posts[1].owner = Faction::Vanguard;
-        sim.world.command_posts[1].capture_progress = 1.0;
-        sim.world.command_posts[1].contested = false;
-        sim.world.command_posts[2].owner = Faction::Neutral;
-        sim.world.command_posts[2].capture_progress = 0.64;
-        sim.world.command_posts[2].contested = true;
-        sim.world.command_posts[3].owner = Faction::Dominion;
-        sim.world.command_posts[3].capture_progress = -1.0;
-        sim.world.command_posts[3].contested = false;
-        sim.world.command_posts[4].owner = Faction::Dominion;
-        sim.world.command_posts[4].capture_progress = -1.0;
-        sim.world.command_posts[4].contested = false;
+        for (i, cp) in sim.world.command_posts.iter_mut().enumerate() {
+            let (owner, prog, contested) = match i {
+                0 | 1 => (Faction::Vanguard, 1.0, false),
+                2 => (Faction::Neutral, 0.64, true),
+                _ => (Faction::Dominion, -1.0, false),
+            };
+            cp.owner = owner;
+            cp.capture_progress = prog;
+            cp.contested = contested;
+        }
 
         // Place player trooper inside Central Citadel's 28m capture zone aiming across open plaza
         // so the beacon frames left-center while Dominion enemies stay unobstructed!
