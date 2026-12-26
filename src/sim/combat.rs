@@ -1,9 +1,10 @@
-use crate::math::{Vec3, clamp};
+use crate::math::{Vec2, Vec3, clamp};
 use crate::terrain_math::terrain_height;
-use crate::types::{Faction, KillFeedEntry, SoundEvent};
+use crate::types::{Faction, KillFeedEntry, ScorePopup, SoundEvent};
 use crate::world::{PilotKind, ProjectileKind, World};
 
 use super::flight::locked_target_pos;
+use super::{DAMAGE_INDICATOR_DURATION, DamageSource};
 
 /// Mutable match-level scoring & feedback passed into combat & conquest updates.
 pub struct MatchState<'a> {
@@ -16,6 +17,8 @@ pub struct MatchState<'a> {
     pub kill_marker: &'a mut f32,
     pub damage_flash: &'a mut f32,
     pub kill_feed: &'a mut Vec<KillFeedEntry>,
+    pub damage_sources: &'a mut Vec<DamageSource>,
+    pub score_popups: &'a mut Vec<ScorePopup>,
     pub sounds: &'a mut Vec<SoundEvent>,
 }
 
@@ -28,6 +31,50 @@ impl MatchState<'_> {
         });
         while self.kill_feed.len() > 4 {
             self.kill_feed.remove(0);
+        }
+    }
+
+    pub fn push_damage_direction(&mut self, from_world_dir: Vec3) {
+        let mut xz = Vec2::new(from_world_dir.x, from_world_dir.z);
+        if xz.length_sq() < 1e-6 {
+            xz = Vec2::new(0.0, -1.0);
+        } else {
+            xz = xz.normalize_or_zero();
+        }
+        // Merge hits arriving from nearly the same bearing so rapid fire refreshes smoothly.
+        for existing in self.damage_sources.iter_mut() {
+            if existing.world_dir_xz.dot(xz) >= 0.93 {
+                existing.world_dir_xz = xz;
+                existing.remaining_sec = DAMAGE_INDICATOR_DURATION;
+                return;
+            }
+        }
+        if self.damage_sources.len() >= 6 {
+            self.damage_sources.remove(0);
+        }
+        self.damage_sources.push(DamageSource {
+            world_dir_xz: xz,
+            remaining_sec: DAMAGE_INDICATOR_DURATION,
+        });
+    }
+
+    pub fn push_score(&mut self, text: &'static str, points: i32, faction: Faction) {
+        if text == "SUBSYSTEM HIT"
+            && self
+                .score_popups
+                .iter()
+                .any(|p| p.text == "SUBSYSTEM HIT" && p.age_sec < 0.65)
+        {
+            return;
+        }
+        self.score_popups.push(ScorePopup {
+            text,
+            points,
+            age_sec: 0.0,
+            faction,
+        });
+        while self.score_popups.len() > 5 {
+            self.score_popups.remove(0);
         }
     }
 
@@ -228,6 +275,7 @@ pub fn step_projectiles_and_explosions(dt: f32, world: &mut World, state: &mut M
 
                 if is_player_ship {
                     *state.damage_flash = 0.42;
+                    state.push_damage_direction(-proj.velocity);
                     if shield_hit {
                         state.sounds.push(SoundEvent::ShieldHit);
                     }
@@ -248,6 +296,7 @@ pub fn step_projectiles_and_explosions(dt: f32, world: &mut World, state: &mut M
                     if proj.owner_is_player {
                         *state.player_kills += 1;
                         *state.kill_marker = 0.45;
+                        state.push_score("STARFIGHTER DOWN", 150, proj.faction);
                         state.push_feed(
                             format!("PLAYER DOWNED {} STARFIGHTER", victim_fac.name()),
                             proj.faction,
@@ -298,6 +347,7 @@ pub fn step_projectiles_and_explosions(dt: f32, world: &mut World, state: &mut M
                     if proj.owner_is_player {
                         *state.player_kills += 1;
                         *state.kill_marker = 0.45;
+                        state.push_score("ARMOR DESTROYED", 175, proj.faction);
                         state.push_feed(
                             format!("PLAYER DESTROYED {} HOVER TANK", victim_fac.name()),
                             proj.faction,
@@ -331,6 +381,7 @@ pub fn step_projectiles_and_explosions(dt: f32, world: &mut World, state: &mut M
 
                     if is_player_victim {
                         *state.damage_flash = 0.36;
+                        state.push_damage_direction(-proj.velocity);
                         if shield_hit {
                             state.sounds.push(SoundEvent::ShieldHit);
                         }
@@ -349,6 +400,7 @@ pub fn step_projectiles_and_explosions(dt: f32, world: &mut World, state: &mut M
                         if proj.owner_is_player {
                             *state.player_kills += 1;
                             *state.kill_marker = 0.4;
+                            state.push_score("ELIMINATION", 100, proj.faction);
                             state.push_feed(
                                 format!("PLAYER ELIMINATED {} {}", victim_fac.name(), victim_class),
                                 proj.faction,
@@ -490,6 +542,7 @@ pub fn damage_cruiser_subsystem(
         if by_player {
             *state.player_subsystems_destroyed += 1;
             *state.kill_marker = 0.65;
+            state.push_score("SUBSYSTEM DESTROYED", 250, ship_faction.enemy());
         }
         state.push_feed(
             format!("{ship_name} {sub_label} DESTROYED (-25)"),
@@ -505,12 +558,18 @@ pub fn damage_cruiser_subsystem(
             state.penalize_faction(ship_faction, 40);
             let center = world.capital_ships[cruiser_idx].position;
             pending_explosions.push((center, 88.0, [1.0, 0.62, 0.18, 1.0], 2.2));
+            if by_player {
+                state.push_score("CRUISER CRIPPLED", 500, ship_faction.enemy());
+            }
             state.push_feed(
                 format!("{ship_name} CRIPPLED (-40 TICKETS)"),
                 ship_faction.enemy(),
             );
         }
     } else {
+        if by_player {
+            state.push_score("SUBSYSTEM HIT", 25, ship_faction.enemy());
+        }
         pending_explosions.push((sub_pos, 7.5, [1.0, 0.62, 0.20, 1.0], 0.35));
     }
 }
@@ -534,16 +593,19 @@ fn apply_splash_damage(
             let falloff = 1.0 - (d / radius) * 0.7;
             let dmg = max_damage * falloff;
             let is_player_victim = t.is_player;
+            let victim_pos = t.position;
             let victim_fac = t.faction;
             let (_, killed) = world.troopers[idx].take_damage(dmg);
             if is_player_victim {
                 *state.damage_flash = 0.35;
+                state.push_damage_direction(center - victim_pos);
             }
             if by_player {
                 *state.hit_marker = 0.25;
                 if killed {
                     *state.player_kills += 1;
                     *state.kill_marker = 0.42;
+                    state.push_score("ELIMINATION", 100, attacker_faction);
                     state.push_feed(
                         format!("PLAYER BLASTED {} TROOPER", victim_fac.name()),
                         attacker_faction,
@@ -635,6 +697,7 @@ pub fn step_conquest(
                 state.sounds.push(SoundEvent::CaptureComplete);
                 if player_inside && cp.owner == Faction::Vanguard {
                     *state.player_captures += 1;
+                    state.push_score("CP CAPTURED", 150, Faction::Vanguard);
                 }
                 state.push_feed(
                     format!("{} CAPTURED {}", cp.owner.name(), cp.spec.name),
