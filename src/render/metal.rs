@@ -1821,7 +1821,9 @@ mod tests {
 
         // Verify the rendered framebuffer is genuinely non-blank with sky & geometry variance.
         let non_zero = renderer.readback_buf[..(320 * 180 * 4)]
-            .chunks_exact(4)
+            .as_chunks::<4>()
+            .0
+            .iter()
             .filter(|px| px[0] > 10 || px[1] > 10 || px[2] > 10)
             .count();
         assert!(

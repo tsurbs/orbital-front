@@ -112,7 +112,7 @@ mod tests {
 
             // Check every triangle for valid indices, non-zero area, and CCW normal agreement
             let vcount = data.vertices.len() as u32;
-            for (ti, tri) in data.indices.chunks_exact(3).enumerate() {
+            for (ti, tri) in data.indices.as_chunks::<3>().0.iter().enumerate() {
                 let (i0, i1, i2) = (tri[0], tri[1], tri[2]);
                 assert!(i0 < vcount && i1 < vcount && i2 < vcount, "{id:?} oob idx");
                 assert!(
