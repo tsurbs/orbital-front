@@ -1,5 +1,11 @@
+pub mod font;
+pub mod hud;
+#[cfg(target_os = "macos")]
+mod metal;
+pub mod png;
+pub mod shaders;
+
 use std::path::Path;
-use std::time::Instant;
 
 use crate::types::{MeshData, MeshId, SceneSnapshot};
 
@@ -10,47 +16,72 @@ pub struct RenderStats {
     pub render_ms: f32,
 }
 
-/// Native Metal HDR renderer stub (implemented in Phase 1 by renderer worker).
+/// Native macOS Metal reversed-Z HDR renderer with directional shadows,
+/// space-to-ground procedural sky, volumetric clouds, bloom, ACES tonemapping,
+/// GPU-instanced 2D HUD, and offscreen PNG readback.
 pub struct Renderer {
+    #[cfg(target_os = "macos")]
+    inner: metal::MetalRenderer,
+    #[cfg(not(target_os = "macos"))]
     width: u32,
+    #[cfg(not(target_os = "macos"))]
     height: u32,
-    headless: bool,
-    uploaded_mesh_count: usize,
 }
 
 impl Renderer {
     pub fn new(width: u32, height: u32, headless: bool) -> Result<Self, String> {
-        Ok(Self {
-            width,
-            height,
-            headless,
-            uploaded_mesh_count: 0,
-        })
+        #[cfg(target_os = "macos")]
+        {
+            Ok(Self {
+                inner: metal::MetalRenderer::new(width, height, headless)?,
+            })
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _ = headless;
+            Ok(Self {
+                width: width.max(1),
+                height: height.max(1),
+            })
+        }
     }
 
     pub fn upload_meshes(&mut self, meshes: &[(MeshId, MeshData)]) {
-        self.uploaded_mesh_count = meshes.len();
+        #[cfg(target_os = "macos")]
+        self.inner.upload_meshes(meshes);
+        #[cfg(not(target_os = "macos"))]
+        let _ = meshes;
     }
 
-    pub fn attach_metal_layer(&mut self, _layer: *mut core::ffi::c_void) {}
+    pub fn attach_metal_layer(&mut self, layer: *mut core::ffi::c_void) {
+        #[cfg(target_os = "macos")]
+        self.inner.attach_metal_layer(layer);
+        #[cfg(not(target_os = "macos"))]
+        let _ = layer;
+    }
 
     pub fn resize(&mut self, width: u32, height: u32) {
-        self.width = width.max(1);
-        self.height = height.max(1);
+        #[cfg(target_os = "macos")]
+        self.inner.resize(width, height);
+        #[cfg(not(target_os = "macos"))]
+        {
+            self.width = width.max(1);
+            self.height = height.max(1);
+        }
     }
 
     pub fn render_frame(&mut self, snapshot: &SceneSnapshot) -> RenderStats {
-        let start = Instant::now();
-        let instances = (snapshot.opaque.len() + snapshot.additive.len()) as u32;
-        let draw_calls = if instances > 0 {
-            self.uploaded_mesh_count.min(instances as usize) as u32
-        } else {
-            0
-        };
-        RenderStats {
-            draw_calls,
-            instances,
-            render_ms: start.elapsed().as_secs_f32() * 1000.0,
+        #[cfg(target_os = "macos")]
+        {
+            self.inner.render_frame(snapshot)
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            RenderStats {
+                draw_calls: 0,
+                instances: (snapshot.opaque.len() + snapshot.additive.len()) as u32,
+                render_ms: 0.0,
+            }
         }
     }
 
@@ -59,14 +90,14 @@ impl Renderer {
         snapshot: &SceneSnapshot,
         path: &Path,
     ) -> Result<RenderStats, String> {
-        let stats = self.render_frame(snapshot);
-        if let Some(parent) = path.parent()
-            && !parent.as_os_str().is_empty()
+        #[cfg(target_os = "macos")]
         {
-            std::fs::create_dir_all(parent)
-                .map_err(|e| format!("failed to create capture dir: {e}"))?;
+            self.inner.render_to_png(snapshot, path)
         }
-        let _ = (self.width, self.height, self.headless);
-        Ok(stats)
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _ = (snapshot, path, self.width, self.height);
+            Err("Offscreen Metal rendering requires macOS".to_string())
+        }
     }
 }
