@@ -1,0 +1,719 @@
+use crate::math::{Mat4, Vec2, Vec3};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum Faction {
+    #[default]
+    Vanguard,
+    Dominion,
+    Neutral,
+}
+
+impl Faction {
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Vanguard => "VANGUARD",
+            Self::Dominion => "DOMINION",
+            Self::Neutral => "NEUTRAL",
+        }
+    }
+
+    pub const fn color(self) -> [f32; 4] {
+        match self {
+            Self::Vanguard => [0.22, 0.64, 1.0, 1.0],
+            Self::Dominion => [1.0, 0.26, 0.26, 1.0],
+            Self::Neutral => [0.92, 0.86, 0.62, 1.0],
+        }
+    }
+
+    pub const fn enemy(self) -> Self {
+        match self {
+            Self::Vanguard => Self::Dominion,
+            Self::Dominion => Self::Vanguard,
+            Self::Neutral => Self::Neutral,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum InfantryClass {
+    #[default]
+    Trooper,
+    Heavy,
+    Marksman,
+    Engineer,
+}
+
+impl InfantryClass {
+    pub const ALL: [Self; 4] = [Self::Trooper, Self::Heavy, Self::Marksman, Self::Engineer];
+
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Trooper => "TROOPER",
+            Self::Heavy => "HEAVY",
+            Self::Marksman => "MARKSMAN",
+            Self::Engineer => "ENGINEER",
+        }
+    }
+
+    pub const fn max_health(self) -> f32 {
+        match self {
+            Self::Trooper => 100.0,
+            Self::Heavy => 140.0,
+            Self::Marksman => 85.0,
+            Self::Engineer => 100.0,
+        }
+    }
+
+    pub const fn max_shield(self) -> f32 {
+        match self {
+            Self::Trooper => 40.0,
+            Self::Heavy => 60.0,
+            Self::Marksman => 35.0,
+            Self::Engineer => 50.0,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum AltitudeRegime {
+    #[default]
+    Ground,
+    LowAtmosphere,
+    CloudDeck,
+    UpperAtmosphere,
+    LowOrbit,
+}
+
+impl AltitudeRegime {
+    pub fn from_altitude(altitude_m: f32) -> Self {
+        if altitude_m < 160.0 {
+            Self::Ground
+        } else if altitude_m < 900.0 {
+            Self::LowAtmosphere
+        } else if altitude_m < 1700.0 {
+            Self::CloudDeck
+        } else if altitude_m < 3000.0 {
+            Self::UpperAtmosphere
+        } else {
+            Self::LowOrbit
+        }
+    }
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Ground => "GROUND",
+            Self::LowAtmosphere => "LOW ATMO",
+            Self::CloudDeck => "CLOUD DECK",
+            Self::UpperAtmosphere => "RE-ENTRY",
+            Self::LowOrbit => "LOW ORBIT",
+        }
+    }
+
+    pub const fn telemetry_key(self) -> &'static str {
+        match self {
+            Self::Ground => "ground",
+            Self::LowAtmosphere => "low_atmosphere",
+            Self::CloudDeck => "cloud_deck",
+            Self::UpperAtmosphere => "upper_atmosphere",
+            Self::LowOrbit => "low_orbit",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum GamePhase {
+    #[default]
+    Title,
+    Playing,
+    Respawn,
+    Victory,
+    Defeat,
+}
+
+#[repr(u32)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum MeshId {
+    Terrain = 0,
+    TrooperBody = 1,
+    TrooperHead = 2,
+    TrooperLimb = 3,
+    TrooperRifle = 4,
+    VanguardFighter = 5,
+    DominionFighter = 6,
+    CapitalCruiserHull = 7,
+    CapitalSubsystem = 8,
+    CommandPostBase = 9,
+    CommandPostBeacon = 10,
+    Bunker = 11,
+    Tower = 12,
+    LandingPad = 13,
+    Asteroid = 14,
+    BlasterBolt = 15,
+    ExplosionSphere = 16,
+    CloudPuff = 17,
+    Cube = 18,
+    Cylinder = 19,
+    Cone = 20,
+    ShieldDome = 21,
+    HoverTank = 22,
+    PlanetSphere = 23,
+}
+
+impl MeshId {
+    pub const COUNT: usize = 24;
+
+    pub const ALL: [Self; Self::COUNT] = [
+        Self::Terrain,
+        Self::TrooperBody,
+        Self::TrooperHead,
+        Self::TrooperLimb,
+        Self::TrooperRifle,
+        Self::VanguardFighter,
+        Self::DominionFighter,
+        Self::CapitalCruiserHull,
+        Self::CapitalSubsystem,
+        Self::CommandPostBase,
+        Self::CommandPostBeacon,
+        Self::Bunker,
+        Self::Tower,
+        Self::LandingPad,
+        Self::Asteroid,
+        Self::BlasterBolt,
+        Self::ExplosionSphere,
+        Self::CloudPuff,
+        Self::Cube,
+        Self::Cylinder,
+        Self::Cone,
+        Self::ShieldDome,
+        Self::HoverTank,
+        Self::PlanetSphere,
+    ];
+
+    #[inline]
+    pub const fn index(self) -> usize {
+        self as usize
+    }
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct Vertex {
+    pub position: [f32; 3],
+    pub normal: [f32; 3],
+    pub uv: [f32; 2],
+    pub color: [f32; 4],
+}
+
+impl Vertex {
+    #[inline]
+    pub const fn new(position: [f32; 3], normal: [f32; 3], uv: [f32; 2], color: [f32; 4]) -> Self {
+        Self {
+            position,
+            normal,
+            uv,
+            color,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct MeshData {
+    pub vertices: Vec<Vertex>,
+    pub indices: Vec<u32>,
+}
+
+/// Per-instance render description passed from simulation to Metal renderer.
+/// `material` layout: `[metallic, roughness, emissive, detail_id]`.
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct RenderInstance {
+    pub mesh: MeshId,
+    pub model: Mat4,
+    pub color: [f32; 4],
+    pub material: [f32; 4],
+    pub cast_shadow: bool,
+}
+
+impl RenderInstance {
+    #[inline]
+    pub const fn new(
+        mesh: MeshId,
+        model: Mat4,
+        color: [f32; 4],
+        material: [f32; 4],
+        cast_shadow: bool,
+    ) -> Self {
+        Self {
+            mesh,
+            model,
+            color,
+            material,
+            cast_shadow,
+        }
+    }
+}
+
+/// Dynamic point light (`pos_radius = [x, y, z, radius]`, `color_intensity = [r, g, b, intensity]`).
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct PointLight {
+    pub pos_radius: [f32; 4],
+    pub color_intensity: [f32; 4],
+}
+
+impl PointLight {
+    #[inline]
+    pub const fn new(pos: Vec3, radius: f32, color: [f32; 3], intensity: f32) -> Self {
+        Self {
+            pos_radius: [pos.x, pos.y, pos.z, radius],
+            color_intensity: [color[0], color[1], color[2], intensity],
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum SubsystemKind {
+    ShieldGenerator,
+    Bridge,
+    Engines,
+    Turrets,
+}
+
+impl SubsystemKind {
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::ShieldGenerator => "SHIELD GEN",
+            Self::Bridge => "BRIDGE",
+            Self::Engines => "ENGINES",
+            Self::Turrets => "TURRETS",
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct CommandPostHud {
+    pub id: usize,
+    pub name: &'static str,
+    pub world_pos: Vec3,
+    pub screen_pos: Option<Vec3>,
+    pub owner: Faction,
+    /// `-1.0` = fully Dominion, `0.0` = Neutral, `+1.0` = fully Vanguard.
+    pub capture_progress: f32,
+    pub contested: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct SubsystemHud {
+    pub kind: SubsystemKind,
+    pub faction: Faction,
+    pub world_pos: Vec3,
+    pub screen_pos: Option<Vec3>,
+    pub health: f32,
+    pub max_health: f32,
+    pub destroyed: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct CapitalShipHud {
+    pub name: &'static str,
+    pub faction: Faction,
+    pub hull: f32,
+    pub max_hull: f32,
+    pub shield: f32,
+    pub max_shield: f32,
+    pub subsystems: Vec<SubsystemHud>,
+}
+
+impl Default for CapitalShipHud {
+    fn default() -> Self {
+        Self {
+            name: "",
+            faction: Faction::Neutral,
+            hull: 1000.0,
+            max_hull: 1000.0,
+            shield: 500.0,
+            max_shield: 500.0,
+            subsystems: Vec::new(),
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct KillFeedEntry {
+    pub text: String,
+    pub faction: Faction,
+    pub age_sec: f32,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RadarBlipKind {
+    Infantry,
+    Starfighter,
+    HoverTank,
+    CommandPost,
+    CapitalShip,
+    Subsystem,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct RadarBlip {
+    pub rel_x: f32,
+    pub rel_z: f32,
+    pub rel_y: f32,
+    pub faction: Faction,
+    pub kind: RadarBlipKind,
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+pub struct TelemetrySnapshot {
+    pub fps: f32,
+    pub frame_ms: f32,
+    pub p50_ms: f32,
+    pub p95_ms: f32,
+    pub p99_ms: f32,
+    pub sim_ms: f32,
+    pub render_ms: f32,
+    pub draw_calls: u32,
+    pub instances: u32,
+    pub altitude_m: f32,
+    pub regime: AltitudeRegime,
+    pub player_pos: Vec3,
+}
+
+#[derive(Debug, Clone)]
+pub struct HudState {
+    pub vanguard_tickets: i32,
+    pub dominion_tickets: i32,
+    pub max_tickets: i32,
+    pub command_posts: Vec<CommandPostHud>,
+    pub vanguard_cruiser: CapitalShipHud,
+    pub dominion_cruiser: CapitalShipHud,
+    pub player_health: f32,
+    pub player_max_health: f32,
+    pub player_shield: f32,
+    pub player_max_shield: f32,
+    pub weapon_heat: f32,
+    pub weapon_overheated: bool,
+    pub ammo: i32,
+    pub secondary_cooldown: f32,
+    pub player_class: InfantryClass,
+    pub in_ship: bool,
+    pub first_person: bool,
+    pub speed: f32,
+    pub altitude: f32,
+    pub regime: AltitudeRegime,
+    pub boost: f32,
+    pub missile_lock: f32,
+    pub target_screen_pos: Option<Vec2>,
+    pub lead_pip_screen_pos: Option<Vec2>,
+    pub interact_prompt: Option<String>,
+    pub hit_marker: f32,
+    pub kill_marker: f32,
+    pub kill_feed: Vec<KillFeedEntry>,
+    pub game_phase: GamePhase,
+    pub respawn_timer: f32,
+    pub selected_spawn_cp: usize,
+    pub player_kills: u32,
+    pub player_captures: u32,
+    pub player_subsystems_destroyed: u32,
+    pub radar_range: f32,
+    pub radar_blips: Vec<RadarBlip>,
+    pub telemetry_snapshot: TelemetrySnapshot,
+    pub show_telemetry: bool,
+}
+
+impl Default for HudState {
+    fn default() -> Self {
+        Self {
+            vanguard_tickets: 150,
+            dominion_tickets: 150,
+            max_tickets: 150,
+            command_posts: Vec::new(),
+            vanguard_cruiser: CapitalShipHud {
+                name: "VCS RESOLUTE",
+                faction: Faction::Vanguard,
+                ..CapitalShipHud::default()
+            },
+            dominion_cruiser: CapitalShipHud {
+                name: "IDS SOVEREIGN",
+                faction: Faction::Dominion,
+                ..CapitalShipHud::default()
+            },
+            player_health: 100.0,
+            player_max_health: 100.0,
+            player_shield: 40.0,
+            player_max_shield: 40.0,
+            weapon_heat: 0.0,
+            weapon_overheated: false,
+            ammo: 4,
+            secondary_cooldown: 0.0,
+            player_class: InfantryClass::Trooper,
+            in_ship: false,
+            first_person: false,
+            speed: 0.0,
+            altitude: 24.0,
+            regime: AltitudeRegime::Ground,
+            boost: 1.0,
+            missile_lock: 0.0,
+            target_screen_pos: None,
+            lead_pip_screen_pos: None,
+            interact_prompt: None,
+            hit_marker: 0.0,
+            kill_marker: 0.0,
+            kill_feed: Vec::new(),
+            game_phase: GamePhase::Title,
+            respawn_timer: 0.0,
+            selected_spawn_cp: 0,
+            player_kills: 0,
+            player_captures: 0,
+            player_subsystems_destroyed: 0,
+            radar_range: 350.0,
+            radar_blips: Vec::new(),
+            telemetry_snapshot: TelemetrySnapshot::default(),
+            show_telemetry: false,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct SceneSnapshot {
+    pub camera_eye: Vec3,
+    pub camera_target: Vec3,
+    pub camera_up: Vec3,
+    pub camera_fov_deg: f32,
+    pub camera_altitude: f32,
+    pub sun_dir: Vec3,
+    pub sun_color: [f32; 3],
+    pub opaque: Vec<RenderInstance>,
+    pub additive: Vec<RenderInstance>,
+    pub lights: Vec<PointLight>,
+    pub hud: HudState,
+    pub time: f32,
+    pub reentry_intensity: f32,
+    pub damage_flash: f32,
+    pub speed_factor: f32,
+}
+
+impl Default for SceneSnapshot {
+    fn default() -> Self {
+        Self {
+            camera_eye: Vec3::new(0.0, 90.0, -240.0),
+            camera_target: Vec3::new(0.0, 58.0, 0.0),
+            camera_up: Vec3::UP,
+            camera_fov_deg: 65.0,
+            camera_altitude: 90.0,
+            sun_dir: Vec3::new(0.55, 0.68, -0.48).normalize(),
+            sun_color: [1.0, 0.94, 0.84],
+            opaque: Vec::new(),
+            additive: Vec::new(),
+            lights: Vec::new(),
+            hud: HudState::default(),
+            time: 0.0,
+            reentry_intensity: 0.0,
+            damage_flash: 0.0,
+            speed_factor: 0.0,
+        }
+    }
+}
+
+#[repr(u8)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Key {
+    W = 0,
+    A = 1,
+    S = 2,
+    D = 3,
+    Q = 4,
+    E = 5,
+    R = 6,
+    V = 7,
+    C = 8,
+    G = 9,
+    Space = 10,
+    Shift = 11,
+    Ctrl = 12,
+    Tab = 13,
+    Enter = 14,
+    Escape = 15,
+    F3 = 16,
+    Num1 = 17,
+    Num2 = 18,
+    Num3 = 19,
+    Num4 = 20,
+    Left = 21,
+    Right = 22,
+    Up = 23,
+    Down = 24,
+}
+
+impl Key {
+    pub const COUNT: usize = 25;
+
+    #[inline]
+    pub const fn index(self) -> usize {
+        self as usize
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct InputState {
+    pub keys_down: [bool; Key::COUNT],
+    pub keys_pressed: [bool; Key::COUNT],
+    pub mouse_delta: Vec2,
+    pub mouse_pos: Vec2,
+    pub mouse_left_down: bool,
+    pub mouse_left_pressed: bool,
+    pub mouse_right_down: bool,
+    pub mouse_right_pressed: bool,
+    pub scroll_delta: f32,
+    pub window_width: u32,
+    pub window_height: u32,
+    pub cursor_locked: bool,
+}
+
+impl Default for InputState {
+    fn default() -> Self {
+        Self {
+            keys_down: [false; Key::COUNT],
+            keys_pressed: [false; Key::COUNT],
+            mouse_delta: Vec2::ZERO,
+            mouse_pos: Vec2::ZERO,
+            mouse_left_down: false,
+            mouse_left_pressed: false,
+            mouse_right_down: false,
+            mouse_right_pressed: false,
+            scroll_delta: 0.0,
+            window_width: 1280,
+            window_height: 720,
+            cursor_locked: false,
+        }
+    }
+}
+
+impl InputState {
+    /// Clears one-frame transient flags (`pressed`, `mouse_delta`, `scroll_delta`).
+    pub fn begin_frame(&mut self) {
+        self.keys_pressed = [false; Key::COUNT];
+        self.mouse_delta = Vec2::ZERO;
+        self.mouse_left_pressed = false;
+        self.mouse_right_pressed = false;
+        self.scroll_delta = 0.0;
+    }
+
+    #[inline]
+    pub fn set_key(&mut self, key: Key, down: bool) {
+        let idx = key.index();
+        if down && !self.keys_down[idx] {
+            self.keys_pressed[idx] = true;
+        }
+        self.keys_down[idx] = down;
+    }
+
+    #[inline]
+    pub fn set_mouse_left(&mut self, down: bool) {
+        if down && !self.mouse_left_down {
+            self.mouse_left_pressed = true;
+        }
+        self.mouse_left_down = down;
+    }
+
+    #[inline]
+    pub fn set_mouse_right(&mut self, down: bool) {
+        if down && !self.mouse_right_down {
+            self.mouse_right_pressed = true;
+        }
+        self.mouse_right_down = down;
+    }
+
+    #[inline]
+    pub fn is_down(&self, key: Key) -> bool {
+        self.keys_down[key.index()]
+    }
+
+    #[inline]
+    pub fn just_pressed(&self, key: Key) -> bool {
+        self.keys_pressed[key.index()]
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum SoundEvent {
+    BlasterFire,
+    HeavyFire,
+    SniperFire,
+    Explosion,
+    HitConfirm,
+    CaptureTick,
+    CaptureComplete,
+    ShipBoard,
+    MissileLaunch,
+    ShieldHit,
+    ReentryWhoosh,
+    Victory,
+    Defeat,
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+pub struct EngineAudioState {
+    pub in_ship: bool,
+    pub throttle: f32,
+    pub speed: f32,
+    pub boosting: bool,
+    pub altitude: f32,
+    pub reentry_intensity: f32,
+    pub muted: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct CaptureShot {
+    pub name: String,
+    pub description: String,
+    pub snapshot: SceneSnapshot,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mesh_id_indices_match_all_array() {
+        for (idx, mesh) in MeshId::ALL.iter().enumerate() {
+            assert_eq!(mesh.index(), idx);
+        }
+        assert_eq!(MeshId::ALL.len(), MeshId::COUNT);
+    }
+
+    #[test]
+    fn altitude_regime_transitions_match_prd() {
+        assert_eq!(AltitudeRegime::from_altitude(20.0), AltitudeRegime::Ground);
+        assert_eq!(
+            AltitudeRegime::from_altitude(500.0),
+            AltitudeRegime::LowAtmosphere
+        );
+        assert_eq!(
+            AltitudeRegime::from_altitude(1250.0),
+            AltitudeRegime::CloudDeck
+        );
+        assert_eq!(
+            AltitudeRegime::from_altitude(2400.0),
+            AltitudeRegime::UpperAtmosphere
+        );
+        assert_eq!(
+            AltitudeRegime::from_altitude(3600.0),
+            AltitudeRegime::LowOrbit
+        );
+    }
+
+    #[test]
+    fn input_state_edge_triggering_works() {
+        let mut input = InputState::default();
+        input.set_key(Key::E, true);
+        assert!(input.is_down(Key::E));
+        assert!(input.just_pressed(Key::E));
+        input.begin_frame();
+        assert!(input.is_down(Key::E));
+        assert!(!input.just_pressed(Key::E));
+        input.set_key(Key::E, false);
+        assert!(!input.is_down(Key::E));
+    }
+}
