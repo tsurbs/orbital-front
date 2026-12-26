@@ -848,19 +848,19 @@ impl Simulation {
             snap.additive.push(RenderInstance::new(
                 MeshId::CommandPostBeacon,
                 Mat4::from_scale_rotation_translation(
-                    Vec3::new(1.0, 1.5, 1.0),
+                    Vec3::new(0.58, 1.45, 0.58),
                     Quat::IDENTITY,
                     cp.position,
                 ),
-                [color[0], color[1], color[2], 0.82 * pulse],
-                [0.0, 1.0, 3.6 * pulse, 3.0],
+                [color[0], color[1], color[2], 0.64 * pulse],
+                [0.0, 1.0, 2.15 * pulse, 3.0],
                 false,
             ));
 
             let lpos = cp.position + Vec3::new(0.0, 14.0, 0.0);
             light_candidates.push((
                 lpos.distance_sq(eye),
-                PointLight::new(lpos, 75.0, [color[0], color[1], color[2]], 3.6 * pulse),
+                PointLight::new(lpos, 65.0, [color[0], color[1], color[2]], 2.2 * pulse),
             ));
         }
 
@@ -963,8 +963,8 @@ impl Simulation {
             }
 
             if ship.shield_generator_alive() && ship.shield > 0.0 {
-                let alpha = 0.20 + ship.shield_flash * 0.35;
-                let emissive = 1.8 + ship.shield_flash * 3.2;
+                let alpha = 0.10 + ship.shield_flash * 0.24;
+                let emissive = 1.15 + ship.shield_flash * 2.4;
                 snap.additive.push(RenderInstance::new(
                     MeshId::ShieldDome,
                     Mat4::from_scale_rotation_translation(
@@ -1036,39 +1036,41 @@ impl Simulation {
                 ship.position.y < 850.0,
             ));
 
-            // Glowing engine exhaust trails when flying
+            // Glowing engine exhaust trails when flying (crisp aft cones without hull blowout)
             if ship.pilot != PilotKind::Parked {
                 let fwd = ship.rotation.forward();
                 let right = ship.rotation.right();
-                let boost_len = if ship.boosting { 3.2 } else { 1.4 };
+                let up = ship.rotation.up();
+                let boost_len = if ship.boosting { 0.82 } else { 0.36 };
                 let glow_color = if ship.faction == Faction::Vanguard {
-                    [0.28, 0.86, 1.0, 0.92]
+                    [0.24, 0.84, 1.0, 0.88]
                 } else {
-                    [1.0, 0.36, 0.18, 0.92]
+                    [1.0, 0.34, 0.16, 0.88]
                 };
-                for &side in &[-1.35f32, 1.35] {
-                    let epos = ship.position - fwd * (6.2 + boost_len * 0.7) + right * side;
+                for &side in &[-1.42f32, 1.42] {
+                    let epos =
+                        ship.position - fwd * (6.9 + boost_len * 2.8) + right * side - up * 0.12;
                     snap.additive.push(RenderInstance::new(
                         MeshId::BlasterBolt,
                         Mat4::from_scale_rotation_translation(
-                            Vec3::new(0.9, 0.9, boost_len),
+                            Vec3::new(0.42, 0.42, boost_len),
                             ship.rotation,
                             epos,
                         ),
                         glow_color,
-                        [0.0, 1.0, if ship.boosting { 5.0 } else { 3.4 }, 3.0],
+                        [0.0, 1.0, if ship.boosting { 3.6 } else { 2.6 }, 3.0],
                         false,
                     ));
                 }
                 if ship.pilot == PilotKind::Player {
-                    let lpos = ship.position - fwd * 7.5;
+                    let lpos = ship.position - fwd * 12.0;
                     light_candidates.push((
                         lpos.distance_sq(eye),
                         PointLight::new(
                             lpos,
-                            45.0,
+                            18.0,
                             [glow_color[0], glow_color[1], glow_color[2]],
-                            if ship.boosting { 7.0 } else { 3.5 },
+                            if ship.boosting { 1.8 } else { 1.0 },
                         ),
                     ));
                 }
@@ -1544,14 +1546,13 @@ fn emit_trooper_instances(t: &Trooper, opaque: &mut Vec<RenderInstance>) {
     ));
 
     // Swinging Legs (`TrooperLimb` segment runs 0..-0.45m along -Y -> scale Y ~2.05 reaches ground!)
-    let stride = t.walk_phase.sin()
-        * clamp(
-            Vec3::new(t.velocity.x, 0.0, t.velocity.z).length() / 12.0,
-            0.0,
-            1.0,
-        )
-        * 0.58;
-    for &(side, swing) in &[(-0.16f32, stride), (0.16, -stride)] {
+    let horiz_speed = Vec3::new(t.velocity.x, 0.0, t.velocity.z).length();
+    let stride = if horiz_speed > 0.4 {
+        t.walk_phase.sin() * clamp(horiz_speed / 12.0, 0.25, 1.0) * 0.56
+    } else {
+        0.14
+    };
+    for &(side, swing) in &[(-0.17f32, stride), (0.17, -stride)] {
         let hip = t.position + body_rot.mul_vec3(Vec3::new(side, 0.92, 0.0));
         let leg_rot = body_rot * Quat::from_rotation_x(swing);
         opaque.push(RenderInstance::new(

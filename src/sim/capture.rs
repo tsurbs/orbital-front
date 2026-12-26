@@ -91,28 +91,30 @@ pub fn build_capture_tour(sim: &mut Simulation, aspect: f32) -> Vec<CaptureShot>
         sim.hit_marker = 0.65;
         sim.kill_marker = 0.0;
 
-        // Place player trooper cleanly on Central Citadel south-west plateau facing NE across the plaza
-        let px = -14.0;
-        let pz = -32.0;
+        // Place player trooper on Central Citadel SW plateau aiming across open plaza right of the
+        // Command Post beacon so the beacon frames left-center while Dominion enemies stay unobstructed!
+        let px = -24.0;
+        let pz = -28.0;
         let py = sim.world.ground_support_y(px, pz);
-        let aim_point = Vec3::new(10.0, py + 1.6, 16.0);
-        let look_dir = (aim_point - Vec3::new(px, py + 1.6, pz)).normalize_or_zero();
+        let aim_point = Vec3::new(16.0, py + 1.4, 2.0);
+        let look_dir = (aim_point - Vec3::new(px, py + 1.5, pz)).normalize_or_zero();
         let yaw = (-look_dir.x).atan2(-look_dir.z);
         {
             let p = sim.world.player_mut();
             p.alive = true;
             p.in_ship_id = None;
             p.position = Vec3::new(px, py, pz);
+            p.velocity = look_dir * 6.5;
             p.yaw = yaw;
-            p.pitch = 0.04;
+            p.pitch = 0.02;
             p.health = 86.0;
             p.shield = 28.0;
             p.weapon_heat = 0.42;
-            p.walk_phase = 1.2;
+            p.walk_phase = 0.85;
         }
 
-        // Stage 4 active Dominion enemies across the Central Citadel plaza in full view
-        let dom_spots = [(8.0, 12.0), (20.0, 6.0), (-4.0, 22.0), (15.0, 26.0)];
+        // Stage 4 active Dominion enemies cleanly across the right/center plaza in unobstructed view
+        let dom_spots = [(10.0, -4.0), (19.0, 3.0), (14.0, 14.0), (26.0, -10.0)];
         let mut dom_placed = 0usize;
         for t in &mut sim.world.troopers {
             if !t.is_player && t.faction == Faction::Dominion && dom_placed < dom_spots.len() {
@@ -122,17 +124,18 @@ pub fn build_capture_tour(sim: &mut Simulation, aspect: f32) -> Vec<CaptureShot>
                 t.in_ship_id = None;
                 t.position = Vec3::new(dx, dy, dz);
                 let to_p = (Vec3::new(px, py, pz) - t.position).normalize_or_zero();
+                t.velocity = Vec3::new(-to_p.z, 0.0, to_p.x) * 4.5;
                 t.yaw = (-to_p.x).atan2(-to_p.z);
                 t.pitch = 0.0;
-                t.walk_phase = (dom_placed as f32) * 1.4;
+                t.walk_phase = (dom_placed as f32) * 1.4 + 0.6;
                 dom_placed += 1;
             }
         }
 
         // Inject crisp mid-flight cyan & crimson blaster bolts across Central Citadel plaza!
-        let player_muzzle = Vec3::new(px, py + 1.4, pz) + look_dir * 4.5;
-        for step in 0..4 {
-            let f = 0.14 + (step as f32) * 0.22;
+        let player_muzzle = Vec3::new(px, py + 1.4, pz) + look_dir * 6.5;
+        for step in 0..3 {
+            let f = 0.22 + (step as f32) * 0.26;
             sim.world.spawn_projectile(Projectile {
                 position: player_muzzle.lerp(aim_point, f),
                 velocity: look_dir * 235.0,
@@ -143,15 +146,15 @@ pub fn build_capture_tour(sim: &mut Simulation, aspect: f32) -> Vec<CaptureShot>
                 splash_radius: 0.0,
                 ttl: 1.0,
                 max_ttl: 1.0,
-                scale: Vec3::new(0.85, 0.85, 1.75),
+                scale: Vec3::new(0.55, 0.55, 1.35),
                 color: [0.22, 0.90, 1.0, 1.0],
                 homing_target: None,
             });
         }
-        let enemy_muzzle = Vec3::new(19.0, py + 1.45, 7.0);
-        let ret_dir = (Vec3::new(px - 2.5, py + 1.8, pz + 3.0) - enemy_muzzle).normalize_or_zero();
+        let enemy_muzzle = Vec3::new(19.0, py + 1.45, 3.0);
+        let ret_dir = (Vec3::new(px - 2.0, py + 1.7, pz + 4.5) - enemy_muzzle).normalize_or_zero();
         for step in 0..3 {
-            let f = 0.16 + (step as f32) * 0.25;
+            let f = 0.18 + (step as f32) * 0.26;
             sim.world.spawn_projectile(Projectile {
                 position: enemy_muzzle + ret_dir * (f * 36.0),
                 velocity: ret_dir * 210.0,
@@ -162,13 +165,13 @@ pub fn build_capture_tour(sim: &mut Simulation, aspect: f32) -> Vec<CaptureShot>
                 splash_radius: 0.0,
                 ttl: 1.0,
                 max_ttl: 1.0,
-                scale: Vec3::new(0.85, 0.85, 1.75),
+                scale: Vec3::new(0.55, 0.55, 1.35),
                 color: [1.0, 0.26, 0.22, 1.0],
                 homing_target: None,
             });
         }
         sim.world.spawn_explosion(
-            Vec3::new(16.0, py + 2.2, 18.0),
+            Vec3::new(22.0, py + 2.2, 12.0),
             6.5,
             [1.0, 0.56, 0.16, 1.0],
             0.7,
@@ -309,26 +312,29 @@ pub fn build_capture_tour(sim: &mut Simulation, aspect: f32) -> Vec<CaptureShot>
         let fwd = rot.forward();
         let right = rot.right();
 
+        // Save cloud layout before temporarily staging Shot 4 ascent framing banks
+        let saved_clouds = sim.world.clouds.clone();
+
         // Clear any cloud puff directly intersecting the camera lens so foreground clouds frame cleanly!
         let eye = ship_pos - fwd * 21.0 + Vec3::UP * 5.2;
         for cloud in &mut sim.world.clouds {
-            if cloud.position.distance(eye) < 125.0 {
+            if cloud.position.distance(eye) < 135.0 {
                 let away = (cloud.position - eye).normalize_or_zero();
-                cloud.position = eye + away * 175.0;
+                cloud.position = eye + away * 185.0;
             }
         }
         // Place lush sunlit framing cloud banks just off port/starboard & slightly below the ascent path
         let cloud_spots = [
-            ship_pos + right * 145.0 + fwd * 120.0 - Vec3::UP * 35.0,
-            ship_pos - right * 155.0 + fwd * 145.0 + Vec3::UP * 25.0,
-            ship_pos + right * 85.0 + fwd * 260.0 + Vec3::UP * 70.0,
-            ship_pos - right * 110.0 - fwd * 10.0 - Vec3::UP * 85.0,
+            ship_pos + right * 155.0 + fwd * 125.0 - Vec3::UP * 35.0,
+            ship_pos - right * 165.0 + fwd * 145.0 + Vec3::UP * 20.0,
+            ship_pos + right * 105.0 + fwd * 270.0 + Vec3::UP * 55.0,
+            ship_pos - right * 125.0 + fwd * 65.0 - Vec3::UP * 80.0,
         ];
         for (i, &cpos) in cloud_spots.iter().enumerate() {
             if let Some(cloud) = sim.world.clouds.get_mut(i) {
                 cloud.position = cpos;
-                cloud.scale = Vec3::new(180.0, 62.0, 180.0);
-                cloud.color = [1.0, 0.99, 0.96, 0.82];
+                cloud.scale = Vec3::new(185.0, 58.0, 185.0);
+                cloud.color = [1.0, 0.99, 0.96, 0.80];
             }
         }
 
@@ -368,6 +374,9 @@ pub fn build_capture_tour(sim: &mut Simulation, aspect: f32) -> Vec<CaptureShot>
             description: "Afterburner climb punching upward through sunlit volumetric CloudPuff deck toward deepening orbital sky".to_string(),
             snapshot: snap,
         });
+
+        // Restore original natural cloud deck so orbital & re-entry shots keep a crisp open eye
+        sim.world.clouds = saved_clouds;
     }
 
     // -------------------------------------------------------------------------
@@ -409,23 +418,25 @@ pub fn build_capture_tour(sim: &mut Simulation, aspect: f32) -> Vec<CaptureShot>
         }
         sim.world.player_mut().position = ship_pos;
 
-        // Add dramatic crisscrossing cyan & crimson turbolaser volleys and hull bursts between cruisers!
+        // Add bold crisscrossing cyan & crimson capital-ship turbolaser salvos and hull bursts!
         let res_pos = sim.world.capital_ships[0].position;
         let sov_pos = sim.world.capital_ships[1].position;
         let res_to_sov = (sov_pos - res_pos).normalize_or_zero();
-        for k in 0..6 {
-            let t = 0.18 + (k as f32) * 0.13;
-            let off_y = ((k % 3) as f32 - 1.0) * 26.0;
-            let off_x = if k % 2 == 0 { 38.0 } else { -38.0 };
-            let bolt_pos = res_pos.lerp(sov_pos, t) + Vec3::new(off_x, off_y, -off_x * 0.5);
+        let lateral = res_to_sov.cross(Vec3::UP).normalize_or_zero();
+        for k in 0..12 {
+            let t = 0.16 + ((k as f32) / 11.0) * 0.68;
             let is_van = k % 2 == 0;
+            let off_y = ((k % 4) as f32 - 1.5) * 28.0 + if is_van { 18.0 } else { -12.0 };
+            let off_lat = ((k % 3) as f32 - 1.0) * 52.0;
+            let bolt_pos = res_pos.lerp(sov_pos, t) + Vec3::UP * off_y + lateral * off_lat;
+            let aim_dir = if is_van {
+                (res_to_sov + Vec3::new(0.0, 0.03, 0.0)).normalize_or_zero()
+            } else {
+                (-res_to_sov + Vec3::new(0.0, -0.04, 0.0)).normalize_or_zero()
+            };
             sim.world.spawn_projectile(Projectile {
                 position: bolt_pos,
-                velocity: if is_van {
-                    res_to_sov * 540.0
-                } else {
-                    -res_to_sov * 540.0
-                },
+                velocity: aim_dir * 540.0,
                 faction: if is_van {
                     Faction::Vanguard
                 } else {
@@ -437,21 +448,69 @@ pub fn build_capture_tour(sim: &mut Simulation, aspect: f32) -> Vec<CaptureShot>
                 splash_radius: 12.0,
                 ttl: 2.0,
                 max_ttl: 2.0,
-                scale: Vec3::new(3.0, 3.0, 5.2),
+                scale: Vec3::new(10.5, 10.5, 22.0),
                 color: if is_van {
-                    [0.24, 0.88, 1.0, 1.0]
+                    [0.06, 0.72, 1.0, 1.0]
                 } else {
-                    [1.0, 0.25, 0.18, 1.0]
+                    [1.0, 0.12, 0.08, 1.0]
                 },
                 homing_target: None,
             });
         }
-        sim.world.spawn_explosion(
-            sim.world.capital_ships[1].subsystem_world_pos(3) + Vec3::new(-18.0, 10.0, 0.0),
-            32.0,
-            [1.0, 0.58, 0.16, 1.0],
-            1.2,
-        );
+        // Fiery hull/shield impact blooms already mid-expansion on both opposing Capital Cruisers
+        sim.world.explosions.push(crate::world::Explosion {
+            position: sim.world.capital_ships[1].subsystem_world_pos(3)
+                + Vec3::new(-22.0, 14.0, -16.0),
+            age: 0.38,
+            duration: 1.4,
+            max_radius: 62.0,
+            color: [1.0, 0.46, 0.10, 1.0],
+            light_intensity: 24.0,
+        });
+        sim.world.explosions.push(crate::world::Explosion {
+            position: sim.world.capital_ships[0].subsystem_world_pos(3)
+                + Vec3::new(20.0, 18.0, 24.0),
+            age: 0.34,
+            duration: 1.3,
+            max_radius: 54.0,
+            color: [1.0, 0.42, 0.10, 1.0],
+            light_intensity: 22.0,
+        });
+        sim.world.explosions.push(crate::world::Explosion {
+            position: res_pos.lerp(sov_pos, 0.76) + Vec3::new(12.0, 28.0, -14.0),
+            age: 0.30,
+            duration: 1.1,
+            max_radius: 42.0,
+            color: [0.16, 0.80, 1.0, 1.0],
+            light_intensity: 18.0,
+        });
+
+        // Stage 4 AI starfighters dogfighting right in the mid-corridor between the cruisers
+        let orbital_dogs = [
+            (Vec3::new(165.0, 3685.0, -145.0), Vec3::new(-0.7, -0.1, 0.7)),
+            (Vec3::new(60.0, 3625.0, -40.0), Vec3::new(-0.8, 0.15, 0.55)),
+            (
+                Vec3::new(-95.0, 3665.0, 110.0),
+                Vec3::new(0.75, -0.12, -0.65),
+            ),
+            (
+                Vec3::new(235.0, 3725.0, -240.0),
+                Vec3::new(-0.55, -0.2, 0.8),
+            ),
+        ];
+        let mut staged = 0usize;
+        for f in &mut sim.world.starfighters {
+            if f.pilot == PilotKind::Ai && staged < orbital_dogs.len() {
+                let (dpos, ddir) = orbital_dogs[staged];
+                f.alive = true;
+                f.position = dpos;
+                let dir = ddir.normalize_or_zero();
+                f.rotation = Quat::looking_to(dir, Vec3::UP);
+                f.velocity = dir * 165.0;
+                f.speed = 165.0;
+                staged += 1;
+            }
+        }
 
         let eye = ship_pos - fwd * 25.0 + Vec3::UP * 7.5 + right * 4.0;
         let cam = CameraOverride {
@@ -490,6 +549,19 @@ pub fn build_capture_tour(sim: &mut Simulation, aspect: f32) -> Vec<CaptureShot>
         let rot = Quat::from_euler_yxz(yaw, pitch, bank);
         let fwd = rot.forward();
 
+        // Clear a crisp scenic cloud eye directly over Central Citadel (0, 0) & dive sightline
+        // so the canyon battlefield and glowing Command Post beacons shine cleanly through framing clouds!
+        let saved_clouds_reentry = sim.world.clouds.clone();
+        for cloud in &mut sim.world.clouds {
+            let horiz = Vec3::new(cloud.position.x, 0.0, cloud.position.z);
+            let r = horiz.length();
+            if r < 340.0 {
+                let dir = if r > 1.0 { horiz / r } else { Vec3::X };
+                cloud.position.x = dir.x * (375.0 + (r * 0.4));
+                cloud.position.z = dir.z * (375.0 + (r * 0.4));
+            }
+        }
+
         {
             let s = &mut sim.world.starfighters[player_ship_idx];
             s.position = ship_pos;
@@ -526,6 +598,7 @@ pub fn build_capture_tour(sim: &mut Simulation, aspect: f32) -> Vec<CaptureShot>
             description: "High-speed atmospheric re-entry dive pointing straight down toward Central Citadel and Command Post beacons with plasma glow".to_string(),
             snapshot: snap,
         });
+        sim.world.clouds = saved_clouds_reentry;
     }
 
     // -------------------------------------------------------------------------

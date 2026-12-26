@@ -871,7 +871,7 @@ impl AiController {
                         splash_radius: 14.0,
                         ttl: 3.0,
                         max_ttl: 3.0,
-                        scale: Vec3::new(2.6, 2.6, 4.4),
+                        scale: Vec3::new(9.5, 9.5, 20.0),
                         color,
                         homing_target: None,
                     });
@@ -918,7 +918,7 @@ impl AiController {
                         splash_radius: 6.0,
                         ttl: 1.9,
                         max_ttl: 1.9,
-                        scale: Vec3::new(1.5, 1.5, 2.8),
+                        scale: Vec3::new(2.8, 2.8, 7.5),
                         color,
                         homing_target: None,
                     });
