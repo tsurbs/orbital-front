@@ -1,11 +1,12 @@
-use crate::math::{PI, Quat, Vec3};
+use crate::math::{PI, Quat, Vec2, Vec3, clamp, deg_to_rad};
 use crate::terrain_math::terrain_height;
 use crate::types::{
-    AltitudeRegime, CaptureShot, Faction, GamePhase, InputState, KillFeedEntry, TelemetrySnapshot,
+    AltitudeRegime, CaptureShot, Faction, GamePhase, InfantryClass, InputState, KillFeedEntry,
+    ScorePopup, TelemetrySnapshot,
 };
 use crate::world::{LockTarget, PilotKind, Projectile, ProjectileKind};
 
-use super::{CameraOverride, Simulation};
+use super::{CameraOverride, DamageSource, Simulation};
 
 /// Deterministic 7-shot cinematic visual verification tour covering ground, flight, clouds, orbit,
 /// re-entry, and live F3 telemetry HUD.
@@ -82,19 +83,43 @@ pub fn build_capture_tour(sim: &mut Simulation, aspect: f32) -> Vec<CaptureShot>
 
     // -------------------------------------------------------------------------
     // Shot 2: 02_ground_infantry_combat
-    // Crisp 3rd-person over-the-shoulder Vanguard Trooper in active Central Citadel firefight.
+    // Crisp 3rd-person over-the-shoulder Vanguard Trooper in active Central Citadel firefight,
+    // showcasing active CP capture progress, directional flank damage arc, +100 ELIMINATION popup,
+    // nearest starfighter pad cue, and THERMAL FRAG ordnance.
     // -------------------------------------------------------------------------
     {
         sim.game_phase = GamePhase::Playing;
         sim.show_telemetry = false;
         sim.first_person = false;
+        sim.cursor_locked = true;
+        sim.selected_class = InfantryClass::Trooper;
         sim.hit_marker = 0.65;
         sim.kill_marker = 0.0;
+        sim.stamina = 0.78;
+        sim.ads_factor = 0.0;
+        sim.fire_bloom = 0.34;
 
-        // Place player trooper on Central Citadel SW plateau aiming across open plaza right of the
-        // Command Post beacon so the beacon frames left-center while Dominion enemies stay unobstructed!
-        let px = -24.0;
-        let pz = -28.0;
+        // Keep Central Citadel contested Neutral at 64% Vanguard capture for the live capture widget
+        sim.world.command_posts[0].owner = Faction::Vanguard;
+        sim.world.command_posts[0].capture_progress = 1.0;
+        sim.world.command_posts[0].contested = false;
+        sim.world.command_posts[1].owner = Faction::Vanguard;
+        sim.world.command_posts[1].capture_progress = 1.0;
+        sim.world.command_posts[1].contested = false;
+        sim.world.command_posts[2].owner = Faction::Neutral;
+        sim.world.command_posts[2].capture_progress = 0.64;
+        sim.world.command_posts[2].contested = true;
+        sim.world.command_posts[3].owner = Faction::Dominion;
+        sim.world.command_posts[3].capture_progress = -1.0;
+        sim.world.command_posts[3].contested = false;
+        sim.world.command_posts[4].owner = Faction::Dominion;
+        sim.world.command_posts[4].capture_progress = -1.0;
+        sim.world.command_posts[4].contested = false;
+
+        // Place player trooper inside Central Citadel's 28m capture zone aiming across open plaza
+        // so the beacon frames left-center while Dominion enemies stay unobstructed!
+        let px = -17.5;
+        let pz = -19.5;
         let py = sim.world.ground_support_y(px, pz);
         let aim_point = Vec3::new(16.0, py + 1.4, 2.0);
         let look_dir = (aim_point - Vec3::new(px, py + 1.5, pz)).normalize_or_zero();
@@ -103,6 +128,7 @@ pub fn build_capture_tour(sim: &mut Simulation, aspect: f32) -> Vec<CaptureShot>
             let p = sim.world.player_mut();
             p.alive = true;
             p.in_ship_id = None;
+            p.apply_class(InfantryClass::Trooper);
             p.position = Vec3::new(px, py, pz);
             p.velocity = look_dir * 6.5;
             p.yaw = yaw;
@@ -110,7 +136,25 @@ pub fn build_capture_tour(sim: &mut Simulation, aspect: f32) -> Vec<CaptureShot>
             p.health = 86.0;
             p.shield = 28.0;
             p.weapon_heat = 0.42;
+            p.ammo = 3;
+            p.secondary_cooldown = 0.0;
             p.walk_phase = 0.85;
+        }
+
+        // Stage 2 Vanguard allies inside the capture zone alongside the player
+        let ally_spots = [(-12.0, -8.0), (-21.0, -6.0)];
+        let mut ally_placed = 0usize;
+        for t in &mut sim.world.troopers {
+            if !t.is_player && t.faction == Faction::Vanguard && ally_placed < ally_spots.len() {
+                let (ax, az) = ally_spots[ally_placed];
+                let ay = terrain_height(ax, az);
+                t.alive = true;
+                t.in_ship_id = None;
+                t.position = Vec3::new(ax, ay, az);
+                t.yaw = yaw;
+                t.pitch = 0.0;
+                ally_placed += 1;
+            }
         }
 
         // Stage 4 active Dominion enemies cleanly across the right/center plaza in unobstructed view
@@ -131,6 +175,21 @@ pub fn build_capture_tour(sim: &mut Simulation, aspect: f32) -> Vec<CaptureShot>
                 dom_placed += 1;
             }
         }
+
+        // Live directional damage indicator from enemy right flank + recent elimination score popup!
+        let fwd_xz = Vec2::new(look_dir.x, look_dir.z).normalize_or_zero();
+        let right_xz = Vec2::new(-fwd_xz.y, fwd_xz.x);
+        let flank_world_dir = (right_xz * 0.88 + fwd_xz * 0.47).normalize_or_zero();
+        sim.damage_sources = vec![DamageSource {
+            world_dir_xz: flank_world_dir,
+            remaining_sec: 1.05,
+        }];
+        sim.score_popups = vec![ScorePopup {
+            text: "ELIMINATION",
+            points: 100,
+            age_sec: 0.45,
+            faction: Faction::Vanguard,
+        }];
 
         // Inject crisp mid-flight cyan & crimson blaster bolts across Central Citadel plaza!
         let player_muzzle = Vec3::new(px, py + 1.4, pz) + look_dir * 6.5;
@@ -209,26 +268,38 @@ pub fn build_capture_tour(sim: &mut Simulation, aspect: f32) -> Vec<CaptureShot>
 
     // -------------------------------------------------------------------------
     // Shot 3: 03_starfighter_takeoff
-    // Sleek Vanguard Starfighter banking after takeoff above Vanguard Base / West Canyon (y ~ 260m).
+    // Sleek Vanguard Starfighter banking (~16 deg) & climbing (~10 deg, +58 m/s) in LOW ATMO
+    // with prograde vector, locked DOMINION INTERCEPTOR telemetry, and active ticket bleed!
     // -------------------------------------------------------------------------
     {
         sim.game_phase = GamePhase::Playing;
         sim.show_telemetry = false;
         sim.first_person = false;
+        sim.cursor_locked = true;
         sim.hit_marker = 0.0;
+        sim.fire_bloom = 0.16;
+        sim.damage_sources.clear();
+        sim.score_popups.clear();
+
+        // Vanguard holds 3-2 majority for flight shots -> showcases live ticket-bleed indicator
+        sim.world.command_posts[2].owner = Faction::Vanguard;
+        sim.world.command_posts[2].capture_progress = 1.0;
+        sim.world.command_posts[2].contested = false;
 
         let ship_pos = Vec3::new(-215.0, 260.0, -370.0);
-        let enemy_pos = Vec3::new(-45.0, 275.0, -110.0);
+        let enemy_pos = Vec3::new(-45.0, 295.0, -110.0);
         let to_enemy = (enemy_pos - ship_pos).normalize_or_zero();
         let yaw = (-to_enemy.x).atan2(-to_enemy.z);
-        let pitch = 0.14;
-        let bank = -0.38;
+        let pitch = deg_to_rad(10.2);
+        let bank = deg_to_rad(-16.0);
         let rot = Quat::from_euler_yxz(yaw, pitch, bank);
 
         {
             let enemy = &mut sim.world.starfighters[target_enemy_idx];
             enemy.alive = true;
             enemy.position = enemy_pos;
+            enemy.health = 154.0;
+            enemy.shield = 44.0;
             enemy.velocity = Vec3::new(90.0, 12.0, -70.0);
             enemy.rotation = Quat::looking_to(enemy.velocity.normalize_or_zero(), Vec3::UP);
         }
@@ -240,11 +311,12 @@ pub fn build_capture_tour(sim: &mut Simulation, aspect: f32) -> Vec<CaptureShot>
             s.pitch = pitch;
             s.roll = bank;
             s.visual_bank = bank;
-            s.speed = 162.0;
-            s.throttle = 0.85;
+            s.speed = 188.0;
+            s.throttle = 0.88;
             s.boosting = false;
-            s.boost = 0.88;
-            s.velocity = rot.forward() * s.speed;
+            s.boost = 0.86;
+            // Climb velocity (+58 m/s vertical) with realistic angle-of-attack offset for prograde pip
+            s.velocity = rot.forward() * s.speed + Vec3::UP * 25.0;
             s.reentry_intensity = 0.0;
             s.locked_target = Some(LockTarget::Starfighter(target_enemy_id));
             s.missile_lock = 0.78;
@@ -298,16 +370,18 @@ pub fn build_capture_tour(sim: &mut Simulation, aspect: f32) -> Vec<CaptureShot>
 
     // -------------------------------------------------------------------------
     // Shot 4: 04_cloud_deck_ascent
-    // Punching steeply upward through glowing sunlit CloudPuff cloud deck (y ~ 1320m) with boost!
+    // Steep ~34 deg afterburner climb (+225 m/s) punching through sunlit CloudPuff deck (y ~ 1320m)!
     // -------------------------------------------------------------------------
     {
         sim.game_phase = GamePhase::Playing;
         sim.show_telemetry = false;
+        sim.cursor_locked = true;
+        sim.fire_bloom = 0.0;
 
         let ship_pos = Vec3::new(-185.0, 1320.0, -205.0);
         let yaw = -2.38; // climbing NE toward orbital cruisers
-        let pitch = 0.46; // steep exhilarating climb!
-        let bank = 0.24;
+        let pitch = deg_to_rad(34.5); // steep exhilarating ~34 deg climb!
+        let bank = deg_to_rad(14.0);
         let rot = Quat::from_euler_yxz(yaw, pitch, bank);
         let fwd = rot.forward();
         let right = rot.right();
@@ -346,11 +420,11 @@ pub fn build_capture_tour(sim: &mut Simulation, aspect: f32) -> Vec<CaptureShot>
             s.pitch = pitch;
             s.roll = bank;
             s.visual_bank = bank;
-            s.speed = 348.0;
+            s.speed = 378.0;
             s.throttle = 1.0;
             s.boosting = true;
             s.boost = 0.62;
-            s.velocity = fwd * s.speed;
+            s.velocity = fwd * s.speed + Vec3::UP * 11.0;
             s.reentry_intensity = 0.0;
             s.locked_target = Some(LockTarget::CruiserSubsystem(1, 0));
             s.missile_lock = 0.35;
@@ -388,6 +462,12 @@ pub fn build_capture_tour(sim: &mut Simulation, aspect: f32) -> Vec<CaptureShot>
     {
         sim.game_phase = GamePhase::Playing;
         sim.show_telemetry = false;
+        sim.cursor_locked = true;
+
+        // Show battle-worn IDS SOVEREIGN shields & Shield Generator for TargetInfoHud telemetry
+        sim.world.capital_ships[1].shield = 440.0;
+        sim.world.capital_ships[1].subsystems[0].destroyed = false;
+        sim.world.capital_ships[1].subsystems[0].health = 250.0;
 
         let ship_pos = Vec3::new(715.0, 3915.0, -645.0);
         let battle_focus = Vec3::new(0.0, 3430.0, 0.0);
@@ -485,7 +565,8 @@ pub fn build_capture_tour(sim: &mut Simulation, aspect: f32) -> Vec<CaptureShot>
             light_intensity: 18.0,
         });
 
-        // Stage 4 AI starfighters dogfighting right in the mid-corridor between the cruisers
+        // Stage 4 AI starfighters dogfighting in the mid-corridor + 1 flanking off-screen Dominion
+        // interceptor so orbital HUD authentically renders an off-screen hostile fighter chevron!
         let orbital_dogs = [
             (Vec3::new(165.0, 3685.0, -145.0), Vec3::new(-0.7, -0.1, 0.7)),
             (Vec3::new(60.0, 3625.0, -40.0), Vec3::new(-0.8, 0.15, 0.55)),
@@ -499,8 +580,12 @@ pub fn build_capture_tour(sim: &mut Simulation, aspect: f32) -> Vec<CaptureShot>
             ),
         ];
         let mut staged = 0usize;
+        let mut staged_flanker = false;
         for f in &mut sim.world.starfighters {
-            if f.pilot == PilotKind::Ai && staged < orbital_dogs.len() {
+            if f.pilot != PilotKind::Ai {
+                continue;
+            }
+            if staged < orbital_dogs.len() {
                 let (dpos, ddir) = orbital_dogs[staged];
                 f.alive = true;
                 f.position = dpos;
@@ -509,6 +594,14 @@ pub fn build_capture_tour(sim: &mut Simulation, aspect: f32) -> Vec<CaptureShot>
                 f.velocity = dir * 165.0;
                 f.speed = 165.0;
                 staged += 1;
+            } else if !staged_flanker && f.faction == Faction::Dominion {
+                f.alive = true;
+                f.position = ship_pos + right * 360.0 - fwd * 140.0 + Vec3::UP * 45.0;
+                let dir = (ship_pos - f.position).normalize_or_zero();
+                f.rotation = Quat::looking_to(dir, Vec3::UP);
+                f.velocity = dir * 180.0;
+                f.speed = 180.0;
+                staged_flanker = true;
             }
         }
 
@@ -533,32 +626,46 @@ pub fn build_capture_tour(sim: &mut Simulation, aspect: f32) -> Vec<CaptureShot>
 
     // -------------------------------------------------------------------------
     // Shot 6: 06_reentry_dive
-    // High-speed nose-down dive from upper atmosphere (y ~ 2350m) pointing straight toward Central
-    // Citadel & the 5 glowing Command Post beams below, fiery plasma edge glow & RE-ENTRY HUD!
+    // Steep ~-48 deg nose-down dive (-265 m/s) from RE-ENTRY toward CLOUDS pointing straight at
+    // Central Citadel & the 5 Command Post beams with fiery plasma glow & RE-ENTRY alert!
     // -------------------------------------------------------------------------
     {
         sim.game_phase = GamePhase::Playing;
         sim.show_telemetry = false;
+        sim.cursor_locked = true;
 
-        let ship_pos = Vec3::new(115.0, 2350.0, -340.0);
+        let ship_pos = Vec3::new(340.0, 2020.0, -1680.0);
         let dive_target = Vec3::new(0.0, 58.0, 0.0);
         let dive_dir = (dive_target - ship_pos).normalize_or_zero();
         let yaw = (-dive_dir.x).atan2(-dive_dir.z);
-        let pitch = crate::math::clamp(dive_dir.y.asin(), -1.35, 1.35);
-        let bank = 0.15;
+        let pitch = clamp(dive_dir.y.asin(), -1.35, 1.35);
+        let bank = deg_to_rad(8.5);
         let rot = Quat::from_euler_yxz(yaw, pitch, bank);
         let fwd = rot.forward();
 
-        // Clear a crisp scenic cloud eye directly over Central Citadel (0, 0) & dive sightline
-        // so the canyon battlefield and glowing Command Post beacons shine cleanly through framing clouds!
+        // Clear a crisp scenic cloud corridor along the dive sightline & over Central Citadel
+        // so the canyon battlefield and glowing Command Post beacons shine cleanly through clouds!
         let saved_clouds_reentry = sim.world.clouds.clone();
+        let dive_vec = dive_target - ship_pos;
+        let dive_len_sq = dive_vec.length_sq().max(1.0);
         for cloud in &mut sim.world.clouds {
-            let horiz = Vec3::new(cloud.position.x, 0.0, cloud.position.z);
-            let r = horiz.length();
-            if r < 340.0 {
-                let dir = if r > 1.0 { horiz / r } else { Vec3::X };
-                cloud.position.x = dir.x * (375.0 + (r * 0.4));
-                cloud.position.z = dir.z * (375.0 + (r * 0.4));
+            let t = clamp(
+                (cloud.position - ship_pos).dot(dive_vec) / dive_len_sq,
+                0.0,
+                1.0,
+            );
+            let closest = ship_pos + dive_vec * t;
+            let offset = cloud.position - closest;
+            let offset_xz = Vec3::new(offset.x, 0.0, offset.z);
+            let dist_ray = offset_xz.length();
+            if dist_ray < 380.0 {
+                let push_dir = if dist_ray > 1.0 {
+                    offset_xz / dist_ray
+                } else {
+                    Vec3::X
+                };
+                cloud.position.x = closest.x + push_dir.x * (410.0 + dist_ray * 0.35);
+                cloud.position.z = closest.z + push_dir.z * (410.0 + dist_ray * 0.35);
             }
         }
 
@@ -570,7 +677,7 @@ pub fn build_capture_tour(sim: &mut Simulation, aspect: f32) -> Vec<CaptureShot>
             s.pitch = pitch;
             s.roll = bank;
             s.visual_bank = bank;
-            s.speed = 335.0;
+            s.speed = 352.0;
             s.throttle = 1.0;
             s.boosting = true;
             s.boost = 0.54;
@@ -608,7 +715,14 @@ pub fn build_capture_tour(sim: &mut Simulation, aspect: f32) -> Vec<CaptureShot>
     {
         sim.game_phase = GamePhase::Playing;
         sim.show_telemetry = true;
+        sim.cursor_locked = true;
         sim.hit_marker = 0.45;
+        sim.score_popups = vec![ScorePopup {
+            text: "SUBSYSTEM DESTROYED",
+            points: 250,
+            age_sec: 0.65,
+            faction: Faction::Vanguard,
+        }];
 
         let ship_pos = Vec3::new(-110.0, 155.0, -185.0);
         let strafe_target = Vec3::new(0.0, 62.0, 0.0);
@@ -657,8 +771,10 @@ pub fn build_capture_tour(sim: &mut Simulation, aspect: f32) -> Vec<CaptureShot>
         });
     }
 
-    // Restore clean post-tour telemetry toggle state
+    // Restore clean post-tour transient HUD state
     sim.show_telemetry = false;
+    sim.damage_sources.clear();
+    sim.score_popups.clear();
     shots
 }
 
