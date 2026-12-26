@@ -643,6 +643,16 @@ fragment float4 fs_opaque(
         }
     }
 
+    // Orbital Rayleigh atmospheric horizon glow across the curved terrain apron when viewed from high altitude / space
+    if (detail_id == 1 && cam_alt > 1400.0) {
+        float orbit_vis = smoothstep(1400.0, 2900.0, cam_alt);
+        float ndotv_t = max(dot(N, V), 0.0);
+        float horizon_rim = pow(1.0 - ndotv_t, 2.8);
+        float radial_edge = smoothstep(1600.0, 5600.0, length(in.world_pos.xz));
+        float limb = saturate(horizon_rim * 0.85 + radial_edge * 0.55);
+        Lo += float3(0.05, 0.42, 1.55) * limb * orbit_vis * 1.15;
+    }
+
     return float4(Lo, 1.0);
 }
 
@@ -655,6 +665,12 @@ fragment float4 fs_transparent(
     bool is_front_facing [[front_facing]],
     constant FrameUniforms& u [[buffer(0)]]
 ) {
+    int detail_id = int(round(in.material.w));
+    if (detail_id == 5 && !is_front_facing) {
+        // Discard back faces on multi-lobe CloudPuff meshes so overlapping lobes never draw dark internal rings
+        discard_fragment();
+    }
+
     float3 N = normalize(in.world_normal);
     if (!is_front_facing) {
         N = -N;
@@ -667,34 +683,33 @@ fragment float4 fs_transparent(
     float3 L_sun = normalize(u.sun_dir.xyz);
     float3 sun_col = to_linear(u.sun_color.rgb);
     float time = u.sun_color.w;
-    int detail_id = int(round(in.material.w));
 
     float ndotv = max(dot(N, V), 0.0);
 
     if (detail_id == 5) {
-        // Volumetric sunlit CloudPuff with billowed noise, Mie silver lining & proximity fade
-        float3 npos = in.world_pos * 0.011 + float3(time * 0.03, 0.0, time * 0.015);
+        // Volumetric sunlit CloudPuff with soft feathered edges, Mie silver lining & smooth proximity fade
+        float3 npos = in.world_pos * 0.009 + float3(time * 0.025, 0.0, time * 0.012);
         float billow = fbm3(npos);
-        float edge = pow(ndotv, 1.25);
-        float density = smoothstep(0.16, 0.72, edge * (0.65 + 0.75 * billow));
+        float edge = smoothstep(0.08, 0.78, pow(ndotv, 1.35));
+        float density = edge * (0.58 + 0.58 * billow);
 
         // Smooth proximity fade so flying directly through clouds never hard-clips
-        float near_fade = smoothstep(18.0, 145.0, dist);
-        float far_fade = 1.0 - smoothstep(4200.0, 9500.0, dist);
-        float alpha = saturate(density * in.inst_color.a * 0.82 * near_fade * far_fade);
+        float near_fade = smoothstep(22.0, 165.0, dist);
+        float far_fade = 1.0 - smoothstep(4500.0, 10000.0, dist);
+        float alpha = saturate(density * in.inst_color.a * 0.68 * near_fade * far_fade);
         if (alpha < 0.01) {
             discard_fragment();
         }
 
-        // Warm sunlit top + cool sky bounce underside + Henyey-Greenstein forward silver lining
-        float sun_wrap = saturate(dot(N, L_sun) * 0.55 + 0.55);
+        // Warm sunlit cream-white top + soft sky-blue ambient underside + forward Mie silver lining
+        float sun_wrap = saturate(dot(N, L_sun) * 0.45 + 0.62);
         float3 view_ray = -V;
-        float forward_mie = pow(max(dot(view_ray, L_sun), 0.0), 6.0);
+        float forward_mie = pow(max(dot(view_ray, L_sun), 0.0), 5.0);
         float3 base_tint = to_linear(in.vert_color.rgb * in.inst_color.rgb);
-        float3 cloud_dark = float3(0.10, 0.19, 0.38) * base_tint;
-        float3 cloud_lit = (sun_col * 1.45 + float3(0.08, 0.10, 0.14)) * base_tint;
-        float3 col = mix(cloud_dark, cloud_lit, smoothstep(0.15, 0.92, sun_wrap * (0.7 + 0.45 * billow)));
-        col += sun_col * forward_mie * (0.65 + 0.75 * (1.0 - ndotv));
+        float3 cloud_dark = float3(0.24, 0.36, 0.56) * base_tint;
+        float3 cloud_lit = (sun_col * 1.32 + float3(0.14, 0.16, 0.20)) * base_tint;
+        float3 col = mix(cloud_dark, cloud_lit, smoothstep(0.18, 0.90, sun_wrap * (0.78 + 0.34 * billow)));
+        col += sun_col * forward_mie * (0.48 + 0.55 * (1.0 - ndotv));
 
         return float4(col, alpha);
     }
@@ -832,11 +847,11 @@ fragment float4 fs_composite(
     // Fiery orange-amber atmospheric re-entry screen-edge plasma glow (seamless 360-deg 3D noise!)
     float reentry = saturate(u.fx_params.x);
     if (reentry > 0.005) {
-        float edge = smoothstep(0.62, 1.38, r);
+        float edge = smoothstep(0.66, 1.42, r);
         float streak_n = fbm3(float3(dir * 5.2, r * 3.2 - time * 5.5));
         float plasma = edge * (0.48 + 0.95 * streak_n) * reentry;
         float3 fire_col = mix(float3(1.55, 0.26, 0.03), float3(2.6, 1.15, 0.28), streak_n);
-        col += fire_col * plasma * 0.88;
+        col += fire_col * plasma * 0.85;
     }
 
     // Afterburner / boost radial speed streaks (seamless 360-deg 3D noise!)

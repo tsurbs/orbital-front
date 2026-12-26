@@ -582,17 +582,37 @@ fn draw_world_markers(
                 col,
                 false,
             );
+            let sub_scale = snap_text_scale(1.0 * s);
+            let lbl = sub.kind.label();
+            let lw = measure_text(lbl, sub_scale) + 8.0 * s;
+            b.rect(
+                px - lw * 0.5,
+                py - 21.5 * s,
+                lw,
+                11.5 * s,
+                [0.02, 0.04, 0.08, 0.72],
+                2.0 * s,
+            );
             b.text_centered(
                 px,
                 py - 19.0 * s,
-                1.05 * s,
-                [col[0], col[1], col[2], 0.92],
-                sub.kind.label(),
+                sub_scale,
+                [col[0], col[1], col[2], 0.96],
+                lbl,
             );
             b.buf.clear();
             let _ = write!(b.buf, "{}M", dist.round() as i32);
             let dstr = b.buf.clone();
-            b.text_centered(px, py + 15.5 * s, 1.0 * s, TEXT_MUTED, &dstr);
+            let dw = measure_text(&dstr, sub_scale) + 8.0 * s;
+            b.rect(
+                px - dw * 0.5,
+                py + 15.0 * s,
+                dw,
+                11.0 * s,
+                [0.02, 0.04, 0.08, 0.68],
+                2.0 * s,
+            );
+            b.text_centered(px, py + 17.0 * s, sub_scale, TEXT_WHITE, &dstr);
         }
     }
 }
