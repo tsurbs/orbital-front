@@ -13,7 +13,8 @@ use core::fmt::Write as _;
 use crate::math::{Vec3, clamp, saturate};
 use crate::render::font::{GLYPH_ADVANCE, GLYPH_H, GLYPH_W, glyph_uv, measure_text};
 use crate::types::{
-    AltitudeRegime, CapitalShipHud, GamePhase, HudState, InfantryClass, RadarBlipKind,
+    AltitudeRegime, CapitalShipHud, Faction, GamePhase, HudState, InfantryClass, RadarBlipKind,
+    SubsystemKind,
 };
 
 pub const HUD_MODE_RECT: f32 = 0.0;
@@ -53,6 +54,8 @@ const RED_ACCENT: [f32; 4] = [1.0, 0.28, 0.28, 0.98];
 const GREEN_ACCENT: [f32; 4] = [0.24, 0.92, 0.56, 0.96];
 const VANGUARD_BLUE: [f32; 4] = [0.22, 0.64, 1.0, 0.96];
 const DOMINION_RED: [f32; 4] = [1.0, 0.26, 0.26, 0.96];
+const VANGUARD_LABEL: [f32; 4] = [0.58, 0.86, 1.0, 1.0];
+const DOMINION_LABEL: [f32; 4] = [1.0, 0.58, 0.56, 1.0];
 
 #[inline]
 fn snap_text_scale(scale: f32) -> f32 {
@@ -317,7 +320,7 @@ fn draw_top_conquest_bar(b: &mut HudBuilder<'_>, hud: &HudState, width: f32, s: 
         px + 14.0 * s,
         py + 9.0 * s,
         1.45 * s,
-        VANGUARD_BLUE,
+        VANGUARD_LABEL,
         "VANGUARD",
     );
     b.buf.clear();
@@ -339,7 +342,7 @@ fn draw_top_conquest_bar(b: &mut HudBuilder<'_>, hud: &HudState, width: f32, s: 
         px + panel_w - 14.0 * s,
         py + 9.0 * s,
         1.45 * s,
-        DOMINION_RED,
+        DOMINION_LABEL,
         "DOMINION",
     );
     b.buf.clear();
@@ -399,7 +402,7 @@ fn draw_top_conquest_bar(b: &mut HudBuilder<'_>, hud: &HudState, width: f32, s: 
         cr_y,
         cruiser_w,
         cruiser_h,
-        [0.03, 0.05, 0.10, 0.62],
+        [0.02, 0.04, 0.09, 0.78],
         4.0 * s,
     );
     b.rect_outline(
@@ -407,7 +410,7 @@ fn draw_top_conquest_bar(b: &mut HudBuilder<'_>, hud: &HudState, width: f32, s: 
         cr_y,
         cruiser_w,
         cruiser_h,
-        [0.30, 0.55, 0.80, 0.30],
+        [0.34, 0.62, 0.88, 0.42],
         4.0 * s,
         1.0,
     );
@@ -454,11 +457,16 @@ fn draw_cruiser_mini_bar(
         ship.name
     };
 
+    let label_col = match ship.faction {
+        Faction::Vanguard => VANGUARD_LABEL,
+        Faction::Dominion => DOMINION_LABEL,
+        Faction::Neutral => TEXT_WHITE,
+    };
     let label_scale = 1.05 * s;
     if is_left {
-        b.text(x, y, label_scale, [col[0], col[1], col[2], 0.95], name);
+        b.text(x, y, label_scale, label_col, name);
     } else {
-        b.text_right(x + w, y, label_scale, [col[0], col[1], col[2], 0.95], name);
+        b.text_right(x + w, y, label_scale, label_col, name);
     }
 
     // Subsystem status pips
@@ -553,11 +561,30 @@ fn draw_world_markers(
         );
     }
 
-    // Orbital Capital Ship Subsystem 3D Markers
+    // Orbital Capital Ship Subsystem 3D Markers (compact de-collided pills; full label on locked target)
+    let sub_scale = snap_text_scale(1.0 * s);
+    let focus_px = hud
+        .target_screen_pos
+        .map(|tp| (tp.x * width, tp.y * height))
+        .unwrap_or((width * 0.5, height * 0.5));
+
+    let mut visible_subs: [(f32, f32, f32, f32, Faction, SubsystemKind, bool); 8] = [(
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        Faction::Neutral,
+        SubsystemKind::Bridge,
+        false,
+    ); 8];
+    let mut sub_count = 0usize;
+    let mut best_idx: Option<usize> = None;
+    let mut best_focus_d2 = f32::MAX;
+
     let ships = [&hud.dominion_cruiser, &hud.vanguard_cruiser];
     for ship in ships {
         for sub in &ship.subsystems {
-            if sub.destroyed {
+            if sub.destroyed || sub_count >= visible_subs.len() {
                 continue;
             }
             let Some(sp) = sub.screen_pos else {
@@ -568,51 +595,124 @@ fn draw_world_markers(
             }
             let px = sp.x * width;
             let py = sp.y * height;
-            let col = sub.faction.color();
             let hp_frac = saturate(sub.health / sub.max_health.max(1.0));
             let dist = (sub.world_pos - camera_eye).length();
+            let fd2 = (px - focus_px.0).powi(2) + (py - focus_px.1).powi(2);
+            if fd2 < best_focus_d2 && (hud.target_screen_pos.is_some() || fd2 < (180.0 * s).powi(2))
+            {
+                best_focus_d2 = fd2;
+                best_idx = Some(sub_count);
+            }
+            visible_subs[sub_count] = (px, py, hp_frac, dist, sub.faction, sub.kind, false);
+            sub_count += 1;
+        }
+    }
+    if let Some(bi) = best_idx {
+        visible_subs[bi].6 = true;
+    }
 
-            b.diamond(px, py, 8.5 * s, [col[0], col[1], col[2], 0.90], 0.68);
-            b.progress_bar(
-                px - 18.0 * s,
-                py + 10.0 * s,
-                36.0 * s,
-                3.5 * s,
-                hp_frac,
-                col,
-                false,
-            );
-            let sub_scale = snap_text_scale(1.0 * s);
-            let lbl = sub.kind.label();
-            let lw = measure_text(lbl, sub_scale) + 8.0 * s;
-            b.rect(
-                px - lw * 0.5,
-                py - 21.5 * s,
-                lw,
-                11.5 * s,
-                [0.02, 0.04, 0.08, 0.72],
-                2.0 * s,
-            );
-            b.text_centered(
-                px,
-                py - 19.0 * s,
-                sub_scale,
-                [col[0], col[1], col[2], 0.96],
-                lbl,
-            );
+    // Track placed label pill rects `[x0, y0, x1, y1]` to prevent overlapping text pills.
+    let mut placed_pills: [[f32; 4]; 16] = [[0.0; 4]; 16];
+    let mut pill_count = 0usize;
+
+    for &(px, py, hp_frac, dist, faction, kind, is_primary) in &visible_subs[..sub_count] {
+        let col = faction.color();
+        let txt_col = match faction {
+            Faction::Vanguard => VANGUARD_LABEL,
+            Faction::Dominion => DOMINION_LABEL,
+            Faction::Neutral => TEXT_WHITE,
+        };
+
+        b.diamond(px, py, 7.5 * s, [0.02, 0.04, 0.08, 0.72], 0.0);
+        b.diamond(px, py, 6.5 * s, [col[0], col[1], col[2], 0.94], 0.62);
+        b.progress_bar(
+            px - 15.0 * s,
+            py + 9.0 * s,
+            30.0 * s,
+            3.0 * s,
+            hp_frac,
+            col,
+            false,
+        );
+
+        let lbl = if is_primary {
+            kind.label()
+        } else {
+            match kind {
+                SubsystemKind::ShieldGenerator => "SHD",
+                SubsystemKind::Bridge => "BRG",
+                SubsystemKind::Engines => "ENG",
+                SubsystemKind::Turrets => "TUR",
+            }
+        };
+        let lw = measure_text(lbl, sub_scale) + 8.0 * s;
+        let lh = 11.5 * s;
+
+        // Candidate vertical offsets alternating above/below diamond so clustered subsystems stagger cleanly.
+        let candidates = if is_primary {
+            [-36.0 * s, -48.0 * s, 26.0 * s, 38.0 * s]
+        } else {
+            [-20.0 * s, 16.0 * s, -34.0 * s, 30.0 * s]
+        };
+        let mut chosen_y = py + candidates[0];
+        for &dy in &candidates {
+            let cy0 = py + dy;
+            let r = [px - lw * 0.5, cy0, px + lw * 0.5, cy0 + lh];
+            let collides = placed_pills[..pill_count].iter().any(|p| {
+                r[0] < p[2] + 3.0 * s
+                    && r[2] + 3.0 * s > p[0]
+                    && r[1] < p[3] + 2.0 * s
+                    && r[3] + 2.0 * s > p[1]
+            });
+            if !collides {
+                chosen_y = cy0;
+                break;
+            }
+        }
+        if pill_count < placed_pills.len() {
+            placed_pills[pill_count] = [px - lw * 0.5, chosen_y, px + lw * 0.5, chosen_y + lh];
+            pill_count += 1;
+        }
+        // Subtle leader tick if staggered away from the diamond
+        if (chosen_y + lh * 0.5 - py).abs() > 22.0 * s {
+            let y_edge = if chosen_y < py {
+                chosen_y + lh
+            } else {
+                chosen_y
+            };
+            b.line(px, py, px, y_edge, 1.0 * s, [col[0], col[1], col[2], 0.55]);
+        }
+
+        b.rect(
+            px - lw * 0.5,
+            chosen_y,
+            lw,
+            lh,
+            [0.02, 0.04, 0.08, 0.80],
+            2.0 * s,
+        );
+        b.text_centered(px, chosen_y + 2.2 * s, sub_scale, txt_col, lbl);
+
+        // Show distance readout exclusively for the focused/locked subsystem to eliminate clutter.
+        if is_primary {
             b.buf.clear();
             let _ = write!(b.buf, "{}M", dist.round() as i32);
             let dstr = b.buf.clone();
             let dw = measure_text(&dstr, sub_scale) + 8.0 * s;
+            let dy_dist = if chosen_y < py {
+                chosen_y - 12.5 * s
+            } else {
+                chosen_y + lh + 2.0 * s
+            };
             b.rect(
                 px - dw * 0.5,
-                py + 15.0 * s,
+                dy_dist,
                 dw,
                 11.0 * s,
-                [0.02, 0.04, 0.08, 0.68],
+                [0.02, 0.04, 0.08, 0.78],
                 2.0 * s,
             );
-            b.text_centered(px, py + 17.0 * s, sub_scale, TEXT_WHITE, &dstr);
+            b.text_centered(px, dy_dist + 2.0 * s, sub_scale, TEXT_WHITE, &dstr);
         }
     }
 }
@@ -1424,9 +1524,11 @@ fn draw_title_overlay(
         "CONTINUOUS SPACE-TO-GROUND COMBINED ARMS",
     );
 
-    // Pulsing Deploy CTA button
+    // Pulsing Deploy CTA button (dynamically sized to exact snapped text width + generous padding)
     let pulse = 0.65 + 0.35 * (time * 3.5).sin();
-    let cta_w = 360.0 * s;
+    let cta_text = "[ENTER / CLICK] DEPLOY TO BATTLE";
+    let cta_scale = snap_text_scale(1.8 * s);
+    let cta_w = measure_text(cta_text, cta_scale) + 48.0 * s;
     let cta_h = 40.0 * s;
     let cta_x = cx - cta_w * 0.5;
     let cta_y = height - 108.0 * s;
@@ -1435,7 +1537,7 @@ fn draw_title_overlay(
         cta_y,
         cta_w,
         cta_h,
-        [0.05, 0.14, 0.26, 0.84],
+        [0.05, 0.14, 0.26, 0.88],
         6.0 * s,
     );
     b.rect_outline(
@@ -1449,10 +1551,10 @@ fn draw_title_overlay(
     );
     b.text_centered(
         cx,
-        cta_y + 13.0 * s,
-        1.8 * s,
+        cta_y + (cta_h - GLYPH_H * cta_scale) * 0.5,
+        cta_scale,
         TEXT_WHITE,
-        "[ENTER / CLICK] DEPLOY TO BATTLE",
+        cta_text,
     );
 
     // Concise keybind strip
@@ -1646,9 +1748,7 @@ fn draw_endgame_overlay(b: &mut HudBuilder<'_>, hud: &HudState, width: f32, heig
 mod tests {
     use super::*;
     use crate::math::Vec2;
-    use crate::types::{
-        CommandPostHud, Faction, KillFeedEntry, RadarBlip, SubsystemHud, SubsystemKind,
-    };
+    use crate::types::{CommandPostHud, KillFeedEntry, RadarBlip, SubsystemHud};
 
     fn rich_playing_hud() -> HudState {
         let mut hud = HudState {
@@ -1743,5 +1843,50 @@ mod tests {
         build_hud_quads(&hud, Vec3::ZERO, 1280.0, 720.0, 1.0, &mut q_on);
 
         assert!(q_on.len() > q_off.len() + 30);
+    }
+
+    #[test]
+    fn title_cta_box_contains_all_glyphs_without_overflow() {
+        let hud = HudState {
+            game_phase: GamePhase::Title,
+            ..HudState::default()
+        };
+        let mut quads = Vec::new();
+        build_hud_quads(&hud, Vec3::ZERO, 1280.0, 720.0, 1.0, &mut quads);
+
+        // Locate the outlined CTA button rect (mode 0, thickness > 1.5, y > 550)
+        let cta = quads
+            .iter()
+            .find(|q| {
+                q.params[0] == HUD_MODE_RECT
+                    && q.params[2] >= 1.5
+                    && q.rect[1] > 550.0
+                    && q.rect[3] >= 35.0
+            })
+            .expect("title CTA button outline");
+
+        // Every glyph vertically inside the CTA button must fit cleanly within its horizontal bounds
+        let mut inside_glyphs = 0usize;
+        for q in &quads {
+            if q.params[0] == HUD_MODE_GLYPH
+                && q.rect[1] >= cta.rect[1]
+                && q.rect[1] + q.rect[3] <= cta.rect[1] + cta.rect[3]
+            {
+                inside_glyphs += 1;
+                assert!(
+                    q.rect[0] >= cta.rect[0] + 8.0,
+                    "CTA glyph left overflow: {} < {}",
+                    q.rect[0],
+                    cta.rect[0]
+                );
+                assert!(
+                    q.rect[0] + q.rect[2] <= cta.rect[0] + cta.rect[2] - 8.0,
+                    "CTA glyph right overflow: {} > {}",
+                    q.rect[0] + q.rect[2],
+                    cta.rect[0] + cta.rect[2]
+                );
+            }
+        }
+        assert!(inside_glyphs >= 20, "expected CTA button glyphs");
     }
 }
