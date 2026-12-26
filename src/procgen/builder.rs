@@ -162,6 +162,34 @@ impl MeshBuilder {
         }
     }
 
+    /// Recomputes area-weighted smooth unit normals for vertices `[start_vert..]` using
+    /// triangles in `[start_idx..]`. Useful after organic non-uniform mesh deformation.
+    pub fn recompute_smooth_normals(&mut self, start_vert: usize, start_idx: usize) {
+        let count = self.vertices.len().saturating_sub(start_vert);
+        if count == 0 {
+            return;
+        }
+        let mut accum = vec![Vec3::ZERO; count];
+        for tri in self.indices[start_idx..].chunks_exact(3) {
+            let (i0, i1, i2) = (tri[0] as usize, tri[1] as usize, tri[2] as usize);
+            if i0 < start_vert || i1 < start_vert || i2 < start_vert {
+                continue;
+            }
+            let p0 = Vec3::from_array(self.vertices[i0].position);
+            let p1 = Vec3::from_array(self.vertices[i1].position);
+            let p2 = Vec3::from_array(self.vertices[i2].position);
+            let fnm = (p1 - p0).cross(p2 - p0);
+            accum[i0 - start_vert] += fnm;
+            accum[i1 - start_vert] += fnm;
+            accum[i2 - start_vert] += fnm;
+        }
+        for (offset, acc) in accum.into_iter().enumerate() {
+            let v = &mut self.vertices[start_vert + offset];
+            let fallback = Vec3::from_array(v.normal);
+            v.normal = safe_unit(acc, fallback).to_array();
+        }
+    }
+
     /// Adds an axis-aligned box centered at `center` with full dimensions `size`.
     pub fn add_box(&mut self, center: Vec3, size: Vec3, color: [f32; 4]) {
         self.add_box_rot(center, size, Quat::IDENTITY, color);

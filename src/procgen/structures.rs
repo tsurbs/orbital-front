@@ -122,56 +122,58 @@ pub fn build_command_post_base() -> MeshData {
 }
 
 /// `MeshId::CommandPostBeacon` (height = 180m, base strictly at `y = 0.0`).
-/// Sleek tapered luminous vertical skybeam + floating energy chevron rings visible from
-/// both canyon floor AND high orbital altitude!
+/// Sleek tapered luminous vertical skybeam + crisp holographic rings visible from both
+/// canyon floor AND high orbital altitude without blinding infantry sightlines up close.
 pub fn build_command_post_beacon() -> MeshData {
-    let mut b = MeshBuilder::with_capacity(480, 920);
+    let mut b = MeshBuilder::with_capacity(420, 820);
 
-    // 1. Primary outer luminous skybeam column (y = 0.0 .. 180.0)
+    // 1. Sleek primary outer luminous skybeam column (y = 0.0 .. 180.0, 0.52m -> 0.36m)
+    //    Wide enough to avoid sub-pixel gaps at 700m+, slim enough never to block plaza sightlines.
+    //    Higher vertex alpha (0.85) prevents white bloom blowout so faction color stays vivid.
     b.add_cylinder_between(
         Vec3::new(0.0, 0.0, 0.0),
-        Vec3::new(0.0, 155.0, 0.0),
-        1.45,
-        0.65,
+        Vec3::new(0.0, 162.0, 0.0),
+        0.52,
+        0.36,
         10,
         false,
         false,
         true,
-        palette::glow_neutral(0.18),
+        palette::glow_neutral(0.85),
     );
-    // Tapered pinnacle spire tip (y = 155.0 .. 180.0)
+    // Tapered pinnacle spire tip (y = 162.0 .. 180.0)
     b.add_cylinder_between(
-        Vec3::new(0.0, 155.0, 0.0),
+        Vec3::new(0.0, 162.0, 0.0),
         Vec3::new(0.0, 180.0, 0.0),
-        0.65,
+        0.36,
         0.08,
         10,
         false,
         true,
         true,
-        palette::glow_neutral(0.12),
+        palette::glow_neutral(0.82),
     );
 
-    // 2. Blazing tight central energy core shaft
+    // 2. Crisp slim inner energy filament core
     b.add_cylinder_between(
         Vec3::new(0.0, 0.0, 0.0),
-        Vec3::new(0.0, 174.0, 0.0),
-        0.58,
+        Vec3::new(0.0, 176.0, 0.0),
         0.22,
+        0.12,
         8,
         false,
         false,
         true,
-        palette::glow_neutral(0.08),
+        palette::glow_neutral(0.74),
     );
 
-    // 3. Five tiered floating holographic beacon rings (read cleanly from across valley & clouds!)
+    // 3. Five sleek tiered floating holographic beacon rings
     let rings: [(f32, f32, f32); 5] = [
-        (10.0, 4.4, 0.24),
-        (28.0, 5.4, 0.28),
-        (62.0, 4.8, 0.26),
-        (108.0, 4.0, 0.24),
-        (152.0, 3.0, 0.22),
+        (10.0, 2.8, 0.14),
+        (28.0, 3.5, 0.16),
+        (64.0, 3.1, 0.15),
+        (110.0, 2.6, 0.14),
+        (152.0, 2.1, 0.13),
     ];
     for (y, major_r, minor_r) in rings {
         b.add_torus(
@@ -181,20 +183,7 @@ pub fn build_command_post_beacon() -> MeshData {
             minor_r,
             16,
             6,
-            palette::glow_neutral(0.20),
-        );
-    }
-
-    // 4. Four vertical holographic energy fins framing the lower beacon column
-    for i in 0..4 {
-        let a = (i as f32) * (PI * 0.5);
-        let dir = Vec3::new(a.cos(), 0.0, a.sin());
-        let rot = Quat::from_rotation_y(-a + PI * 0.5);
-        b.add_box_rot(
-            dir * 2.25 + Vec3::new(0.0, 9.5, 0.0),
-            Vec3::new(0.24, 15.0, 0.95),
-            rot,
-            palette::glow_neutral(0.22),
+            palette::glow_neutral(0.78),
         );
     }
 

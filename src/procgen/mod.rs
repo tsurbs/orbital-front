@@ -193,11 +193,23 @@ mod tests {
         assert!(max.x > 6.5 && max.x < 8.0);
         assert!(has_emissive_accents(get(MeshId::CommandPostBase)));
 
-        // CommandPostBeacon: y = 0..180m
-        let (min, max) = mesh_bounds(get(MeshId::CommandPostBeacon));
+        // CommandPostBeacon: y = 0..180m, sleek non-blinding shaft & rings
+        let beacon = get(MeshId::CommandPostBeacon);
+        let (min, max) = mesh_bounds(beacon);
         assert!(min.y.abs() < 1e-4, "CP beacon min_y={}", min.y);
         assert!((max.y - 180.0).abs() < 1.0, "CP beacon max_y={}", max.y);
-        assert!(has_emissive_accents(get(MeshId::CommandPostBeacon)));
+        assert!(
+            max.x < 4.0,
+            "CP beacon should stay sleek and non-obstructing, got max_x={}",
+            max.x
+        );
+        assert!(
+            beacon
+                .vertices
+                .iter()
+                .all(|v| v.color[3] >= 0.65 && v.color[3] < 0.95),
+            "CP beacon alpha should produce crisp faction glow without white blowout"
+        );
 
         // Bunker & Tower & LandingPad: embedded -1.5m skirt
         let (bmin, bmax) = mesh_bounds(get(MeshId::Bunker));
@@ -262,13 +274,19 @@ mod tests {
         let (trmin, trmax) = mesh_bounds(get(MeshId::TrooperRifle));
         assert!((trmax.z - trmin.z) > 0.88 && (trmax.z - trmin.z) < 1.05);
 
-        // CloudPuff & PlanetSphere alpha strictly 1.0
+        // CloudPuff & PlanetSphere alpha strictly 1.0; smooth organic cloud & high-res planet
         let clouds = get(MeshId::CloudPuff);
+        let (clmin, clmax) = mesh_bounds(clouds);
+        let clext = clmax - clmin;
         assert!(
             clouds
                 .vertices
                 .iter()
                 .all(|v| (v.color[3] - 1.0).abs() < 1e-5)
+        );
+        assert!(
+            clouds.indices.len() / 3 >= 1000 && clext.x > clext.y * 1.5,
+            "CloudPuff should be smooth billowing stratocumulus bank, got bounds {clext:?}"
         );
         let planet = get(MeshId::PlanetSphere);
         assert!(
@@ -277,7 +295,11 @@ mod tests {
                 .iter()
                 .all(|v| (v.color[3] - 1.0).abs() < 1e-5)
         );
-        assert!(planet.indices.len() / 3 >= 4000);
+        assert!(
+            planet.indices.len() / 3 >= 9500,
+            "PlanetSphere needs high-res segments for smooth orbital horizon, got {} tris",
+            planet.indices.len() / 3
+        );
         for v in &planet.vertices {
             let r = Vec3::from_array(v.position).length();
             assert!((r - 1.0).abs() < 1e-4, "planet vertex radius {r} != 1.0");

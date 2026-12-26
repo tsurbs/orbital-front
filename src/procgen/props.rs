@@ -1,5 +1,5 @@
 use crate::math::{Vec3, clamp, lerp, smoothstep};
-use crate::procgen::builder::{MeshBuilder, lerp_color, safe_unit};
+use crate::procgen::builder::{MeshBuilder, lerp_color};
 use crate::types::MeshData;
 
 /// `MeshId::Asteroid`: Organically perturbed faceted icosphere rock (`radius ~1.0`)
@@ -150,50 +150,63 @@ pub fn build_explosion_sphere() -> MeshData {
     b.build()
 }
 
-/// `MeshId::CloudPuff`: Lush multi-lobed organic cloud cluster (9 overlapping smooth spheres
-/// merged into one fluffy cumulus silhouette, radius ~1.0).
+/// `MeshId::CloudPuff`: Smooth, continuous, wind-swept organic stratocumulus cloud bank
+/// built from a high-resolution subdivision-3 icosphere (`642` verts, `1,280` tris) sculpted
+/// with flattened underside and soft asymmetric cumulus billows — zero hard sphere-sphere
+/// intersection creases or low-poly hexagon edges from side-on OR top-down!
 /// Shaded bright warm sunlit white `[1.0, 0.99, 0.97]` on top to soft cool blue-grey
-/// `[0.68, 0.76, 0.88]` on bottom (`alpha = 1.0`, letting the renderer's cloud shader control opacity).
+/// `[0.70, 0.78, 0.89]` along the base (`alpha = 1.0`).
 pub fn build_cloud_puff() -> MeshData {
-    let mut b = MeshBuilder::with_capacity(950, 1800);
+    let mut b = MeshBuilder::with_capacity(642, 3840);
+    let top_col = [1.0f32, 0.99, 0.97, 1.0];
+    let bot_col = [0.70f32, 0.78, 0.89, 1.0];
 
-    // 9 overlapping spheres sculpted into a natural billowing cumulus cloud bank
-    // (wider flat-ish base + towering warm sunlit crown lobes)
-    let lobes: [(Vec3, f32); 9] = [
-        (Vec3::new(0.0, 0.22, 0.0), 0.48),      // Central hero crown
-        (Vec3::new(-0.38, 0.10, 0.12), 0.40),   // Upper-left billow
-        (Vec3::new(0.40, 0.14, -0.08), 0.42),   // Upper-right billow
-        (Vec3::new(0.10, 0.16, 0.36), 0.36),    // Front mid billow
-        (Vec3::new(-0.14, 0.12, -0.36), 0.37),  // Rear mid billow
-        (Vec3::new(-0.66, -0.08, -0.08), 0.33), // Far-left tail puff
-        (Vec3::new(0.68, -0.06, 0.10), 0.32),   // Far-right tail puff
-        (Vec3::new(-0.24, -0.16, 0.26), 0.35),  // Lower-left flat-bottom base
-        (Vec3::new(0.26, -0.16, -0.24), 0.35),  // Lower-right flat-bottom base
+    // Asymmetric dorsal cumulus dome centers for organic billowing tops and irregular bays
+    let crowns: [(Vec3, f32); 5] = [
+        (Vec3::new(-0.20, 0.80, 0.12).normalize(), 0.30),
+        (Vec3::new(0.48, 0.64, -0.22).normalize(), 0.25),
+        (Vec3::new(-0.58, 0.44, -0.34).normalize(), 0.22),
+        (Vec3::new(0.16, 0.52, 0.62).normalize(), 0.21),
+        (Vec3::new(-0.34, 0.28, 0.58).normalize(), 0.16),
     ];
 
-    let top_col = [1.0f32, 0.99, 0.97, 1.0];
-    let bot_col = [0.68f32, 0.76, 0.88, 1.0];
+    b.add_icosphere(
+        Vec3::ZERO,
+        1.0,
+        3,
+        true,
+        |d| {
+            // Irregular wind-swept cloud outline with natural indentations and soft billows
+            let macro_shape = 0.16 * (d.x * 2.3 + d.z * 1.5).sin()
+                + 0.12 * (d.z * 2.8 - d.x * 1.6).cos()
+                + 0.07 * (d.x * 4.9 - d.y * 3.4).sin() * (d.z * 4.5 + d.y * 3.1).cos();
 
-    for (lobe_center, lobe_r) in lobes {
-        let start = b.vertex_count();
-        b.add_uv_sphere(lobe_center, lobe_r, 12, 7, false, |dir| {
-            let p = lobe_center + dir * lobe_r;
-            // Smooth top-to-bottom sunlit cumulus gradient + gentle warm rim boost
-            let vertical_t = smoothstep(-0.48, 0.56, p.y);
-            let sun_bias = clamp(dir.y * 0.20 + 0.12, 0.0, 0.22);
-            lerp_color(bot_col, top_col, clamp(vertical_t + sun_bias, 0.0, 1.0))
-        });
+            // Soft overlapping cumulus turret swells concentrated on the upper hemisphere
+            let mut dome = 0.0f32;
+            for &(c_dir, amp) in &crowns {
+                let align = d.dot(c_dir).max(0.0);
+                dome += align * align * align * amp;
+            }
+            clamp(0.78 + macro_shape + dome, 0.50, 1.28)
+        },
+        |_, _| top_col,
+    );
 
-        // Soften normals slightly toward the whole-cloud cluster outward vector so overlapping
-        // lobes shade as one cohesive volumetric puff while keeping exact positive dot with faces!
-        for v in &mut b.vertices[start..] {
-            let pos = Vec3::from_array(v.position);
-            let lobe_n = Vec3::from_array(v.normal);
-            let cluster_n = safe_unit(pos, lobe_n);
-            let blended = safe_unit(lobe_n * 0.72 + cluster_n * 0.28, lobe_n);
-            v.normal = blended.to_array();
-        }
+    // Sculpt into a billowing flat-bottomed cumulus cloud bank (richer vertical crown + soft base)
+    for v in &mut b.vertices {
+        let p = Vec3::from_array(v.position);
+        let top_blend = smoothstep(-0.32, 0.38, p.y);
+        let y_scale = lerp(0.32, 0.74, top_blend);
+        let deformed = Vec3::new(p.x * 1.24, p.y * y_scale + 0.05, p.z * 0.96);
+        v.position = deformed.to_array();
+
+        // Smooth vertical sunlit top-to-bottom cumulus shading (`alpha = 1.0`)
+        let vertical_t = smoothstep(-0.26, 0.66, deformed.y);
+        v.color = lerp_color(bot_col, top_col, vertical_t);
     }
+
+    // Recompute exact area-weighted smooth normals after non-uniform cumulus flattening
+    b.recompute_smooth_normals(0, 0);
 
     b.build()
 }
@@ -219,20 +232,20 @@ pub fn build_shield_dome() -> MeshData {
     b.build()
 }
 
-/// `MeshId::PlanetSphere`: High-resolution UV sphere (`64x36` segments, `radius = 1.0`)
-/// with smooth outward normals and rich procedural planet-biome vertex colors matching
-/// the sunlit canyon ochre/rust ground battlefield!
+/// `MeshId::PlanetSphere`: High-resolution UV sphere (`96x54` segments, `radius = 1.0`)
+/// for a razor-smooth curved orbital horizon, with smooth outward normals and rich procedural
+/// planet-biome vertex colors matching the sunlit canyon ochre/rust ground battlefield!
 pub fn build_planet_sphere(terrain_seed: u64) -> MeshData {
-    let mut b = MeshBuilder::with_capacity(65 * 37, 64 * 36 * 6);
+    let mut b = MeshBuilder::with_capacity(97 * 55, 96 * 54 * 6);
     let seed = ((terrain_seed % 10_000) as f32) * 0.031;
 
     let ochre = [0.76f32, 0.56, 0.40, 1.0];
-    let rust_canyon = [0.50f32, 0.29, 0.21, 1.0];
-    let basalt = [0.30f32, 0.29, 0.33, 1.0];
-    let dusty_sea = [0.22f32, 0.34, 0.46, 1.0];
+    let rust_canyon = [0.54f32, 0.34, 0.24, 1.0];
+    let basalt = [0.34f32, 0.32, 0.35, 1.0];
+    let dusty_sea = [0.24f32, 0.36, 0.48, 1.0];
     let cloud_ice = [0.90f32, 0.93, 0.97, 1.0];
 
-    b.add_uv_sphere(Vec3::ZERO, 1.0, 64, 36, false, |d| {
+    b.add_uv_sphere(Vec3::ZERO, 1.0, 96, 54, false, |d| {
         // Seamless 3D trigonometric fBM evaluated directly on unit sphere direction
         let n1 = (d.x * 3.2 + seed).sin() * (d.z * 2.9 - seed * 0.6).cos()
             + 0.55 * (d.y * 4.1 + d.x * 2.3).cos() * (d.z * 3.7).sin();
@@ -242,36 +255,38 @@ pub fn build_planet_sphere(terrain_seed: u64) -> MeshData {
                 .sin()
                 .abs();
 
-        // Keep top cap around (0, +1, 0) predominantly sunlit canyon ochre/rust so the
-        // ground battlefield blends seamlessly into the planet curvature below!
-        let battlefield_cap = smoothstep(0.62, 0.92, d.y);
+        // Keep top cap around (0, +1, 0) predominantly sunlit canyon ochre/sandstone so the
+        // ground battlefield and curved outer terrain apron blend seamlessly into the planet!
+        let battlefield_cap = smoothstep(0.68, 0.90, d.y);
         let elevation = clamp(
-            0.50 + n1 * 0.24 + n2 * 0.12 + battlefield_cap * 0.18,
+            0.50 + n1 * 0.24 + n2 * 0.12 + battlefield_cap * 0.24,
             0.0,
             1.0,
         );
 
-        let mut col = if elevation < 0.30 {
-            lerp_color(dusty_sea, basalt, elevation / 0.30)
-        } else if elevation < 0.54 {
-            lerp_color(basalt, rust_canyon, (elevation - 0.30) / 0.24)
-        } else if elevation < 0.80 {
-            lerp_color(rust_canyon, ochre, (elevation - 0.54) / 0.26)
+        let mut col = if elevation < 0.28 {
+            lerp_color(dusty_sea, basalt, elevation / 0.28)
+        } else if elevation < 0.52 {
+            lerp_color(basalt, rust_canyon, (elevation - 0.28) / 0.24)
+        } else if elevation < 0.78 {
+            lerp_color(rust_canyon, ochre, (elevation - 0.52) / 0.26)
         } else {
-            let high_sand = [0.84, 0.67, 0.50, 1.0];
-            lerp_color(ochre, high_sand, (elevation - 0.80) / 0.20)
+            let high_sand = [0.82, 0.64, 0.48, 1.0];
+            lerp_color(ochre, high_sand, (elevation - 0.78) / 0.22)
         };
 
         // Carve tectonic red-rust canyon scars across mid continents
-        let canyon_mask = smoothstep(0.70, 0.96, ridge) * (1.0 - smoothstep(0.75, 0.95, d.y.abs()));
-        col = lerp_color(col, rust_canyon, canyon_mask * 0.45);
+        let canyon_mask = smoothstep(0.70, 0.96, ridge) * (1.0 - smoothstep(0.76, 0.92, d.y.abs()));
+        col = lerp_color(col, rust_canyon, canyon_mask * 0.42);
+        // Smoothly harmonize north polar cap under battlefield to matching sunlit sandstone ochre
+        col = lerp_color(col, ochre, battlefield_cap * 0.58);
 
         // Swirling subtle misty cloud bands & cool polar frost caps (keeping north pole clear for battlefield)
         let south_polar = smoothstep(0.72, 0.92, -d.y);
         let swirl =
             (d.x * 4.5 + (d.y * 6.5).sin() * 1.8 + seed).sin() * (d.z * 3.8 + d.y * 5.0).cos();
-        let cloud_wisp = smoothstep(0.42, 0.82, swirl) * (1.0 - battlefield_cap * 0.85) * 0.36;
-        let atm_tint = clamp(south_polar * 0.72 + cloud_wisp, 0.0, 0.80);
+        let cloud_wisp = smoothstep(0.45, 0.84, swirl) * (1.0 - battlefield_cap) * 0.34;
+        let atm_tint = clamp(south_polar * 0.70 + cloud_wisp, 0.0, 0.78);
         col = lerp_color(col, cloud_ice, atm_tint);
 
         [col[0], col[1], col[2], 1.0]
