@@ -1,6 +1,6 @@
 use crate::math::{Mat4, PI, Quat, Vec2, Vec3, clamp, lerp, world_to_screen};
 use crate::terrain_math::ORBIT_CEILING_Y;
-use crate::types::{Faction, InputState, Key, SoundEvent};
+use crate::types::{Faction, InputState, Key, SoundEvent, SubsystemKind, TargetInfoHud};
 use crate::world::{LockTarget, PilotKind, Projectile, ProjectileKind, Starfighter, World};
 
 /// Attempts to board a nearby friendly/neutral parked starfighter (`E`).
@@ -129,6 +129,7 @@ pub fn step_player_starfighter(
     input: &InputState,
     sounds: &mut Vec<SoundEvent>,
     reentry_sound_cooldown: &mut f32,
+    fire_bloom: &mut f32,
 ) -> Option<String> {
     let Some(ship_idx) = world.starfighters.iter().position(|s| s.id == ship_id) else {
         world.player_mut().in_ship_id = None;
@@ -426,6 +427,7 @@ pub fn step_player_starfighter(
                 homing_target: None,
             });
         }
+        *fire_bloom = (*fire_bloom + 0.18).min(1.0);
         sounds.push(SoundEvent::HeavyFire);
     }
 
@@ -597,4 +599,117 @@ pub fn compute_target_screen_pips(
     let lead_pos = t_pos + (t_vel - ship.velocity * 0.25) * flight_t;
     let lead_screen = world_to_screen(view_proj, lead_pos, 1.0, 1.0).map(|v| Vec2::new(v.x, v.y));
     (t_screen, lead_screen)
+}
+
+pub const fn subsystem_target_name(faction: Faction, kind: SubsystemKind) -> &'static str {
+    match (faction, kind) {
+        (Faction::Dominion, SubsystemKind::ShieldGenerator) => "IDS SOVEREIGN SHIELD GEN",
+        (Faction::Dominion, SubsystemKind::Bridge) => "IDS SOVEREIGN BRIDGE",
+        (Faction::Dominion, SubsystemKind::Engines) => "IDS SOVEREIGN ENGINES",
+        (Faction::Dominion, SubsystemKind::Turrets) => "IDS SOVEREIGN TURRETS",
+        (Faction::Vanguard, SubsystemKind::ShieldGenerator) => "VCS RESOLUTE SHIELD GEN",
+        (Faction::Vanguard, SubsystemKind::Bridge) => "VCS RESOLUTE BRIDGE",
+        (Faction::Vanguard, SubsystemKind::Engines) => "VCS RESOLUTE ENGINES",
+        (Faction::Vanguard, SubsystemKind::Turrets) => "VCS RESOLUTE TURRETS",
+        (Faction::Neutral, _) => kind.label(),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+#[inline(never)]
+pub fn build_target_info(
+    origin_pos: Vec3,
+    origin_vel: Vec3,
+    target_pos: Vec3,
+    target_vel: Vec3,
+    name: &'static str,
+    faction: Faction,
+    health: f32,
+    max_health: f32,
+    shield: f32,
+    max_shield: f32,
+    is_subsystem: bool,
+) -> TargetInfoHud {
+    let delta = target_pos - origin_pos;
+    let dist = delta.length();
+    let dir = if dist > 1e-4 {
+        delta / dist
+    } else {
+        Vec3::NEG_Z
+    };
+    TargetInfoHud {
+        name,
+        faction,
+        health_frac: clamp(health / max_health.max(1.0), 0.0, 1.0),
+        shield_frac: clamp(shield / max_shield.max(1.0), 0.0, 1.0),
+        distance_m: dist,
+        closing_speed: (origin_vel - target_vel).dot(dir),
+        is_subsystem,
+    }
+}
+
+/// Builds live target telemetry (`TargetInfoHud`) for a starfighter's currently locked target.
+pub fn compute_locked_target_info(world: &World, ship: &Starfighter) -> Option<TargetInfoHud> {
+    let target = ship.locked_target?;
+    match target {
+        LockTarget::Starfighter(id) => {
+            let other = world.fighter_by_id(id).filter(|s| s.alive)?;
+            let name = match other.faction {
+                Faction::Dominion => "DOMINION INTERCEPTOR",
+                Faction::Vanguard => "VANGUARD STARFIGHTER",
+                Faction::Neutral => "STARFIGHTER",
+            };
+            Some(build_target_info(
+                ship.position,
+                ship.velocity,
+                other.position,
+                other.velocity,
+                name,
+                other.faction,
+                other.health,
+                other.max_health,
+                other.shield,
+                other.max_shield,
+                false,
+            ))
+        }
+        LockTarget::CruiserSubsystem(ci, si) => {
+            let cruiser = world.capital_ships.get(ci)?;
+            let sub = cruiser.subsystems.get(si).filter(|s| !s.destroyed)?;
+            Some(build_target_info(
+                ship.position,
+                ship.velocity,
+                cruiser.subsystem_world_pos(si),
+                Vec3::ZERO,
+                subsystem_target_name(cruiser.faction, sub.kind),
+                cruiser.faction,
+                sub.health,
+                sub.max_health,
+                cruiser.shield,
+                cruiser.max_shield,
+                true,
+            ))
+        }
+        LockTarget::HoverTank(id) => {
+            let tank = world.hover_tanks.iter().find(|t| t.id == id && t.alive)?;
+            let name = match tank.faction {
+                Faction::Dominion => "DOMINION HOVER TANK",
+                Faction::Vanguard => "VANGUARD HOVER TANK",
+                Faction::Neutral => "HOVER TANK",
+            };
+            Some(build_target_info(
+                ship.position,
+                ship.velocity,
+                tank.position + Vec3::new(0.0, 1.5, 0.0),
+                tank.velocity,
+                name,
+                tank.faction,
+                tank.health,
+                tank.max_health,
+                tank.shield,
+                tank.max_shield,
+                false,
+            ))
+        }
+    }
 }

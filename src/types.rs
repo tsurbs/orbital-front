@@ -72,6 +72,15 @@ impl InfantryClass {
             Self::Engineer => 50.0,
         }
     }
+
+    pub const fn secondary_name(self) -> &'static str {
+        match self {
+            Self::Trooper => "THERMAL FRAG",
+            Self::Heavy => "AV ROCKET",
+            Self::Marksman => "RECON OVERCHARGE",
+            Self::Engineer => "REPAIR BURST",
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
@@ -380,6 +389,142 @@ pub struct TelemetrySnapshot {
     pub player_pos: Vec3,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ActiveCaptureHud {
+    pub cp_id: usize,
+    pub name: &'static str,
+    pub owner: Faction,
+    /// Signed capture progress: `-1.0` = Dominion, `0.0` = Neutral, `+1.0` = Vanguard.
+    pub progress: f32,
+    pub contested: bool,
+    pub friendly_count: u8,
+    pub enemy_count: u8,
+}
+
+impl Default for ActiveCaptureHud {
+    fn default() -> Self {
+        Self {
+            cp_id: 0,
+            name: "",
+            owner: Faction::Neutral,
+            progress: 0.0,
+            contested: false,
+            friendly_count: 0,
+            enemy_count: 0,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct DamageIndicator {
+    /// Bearing to attacker relative to player facing:
+    /// `0` = front/top, `+PI/2` = right, `+-PI` = behind/bottom, `-PI/2` = left.
+    pub rel_angle_rad: f32,
+    /// Remaining intensity in `[0.0, 1.0]`, fading smoothly over `1.4s`.
+    pub intensity: f32,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct TargetInfoHud {
+    pub name: &'static str,
+    pub faction: Faction,
+    pub health_frac: f32,
+    pub shield_frac: f32,
+    pub distance_m: f32,
+    /// Closing speed in `m/s` (`+` = closing, `-` = separating).
+    pub closing_speed: f32,
+    pub is_subsystem: bool,
+}
+
+impl Default for TargetInfoHud {
+    fn default() -> Self {
+        Self {
+            name: "",
+            faction: Faction::Neutral,
+            health_frac: 1.0,
+            shield_frac: 1.0,
+            distance_m: 0.0,
+            closing_speed: 0.0,
+            is_subsystem: false,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum OffscreenMarkerKind {
+    #[default]
+    LockedTarget,
+    ContestedCp,
+    CapitalCruiser,
+    NearestPad,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct OffscreenMarker {
+    /// Screen-edge direction angle (clockwise from top: `0` = top, `+PI/2` = right, `+-PI` = bottom, `-PI/2` = left).
+    pub angle_rad: f32,
+    pub faction: Faction,
+    pub kind: OffscreenMarkerKind,
+    pub label: &'static str,
+    pub distance_m: f32,
+}
+
+impl Default for OffscreenMarker {
+    fn default() -> Self {
+        Self {
+            angle_rad: 0.0,
+            faction: Faction::Neutral,
+            kind: OffscreenMarkerKind::LockedTarget,
+            label: "",
+            distance_m: 0.0,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum AlertSeverity {
+    #[default]
+    Info,
+    Warning,
+    Critical,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct CombatAlert {
+    pub text: &'static str,
+    pub severity: AlertSeverity,
+    pub pulse: f32,
+}
+
+impl Default for CombatAlert {
+    fn default() -> Self {
+        Self {
+            text: "",
+            severity: AlertSeverity::Info,
+            pulse: 0.0,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ScorePopup {
+    pub text: &'static str,
+    pub points: i32,
+    pub age_sec: f32,
+    pub faction: Faction,
+}
+
+impl Default for ScorePopup {
+    fn default() -> Self {
+        Self {
+            text: "",
+            points: 0,
+            age_sec: 0.0,
+            faction: Faction::Vanguard,
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct HudState {
     pub vanguard_tickets: i32,
@@ -420,6 +565,31 @@ pub struct HudState {
     pub radar_blips: Vec<RadarBlip>,
     pub telemetry_snapshot: TelemetrySnapshot,
     pub show_telemetry: bool,
+    // Dynamic Tactical HUD Overhaul (PRD 007)
+    pub camera_yaw_rad: f32,
+    pub camera_pitch_rad: f32,
+    pub ship_roll_rad: f32,
+    pub vertical_speed: f32,
+    pub throttle: f32,
+    pub is_boosting: bool,
+    pub in_hangar: bool,
+    pub velocity_screen_pos: Option<Vec2>,
+    pub vanguard_ticket_bleed: bool,
+    pub dominion_ticket_bleed: bool,
+    pub active_capture: Option<ActiveCaptureHud>,
+    pub damage_indicators: Vec<DamageIndicator>,
+    pub target_info: Option<TargetInfoHud>,
+    pub offscreen_markers: Vec<OffscreenMarker>,
+    pub combat_alerts: Vec<CombatAlert>,
+    pub score_popups: Vec<ScorePopup>,
+    pub stamina: f32,
+    pub ads_factor: f32,
+    pub fire_bloom: f32,
+    pub can_switch_class: bool,
+    pub nearest_pad_dist: Option<f32>,
+    pub nearest_pad_angle_rad: f32,
+    pub secondary_name: &'static str,
+    pub cursor_locked: bool,
 }
 
 impl Default for HudState {
@@ -471,6 +641,30 @@ impl Default for HudState {
             radar_blips: Vec::new(),
             telemetry_snapshot: TelemetrySnapshot::default(),
             show_telemetry: false,
+            camera_yaw_rad: 0.0,
+            camera_pitch_rad: 0.0,
+            ship_roll_rad: 0.0,
+            vertical_speed: 0.0,
+            throttle: 0.0,
+            is_boosting: false,
+            in_hangar: false,
+            velocity_screen_pos: None,
+            vanguard_ticket_bleed: false,
+            dominion_ticket_bleed: false,
+            active_capture: None,
+            damage_indicators: Vec::new(),
+            target_info: None,
+            offscreen_markers: Vec::new(),
+            combat_alerts: Vec::new(),
+            score_popups: Vec::new(),
+            stamina: 1.0,
+            ads_factor: 0.0,
+            fire_bloom: 0.0,
+            can_switch_class: false,
+            nearest_pad_dist: None,
+            nearest_pad_angle_rad: 0.0,
+            secondary_name: InfantryClass::Trooper.secondary_name(),
+            cursor_locked: false,
         }
     }
 }
@@ -715,5 +909,30 @@ mod tests {
         assert!(!input.just_pressed(Key::E));
         input.set_key(Key::E, false);
         assert!(!input.is_down(Key::E));
+    }
+
+    #[test]
+    fn hud_state_dynamic_defaults_and_class_ordnance_names_are_valid() {
+        let hud = HudState::default();
+        assert_eq!(hud.stamina, 1.0);
+        assert_eq!(hud.ads_factor, 0.0);
+        assert_eq!(hud.fire_bloom, 0.0);
+        assert!(!hud.vanguard_ticket_bleed);
+        assert!(!hud.dominion_ticket_bleed);
+        assert!(!hud.can_switch_class);
+        assert!(!hud.cursor_locked);
+        assert!(hud.active_capture.is_none());
+        assert!(hud.target_info.is_none());
+        assert!(hud.velocity_screen_pos.is_none());
+        assert!(hud.nearest_pad_dist.is_none());
+        assert!(hud.damage_indicators.is_empty());
+        assert!(hud.offscreen_markers.is_empty());
+        assert!(hud.combat_alerts.is_empty());
+        assert!(hud.score_popups.is_empty());
+        assert_eq!(hud.secondary_name, "THERMAL FRAG");
+        for cls in InfantryClass::ALL {
+            assert!(!cls.secondary_name().is_empty());
+            assert!(cls.secondary_name().is_ascii());
+        }
     }
 }
