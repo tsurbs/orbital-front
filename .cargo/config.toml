@@ -1,0 +1,15 @@
+[target.aarch64-apple-darwin]
+rustflags = [
+    "-C", "llvm-args=-enable-machine-outliner=always",
+    "-C", "llvm-args=-machine-outliner-reruns=4",
+    "-C", "link-arg=-Wl,-dead_strip",
+    "-C", "link-arg=-Wl,-no_function_starts",
+    "-C", "link-arg=-Wl,-no_data_in_code_info",
+]
+
+[target.x86_64-apple-darwin]
+rustflags = [
+    "-C", "link-arg=-Wl,-dead_strip",
+    "-C", "link-arg=-Wl,-no_function_starts",
+    "-C", "link-arg=-Wl,-no_data_in_code_info",
+]

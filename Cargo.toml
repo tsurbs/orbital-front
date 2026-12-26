@@ -9,8 +9,10 @@ readme = "README.md"
 [dependencies]
 
 [profile.release]
-opt-level = "s"
+opt-level = "z"
 lto = "fat"
 codegen-units = 1
 panic = "abort"
-strip = "symbols"
+strip = true
+debug = false
+overflow-checks = false
