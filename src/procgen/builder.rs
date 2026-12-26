@@ -170,7 +170,7 @@ impl MeshBuilder {
             return;
         }
         let mut accum = vec![Vec3::ZERO; count];
-        for tri in self.indices[start_idx..].chunks_exact(3) {
+        for tri in self.indices[start_idx..].as_chunks::<3>().0 {
             let (i0, i1, i2) = (tri[0] as usize, tri[1] as usize, tri[2] as usize);
             if i0 < start_vert || i1 < start_vert || i2 < start_vert {
                 continue;

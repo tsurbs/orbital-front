@@ -91,7 +91,7 @@ impl Simulation {
     }
 
     pub fn step(&mut self, dt: f32, input: &InputState) -> (Vec<SoundEvent>, EngineAudioState) {
-        let dt = dt.clamp(0.0001, 0.05);
+        let dt = clamp(dt, 0.0001, 0.05);
         self.time += dt;
 
         let mut sounds: Vec<SoundEvent> = Vec::with_capacity(8);

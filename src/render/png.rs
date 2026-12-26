@@ -139,7 +139,12 @@ pub fn write_bgra_png(
     for y in 0..(height as usize) {
         let src_row = &bgra[y * bytes_per_row..y * bytes_per_row + min_stride];
         let dst_row = &mut rgba[y * min_stride..(y + 1) * min_stride];
-        for (src_px, dst_px) in src_row.chunks_exact(4).zip(dst_row.chunks_exact_mut(4)) {
+        for (src_px, dst_px) in src_row
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .zip(dst_row.as_chunks_mut::<4>().0.iter_mut())
+        {
             dst_px[0] = src_px[2]; // R
             dst_px[1] = src_px[1]; // G
             dst_px[2] = src_px[0]; // B

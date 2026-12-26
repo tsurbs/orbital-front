@@ -1460,10 +1460,10 @@ mod tests {
 
         let inv = view.inverse().expect("view matrix must be invertible");
         let prod = view * inv;
-        for c in 0..4 {
-            for r in 0..4 {
+        for (c, col) in prod.cols.iter().enumerate() {
+            for (r, &val) in col.iter().enumerate() {
                 let expected = if c == r { 1.0 } else { 0.0 };
-                assert!(approx(prod.cols[c][r], expected, 1e-4));
+                assert!(approx(val, expected, 1e-4));
             }
         }
     }

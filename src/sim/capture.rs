@@ -544,7 +544,7 @@ pub fn build_capture_tour(sim: &mut Simulation, aspect: f32) -> Vec<CaptureShot>
         let dive_target = Vec3::new(0.0, 58.0, 0.0);
         let dive_dir = (dive_target - ship_pos).normalize_or_zero();
         let yaw = (-dive_dir.x).atan2(-dive_dir.z);
-        let pitch = dive_dir.y.asin().clamp(-1.35, 1.35);
+        let pitch = crate::math::clamp(dive_dir.y.asin(), -1.35, 1.35);
         let bank = 0.15;
         let rot = Quat::from_euler_yxz(yaw, pitch, bank);
         let fwd = rot.forward();
