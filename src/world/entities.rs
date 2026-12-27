@@ -110,16 +110,16 @@ impl CapitalShip {
                 [0.0, 36.0, 26.0],
                 1.15,
                 22.0,
-                400.0,
+                700.0,
             ),
-            (SubsystemKind::Bridge, [0.0, 56.0, 104.0], 1.25, 24.0, 450.0),
-            (SubsystemKind::Engines, [0.0, 4.0, 198.0], 1.35, 28.0, 420.0),
+            (SubsystemKind::Bridge, [0.0, 56.0, 104.0], 1.25, 24.0, 760.0),
+            (SubsystemKind::Engines, [0.0, 4.0, 198.0], 1.35, 28.0, 720.0),
             (
                 SubsystemKind::Turrets,
                 [0.0, 24.0, -76.0],
                 1.05,
                 22.0,
-                360.0,
+                650.0,
             ),
         ];
         let subsystems = core::array::from_fn(|i| {
@@ -405,16 +405,22 @@ impl Trooper {
     pub fn move_speed(&self) -> f32 {
         let base = match self.class {
             InfantryClass::Trooper => 12.0,
-            InfantryClass::Heavy => 9.8,
-            InfantryClass::Marksman => 12.8,
-            InfantryClass::Engineer => 12.4,
+            InfantryClass::Heavy => 10.0,
+            InfantryClass::Marksman => 12.6,
+            InfantryClass::Engineer => 13.2,
         };
-        if self.aiming {
-            base * 0.62
-        } else if self.sprinting {
-            base * 1.48
+        let firing_mul = if self.class == InfantryClass::Heavy && self.recoil_timer > 0.0 {
+            0.84
         } else {
-            base
+            1.0
+        };
+        let speed = base * firing_mul;
+        if self.aiming {
+            speed * 0.62
+        } else if self.sprinting {
+            speed * 1.48
+        } else {
+            speed
         }
     }
 
@@ -679,6 +685,11 @@ impl HoverTank {
         }
         (shield_hit, killed)
     }
+
+    pub fn repair(&mut self, amount: f32) {
+        self.health = clamp(self.health + amount, 0.0, self.max_health);
+        self.shield = clamp(self.shield + amount * 0.75, 0.0, self.max_shield);
+    }
 }
 
 #[inline(never)]
@@ -701,6 +712,7 @@ pub enum ProjectileKind {
     InfantryBlaster,
     HeavyBolt,
     SniperBolt,
+    ScatterPellet,
     Grenade,
     Rocket,
     FighterLaser,
@@ -712,6 +724,7 @@ pub enum ProjectileKind {
 #[derive(Debug, Clone)]
 pub struct Projectile {
     pub position: Vec3,
+    pub origin: Vec3,
     pub velocity: Vec3,
     pub faction: Faction,
     pub kind: ProjectileKind,
@@ -723,6 +736,71 @@ pub struct Projectile {
     pub scale: Vec3,
     pub color: [f32; 4],
     pub homing_target: Option<LockTarget>,
+}
+
+impl Projectile {
+    /// Effective damage after range falloff (Scatter Blaster CQB falloff: 1.0x <=28m -> 0.35x >=65m).
+    #[inline(never)]
+    pub fn effective_damage(&self, hit_pos: Vec3) -> f32 {
+        if self.kind == ProjectileKind::ScatterPellet {
+            let dist = self.origin.distance(hit_pos);
+            let t = clamp((dist - 28.0) / 37.0, 0.0, 1.0);
+            self.damage * (1.0 - 0.65 * t)
+        } else {
+            self.damage
+        }
+    }
+
+    /// True for direct non-splash infantry bolts eligible for precision headshots.
+    #[inline]
+    pub fn can_headshot(&self) -> bool {
+        self.splash_radius <= 0.0
+            && matches!(
+                self.kind,
+                ProjectileKind::InfantryBlaster
+                    | ProjectileKind::HeavyBolt
+                    | ProjectileKind::SniperBolt
+                    | ProjectileKind::ScatterPellet
+            )
+    }
+
+    /// Precision headshot multiplier (`1.6x` Marksman sniper bolt, `1.4x` other infantry bolts).
+    #[inline]
+    pub const fn headshot_multiplier(&self) -> f32 {
+        if matches!(self.kind, ProjectileKind::SniperBolt) {
+            1.6
+        } else {
+            1.4
+        }
+    }
+
+    /// Anti-armor multiplier vs Hover Tanks (`Rocket: 2.0x`, `Missile: 1.35x`).
+    #[inline]
+    pub const fn armor_multiplier_tank(&self) -> f32 {
+        match self.kind {
+            ProjectileKind::Rocket => 2.0,
+            ProjectileKind::Missile => 1.35,
+            _ => 1.0,
+        }
+    }
+
+    /// Anti-armor multiplier vs Starfighters (`Rocket: 2.0x`).
+    #[inline]
+    pub const fn armor_multiplier_ship(&self) -> f32 {
+        match self.kind {
+            ProjectileKind::Rocket => 2.0,
+            _ => 1.0,
+        }
+    }
+
+    /// Bonus damage multiplier vs Capital Cruiser Subsystems (`Missile: 1.35x`).
+    #[inline]
+    pub const fn subsystem_multiplier(&self) -> f32 {
+        match self.kind {
+            ProjectileKind::Missile => 1.35,
+            _ => 1.0,
+        }
+    }
 }
 
 #[derive(Debug, Clone)]

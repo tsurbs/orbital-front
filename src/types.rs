@@ -58,18 +58,18 @@ impl InfantryClass {
     pub const fn max_health(self) -> f32 {
         match self {
             Self::Trooper => 100.0,
-            Self::Heavy => 140.0,
+            Self::Heavy => 150.0,
             Self::Marksman => 85.0,
-            Self::Engineer => 100.0,
+            Self::Engineer => 105.0,
         }
     }
 
     pub const fn max_shield(self) -> f32 {
         match self {
             Self::Trooper => 40.0,
-            Self::Heavy => 60.0,
+            Self::Heavy => 65.0,
             Self::Marksman => 35.0,
-            Self::Engineer => 50.0,
+            Self::Engineer => 55.0,
         }
     }
 

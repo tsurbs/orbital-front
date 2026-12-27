@@ -430,6 +430,7 @@ impl Simulation {
                         look_sensitivity: self.look_sensitivity,
                         invert_pitch: self.invert_flight_pitch,
                         has_precise_scroll: input.has_precise_scroll,
+                        engineer_pilot: self.selected_class == InfantryClass::Engineer,
                     };
                     self.interact_prompt = step_player_starfighter(
                         dt,
@@ -767,10 +768,10 @@ impl Simulation {
             }
 
             const CLASS_CD: [(f32, f32, f32); 4] = [
-                (0.14, 0.075, 4.5),
-                (0.09, 0.055, 5.5),
-                (0.48, 0.24, 5.0),
-                (0.24, 0.11, 3.5),
+                (0.14, 0.072, 4.5),
+                (0.095, 0.042, 5.5),
+                (0.44, 0.20, 5.0),
+                (0.36, 0.13, 3.5),
             ];
             let (cd, heat, sec_cd) = CLASS_CD[p.class as usize];
             // Primary weapon fire (LMB or clickless F)
@@ -881,14 +882,19 @@ impl Simulation {
                 let muzzle = p.eye_pos() + right_h * 0.24 + aim * 0.7;
                 (p.class, p.faction, aim, right_h, muzzle)
             };
-            // Subtle 2.4-deg bolt magnetism toward enemy chest center within 140m (zero camera snap!)
-            let aim = if let Some((tpos, align)) = assist_target
+            // Subtle 2.4-deg bolt magnetism toward enemy center within 140m (preserves precision headshots!)
+            let aim = if class != InfantryClass::Marksman
+                && let Some((tpos, align)) = assist_target
                 && align > 0.9991
                 && muzzle.distance(tpos) <= 140.0
             {
-                base_aim
-                    .lerp((tpos - muzzle).normalize_or_zero(), 0.72)
-                    .normalize_or_zero()
+                let to_t = (tpos - muzzle).normalize_or_zero();
+                let desired = if base_aim.y > to_t.y {
+                    Vec3::new(to_t.x, base_aim.y, to_t.z).normalize_or_zero()
+                } else {
+                    to_t
+                };
+                base_aim.lerp(desired, 0.72).normalize_or_zero()
             } else {
                 base_aim
             };
@@ -899,13 +905,31 @@ impl Simulation {
             self.cam_rig.recoil_pitch = (self.cam_rig.recoil_pitch + recoil_kick).min(0.085);
 
             let spec = &PLAYER_WEAPONS[class as usize];
-            let offsets: &[f32] = if class == InfantryClass::Engineer {
-                &[-0.025, 0.0, 0.025]
+            let up_aim = right_h.cross(aim).normalize_or_zero();
+            if class == InfantryClass::Engineer {
+                const STAR: [(f32, f32); 5] = [
+                    (0.0, 0.0),
+                    (-0.032, 0.0),
+                    (0.032, 0.0),
+                    (0.0, 0.032),
+                    (0.0, -0.032),
+                ];
+                for &(ox, oy) in &STAR {
+                    let d = (aim + right_h * ox + up_aim * oy).normalize_or_zero();
+                    spawn_weapon_proj(&mut self.world, muzzle, d * spec.speed, faction, spec);
+                }
             } else {
-                &[0.0]
-            };
-            for &off in offsets {
-                let d = (aim + right_h * off).normalize_or_zero();
+                let d = if class == InfantryClass::Heavy {
+                    let h = self.time.to_bits().wrapping_mul(0x9E37_79B9)
+                        ^ (self.world.projectiles.len() as u32).wrapping_mul(0x85EB_CA6B);
+                    let u1 = ((h & 0xFFFF) as f32) * (2.0 / 65535.0) - 1.0;
+                    let u2 = (((h >> 16) & 0xFFFF) as f32) * (2.0 / 65535.0) - 1.0;
+                    let spread = lerp(0.030, 0.015, self.ads_factor)
+                        * clamp(0.35 + self.fire_bloom * 0.65, 0.35, 1.0);
+                    (aim + right_h * (u1 * spread) + up_aim * (u2 * spread)).normalize_or_zero()
+                } else {
+                    aim
+                };
                 spawn_weapon_proj(&mut self.world, muzzle, d * spec.speed, faction, spec);
             }
             sounds.push(spec.sound);
@@ -920,12 +944,17 @@ impl Simulation {
             if class == InfantryClass::Engineer {
                 for ship in &mut self.world.starfighters {
                     if ship.alive && ship.faction == faction && ship.position.distance(pos) < 32.0 {
-                        ship.repair(100.0);
+                        ship.repair(130.0);
+                    }
+                }
+                for tank in &mut self.world.hover_tanks {
+                    if tank.alive && tank.faction == faction && tank.position.distance(pos) < 32.0 {
+                        tank.repair(130.0);
                     }
                 }
                 for t in &mut self.world.troopers {
                     if t.alive && t.faction == faction && t.position.distance(pos) < 20.0 {
-                        t.health = (t.health + 45.0).min(t.max_health);
+                        t.health = (t.health + 55.0).min(t.max_health);
                         t.shield = t.max_shield;
                     }
                 }
@@ -941,6 +970,7 @@ impl Simulation {
                     let pm = self.world.player_mut();
                     pm.shield = pm.max_shield;
                     pm.weapon_heat = 0.0;
+                    pm.overheated = false;
                 }
                 let spec = &PLAYER_WEAPONS[4 + class as usize];
                 let vel = aim * spec.speed
@@ -1972,8 +2002,20 @@ impl Simulation {
                 contested: cp.contested,
             });
         }
-        hud.dominion_ticket_bleed = van_posts >= 3 && van_posts > dom_posts;
-        hud.vanguard_ticket_bleed = dom_posts >= 3 && dom_posts > van_posts;
+        let van_bridge_down = self
+            .world
+            .capital_ships
+            .first()
+            .is_some_and(|c| !c.bridge_alive());
+        let dom_bridge_down = self
+            .world
+            .capital_ships
+            .get(1)
+            .is_some_and(|c| !c.bridge_alive());
+        let van_maj = van_posts >= 3 && van_posts > dom_posts;
+        let dom_maj = dom_posts >= 3 && dom_posts > van_posts;
+        hud.dominion_ticket_bleed = van_maj || (!dom_maj && dom_bridge_down && !van_bridge_down);
+        hud.vanguard_ticket_bleed = dom_maj || (!van_maj && van_bridge_down && !dom_bridge_down);
 
         // Capital Cruiser HUD & projected subsystem markers
         if let Some(van) = self.world.capital_ships.first() {
@@ -2413,7 +2455,7 @@ struct WeaponSpec {
 const PLAYER_WEAPONS: [WeaponSpec; 7] = [
     WeaponSpec {
         kind: ProjectileKind::InfantryBlaster,
-        speed: 260.0,
+        speed: 265.0,
         dmg: 28.0,
         splash: 0.0,
         ttl: 1.8,
@@ -2423,8 +2465,8 @@ const PLAYER_WEAPONS: [WeaponSpec; 7] = [
     },
     WeaponSpec {
         kind: ProjectileKind::HeavyBolt,
-        speed: 235.0,
-        dmg: 22.0,
+        speed: 240.0,
+        dmg: 19.0,
         splash: 0.0,
         ttl: 1.8,
         scale: [0.82, 0.82, 1.55],
@@ -2433,8 +2475,8 @@ const PLAYER_WEAPONS: [WeaponSpec; 7] = [
     },
     WeaponSpec {
         kind: ProjectileKind::SniperBolt,
-        speed: 440.0,
-        dmg: 78.0,
+        speed: 520.0,
+        dmg: 85.0,
         splash: 0.0,
         ttl: 2.2,
         scale: [0.65, 0.65, 2.8],
@@ -2442,19 +2484,19 @@ const PLAYER_WEAPONS: [WeaponSpec; 7] = [
         sound: SoundEvent::SniperFire,
     },
     WeaponSpec {
-        kind: ProjectileKind::InfantryBlaster,
-        speed: 210.0,
+        kind: ProjectileKind::ScatterPellet,
+        speed: 215.0,
         dmg: 20.0,
         splash: 0.0,
-        ttl: 1.5,
-        scale: [0.70, 0.70, 1.25],
+        ttl: 1.2,
+        scale: [0.64, 0.64, 1.15],
         color: [0.32, 0.94, 1.0, 1.0],
         sound: SoundEvent::BlasterFire,
     },
     WeaponSpec {
         kind: ProjectileKind::Grenade,
         speed: 36.0,
-        dmg: 115.0,
+        dmg: 120.0,
         splash: 10.5,
         ttl: 1.8,
         scale: [0.6, 0.6, 0.6],
@@ -2463,7 +2505,7 @@ const PLAYER_WEAPONS: [WeaponSpec; 7] = [
     },
     WeaponSpec {
         kind: ProjectileKind::Rocket,
-        speed: 165.0,
+        speed: 195.0,
         dmg: 165.0,
         splash: 11.0,
         ttl: 3.2,
@@ -2473,9 +2515,9 @@ const PLAYER_WEAPONS: [WeaponSpec; 7] = [
     },
     WeaponSpec {
         kind: ProjectileKind::SniperBolt,
-        speed: 520.0,
-        dmg: 135.0,
-        splash: 2.5,
+        speed: 540.0,
+        dmg: 140.0,
+        splash: 0.0,
         ttl: 2.4,
         scale: [0.9, 0.9, 3.6],
         color: [0.45, 1.0, 0.92, 1.0],
@@ -2493,6 +2535,7 @@ fn spawn_weapon_proj(
 ) {
     world.spawn_projectile(Projectile {
         position,
+        origin: position,
         velocity,
         faction,
         kind: s.kind,
@@ -3315,6 +3358,7 @@ mod tests {
         for _ in 0..4 {
             sim.world.spawn_projectile(Projectile {
                 position: target_pos + Vec3::new(0.0, 0.0, -6.0),
+                origin: target_pos + Vec3::new(0.0, 0.0, -6.0),
                 velocity: Vec3::new(0.0, 0.0, 360.0),
                 faction: Faction::Vanguard,
                 kind: ProjectileKind::Missile,
@@ -3675,6 +3719,7 @@ mod tests {
         // Spawn Dominion bolt coming from the East (+X) flying West (-X) into player's chest
         sim.world.spawn_projectile(Projectile {
             position: Vec3::new(px + 2.0, py + 1.05, pz),
+            origin: Vec3::new(px + 2.0, py + 1.05, pz),
             velocity: Vec3::new(-220.0, 0.0, 0.0),
             faction: Faction::Dominion,
             kind: ProjectileKind::InfantryBlaster,
@@ -3732,6 +3777,7 @@ mod tests {
             .position;
         sim.world.spawn_projectile(Projectile {
             position: enemy_pos + Vec3::new(0.0, 1.05, -2.0),
+            origin: enemy_pos + Vec3::new(0.0, 1.05, -2.0),
             velocity: Vec3::new(0.0, 0.0, 300.0),
             faction: Faction::Vanguard,
             kind: ProjectileKind::SniperBolt,
@@ -3749,6 +3795,7 @@ mod tests {
         let bridge_pos = sim.world.capital_ships[1].subsystem_world_pos(1);
         sim.world.spawn_projectile(Projectile {
             position: bridge_pos + Vec3::new(0.0, 0.0, -4.0),
+            origin: bridge_pos + Vec3::new(0.0, 0.0, -4.0),
             velocity: Vec3::new(0.0, 0.0, 400.0),
             faction: Faction::Vanguard,
             kind: ProjectileKind::FighterLaser,
@@ -3763,6 +3810,7 @@ mod tests {
         });
         sim.world.spawn_projectile(Projectile {
             position: bridge_pos + Vec3::new(0.0, 0.0, -8.0),
+            origin: bridge_pos + Vec3::new(0.0, 0.0, -8.0),
             velocity: Vec3::new(0.0, 0.0, 400.0),
             faction: Faction::Vanguard,
             kind: ProjectileKind::Missile,
@@ -5056,5 +5104,781 @@ mod tests {
         }
         assert!((sim.world.player().health - 60.0).abs() < 0.01);
         assert_eq!(sim.world.player().ammo, 2);
+    }
+
+    #[test]
+    fn weapon_ttk_headshots_falloff_anti_armor_and_engineer_perks_work() {
+        let mut sim = Simulation::new(501);
+        sim.game_phase = GamePhase::Playing;
+        for t in sim.world.troopers.iter_mut().skip(1) {
+            t.alive = false;
+        }
+        for s in &mut sim.world.starfighters {
+            if s.pilot == PilotKind::Ai {
+                s.alive = false;
+                s.respawn_timer = 999.0;
+            }
+        }
+        for tank in &mut sim.world.hover_tanks {
+            tank.alive = false;
+            tank.respawn_timer = 999.0;
+        }
+
+        // 1. Class agility hierarchy: Engineer fastest, Heavy slows 0.84x while actively firing
+        let mut speeds = [0.0f32; 4];
+        for (i, cls) in InfantryClass::ALL.into_iter().enumerate() {
+            sim.world.player_mut().apply_class(cls);
+            sim.world.player_mut().recoil_timer = 0.0;
+            speeds[i] = sim.world.player().move_speed();
+        }
+        assert!(
+            speeds[InfantryClass::Engineer as usize] > speeds[InfantryClass::Marksman as usize]
+                && speeds[InfantryClass::Marksman as usize]
+                    > speeds[InfantryClass::Trooper as usize]
+                && speeds[InfantryClass::Trooper as usize] > speeds[InfantryClass::Heavy as usize],
+            "expected Engineer > Marksman > Trooper > Heavy agility, got {speeds:?}"
+        );
+        sim.world.player_mut().apply_class(InfantryClass::Heavy);
+        let heavy_walk = sim.world.player().move_speed();
+        sim.world.player_mut().recoil_timer = 0.10;
+        let heavy_firing = sim.world.player().move_speed();
+        assert!(
+            ((heavy_firing / heavy_walk) - 0.84).abs() < 1e-3,
+            "Heavy should move at 0.84x speed while actively firing"
+        );
+
+        // 2. Engineer 5-pellet Scatter Blaster star pattern & smooth range falloff (<=28m vs >=65m)
+        sim.selected_class = InfantryClass::Engineer;
+        sim.world.player_mut().apply_class(InfantryClass::Engineer);
+        sim.world.projectiles.clear();
+        let mut fire_in = InputState::default();
+        fire_in.set_key(Key::F, true);
+        sim.step(1.0 / 60.0, &fire_in);
+        let pellets: Vec<&Projectile> = sim
+            .world
+            .projectiles
+            .iter()
+            .filter(|p| p.kind == ProjectileKind::ScatterPellet)
+            .collect();
+        assert_eq!(
+            pellets.len(),
+            5,
+            "Engineer Scatter Blaster must fire 5 pellets"
+        );
+        let close_dmg = pellets[0].effective_damage(pellets[0].origin + Vec3::new(0.0, 0.0, 12.0));
+        let mid_dmg = pellets[0].effective_damage(pellets[0].origin + Vec3::new(0.0, 0.0, 46.5));
+        let far_dmg = pellets[0].effective_damage(pellets[0].origin + Vec3::new(0.0, 0.0, 80.0));
+        assert!((close_dmg - 20.0).abs() < 1e-3);
+        assert!(mid_dmg < close_dmg && mid_dmg > far_dmg);
+        assert!(
+            (far_dmg - 7.0).abs() < 1e-3,
+            "expected 0.35x far falloff (7.0), got {far_dmg}"
+        );
+
+        // 3. Marksman 1.6x headshot (>= 135 dmg) & +125 HEADSHOT kill popup vs Trooper 1.4x headshot
+        let target_base = Vec3::new(0.0, sim.world.map.terrain_height(0.0, 0.0), 0.0);
+        let idle = InputState::default();
+        {
+            let enemy = &mut sim.world.troopers[15];
+            enemy.alive = true;
+            enemy.faction = Faction::Dominion;
+            enemy.apply_class(InfantryClass::Heavy); // 150 HP + 65 Shield = 215 EHP
+            enemy.spawn_invuln_timer = 0.0;
+            enemy.position = target_base;
+        }
+        sim.world.projectiles.clear();
+        let hs_pos = target_base + Vec3::new(0.0, 1.62, -2.0);
+        sim.world.spawn_projectile(Projectile {
+            position: hs_pos,
+            origin: hs_pos,
+            velocity: Vec3::new(0.0, 0.0, 520.0),
+            faction: Faction::Vanguard,
+            kind: ProjectileKind::SniperBolt,
+            owner_is_player: true,
+            damage: 85.0,
+            splash_radius: 0.0,
+            ttl: 1.0,
+            max_ttl: 1.0,
+            scale: Vec3::ONE,
+            color: [0.5, 0.98, 1.0, 1.0],
+            homing_target: None,
+        });
+        sim.step(1.0 / 60.0, &idle);
+        let heavy_rem = sim.world.troopers[15].health + sim.world.troopers[15].shield;
+        let sniper_hs_dmg = 215.0 - heavy_rem;
+        assert!(
+            sniper_hs_dmg >= 135.5 && (sniper_hs_dmg - 136.0).abs() < 0.2,
+            "Marksman 1.6x headshot should deal 136 dmg (>=135), got {sniper_hs_dmg}"
+        );
+
+        // Fatal Marksman headshot on Dominion Marksman (120 EHP) emits +125 HEADSHOT score popup
+        sim.world.troopers[15].alive = false;
+        sim.score_popups.clear();
+        sim.kill_marker = 0.0;
+        let p16 = Vec3::new(
+            target_base.x + 6.0,
+            sim.world
+                .ground_support_y(target_base.x + 6.0, target_base.z),
+            target_base.z,
+        );
+        {
+            let enemy = &mut sim.world.troopers[16];
+            enemy.alive = true;
+            enemy.faction = Faction::Dominion;
+            enemy.apply_class(InfantryClass::Marksman); // 85 + 35 = 120 EHP
+            enemy.spawn_invuln_timer = 0.0;
+            enemy.position = p16;
+        }
+        let hs_kill_pos = p16 + Vec3::new(0.0, 1.62, -2.0);
+        sim.world.spawn_projectile(Projectile {
+            position: hs_kill_pos,
+            origin: hs_kill_pos,
+            velocity: Vec3::new(0.0, 0.0, 520.0),
+            faction: Faction::Vanguard,
+            kind: ProjectileKind::SniperBolt,
+            owner_is_player: true,
+            damage: 85.0,
+            splash_radius: 0.0,
+            ttl: 1.0,
+            max_ttl: 1.0,
+            scale: Vec3::ONE,
+            color: [0.5, 0.98, 1.0, 1.0],
+            homing_target: None,
+        });
+        sim.step(1.0 / 60.0, &idle);
+        assert!(
+            !sim.world.troopers[16].alive,
+            "136 dmg headshot must one-shot 120 EHP Marksman"
+        );
+        assert!(
+            sim.score_popups
+                .iter()
+                .any(|p| p.text == "HEADSHOT" && p.points == 125),
+            "headshot kill must emit +125 HEADSHOT popup, got {:?}",
+            sim.score_popups
+        );
+        assert!(
+            sim.kill_marker >= 0.5,
+            "headshot kill must trigger stronger kill marker"
+        );
+
+        // Trooper 1.4x direct headshot (28 * 1.4 = 39.2 dmg)
+        let p17 = Vec3::new(
+            target_base.x - 6.0,
+            sim.world
+                .ground_support_y(target_base.x - 6.0, target_base.z),
+            target_base.z,
+        );
+        {
+            let enemy = &mut sim.world.troopers[17];
+            enemy.alive = true;
+            enemy.faction = Faction::Dominion;
+            enemy.apply_class(InfantryClass::Trooper); // 100 + 40 = 140 EHP
+            enemy.spawn_invuln_timer = 0.0;
+            enemy.position = p17;
+        }
+        let t_hs = p17 + Vec3::new(0.0, 1.62, -2.0);
+        sim.world.spawn_projectile(Projectile {
+            position: t_hs,
+            origin: t_hs,
+            velocity: Vec3::new(0.0, 0.0, 265.0),
+            faction: Faction::Vanguard,
+            kind: ProjectileKind::InfantryBlaster,
+            owner_is_player: true,
+            damage: 28.0,
+            splash_radius: 0.0,
+            ttl: 1.0,
+            max_ttl: 1.0,
+            scale: Vec3::ONE,
+            color: [0.24, 0.9, 1.0, 1.0],
+            homing_target: None,
+        });
+        sim.step(1.0 / 60.0, &idle);
+        let trooper_hs_dmg =
+            140.0 - (sim.world.troopers[17].health + sim.world.troopers[17].shield);
+        assert!(
+            (trooper_hs_dmg - 39.2).abs() < 0.2,
+            "Trooper 1.4x headshot should deal 39.2 dmg, got {trooper_hs_dmg}"
+        );
+
+        // 4. Heavy AT Rocket deals 2.0x anti-armor damage (330 dmg) to Hover Tank & Starfighter
+        let dom_tank_idx = sim
+            .world
+            .hover_tanks
+            .iter()
+            .position(|t| t.faction == Faction::Dominion)
+            .unwrap();
+        let tank_x = target_base.x - 40.0;
+        let tank_pos = Vec3::new(
+            tank_x,
+            sim.world.map.terrain_height(tank_x, target_base.z) + 1.45,
+            target_base.z,
+        );
+        {
+            let tank = &mut sim.world.hover_tanks[dom_tank_idx];
+            tank.alive = true;
+            tank.position = tank_pos;
+            tank.health = tank.max_health; // 480
+            tank.shield = tank.max_shield; // 180 -> 660 EHP
+        }
+        let r_origin = tank_pos + Vec3::new(0.0, 1.4, -3.0);
+        sim.world.spawn_projectile(Projectile {
+            position: r_origin,
+            origin: r_origin,
+            velocity: Vec3::new(0.0, 0.0, 195.0),
+            faction: Faction::Vanguard,
+            kind: ProjectileKind::Rocket,
+            owner_is_player: true,
+            damage: 165.0,
+            splash_radius: 11.0,
+            ttl: 1.0,
+            max_ttl: 1.0,
+            scale: Vec3::ONE,
+            color: [1.0, 0.56, 0.15, 1.0],
+            homing_target: None,
+        });
+        sim.step(1.0 / 60.0, &idle);
+        let tank_after = &sim.world.hover_tanks[dom_tank_idx];
+        let tank_dmg_taken = 660.0 - (tank_after.health + tank_after.shield);
+        assert!(
+            (tank_dmg_taken - 330.0).abs() < 1.0,
+            "Heavy AT Rocket must deal 2.0x (330) anti-armor dmg to Hover Tank, got {tank_dmg_taken}"
+        );
+
+        let dom_ship_idx = sim
+            .world
+            .starfighters
+            .iter()
+            .position(|s| s.faction == Faction::Dominion && s.pilot == PilotKind::Parked)
+            .unwrap();
+        let ship_pos = Vec3::new(0.0, 420.0, 0.0);
+        {
+            let ds = &mut sim.world.starfighters[dom_ship_idx];
+            ds.alive = true;
+            ds.position = ship_pos;
+            ds.health = ds.max_health; // 220
+            ds.shield = ds.max_shield; // 120 -> 340 EHP
+        }
+        let rs_origin = ship_pos + Vec3::new(0.0, 0.0, -3.0);
+        sim.world.spawn_projectile(Projectile {
+            position: rs_origin,
+            origin: rs_origin,
+            velocity: Vec3::new(0.0, 0.0, 195.0),
+            faction: Faction::Vanguard,
+            kind: ProjectileKind::Rocket,
+            owner_is_player: true,
+            damage: 165.0,
+            splash_radius: 11.0,
+            ttl: 1.0,
+            max_ttl: 1.0,
+            scale: Vec3::ONE,
+            color: [1.0, 0.56, 0.15, 1.0],
+            homing_target: None,
+        });
+        sim.step(1.0 / 60.0, &idle);
+        let ds_after = &sim.world.starfighters[dom_ship_idx];
+        let ship_dmg_taken = 340.0 - (ds_after.health + ds_after.shield);
+        assert!(
+            (ship_dmg_taken - 330.0).abs() < 1.0,
+            "Heavy AT Rocket must deal 2.0x (330) anti-armor dmg to Starfighter, got {ship_dmg_taken}"
+        );
+
+        // 5. Engineer Field Repair Burst heals self/allies (+55 HP, full shield) + Tanks & Ships (+130 HP)
+        let van_tank_idx = sim
+            .world
+            .hover_tanks
+            .iter()
+            .position(|t| t.faction == Faction::Vanguard)
+            .unwrap();
+        let van_ship_idx = sim
+            .world
+            .starfighters
+            .iter()
+            .position(|s| s.faction == Faction::Vanguard && s.pilot == PilotKind::Parked)
+            .unwrap();
+        let repair_spot = target_base + Vec3::new(-80.0, 0.0, 0.0);
+        {
+            let p = sim.world.player_mut();
+            p.apply_class(InfantryClass::Engineer);
+            p.position = repair_spot;
+            p.health = 40.0;
+            p.shield = 0.0;
+            p.secondary_cooldown = 0.0;
+            p.ammo = 4;
+        }
+        {
+            let ally = &mut sim.world.troopers[1];
+            ally.alive = true;
+            ally.faction = Faction::Vanguard;
+            ally.position = repair_spot + Vec3::new(6.0, 0.0, 0.0);
+            ally.health = 30.0;
+            ally.shield = 0.0;
+        }
+        {
+            let vt = &mut sim.world.hover_tanks[van_tank_idx];
+            vt.alive = true;
+            vt.position = repair_spot + Vec3::new(12.0, 1.4, 0.0);
+            vt.health = 200.0;
+            vt.shield = 0.0;
+        }
+        {
+            let vs = &mut sim.world.starfighters[van_ship_idx];
+            vs.alive = true;
+            vs.position = repair_spot + Vec3::new(-12.0, 2.4, 0.0);
+            vs.health = 60.0;
+            vs.shield = 0.0;
+        }
+        let mut q_in = InputState::default();
+        q_in.set_key(Key::Q, true);
+        sim.step(1.0 / 60.0, &q_in);
+        assert!((sim.world.player().health - 95.0).abs() < 0.5);
+        assert!((sim.world.troopers[1].health - 85.0).abs() < 0.5);
+        assert!((sim.world.troopers[1].shield - sim.world.troopers[1].max_shield).abs() < 0.5);
+        assert!((sim.world.hover_tanks[van_tank_idx].health - 330.0).abs() < 0.5);
+        assert!((sim.world.starfighters[van_ship_idx].health - 190.0).abs() < 0.5);
+
+        // 6. Battlefront II Engineer Pilot Perk: +10 HP/s passive starfighter hull auto-repair
+        let ship_id = sim.world.starfighters[van_ship_idx].id;
+        sim.world.player_mut().in_ship_id = Some(ship_id);
+        {
+            let s = &mut sim.world.starfighters[van_ship_idx];
+            s.pilot = PilotKind::Player;
+            s.position = Vec3::new(0.0, 600.0, 0.0);
+            s.health = 100.0;
+            s.shield = 120.0;
+            s.throttle = 0.5;
+            s.speed = 90.0;
+        }
+        sim.selected_class = InfantryClass::Trooper;
+        for _ in 0..60 {
+            sim.step(1.0 / 60.0, &idle);
+        }
+        assert!(
+            (sim.world.starfighters[van_ship_idx].health - 100.0).abs() < 0.05,
+            "Trooper pilot must NOT auto-repair starfighter hull"
+        );
+        sim.selected_class = InfantryClass::Engineer;
+        for _ in 0..120 {
+            // 2.0s -> +20 HP hull
+            sim.step(1.0 / 60.0, &idle);
+        }
+        assert!(
+            (sim.world.starfighters[van_ship_idx].health - 120.0).abs() < 0.5,
+            "Engineer pilot must passively auto-repair +10 HP/s hull, got {}",
+            sim.world.starfighters[van_ship_idx].health
+        );
+    }
+
+    #[test]
+    fn cruiser_subsystems_hp_missile_bonus_and_live_gameplay_impacts_work() {
+        let mut sim = Simulation::new(502);
+        sim.game_phase = GamePhase::Playing;
+
+        // 1. Buffed Cruiser Subsystem HP contract
+        let dom = &sim.world.capital_ships[1];
+        assert_eq!(dom.subsystems[0].max_health, 700.0); // ShieldGenerator
+        assert_eq!(dom.subsystems[1].max_health, 760.0); // Bridge
+        assert_eq!(dom.subsystems[2].max_health, 720.0); // Engines
+        assert_eq!(dom.subsystems[3].max_health, 650.0); // Turrets
+
+        // 2. Concussion Missile 1.35x bonus damage vs Cruiser Subsystems (180 * 1.35 = 243 dmg)
+        //    and faster lock-on vs large cruiser subsystems (0.65s) than vs fighters (0.85s)
+        let sub_pos = sim.world.capital_ships[1].subsystem_world_pos(0);
+        sim.world.spawn_projectile(Projectile {
+            position: sub_pos + Vec3::new(0.0, 0.0, -4.0),
+            origin: sub_pos + Vec3::new(0.0, 0.0, -4.0),
+            velocity: Vec3::new(0.0, 0.0, 320.0),
+            faction: Faction::Vanguard,
+            kind: ProjectileKind::Missile,
+            owner_is_player: true,
+            damage: 180.0,
+            splash_radius: 16.0,
+            ttl: 1.0,
+            max_ttl: 1.0,
+            scale: Vec3::ONE,
+            color: [1.0, 0.76, 0.22, 1.0],
+            homing_target: None,
+        });
+        let idle = InputState::default();
+        sim.step(1.0 / 60.0, &idle);
+        let sub0_dmg = 700.0 - sim.world.capital_ships[1].subsystems[0].health;
+        assert!(
+            (sub0_dmg - 243.0).abs() < 0.5,
+            "Concussion Missile should deal 1.35x (243) dmg to cruiser subsystem, got {sub0_dmg}"
+        );
+        // Verify subsystem lock completes cleanly within 0.70s (0.65s target)
+        let pad_idx = sim
+            .world
+            .starfighters
+            .iter()
+            .position(|s| s.faction == Faction::Vanguard && s.pilot == PilotKind::Parked)
+            .unwrap();
+        let ship_id = sim.world.starfighters[pad_idx].id;
+        sim.world.player_mut().in_ship_id = Some(ship_id);
+        let to_sub = (sub_pos - (sub_pos + Vec3::new(0.0, 0.0, -420.0))).normalize_or_zero();
+        {
+            let s = &mut sim.world.starfighters[pad_idx];
+            s.pilot = PilotKind::Player;
+            s.position = sub_pos + Vec3::new(0.0, 0.0, -420.0);
+            s.yaw = (-to_sub.x).atan2(-to_sub.z);
+            s.pitch = 0.0;
+            s.rotation = Quat::from_euler_yxz(s.yaw, 0.0, 0.0);
+            s.locked_target = None;
+            s.missile_lock = 0.0;
+        }
+        for _ in 0..42 {
+            // 0.70s > 0.65s subsystem lock time
+            sim.step(1.0 / 60.0, &idle);
+        }
+        assert!(
+            sim.world.starfighters[pad_idx].missile_lock >= 0.99,
+            "Cruiser subsystem lock must reach 100% within 0.70s, got {}",
+            sim.world.starfighters[pad_idx].missile_lock
+        );
+        sim.world.player_mut().in_ship_id = None;
+        sim.world.starfighters[pad_idx].pilot = PilotKind::Parked;
+
+        // 3. ShieldGenerator destroyed -> cruiser shields drop to 0 and stay at 0
+        sim.world.capital_ships[1].subsystems[0].destroyed = true;
+        sim.world.capital_ships[1].shield = 200.0;
+        sim.world.capital_ships[1].shield_regen_delay = 0.0;
+        for _ in 0..60 {
+            sim.step(1.0 / 60.0, &idle);
+        }
+        assert_eq!(sim.world.capital_ships[1].shield, 0.0);
+
+        // 4. Turrets destroyed -> broadside & flak cooldown multiplied by 4.0x (-75% fire rate)
+        let mut sim_t_alive = Simulation::new(503);
+        let mut sim_t_dead = Simulation::new(503);
+        sim_t_alive.game_phase = GamePhase::Playing;
+        sim_t_dead.game_phase = GamePhase::Playing;
+        sim_t_dead.world.capital_ships[1].subsystems[3].destroyed = true;
+        // Place a Vanguard fighter within flak range of IDS Sovereign in both sims
+        let dom_pos = sim_t_alive.world.capital_ships[1].position;
+        for s in [&mut sim_t_alive, &mut sim_t_dead] {
+            let vf = s
+                .world
+                .starfighters
+                .iter_mut()
+                .find(|f| f.faction == Faction::Vanguard && f.pilot == PilotKind::Ai)
+                .unwrap();
+            vf.position = dom_pos + Vec3::new(0.0, 40.0, 260.0);
+            s.world.capital_ships[1].broadside_cooldown = 0.0;
+            s.world.capital_ships[1].flak_cooldown = 0.0;
+            s.world.projectiles.clear();
+        }
+        sim_t_alive.step(1.0 / 60.0, &idle);
+        sim_t_dead.step(1.0 / 60.0, &idle);
+        assert!(
+            sim_t_dead.world.capital_ships[1].broadside_cooldown
+                > sim_t_alive.world.capital_ships[1].broadside_cooldown * 3.5,
+            "destroyed Turrets must multiply broadside cooldown by ~4.0x ({} vs {})",
+            sim_t_dead.world.capital_ships[1].broadside_cooldown,
+            sim_t_alive.world.capital_ships[1].broadside_cooldown
+        );
+        assert!(
+            sim_t_dead.world.capital_ships[1].flak_cooldown
+                > sim_t_alive.world.capital_ships[1].flak_cooldown * 3.5,
+            "destroyed Turrets must multiply flak cooldown by ~4.0x ({} vs {})",
+            sim_t_dead.world.capital_ships[1].flak_cooldown,
+            sim_t_alive.world.capital_ships[1].flak_cooldown
+        );
+
+        // 5. Engines destroyed -> opposing faction's AI Starfighter respawn timer is 1.5x slower!
+        let mut sim_e_alive = Simulation::new(504);
+        let mut sim_e_dead = Simulation::new(504);
+        sim_e_alive.game_phase = GamePhase::Playing;
+        sim_e_dead.game_phase = GamePhase::Playing;
+        sim_e_dead.world.capital_ships[1].subsystems[2].destroyed = true;
+        let dom_ai_idx = sim_e_alive
+            .world
+            .starfighters
+            .iter()
+            .position(|f| f.faction == Faction::Dominion && f.pilot == PilotKind::Ai)
+            .unwrap();
+        for s in [&mut sim_e_alive, &mut sim_e_dead] {
+            s.world.starfighters[dom_ai_idx].alive = false;
+            s.world.starfighters[dom_ai_idx].respawn_timer = 8.0;
+        }
+        // Step 9.0 seconds: intact-Engines fighter respawns at 8.0s; destroyed-Engines fighter waits until 12.0s
+        for _ in 0..540 {
+            sim_e_alive.step(1.0 / 60.0, &idle);
+            sim_e_dead.step(1.0 / 60.0, &idle);
+        }
+        assert!(
+            sim_e_alive.world.starfighters[dom_ai_idx].alive,
+            "intact Engines fighter must respawn within 9s"
+        );
+        assert!(
+            !sim_e_dead.world.starfighters[dom_ai_idx].alive,
+            "destroyed Engines fighter must still be respawning at 9s (needs 12s)"
+        );
+        for _ in 0..210 {
+            // +3.5s -> 12.5s total
+            sim_e_dead.step(1.0 / 60.0, &idle);
+        }
+        assert!(
+            sim_e_dead.world.starfighters[dom_ai_idx].alive,
+            "destroyed Engines fighter should complete 1.5x (12s) respawn by 12.5s"
+        );
+
+        // 6. Bridge destroyed -> accelerates enemy ticket bleed (+25% faster Conquest bleed + pressure)
+        let mut sim_b_alive = Simulation::new(505);
+        let mut sim_b_dead = Simulation::new(505);
+        for s in [&mut sim_b_alive, &mut sim_b_dead] {
+            s.game_phase = GamePhase::Playing;
+            for t in &mut s.world.troopers {
+                t.alive = false;
+                t.respawn_timer = 999.0;
+            }
+            for f in &mut s.world.starfighters {
+                f.alive = false;
+                f.respawn_timer = 999.0;
+            }
+            // Vanguard holds 3 CPs (0,1,2), Dominion holds 2 CPs (3,4)
+            s.world.command_posts[0].owner = Faction::Vanguard;
+            s.world.command_posts[1].owner = Faction::Vanguard;
+            s.world.command_posts[2].owner = Faction::Vanguard;
+            s.world.command_posts[3].owner = Faction::Dominion;
+            s.world.command_posts[4].owner = Faction::Dominion;
+            s.vanguard_tickets = 150;
+            s.dominion_tickets = 150;
+        }
+        sim_b_dead.world.capital_ships[1].subsystems[1].destroyed = true;
+        for _ in 0..1080 {
+            // 18 seconds -> base bleed = 6 tickets; +25% Bridge bonus = 7 tickets (7.5)
+            sim_b_alive.step(1.0 / 60.0, &idle);
+            sim_b_dead.step(1.0 / 60.0, &idle);
+        }
+        let loss_alive = 150 - sim_b_alive.dominion_tickets;
+        let loss_dead = 150 - sim_b_dead.dominion_tickets;
+        assert!(
+            loss_dead > loss_alive,
+            "destroyed Dominion Bridge must accelerate enemy ticket bleed (dead={loss_dead} vs alive={loss_alive})"
+        );
+    }
+
+    #[test]
+    fn ai_infantry_withholds_fire_and_flanks_when_bunker_blocks_los() {
+        let mut sim = Simulation::new(42);
+        sim.game_phase = GamePhase::Playing;
+
+        // Clear all units except two opposing AI troopers placed on opposite sides of a Bunker
+        for t in &mut sim.world.troopers {
+            t.alive = false;
+            t.respawn_timer = 999.0;
+        }
+        for tank in &mut sim.world.hover_tanks {
+            tank.alive = false;
+            tank.respawn_timer = 999.0;
+        }
+        for s in &mut sim.world.starfighters {
+            s.alive = false;
+            s.respawn_timer = 999.0;
+        }
+        // Keep cruisers quiet so projectile counts reflect infantry only
+        for c in &mut sim.world.capital_ships {
+            c.broadside_cooldown = 999.0;
+            c.flak_cooldown = 999.0;
+        }
+
+        let bunker = sim
+            .world
+            .structures
+            .iter()
+            .find(|p| p.mesh == MeshId::Bunker)
+            .expect("map must have bunkers")
+            .clone();
+        let center = bunker.aabb.center();
+        let half = bunker.aabb.half_extents();
+        let pos_v = Vec3::new(
+            center.x - half.x - 4.0,
+            sim.world
+                .ground_support_y(center.x - half.x - 4.0, center.z),
+            center.z,
+        );
+        let pos_d = Vec3::new(
+            center.x + half.x + 4.0,
+            sim.world
+                .ground_support_y(center.x + half.x + 4.0, center.z),
+            center.z,
+        );
+        assert!(
+            !sim.world.has_line_of_sight(
+                pos_v + Vec3::new(0.0, 1.55, 0.0),
+                pos_d + Vec3::new(0.0, 1.25, 0.0)
+            ),
+            "bunker must block LOS between the two test troopers"
+        );
+
+        let v_idx = 1usize;
+        let d_idx = sim
+            .world
+            .troopers
+            .iter()
+            .position(|t| t.faction == Faction::Dominion)
+            .unwrap();
+        {
+            let tv = &mut sim.world.troopers[v_idx];
+            tv.alive = true;
+            tv.faction = Faction::Vanguard;
+            tv.apply_class(InfantryClass::Trooper);
+            tv.position = pos_v;
+            tv.yaw = (-1.0f32).atan2(0.0); // facing +X toward enemy
+            tv.decision_timer = 10.0;
+            tv.strafe_sign = 1.0;
+            tv.fire_cooldown = 0.0;
+            tv.burst_pause = 0.0;
+        }
+        {
+            let td = &mut sim.world.troopers[d_idx];
+            td.alive = true;
+            td.faction = Faction::Dominion;
+            td.apply_class(InfantryClass::Trooper);
+            td.position = pos_d;
+            td.yaw = (1.0f32).atan2(0.0); // facing -X toward enemy
+            td.decision_timer = 10.0;
+            td.strafe_sign = -1.0; // flank toward the same +Z bunker corner so LOS opens naturally
+            td.fire_cooldown = 0.0;
+            td.burst_pause = 0.0;
+        }
+
+        let idle = InputState::default();
+        // Step while LOS is obstructed: AI must NOT fire into the bunker and must flank laterally!
+        let mut blocked_ticks = 0u32;
+        for _ in 0..24 {
+            let still_blocked = !sim.world.has_line_of_sight(
+                sim.world.troopers[v_idx].position + Vec3::new(0.0, 1.55, 0.0),
+                sim.world.troopers[d_idx].position + Vec3::new(0.0, 1.25, 0.0),
+            );
+            sim.step(1.0 / 60.0, &idle);
+            if still_blocked {
+                blocked_ticks += 1;
+                assert!(
+                    sim.world.projectiles.is_empty(),
+                    "AI fired blindly into bunker wall while LOS was blocked (tick {blocked_ticks})"
+                );
+                assert_eq!(
+                    sim.world.troopers[v_idx].ai_state,
+                    crate::world::InfantryAiState::TakeCoverStrafe,
+                    "blocked AI must enter flanking strafe"
+                );
+            }
+        }
+        assert!(
+            blocked_ticks >= 10,
+            "expected at least 10 ticks behind bunker before clearing corner"
+        );
+        let lat_shift = (sim.world.troopers[v_idx].position.z - pos_v.z).abs();
+        assert!(
+            lat_shift > 1.0,
+            "blocked AI should actively flank laterally around bunker, z shift={lat_shift}"
+        );
+
+        // Continue flanking until LOS opens -> firefights resume naturally!
+        let mut fired_after_flank = false;
+        for _ in 0..240 {
+            sim.step(1.0 / 60.0, &idle);
+            if !sim.world.projectiles.is_empty() {
+                fired_after_flank = true;
+                break;
+            }
+        }
+        assert!(
+            fired_after_flank,
+            "AI should open fire cleanly once flanking establishes clear LOS"
+        );
+    }
+
+    #[test]
+    fn multi_seed_fairness_and_combat_vitality_audit() {
+        let idle = InputState::default();
+        for seed in [42u64, 101, 777] {
+            let mut sim = Simulation::new(seed);
+            sim.game_phase = GamePhase::Playing;
+
+            let mut van_proj_seen = 0u32;
+            let mut dom_proj_seen = 0u32;
+            let mut total_damage_events = 0u32;
+            let mut cp_activity = false;
+            let mut prev_hp: Vec<f32> = sim
+                .world
+                .troopers
+                .iter()
+                .map(|t| t.health + t.shield)
+                .collect();
+
+            // Step 20 seconds of autonomous combined-arms warfare (1200 ticks at 60 Hz)
+            for _ in 0..1200 {
+                // Keep idle test player out of ticket skew during autonomous AI audit
+                sim.world.player_mut().spawn_invuln_timer = 1.0;
+                sim.step(1.0 / 60.0, &idle);
+
+                for p in &sim.world.projectiles {
+                    assert!(p.position.x.is_finite() && p.position.y.is_finite());
+                    match p.faction {
+                        Faction::Vanguard => van_proj_seen += 1,
+                        Faction::Dominion => dom_proj_seen += 1,
+                        Faction::Neutral => {}
+                    }
+                }
+                for (i, t) in sim.world.troopers.iter().enumerate() {
+                    assert!(
+                        t.position.x.is_finite()
+                            && t.position.y.is_finite()
+                            && t.position.z.is_finite()
+                            && t.health.is_finite()
+                            && t.shield.is_finite(),
+                        "seed {seed}: non-finite trooper state"
+                    );
+                    let cur = if t.alive { t.health + t.shield } else { 0.0 };
+                    if cur + 1.0 < prev_hp[i] {
+                        total_damage_events += 1;
+                    }
+                    prev_hp[i] = cur;
+                }
+                if sim.world.command_posts[2].capture_progress.abs() > 0.05
+                    || sim.world.command_posts[2].contested
+                    || sim.world.command_posts[2].owner != Faction::Neutral
+                {
+                    cp_activity = true;
+                }
+            }
+
+            for tank in &sim.world.hover_tanks {
+                assert!(tank.position.x.is_finite() && tank.health.is_finite());
+            }
+            for ship in &sim.world.starfighters {
+                assert!(ship.position.x.is_finite() && ship.health.is_finite());
+            }
+            for cruiser in &sim.world.capital_ships {
+                assert!(cruiser.hull.is_finite() && cruiser.shield.is_finite());
+            }
+
+            assert!(
+                van_proj_seen >= 200 && dom_proj_seen >= 200,
+                "seed {seed}: both factions must actively fire (van={van_proj_seen}, dom={dom_proj_seen})"
+            );
+            assert!(
+                total_damage_events >= 10,
+                "seed {seed}: both sides must land real combat damage (events={total_damage_events})"
+            );
+            assert!(
+                cp_activity,
+                "seed {seed}: Central Citadel CP2 must be actively contested/captured within 20s"
+            );
+            assert!(
+                sim.vanguard_tickets > 60 && sim.dominion_tickets > 60,
+                "seed {seed}: neither faction should suffer an instant wipeout (van={}, dom={})",
+                sim.vanguard_tickets,
+                sim.dominion_tickets
+            );
+            assert!(
+                (sim.vanguard_tickets - sim.dominion_tickets).abs() < 65,
+                "seed {seed}: match pacing should stay balanced without asymmetric stomp (van={}, dom={})",
+                sim.vanguard_tickets,
+                sim.dominion_tickets
+            );
+        }
     }
 }

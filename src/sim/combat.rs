@@ -146,6 +146,7 @@ pub fn step_projectiles_and_explosions(dt: f32, world: &mut World, state: &mut M
                     proj.position,
                     proj.splash_radius,
                     proj.damage,
+                    proj.armor_multiplier_tank(),
                     proj.faction,
                     proj.owner_is_player,
                     state,
@@ -195,6 +196,7 @@ pub fn step_projectiles_and_explosions(dt: f32, world: &mut World, state: &mut M
                         hit_pos,
                         proj.splash_radius,
                         proj.damage,
+                        proj.armor_multiplier_tank(),
                         proj.faction,
                         proj.owner_is_player,
                         state,
@@ -275,7 +277,8 @@ pub fn step_projectiles_and_explosions(dt: f32, world: &mut World, state: &mut M
                 }
             }
             if let Some((ci, si)) = hit_sub {
-                damage_cruiser_subsystem(world, ci, si, proj.damage, proj.owner_is_player, state);
+                let sub_dmg = proj.damage * proj.subsystem_multiplier();
+                damage_cruiser_subsystem(world, ci, si, sub_dmg, proj.owner_is_player, state);
             }
             if hit_cruiser {
                 continue;
@@ -300,7 +303,8 @@ pub fn step_projectiles_and_explosions(dt: f32, world: &mut World, state: &mut M
                 let is_player_ship = ship.pilot == PilotKind::Player;
                 let victim_fac = ship.faction;
                 let ship_pos = ship.position;
-                let (shield_hit, killed) = ship.take_damage(proj.damage);
+                let ship_dmg = proj.effective_damage(next_pos) * proj.armor_multiplier_ship();
+                let (shield_hit, killed) = ship.take_damage(ship_dmg);
 
                 if is_player_ship {
                     state.on_player_damaged(0.42, -proj.velocity, shield_hit);
@@ -349,7 +353,8 @@ pub fn step_projectiles_and_explosions(dt: f32, world: &mut World, state: &mut M
             let center = tank.position + Vec3::new(0.0, 1.4, 0.0);
             if segment_sphere_hit(prev_pos, next_pos, center, 5.2) {
                 let victim_fac = tank.faction;
-                let (shield_hit, killed) = tank.take_damage(proj.damage);
+                let tank_dmg = proj.effective_damage(center) * proj.armor_multiplier_tank();
+                let (shield_hit, killed) = tank.take_damage(tank_dmg);
                 if proj.owner_is_player {
                     state.on_player_hit(shield_hit, 0.25);
                 }
@@ -383,34 +388,63 @@ pub fn step_projectiles_and_explosions(dt: f32, world: &mut World, state: &mut M
                 if !t.alive || t.in_ship_id.is_some() || t.faction == proj.faction {
                     continue;
                 }
+                let head = t.position + Vec3::new(0.0, 1.62, 0.0);
                 let chest = t.position + Vec3::new(0.0, 1.05, 0.0);
-                if segment_sphere_hit(prev_pos, next_pos, chest, hit_r) {
+                let headshot =
+                    proj.can_headshot() && segment_sphere_hit(prev_pos, next_pos, head, 0.36);
+                if headshot || segment_sphere_hit(prev_pos, next_pos, chest, hit_r) {
+                    let hit_pt = if headshot { head } else { chest };
+                    let mut dmg = proj.effective_damage(hit_pt);
+                    if headshot {
+                        dmg *= proj.headshot_multiplier();
+                    }
                     let is_player_victim = t.is_player;
                     let victim_fac = t.faction;
                     let victim_class = t.class.name();
                     let was_protected = t.spawn_invuln_timer > 0.0;
-                    let (shield_hit, killed) = t.take_damage(proj.damage);
+                    let (shield_hit, killed) = t.take_damage(dmg);
 
                     if !was_protected {
                         if is_player_victim {
-                            state.on_player_damaged(0.36, -proj.velocity, shield_hit);
+                            state.on_player_damaged(
+                                if headshot { 0.48 } else { 0.36 },
+                                -proj.velocity,
+                                shield_hit,
+                            );
                         }
                         if proj.owner_is_player {
-                            state.on_player_hit(shield_hit, 0.22);
+                            state.on_player_hit(shield_hit, if headshot { 0.36 } else { 0.22 });
                         }
                     }
 
                     if killed {
-                        push_exp(&mut world.explosions, &chest, 2.4, &ORANGE, 0.35);
+                        push_exp(
+                            &mut world.explosions,
+                            &hit_pt,
+                            if headshot { 3.0 } else { 2.4 },
+                            &ORANGE,
+                            0.35,
+                        );
                         if proj.owner_is_player {
-                            state.on_player_kill(0.4, "ELIMINATION", 100, proj.faction);
+                            let (km, lbl, pts, verb) = if headshot {
+                                (0.58, "HEADSHOT", 125, "PLAYER HEADSHOT ")
+                            } else {
+                                (0.4, "ELIMINATION", 100, "PLAYER ELIMINATED ")
+                            };
+                            state.on_player_kill(km, lbl, pts, proj.faction);
                             state.push_feed_parts(
-                                &["PLAYER ELIMINATED ", victim_fac.name(), " ", victim_class],
+                                &[verb, victim_fac.name(), " ", victim_class],
                                 proj.faction,
                             );
                         }
                     } else {
-                        push_exp(&mut world.explosions, &next_pos, 0.9, &proj.color, 0.16);
+                        push_exp(
+                            &mut world.explosions,
+                            &next_pos,
+                            if headshot { 1.4 } else { 0.9 },
+                            &proj.color,
+                            0.16,
+                        );
                     }
 
                     if proj.splash_radius > 0.0 {
@@ -426,6 +460,7 @@ pub fn step_projectiles_and_explosions(dt: f32, world: &mut World, state: &mut M
                     chest,
                     proj.splash_radius,
                     proj.damage * 0.65,
+                    proj.armor_multiplier_tank(),
                     proj.faction,
                     proj.owner_is_player,
                     state,
@@ -460,6 +495,7 @@ pub fn step_projectiles_and_explosions(dt: f32, world: &mut World, state: &mut M
                         next_pos,
                         proj.splash_radius,
                         proj.damage,
+                        proj.armor_multiplier_tank(),
                         proj.faction,
                         proj.owner_is_player,
                         state,
@@ -580,11 +616,13 @@ pub fn damage_cruiser_subsystem(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn apply_splash_damage(
     world: &mut World,
     center: Vec3,
     radius: f32,
     max_damage: f32,
+    tank_mul: f32,
     attacker_faction: Faction,
     by_player: bool,
     state: &mut MatchState<'_>,
@@ -627,7 +665,7 @@ fn apply_splash_damage(
         let d = tank.position.distance(center);
         if d <= radius + 4.0 {
             let falloff = 1.0 - (d / (radius + 4.0)) * 0.6;
-            tank.take_damage(max_damage * falloff);
+            tank.take_damage(max_damage * falloff * tank_mul);
         }
     }
 }
@@ -709,7 +747,7 @@ pub fn step_conquest(
         }
     }
 
-    // Majority Command Post ticket bleed (holding 3+ posts bleeds opposing team!)
+    // Majority Command Post ticket bleed + destroyed Bridge Conquest pressure (+25% bleed / pressure)
     let van_posts = world
         .command_posts
         .iter()
@@ -720,18 +758,40 @@ pub fn step_conquest(
         .iter()
         .filter(|cp| cp.owner == Faction::Dominion)
         .count() as i32;
+    let van_bridge_down = world
+        .capital_ships
+        .first()
+        .is_some_and(|c| !c.bridge_alive());
+    let dom_bridge_down = world
+        .capital_ships
+        .get(1)
+        .is_some_and(|c| !c.bridge_alive());
 
-    let advantage = (van_posts - dom_posts).abs();
-    if van_posts >= 3 && van_posts > dom_posts {
-        *ticket_bleed_accum += dt * (advantage as f32) / 3.0;
+    let dom_bleed = if van_posts >= 3 && van_posts > dom_posts {
+        ((van_posts - dom_posts) as f32 / 3.0) * if dom_bridge_down { 1.25 } else { 1.0 }
+    } else if dom_bridge_down && !van_bridge_down {
+        0.20
+    } else {
+        0.0
+    };
+    let van_bleed = if dom_posts >= 3 && dom_posts > van_posts {
+        ((dom_posts - van_posts) as f32 / 3.0) * if van_bridge_down { 1.25 } else { 1.0 }
+    } else if van_bridge_down && !dom_bridge_down {
+        0.20
+    } else {
+        0.0
+    };
+    let net_bleed = dom_bleed - van_bleed;
+    if net_bleed > 0.0 {
+        *ticket_bleed_accum = (*ticket_bleed_accum).max(0.0) + dt * net_bleed;
         while *ticket_bleed_accum >= 1.0 {
             *ticket_bleed_accum -= 1.0;
             state.penalize_faction(Faction::Dominion, 1);
         }
-    } else if dom_posts >= 3 && dom_posts > van_posts {
-        *ticket_bleed_accum += dt * (advantage as f32) / 3.0;
-        while *ticket_bleed_accum >= 1.0 {
-            *ticket_bleed_accum -= 1.0;
+    } else if net_bleed < 0.0 {
+        *ticket_bleed_accum = (*ticket_bleed_accum).min(0.0) + dt * net_bleed;
+        while *ticket_bleed_accum <= -1.0 {
+            *ticket_bleed_accum += 1.0;
             state.penalize_faction(Faction::Vanguard, 1);
         }
     }
