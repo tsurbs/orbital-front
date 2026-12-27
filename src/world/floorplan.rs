@@ -293,6 +293,7 @@ impl Floorplan {
         fp
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn add_room(
         &mut self,
         kind: CellKind,
@@ -343,7 +344,9 @@ impl Floorplan {
         let mz0 = GRID_H - z0 - h;
         // Reject overlap between original and mirrored rectangles
         let self_overlap = x0 < mx0 + w && x0 + w > mx0 && z0 < mz0 + h && z0 + h > mz0;
-        if self_overlap || !self.can_place_rect(x0, z0, w, h) || !self.can_place_rect(mx0, mz0, w, h)
+        if self_overlap
+            || !self.can_place_rect(x0, z0, w, h)
+            || !self.can_place_rect(mx0, mz0, w, h)
         {
             return false;
         }
@@ -1078,7 +1081,11 @@ pub fn build_indoor_base(map: &MapSpec) -> ArchitectureWorld {
 
         let mut em = ChunkEmitter::begin(&mut arch);
         // Solid ground floor slab & airtight overhead roof slab
-        em.deck([x0 - 0.2, -1.2, z0 - 0.2], [x1 + 0.2, 0.12, z1 + 0.2], pal.floor);
+        em.deck(
+            [x0 - 0.2, -1.2, z0 - 0.2],
+            [x1 + 0.2, 0.12, z1 + 0.2],
+            pal.floor,
+        );
         em.deck(
             [x0 - 0.4, ceil, z0 - 0.4],
             [x1 + 0.4, ceil + 0.72, z1 + 0.4],
@@ -1088,15 +1095,20 @@ pub fn build_indoor_base(map: &MapSpec) -> ArchitectureWorld {
         // Room-specific architectural features & tactical cover
         match room.kind {
             CellKind::Atrium => {
-                // 4 soaring illuminated reactor corner columns framing the 36x36m Atrium
+                // 4 soaring illuminated reactor corner columns framing the outer Atrium corners
+                // at (±15.4, ±15.4) — clear of all 9 cell nav lanes (±12, 0) & Title camera orbit!
                 for &(sx, sz) in &[(-1.0f32, -1.0f32), (1.0, -1.0), (-1.0, 1.0), (1.0, 1.0)] {
-                    let px = cx + sx * 12.6;
-                    let pz = cz + sz * 12.6;
-                    em.trim([px - 1.15, 0.0, pz - 1.15], [px + 1.15, ceil, pz + 1.15], pal.trim);
+                    let px = cx + sx * 15.4;
+                    let pz = cz + sz * 15.4;
+                    em.trim(
+                        [px - 1.05, 0.0, pz - 1.05],
+                        [px + 1.05, ceil, pz + 1.05],
+                        pal.trim,
+                    );
                     // Vertical glowing reactor energy strip on inner face of each column
                     em.decor(
-                        [px - sx * 1.24, 1.0, pz - 0.22],
-                        [px - sx * 1.12, ceil - 1.2, pz + 0.22],
+                        [px - sx * 1.14, 1.0, pz - 0.22],
+                        [px - sx * 1.02, ceil - 1.2, pz + 0.22],
                         pal.accent,
                         GLOW_MAT,
                     );
@@ -1178,16 +1190,8 @@ pub fn build_indoor_base(map: &MapSpec) -> ArchitectureWorld {
                 }
                 // Overhead Launch Bay header (`y = 12.5..15.72`)
                 em.trim(
-                    [
-                        cx - HANGAR_MOUTH_HALF_W,
-                        HANGAR_MOUTH_H,
-                        mouth_z - 0.6,
-                    ],
-                    [
-                        cx + HANGAR_MOUTH_HALF_W,
-                        ceil + 0.72,
-                        mouth_z + 0.6,
-                    ],
+                    [cx - HANGAR_MOUTH_HALF_W, HANGAR_MOUTH_H, mouth_z - 0.6],
+                    [cx + HANGAR_MOUTH_HALF_W, ceil + 0.72, mouth_z + 0.6],
                     pal.trim,
                 );
                 // Glowing launch threshold framing strip along top & sides of mouth
@@ -1267,29 +1271,42 @@ pub fn build_indoor_base(map: &MapSpec) -> ArchitectureWorld {
                     r_glow,
                     GLOW_MAT,
                 );
-                for &(ox, oz) in &[(-5.6f32, -5.6f32), (5.6, 5.6)] {
+                // Twin waist-high tactical cover crates cleanly between CP center & cell lanes
+                for &oz in &[-3.4f32, 3.4] {
                     em.sill(
-                        [cx + ox - 1.8, 0.0, cz + oz - 0.65],
-                        [cx + ox + 1.8, 1.22, cz + oz + 0.65],
+                        [cx - 1.7, 0.0, cz + oz - 0.55],
+                        [cx + 1.7, 1.22, cz + oz + 0.55],
                         pal.trim,
                     );
                 }
             }
             CellKind::AuxRoom => {
-                // Overhead light strip + seeded interior cover crate or central tactical pillar
+                // Overhead light strip + seeded interior cover crate or pillar clear of all cell lanes
                 em.decor(
                     [cx - 2.6, ceil - 0.16, cz - 0.24],
                     [cx + 2.6, ceil - 0.02, cz + 0.24],
                     r_glow,
                     GLOW_MAT,
                 );
-                if room.w >= 2 && room.h >= 2 {
+                if room.w == 2 && room.h == 2 {
                     if rng.next_bool(0.5) {
-                        em.trim([cx - 1.5, 0.0, cz - 1.5], [cx + 1.5, ceil, cz + 1.5], pal.trim);
+                        em.trim(
+                            [cx - 1.5, 0.0, cz - 1.5],
+                            [cx + 1.5, ceil, cz + 1.5],
+                            pal.trim,
+                        );
                     } else {
                         em.sill(
                             [cx - 2.4, 0.0, cz - 0.75],
                             [cx + 2.4, 1.24, cz + 0.75],
+                            pal.trim,
+                        );
+                    }
+                } else if room.w >= 3 && room.h >= 2 {
+                    for &ox in &[-4.2f32, 4.2] {
+                        em.sill(
+                            [cx + ox - 1.2, 0.0, cz - 0.65],
+                            [cx + ox + 1.2, 1.22, cz + 0.65],
                             pal.trim,
                         );
                     }
@@ -1552,13 +1569,14 @@ pub fn build_indoor_base(map: &MapSpec) -> ArchitectureWorld {
         for t in tasks {
             let mid = (t.span0 + t.span1) * 0.5;
             let top = t.ceil + 0.72;
-            let make_box = |s0: f32, s1: f32, y0: f32, y1: f32, half_t: f32| -> ([f32; 3], [f32; 3]) {
-                if t.axis_x {
-                    ([s0, y0, t.pos - half_t], [s1, y1, t.pos + half_t])
-                } else {
-                    ([t.pos - half_t, y0, s0], [t.pos + half_t, y1, s1])
-                }
-            };
+            let make_box =
+                |s0: f32, s1: f32, y0: f32, y1: f32, half_t: f32| -> ([f32; 3], [f32; 3]) {
+                    if t.axis_x {
+                        ([s0, y0, t.pos - half_t], [s1, y1, t.pos + half_t])
+                    } else {
+                        ([t.pos - half_t, y0, s0], [t.pos + half_t, y1, s1])
+                    }
+                };
             match t.edge {
                 EdgeKind::Solid => {
                     let (mn, mx) = make_box(t.span0 - 0.15, t.span1 + 0.15, -1.2, top, WALL_HALF_T);
@@ -1568,7 +1586,13 @@ pub fn build_indoor_base(map: &MapSpec) -> ArchitectureWorld {
                     let hw = DOOR_CLEAR_W * 0.5;
                     let (l0, l1) = make_box(t.span0 - 0.15, mid - hw, -1.2, top, WALL_HALF_T);
                     let (r0, r1) = make_box(mid + hw, t.span1 + 0.15, -1.2, top, WALL_HALF_T);
-                    let (h0, h1) = make_box(mid - hw - 0.1, mid + hw + 0.1, DOOR_CLEAR_H, top, WALL_HALF_T + 0.06);
+                    let (h0, h1) = make_box(
+                        mid - hw - 0.1,
+                        mid + hw + 0.1,
+                        DOOR_CLEAR_H,
+                        top,
+                        WALL_HALF_T + 0.06,
+                    );
                     em.wall(l0, l1, pal.wall);
                     em.wall(r0, r1, pal.wall);
                     em.trim(h0, h1, pal.trim);
@@ -1653,6 +1677,10 @@ fn build_indoor_navgraph(fp: &Floorplan, arch: &mut ArchitectureWorld) {
             if fp.cells[idx] == CellKind::Void {
                 continue;
             }
+            // Skip the exact Starfighter parking spot inside Launch Hangar Bays so AI routes around ships
+            if x == 7 && (z == 1 || z == 17) {
+                continue;
+            }
             let c = cell_center_xz(x, z);
             let pos = Vec3::new(c.x, BASE_FLOOR_Y + 0.12, c.y);
             if let Some(nid) = arch.nav.push_node_pub(pos, None, true) {
@@ -1668,7 +1696,7 @@ fn build_indoor_navgraph(fp: &Floorplan, arch: &mut ArchitectureWorld) {
                 for x in room.x0..(room.x0 + room.w) {
                     let nid = cell_node[cell_idx(x, z)];
                     if nid != u8::MAX {
-                        arch.nav.push_edge_pub(cp_id, nid, 0.95);
+                        arch.nav.push_edge_pub(cp_id, nid, 1.0);
                     }
                 }
             }
@@ -1691,7 +1719,11 @@ fn build_indoor_navgraph(fp: &Floorplan, arch: &mut ArchitectureWorld) {
                 arch.nav
                     .push_node_pub(Vec3::new(mid.x, BASE_FLOOR_Y + 0.12, mid.y), None, true)
             {
-                let w = if edge == EdgeKind::BlastDoor { 1.05 } else { 0.95 };
+                let w = if edge == EdgeKind::BlastDoor {
+                    1.08
+                } else {
+                    1.0
+                };
                 arch.nav.push_edge_pub(na, d_nid, w);
                 arch.nav.push_edge_pub(d_nid, nb, w);
                 return;
@@ -1717,4 +1749,178 @@ fn build_indoor_navgraph(fp: &Floorplan, arch: &mut ArchitectureWorld) {
     }
 
     arch.nav.build_routing_tables();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::terrain_math::{MapArchetype, MapOverrides};
+    use crate::world::architecture::MAX_ARCH_VISUALS;
+
+    #[test]
+    fn indoor_floorplan_determinism_and_seed_variety() {
+        let a = Floorplan::generate(42);
+        let b = Floorplan::generate(42);
+        assert_eq!(a.layout_signature(), b.layout_signature());
+        assert_eq!(a.rooms.len(), b.rooms.len());
+        assert_eq!(a.cp_world_xz, b.cp_world_xz);
+
+        let seeds = [42u64, 7, 1337, 99, 2025];
+        let mut sigs = Vec::new();
+        for &s in &seeds {
+            let fp = Floorplan::generate(s);
+            assert!(fp.rooms.len() >= 7, "seed {s}: expected >= 7 carved rooms");
+            sigs.push(fp.layout_signature());
+        }
+        sigs.sort_unstable();
+        sigs.dedup();
+        assert!(
+            sigs.len() >= 4,
+            "different seeds must produce genuinely distinct procedural floorplans, got {} unique",
+            sigs.len()
+        );
+    }
+
+    #[test]
+    fn indoor_floorplan_connectivity_symmetry_loops_and_zero_dead_ends_across_10_seeds() {
+        let seeds = [1u64, 7, 19, 42, 77, 99, 256, 777, 1337, 2025];
+        for &s in &seeds {
+            let fp = Floorplan::generate(s);
+
+            // 1. Exact 180-degree rotational symmetry
+            for z in 0..GRID_H {
+                for x in 0..GRID_W {
+                    let (mx, mz) = mirror_xy(x, z);
+                    assert_eq!(
+                        fp.cells[cell_idx(x, z)],
+                        fp.cells[cell_idx(mx, mz)],
+                        "seed {s}: broken 180-deg symmetry at ({x},{z})"
+                    );
+                }
+            }
+            assert!((fp.cp_world_xz[0] + fp.cp_world_xz[4]).length() < 0.1);
+            assert!((fp.cp_world_xz[1] + fp.cp_world_xz[3]).length() < 0.1);
+            assert!(fp.cp_world_xz[2].length() < 0.1);
+
+            // 2. BFS from CP A reaches 100% of carved cells and all 5 CPs
+            let vis = fp.bfs_from(7, 2);
+            let mut carved_count = 0usize;
+            for z in 0..GRID_H {
+                for x in 0..GRID_W {
+                    let idx = cell_idx(x, z);
+                    if fp.cells[idx] != CellKind::Void {
+                        carved_count += 1;
+                        assert!(
+                            vis[idx],
+                            "seed {s}: carved cell ({x},{z}) unreachable from CP A!"
+                        );
+                    }
+                    // 3. Zero dead-end corridor cells
+                    if fp.cells[idx] == CellKind::Corridor {
+                        assert!(
+                            fp.cell_passable_degree(x, z) >= 2,
+                            "seed {s}: dead-end corridor stub at ({x},{z})"
+                        );
+                    }
+                }
+            }
+            assert!(
+                carved_count >= 60,
+                "seed {s}: too few carved cells ({carved_count})"
+            );
+
+            // 4. Every CP room has >= 2 distinct doorway exits (no single-choke spawn traps!)
+            for room in &fp.rooms {
+                if let Some(cp_id) = room.cp_id {
+                    let exits = fp.count_room_exits(room);
+                    assert!(
+                        exits >= 2,
+                        "seed {s}: CP {cp_id} has only {exits} exit(s), need >= 2"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn indoor_base_walkability_clearance_ceiling_navgraph_and_subfloor_invariants() {
+        for &seed in &[42u64, 7, 1337, 99, 2025] {
+            let map = MapSpec::generate(
+                seed,
+                MapOverrides {
+                    archetype: Some(MapArchetype::IndoorBase),
+                    ..MapOverrides::default()
+                },
+            );
+            let arch = build_indoor_base(&map);
+            assert!(arch.is_indoor_base);
+            assert!(
+                arch.blast_doors.len() >= 4,
+                "seed {seed}: need >= 4 BlastDoors"
+            );
+            assert!(
+                arch.visuals.len() <= MAX_ARCH_VISUALS,
+                "seed {seed}: visual count {} exceeded cap {MAX_ARCH_VISUALS}",
+                arch.visuals.len()
+            );
+            assert!(arch.hangar_bays[0].is_some() && arch.hangar_bays[1].is_some());
+            const {
+                assert!(DOOR_CLEAR_W >= 5.0 && CEIL_CORRIDOR >= 6.0);
+            }
+
+            // Zero outdoor terrain pokes above BASE_FLOOR_Y anywhere inside the base footprint
+            for xi in -12..=12 {
+                for zi in -14..=14 {
+                    let x = (xi as f32) * 10.0;
+                    let z = (zi as f32) * 10.0;
+                    let th = map.terrain_height(x, z);
+                    assert!(
+                        th < BASE_FLOOR_Y - 0.4,
+                        "seed {seed}: terrain poked up ({th}) at ({x},{z}) inside base"
+                    );
+                }
+            }
+
+            // All 5 CP centers sit on solid interior floor decks and clear of solid walls
+            for cp in &map.command_posts {
+                let fy = arch
+                    .ground_floor_y(cp.x, cp.z)
+                    .expect("CP must sit on interior floor deck");
+                assert!((fy - (BASE_FLOOR_Y + 0.12)).abs() < 0.05);
+                let p = Vec3::new(cp.x, fy, cp.z);
+                assert!(
+                    !arch.overlaps_solid(p, 0.65, 1.85),
+                    "seed {seed}: CP {} overlaps solid collider",
+                    cp.id
+                );
+                let ceil = arch
+                    .ceiling_limit_y(p, 0.65)
+                    .expect("CP must have airtight overhead ceiling");
+                assert!(ceil - fy >= 6.0);
+            }
+
+            // NavGraph connects CP 0 -> all other CPs (1..5) with finite paths
+            for goal_cp in 1..5usize {
+                assert!(
+                    arch.nav.dist_to_cp[0][goal_cp].is_finite(),
+                    "seed {seed}: NavGraph unreachable CP 0 -> CP {goal_cp}"
+                );
+                let mut cur = 0usize;
+                let mut reached = false;
+                for _ in 0..80 {
+                    let hop = arch.nav.next_hop[cur][goal_cp];
+                    assert_ne!(hop, u8::MAX);
+                    cur = hop as usize;
+                    if arch.nav.nodes[cur].cp_id == Some(goal_cp as u8) {
+                        reached = true;
+                        break;
+                    }
+                }
+                assert!(
+                    reached,
+                    "seed {seed}: NavGraph failed routing CP 0 -> CP {goal_cp}"
+                );
+            }
+        }
+    }
 }

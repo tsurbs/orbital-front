@@ -290,7 +290,12 @@ impl NavGraph {
         Some(id)
     }
 
-    pub(crate) fn push_node_pub(&mut self, pos: Vec3, cp_id: Option<u8>, indoor: bool) -> Option<u8> {
+    pub(crate) fn push_node_pub(
+        &mut self,
+        pos: Vec3,
+        cp_id: Option<u8>,
+        indoor: bool,
+    ) -> Option<u8> {
         self.push_node(pos, cp_id, indoor)
     }
 
@@ -976,7 +981,7 @@ impl ArchitectureWorld {
         // preserving visibility (zero Voronoi/visibility ping-pong!). Once within 2.5m of `cur_nd`,
         // advance cleanly to `hop_nd`.
         let d_cur = (cur_nd.pos.xz() - pos.xz()).length();
-        if d_cur > 2.5 {
+        if d_cur > 2.5 || (self.is_indoor_base && d_cur > 0.75 && !clear_to(hop_nd.pos)) {
             Some(cur_nd.pos)
         } else {
             Some(hop_nd.pos)
@@ -2254,9 +2259,7 @@ pub fn build_architecture(map: &MapSpec, _rng: &mut Rng) -> ArchitectureWorld {
                     }
                 }
             }
-            MapArchetype::CanyonCitadel
-            | MapArchetype::MountainPass
-            | MapArchetype::IndoorBase => {
+            MapArchetype::CanyonCitadel | MapArchetype::MountainPass | MapArchetype::IndoorBase => {
                 // Enclosed Courtyard Keep: 4 corner walk-in bastions + E/W covered cloisters + N/S breach gates
                 for &(u, v) in &[
                     (-27.0f32, -25.0f32),

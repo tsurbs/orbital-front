@@ -684,4 +684,15 @@ mod tests {
         assert!(lines[1].contains("\"regime\":\"cloud_deck\""));
         assert!(lines[2].contains("\"kind\":\"summary\""));
     }
+
+    #[test]
+    fn cli_parser_supports_indoor_base_flag_and_archetype_aliases() {
+        let cfg = Config::from_args(["--indoor-base", "--seed", "77"]).expect("indoor flag");
+        assert_eq!(cfg.map_overrides.archetype, Some(MapArchetype::IndoorBase));
+        assert_eq!(cfg.seed, 77);
+        for alias in ["indoor", "indoor-base", "base", "interior", "INDOOR"] {
+            let c = Config::from_args(["--archetype", alias]).expect("indoor alias");
+            assert_eq!(c.map_overrides.archetype, Some(MapArchetype::IndoorBase));
+        }
+    }
 }

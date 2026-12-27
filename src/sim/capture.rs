@@ -983,6 +983,7 @@ fn build_indoor_capture_tour(sim: &mut Simulation, aspect: f32) -> Vec<CaptureSh
     sim.game_phase = GamePhase::Playing;
     sim.first_person = false;
     sim.cursor_locked = true;
+    sim.interact_prompt = None;
     sim.hit_marker = 0.55;
     let p_pos = Vec3::new(cp2.x - 9.0, cp2.y, cp2.z - 8.0);
     let aim_pt = Vec3::new(cp2.x + 8.0, cp2.y + 1.4, cp2.z + 6.0);
@@ -1005,13 +1006,7 @@ fn build_indoor_capture_tour(sim: &mut Simulation, aspect: f32) -> Vec<CaptureSh
         true,
         0,
     );
-    spawn_fx_bolt(
-        sim,
-        aim_pt - look * 4.0,
-        -look * 210.0,
-        false,
-        0,
-    );
+    spawn_fx_bolt(sim, aim_pt - look * 4.0, -look * 210.0, false, 0);
     push_shot(
         &mut shots,
         sim,
@@ -1056,7 +1051,11 @@ fn build_indoor_capture_tour(sim: &mut Simulation, aspect: f32) -> Vec<CaptureSh
 
     // Shot 4: Vanguard Launch Hangar Bay showing parked Starfighter & glowing Mag-Con Launch Mouth
     if let Some(bay) = sim.world.arch.hangar_bays[0] {
-        let eye = Vec3::new(bay.ship_spawn.x - 9.5, bay.ship_spawn.y + 3.2, bay.ship_spawn.z + 11.0);
+        let eye = Vec3::new(
+            bay.ship_spawn.x - 9.5,
+            bay.ship_spawn.y + 3.2,
+            bay.ship_spawn.z + 11.0,
+        );
         let target = bay.mouth_center + Vec3::new(0.0, -1.2, 0.0);
         push_shot(
             &mut shots,

@@ -234,12 +234,12 @@ impl Simulation {
 
     pub fn reset_match(&mut self) {
         let seed = self.world.seed.wrapping_add(1);
-        let keep_indoor = if self.world.map.archetype == crate::terrain_math::MapArchetype::IndoorBase
-        {
-            Some(crate::terrain_math::MapArchetype::IndoorBase)
-        } else {
-            None
-        };
+        let keep_indoor =
+            if self.world.map.archetype == crate::terrain_math::MapArchetype::IndoorBase {
+                Some(crate::terrain_math::MapArchetype::IndoorBase)
+            } else {
+                None
+            };
         let ovr = MapOverrides {
             archetype: keep_indoor,
             symmetry: self.map_overrides.symmetry,
@@ -477,13 +477,13 @@ impl Simulation {
                         .wrapping_add(1_442_695_040_888_963_407)
                         % 99_999
                         + 1;
-                    let keep_indoor =
-                        if self.world.map.archetype == crate::terrain_math::MapArchetype::IndoorBase
-                        {
-                            Some(crate::terrain_math::MapArchetype::IndoorBase)
-                        } else {
-                            None
-                        };
+                    let keep_indoor = if self.world.map.archetype
+                        == crate::terrain_math::MapArchetype::IndoorBase
+                    {
+                        Some(crate::terrain_math::MapArchetype::IndoorBase)
+                    } else {
+                        None
+                    };
                     let ovr = MapOverrides {
                         archetype: keep_indoor,
                         symmetry: self.map_overrides.symmetry,
@@ -4350,19 +4350,32 @@ fn emit_blast_door_and_hangar_visuals(
         let leaf_w = (hw - clear_half).max(0.0);
         let y_mid = door.center.y + door.door_height * 0.5;
 
-        // Animated left & right armored sliding leaves tucking into jambs
+        // Animated left & right armored sliding leaves tucking into jambs + leading-edge status trim
+        let pulse = 0.65 + 0.35 * (time * 12.0).sin();
+        let status_col = match door.state {
+            crate::world::BlastDoorState::Closed => [1.0, 0.18, 0.14, 1.0],
+            crate::world::BlastDoorState::Opening | crate::world::BlastDoorState::Closing => {
+                [1.0 * pulse, 0.72 * pulse, 0.12 * pulse, 1.0]
+            }
+            crate::world::BlastDoorState::Open => [0.20, 0.96, 0.78, 1.0],
+        };
         if leaf_w > 0.06 {
             for &side in &[-1.0f32, 1.0] {
                 let offset = side * (clear_half + leaf_w * 0.5);
-                let (pos, scale) = if door.axis_x {
+                let edge_off = side * (clear_half + 0.09);
+                let (pos, scale, epos, escale) = if door.axis_x {
                     (
                         Vec3::new(door.center.x + offset, y_mid, door.center.z),
                         [leaf_w, door.door_height - 0.08, door.thickness],
+                        Vec3::new(door.center.x + edge_off, y_mid, door.center.z),
+                        [0.14, door.door_height - 0.35, door.thickness + 0.12],
                     )
                 } else {
                     (
                         Vec3::new(door.center.x, y_mid, door.center.z + offset),
                         [door.thickness, door.door_height - 0.08, leaf_w],
+                        Vec3::new(door.center.x, y_mid, door.center.z + edge_off),
+                        [door.thickness + 0.12, door.door_height - 0.35, 0.14],
                     )
                 };
                 push_inst(
@@ -4375,18 +4388,21 @@ fn emit_blast_door_and_hangar_visuals(
                     &LEAF_MAT,
                     true,
                 );
+                // Glowing leading-edge trim travels smoothly with each sliding armored leaf
+                push_inst(
+                    opaque,
+                    MeshId::Cube,
+                    &epos,
+                    &Quat::IDENTITY,
+                    &escale,
+                    &status_col,
+                    &GLOW_MAT,
+                    false,
+                );
             }
         }
 
-        // Dynamic status bar: Red (closed) -> Pulsing Amber (opening/closing) -> Cyan/Green (open)
-        let pulse = 0.65 + 0.35 * (time * 12.0).sin();
-        let status_col = match door.state {
-            crate::world::BlastDoorState::Closed => [1.0, 0.18, 0.14, 1.0],
-            crate::world::BlastDoorState::Opening | crate::world::BlastDoorState::Closing => {
-                [1.0 * pulse, 0.72 * pulse, 0.12 * pulse, 1.0]
-            }
-            crate::world::BlastDoorState::Open => [0.20, 0.96, 0.78, 1.0],
-        };
+        // Dynamic overhead lintel status bar: Red (closed) -> Pulsing Amber (cycling) -> Cyan/Green (open)
         let lintel_pos = Vec3::new(
             door.center.x,
             door.center.y + door.door_height - 0.10,
@@ -4407,33 +4423,14 @@ fn emit_blast_door_and_hangar_visuals(
             &GLOW_MAT,
             false,
         );
-
-        // Glowing central blast interlock seam bar while sealed (`open_frac < 0.72`)
-        if !door.is_passable() {
-            let seam_scale = if door.axis_x {
-                [0.24, door.door_height - 0.55, door.thickness + 0.16]
-            } else {
-                [door.thickness + 0.16, door.door_height - 0.55, 0.24]
-            };
-            push_inst(
-                opaque,
-                MeshId::Cube,
-                &Vec3::new(door.center.x, y_mid, door.center.z),
-                &Quat::IDENTITY,
-                &seam_scale,
-                &status_col,
-                &GLOW_MAT,
-                false,
-            );
-        }
     }
 
     // Translucent glowing Mag-Con Containment Shields across Launch Hangar Bay mouths
     for bay in arch.hangar_bays.iter().flatten() {
         let fc = bay.faction.color();
-        let sh_col = [fc[0], fc[1], fc[2], 0.24];
-        let sh_mat = [0.0, 0.2, 1.65, 3.0];
-        let sc = [bay.mouth_half_w * 2.0, bay.mouth_half_h * 2.0, 0.26];
+        let sh_col = [fc[0], fc[1], fc[2], 0.11];
+        let sh_mat = [0.0, 0.2, 1.15, 3.0];
+        let sc = [bay.mouth_half_w * 2.0, bay.mouth_half_h * 2.0, 0.20];
         push_inst(
             additive,
             MeshId::Cube,
@@ -11949,6 +11946,440 @@ mod tests {
                     tank.position
                 );
             }
+        }
+    }
+
+    #[test]
+    fn indoor_base_title_cycling_reroll_and_biome_retheme() {
+        use crate::terrain_math::{BiomeId, MapArchetype};
+
+        let mut sim = Simulation::new_with_overrides(
+            42,
+            MapOverrides {
+                archetype: Some(MapArchetype::CanyonCitadel),
+                ..MapOverrides::default()
+            },
+        );
+        assert_eq!(sim.game_phase, GamePhase::Title);
+
+        // Press [M] repeatedly (press & release) until we reach INDOOR BASE
+        let mut reached = false;
+        let mut inp = InputState::default();
+        for _ in 0..MapArchetype::ALL.len() {
+            inp.begin_frame();
+            inp.set_key(Key::M, true);
+            sim.step(1.0 / 60.0, &inp);
+            inp.begin_frame();
+            inp.set_key(Key::M, false);
+            if sim.world.map.archetype == MapArchetype::IndoorBase {
+                reached = true;
+                break;
+            }
+        }
+        assert!(reached, "[M] must cycle cleanly into INDOOR BASE");
+        assert_eq!(sim.world.map.archetype.label(), "INDOOR BASE");
+        assert!(sim.world.arch.is_indoor_base);
+
+        // Title camera sits inside the soaring Central Reactor Atrium
+        let tel = TelemetrySnapshot::default();
+        let snap = sim.build_snapshot(&tel, 16.0 / 9.0);
+        assert!(
+            sim.world.arch.is_indoors(snap.camera_eye),
+            "IndoorBase Title camera must be inside Central Atrium, got {:?}",
+            snap.camera_eye
+        );
+
+        // [N] live-generates a brand-new seeded procedural indoor base floorplan
+        let prev_seed = sim.world.seed;
+        inp.begin_frame();
+        inp.set_key(Key::M, false);
+        inp.set_key(Key::N, true);
+        sim.step(1.0 / 60.0, &inp);
+        assert_ne!(sim.world.seed, prev_seed);
+        assert_eq!(sim.world.map.archetype, MapArchetype::IndoorBase);
+        assert!(sim.world.arch.is_indoor_base);
+
+        // [B] live-rethemes across all 5 facility interior palettes while staying in IndoorBase
+        let mut seen = [false; 5];
+        for _ in 0..BiomeId::ALL.len() {
+            seen[sim.world.map.biome as usize] = true;
+            inp.begin_frame();
+            inp.set_key(Key::N, false);
+            inp.set_key(Key::B, true);
+            sim.step(1.0 / 60.0, &inp);
+            inp.begin_frame();
+            inp.set_key(Key::B, false);
+            assert_eq!(sim.world.map.archetype, MapArchetype::IndoorBase);
+        }
+        assert!(
+            seen.iter().all(|&v| v),
+            "[B] must cycle all 5 biomes in IndoorBase"
+        );
+    }
+
+    #[test]
+    fn indoor_base_timed_blast_doors_timing_physics_ballistics_and_anti_crush() {
+        use crate::terrain_math::MapArchetype;
+        use crate::world::BlastDoorState;
+
+        let mut sim = Simulation::new_with_overrides(
+            42,
+            MapOverrides {
+                archetype: Some(MapArchetype::IndoorBase),
+                ..MapOverrides::default()
+            },
+        );
+        sim.game_phase = GamePhase::Playing;
+        assert!(
+            !sim.world.arch.blast_doors.is_empty(),
+            "IndoorBase must contain motorized BlastDoors"
+        );
+
+        // Move all AI troopers far away from door 0 so we test door 0 cleanly in isolation
+        let door0 = sim.world.arch.blast_doors[0];
+        let normal = if door0.axis_x { Vec3::Z } else { Vec3::X };
+        let side_a = door0.center - normal * 2.4 + Vec3::new(0.0, 0.12, 0.0);
+        let side_b = door0.center + normal * 2.4 + Vec3::new(0.0, 0.12, 0.0);
+        let far_pos = door0.center + Vec3::new(0.0, 0.12, 0.0) - normal * 22.0;
+
+        for t in sim.world.troopers.iter_mut() {
+            t.position = far_pos;
+            t.alive = false;
+        }
+        sim.world.arch.blast_doors[0].open_frac = 0.0;
+        sim.world.arch.blast_doors[0].state = BlastDoorState::Closed;
+
+        // 1. While Closed: blocks movement, blocks LOS, and blocks blaster projectiles!
+        assert_eq!(sim.world.arch.blast_doors[0].state, BlastDoorState::Closed);
+        assert!(sim.world.arch.overlaps_solid(
+            door0.center + Vec3::new(0.0, 0.12, 0.0),
+            0.65,
+            1.85
+        ));
+        assert!(
+            !sim.world.has_line_of_sight(
+                side_a + Vec3::new(0.0, 1.5, 0.0),
+                side_b + Vec3::new(0.0, 1.5, 0.0)
+            ),
+            "closed BlastDoor must block line of sight"
+        );
+        assert!(
+            sim.world
+                .raycast_solid_hit(
+                    side_a + Vec3::new(0.0, 1.5, 0.0),
+                    side_b + Vec3::new(0.0, 1.5, 0.0)
+                )
+                .is_some(),
+            "closed BlastDoor must block blaster shots & grenades"
+        );
+
+        // 2. Trigger opening by bringing player within trigger radius (~4m) -> NOT instant!
+        sim.world.player_mut().alive = true;
+        sim.world.player_mut().position = door0.center - normal * 4.0 + Vec3::new(0.0, 0.12, 0.0);
+        let idle = InputState::default();
+        for _ in 0..24 {
+            // 0.40 s (< 1.1 s): visibly opening, still < 0.72 so still solid!
+            sim.step(1.0 / 60.0, &idle);
+        }
+        let mid_door = sim.world.arch.blast_doors[0];
+        assert_eq!(mid_door.state, BlastDoorState::Opening);
+        assert!(
+            mid_door.open_frac > 0.25 && mid_door.open_frac < 0.65,
+            "BlastDoor must open smoothly over ~1.1s (not instant!), got {}",
+            mid_door.open_frac
+        );
+        assert!(
+            !mid_door.is_passable()
+                && sim
+                    .world
+                    .raycast_solid_hit(
+                        side_a + Vec3::new(0.0, 1.5, 0.0),
+                        side_b + Vec3::new(0.0, 1.5, 0.0)
+                    )
+                    .is_some(),
+            "partially open BlastDoor (<0.72) must still block shots"
+        );
+
+        // 3. After another 0.85 s (total 1.25 s > 1.1 s): fully Open -> clear passage & LOS!
+        for _ in 0..52 {
+            sim.step(1.0 / 60.0, &idle);
+        }
+        let open_door = sim.world.arch.blast_doors[0];
+        assert_eq!(open_door.state, BlastDoorState::Open);
+        assert!(open_door.is_passable());
+        assert!(
+            !sim.world
+                .arch
+                .overlaps_solid(door0.center + Vec3::new(0.0, 0.12, 0.0), 0.65, 1.85),
+            "open BlastDoor must allow unobstructed infantry passage"
+        );
+        assert!(
+            sim.world.has_line_of_sight(
+                side_a + Vec3::new(0.0, 1.5, 0.0),
+                side_b + Vec3::new(0.0, 1.5, 0.0)
+            ),
+            "open BlastDoor must allow clear LOS & fire"
+        );
+
+        // 4. Move away -> after hold timer (~3.5s) transitions to Closing; re-entering reverses!
+        sim.world.player_mut().position = far_pos;
+        for _ in 0..240 {
+            // 4.0 s -> past 3.5 s hold timer, into Closing
+            sim.step(1.0 / 60.0, &idle);
+        }
+        assert_eq!(
+            sim.world.arch.blast_doors[0].state,
+            BlastDoorState::Closing,
+            "unattended open BlastDoor must begin closing after hold timer"
+        );
+        // Re-enter doorway threshold while Closing -> anti-crush reverses immediately to Opening!
+        sim.world.player_mut().position = door0.center + Vec3::new(0.0, 0.12, 0.0);
+        sim.step(1.0 / 60.0, &idle);
+        assert_eq!(
+            sim.world.arch.blast_doors[0].state,
+            BlastDoorState::Opening,
+            "trooper entering closing BlastDoor must immediately reverse it to Opening"
+        );
+    }
+
+    #[test]
+    fn indoor_base_hangar_starfighter_launch_land_magcon_and_hull_solidity() {
+        use crate::terrain_math::MapArchetype;
+
+        let mut sim = Simulation::new_with_overrides(
+            42,
+            MapOverrides {
+                archetype: Some(MapArchetype::IndoorBase),
+                ..MapOverrides::default()
+            },
+        );
+        sim.game_phase = GamePhase::Playing;
+
+        let bay = sim.world.arch.hangar_bays[0].expect("Vanguard Launch Hangar Bay");
+        let ship_idx = sim
+            .world
+            .starfighters
+            .iter()
+            .position(|s| s.home_indoor_bay == Some(0))
+            .expect("parked Starfighter inside Vanguard Hangar Bay");
+
+        // 1. Infantry on foot CANNOT walk out through the glowing Mag-Con Launch Bay Mouth!
+        let p_mouth = Vec3::new(
+            bay.mouth_center.x,
+            bay.min.y + 0.12,
+            bay.mouth_center.z + 2.0,
+        );
+        let mv_foot = crate::physics::move_and_slide_infantry(
+            &sim.world,
+            p_mouth,
+            Vec3::new(0.0, 0.0, -14.0),
+            0.5,
+            0.65,
+            1.85,
+            true,
+            1150.0,
+        );
+        assert!(
+            mv_foot.position.z >= bay.mouth_center.z,
+            "Mag-Con HangarShield must keep infantry on foot inside the hangar (z={})",
+            mv_foot.position.z
+        );
+
+        // 2. Exterior roof & outer wall of the indoor base are solid against flying Starfighters!
+        let roof_probe = Vec3::new(0.0, 24.0 + 13.5 + 1.5, 0.0);
+        assert!(
+            crate::physics::world_colliders::arch_sphere_deepest_contact(
+                &sim.world, roof_probe, 3.8, true,
+            )
+            .is_some(),
+            "exterior base roof must collide solidly with flying Starfighters"
+        );
+
+        // 3. Board the parked Starfighter with [E] and launch straight out (W + Shift) with ZERO hits!
+        sim.world.player_mut().position = bay.ship_spawn + Vec3::new(-4.5, -2.2, 0.0);
+        let mut press_e = InputState::default();
+        press_e.set_key(Key::E, true);
+        sim.step(1.0 / 60.0, &press_e);
+        assert_eq!(
+            sim.world.player().in_ship_id,
+            Some(sim.world.starfighters[ship_idx].id),
+            "player must board parked Starfighter inside Indoor Base Hangar Bay"
+        );
+        let max_hp = sim.world.starfighters[ship_idx].max_health;
+        let max_sh = sim.world.starfighters[ship_idx].max_shield;
+
+        let mut launch = InputState::default();
+        launch.set_key(Key::W, true);
+        launch.set_key(Key::Shift, true);
+        for _ in 0..90 {
+            sim.step(1.0 / 60.0, &launch);
+        }
+        let launched = &sim.world.starfighters[ship_idx];
+        assert!(
+            launched.position.z < bay.mouth_center.z - 80.0,
+            "Starfighter must exit straight out Launch Bay Mouth into open sky, got z={}",
+            launched.position.z
+        );
+        assert!(
+            (launched.health - max_hp).abs() < 1e-3 && (launched.shield - max_sh).abs() < 1e-3,
+            "clean Hangar Bay launch must suffer ZERO wall/roof collision damage (hp={}, sh={})",
+            launched.health,
+            launched.shield
+        );
+
+        // 4. Flying back into the Hangar Bay at low speed allows [E] landing & disembarking on foot!
+        {
+            let s = &mut sim.world.starfighters[ship_idx];
+            s.position = bay.ship_spawn + Vec3::new(0.0, 1.2, 0.0);
+            s.velocity = Vec3::ZERO;
+            s.speed = 4.0;
+            s.throttle = 0.0;
+            s.boosting = false;
+        }
+        let mut land_e = InputState::default();
+        land_e.set_key(Key::E, true);
+        sim.step(1.0 / 60.0, &land_e);
+        assert!(
+            sim.world.player().in_ship_id.is_none(),
+            "player must land & disembark cleanly back inside the Indoor Base Hangar Bay"
+        );
+        assert!(
+            bay.contains(sim.world.player().position),
+            "disembarked pilot must stand safely inside the Hangar Bay, got {:?}",
+            sim.world.player().position
+        );
+    }
+
+    #[test]
+    fn indoor_base_25s_live_battle_stress_test_across_three_seeds() {
+        use crate::terrain_math::MapArchetype;
+        use crate::world::floorplan::{BASE_FLOOR_Y, CEIL_HANGAR};
+
+        for &seed in &[42u64, 7, 1337] {
+            let mut sim = Simulation::new_with_overrides(
+                seed,
+                MapOverrides {
+                    archetype: Some(MapArchetype::IndoorBase),
+                    ..MapOverrides::default()
+                },
+            );
+            sim.game_phase = GamePhase::Playing;
+            let ground_ai_count = sim
+                .world
+                .troopers
+                .iter()
+                .skip(1)
+                .filter(|t| t.cruiser_home.is_none())
+                .count();
+            assert!(
+                ground_ai_count >= 32,
+                "seed {seed}: IndoorBase must field >= 32 ground AI troopers, got {ground_ai_count}"
+            );
+            assert!(
+                sim.world.hover_tanks.is_empty(),
+                "seed {seed}: outdoor hover tanks must be disabled in IndoorBase"
+            );
+
+            let idle = InputState::default();
+            let n_troopers = sim.world.troopers.len();
+            let mut window_anchor: Vec<Vec3> =
+                sim.world.troopers.iter().map(|t| t.position).collect();
+            let mut window_secs = vec![0.0f32; n_troopers];
+            let mut pinned_events = 0usize;
+            let mut doors_opened = 0usize;
+            let mut cp_contested_or_moved = false;
+            let mut any_damage_or_death = false;
+
+            // Step 25.0 full seconds (1500 fixed 60 Hz ticks)
+            let dt = 1.0 / 60.0;
+            for tick in 0..1500usize {
+                sim.step(dt, &idle);
+
+                if tick % 15 == 0 {
+                    for door in &sim.world.arch.blast_doors {
+                        if door.open_frac > 0.5 {
+                            doors_opened += 1;
+                        }
+                    }
+                    for cp in &sim.world.command_posts {
+                        if cp.contested || (cp.spec.id == 2 && cp.capture_progress.abs() > 0.05) {
+                            cp_contested_or_moved = true;
+                        }
+                    }
+                }
+
+                for (i, t) in sim.world.troopers.iter().enumerate().skip(1) {
+                    if t.cruiser_home.is_some() {
+                        continue;
+                    }
+                    assert!(
+                        t.position.x.is_finite()
+                            && t.position.y.is_finite()
+                            && t.position.z.is_finite()
+                            && t.velocity.x.is_finite()
+                            && t.velocity.y.is_finite()
+                            && t.velocity.z.is_finite(),
+                        "seed {seed}: trooper {i} became NaN/Inf at tick {tick}"
+                    );
+                    if !t.alive || t.health < t.max_health || t.shield < t.max_shield {
+                        any_damage_or_death = true;
+                    }
+                    if !t.alive || t.in_vehicle() {
+                        window_anchor[i] = t.position;
+                        window_secs[i] = 0.0;
+                        continue;
+                    }
+                    // 100% containment strictly inside the enclosed procedural base!
+                    assert!(
+                        t.position.x.abs() <= 96.0
+                            && t.position.z.abs() <= 120.0
+                            && t.position.y >= BASE_FLOOR_Y - 1.0
+                            && t.position.y <= BASE_FLOOR_Y + CEIL_HANGAR + 1.0,
+                        "seed {seed}: trooper {i} escaped indoor base at {:?} (tick {tick})",
+                        t.position
+                    );
+                    // Track prolonged wall-pinning while actively advancing (not guarding CP / waiting on door)
+                    if t.ai_state == crate::world::InfantryAiState::AdvanceToObjective {
+                        if (t.position.xz() - window_anchor[i].xz()).length() >= 1.5 {
+                            window_anchor[i] = t.position;
+                            window_secs[i] = 0.0;
+                        } else {
+                            let near_closed_door = sim.world.arch.blast_doors.iter().any(|d| {
+                                !d.is_passable()
+                                    && (d.center.xz() - t.position.xz()).length() <= 6.0
+                            });
+                            if !near_closed_door {
+                                window_secs[i] += dt;
+                                if window_secs[i] >= 5.0 {
+                                    pinned_events += 1;
+                                    window_anchor[i] = t.position;
+                                    window_secs[i] = 0.0;
+                                }
+                            }
+                        }
+                    } else {
+                        window_anchor[i] = t.position;
+                        window_secs[i] = 0.0;
+                    }
+                }
+            }
+
+            assert!(
+                doors_opened > 0,
+                "seed {seed}: AI troopers must trigger and traverse BlastDoors during 25s battle"
+            );
+            assert!(
+                any_damage_or_death,
+                "seed {seed}: troopers must engage and deal combat damage during 25s battle"
+            );
+            assert!(
+                cp_contested_or_moved,
+                "seed {seed}: Command Posts must be contested/captured during 25s battle"
+            );
+            assert_eq!(
+                pinned_events, 0,
+                "seed {seed}: detected {pinned_events} prolonged (>=5s) wall-pinning event(s)"
+            );
         }
     }
 }
