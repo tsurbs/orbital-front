@@ -9,9 +9,10 @@ pub mod world_colliders;
 
 pub use primitives::{Contact, Obb, ray_sphere, sphere_sphere_contact};
 pub use solver::{
-    INFANTRY_MAX_SLOPE_COS, MoveResult, TANK_MAX_SLOPE_COS, find_safe_disembark_pos,
-    move_and_slide_infantry, move_and_slide_starfighter, move_and_slide_tank,
-    overlaps_any_solid_capsule, probe_ground_obstacle, raycast_camera_fraction,
+    INFANTRY_DROP_SLOPE_COS, INFANTRY_MAX_SLOPE_COS, MoveResult, TANK_DROP_SLOPE_COS,
+    TANK_MAX_SLOPE_COS, find_safe_disembark_pos, move_and_slide_infantry,
+    move_and_slide_starfighter, move_and_slide_tank, overlaps_any_solid_capsule,
+    probe_ground_obstacle, probe_terrain_drop_hazard, raycast_camera_fraction,
     resolve_static_capsule, starfighter_impact_damage,
 };
 pub use terrain::{
