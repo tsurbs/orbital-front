@@ -123,13 +123,20 @@ impl AiController {
                 continue;
             }
 
-            // Copy lightweight read fields before mutating
-            let faction = world.troopers[idx].faction;
-            let class = world.troopers[idx].class;
-            let pos = world.troopers[idx].position;
-
-            // Update timers & shield regen
-            {
+            // Update timers, shield regen, and snapshot fields with one indexed borrow
+            let (
+                faction,
+                class,
+                pos,
+                target_cp,
+                patrol_offset,
+                strafe_sign,
+                cur_yaw,
+                cur_pitch,
+                cur_fwd,
+                base_move_speed,
+                walk_phase_prev,
+            ) = {
                 let t = &mut world.troopers[idx];
                 t.fire_cooldown = (t.fire_cooldown - dt).max(0.0);
                 t.burst_pause = (t.burst_pause - dt).max(0.0);
@@ -141,78 +148,106 @@ impl AiController {
                 } else if t.shield < t.max_shield {
                     t.shield = (t.shield + 9.0 * dt).min(t.max_shield);
                 }
-            }
-
-            // Periodically pick best objective Command Post & strafe sign
-            if world.troopers[idx].decision_timer <= 0.0 {
-                let next_cp = self.pick_objective_cp(&cp_info, faction, pos);
-                let new_strafe = if self.rng.next_bool(0.5) { 1.0 } else { -1.0 };
-                let next_timer = self.rng.range_f32(1.4, 2.8);
-                let t = &mut world.troopers[idx];
-                t.target_cp = next_cp;
-                t.strafe_sign = new_strafe;
-                t.decision_timer = next_timer;
-            }
-
-            // Find closest enemy trooper or tank
-            let engage_range = match class {
-                InfantryClass::Marksman => 165.0,
-                InfantryClass::Heavy => 125.0,
-                _ => 115.0,
+                if t.decision_timer <= 0.0 {
+                    t.target_cp = self.pick_objective_cp(&cp_info, t.faction, t.position);
+                    t.strafe_sign = if self.rng.next_bool(0.5) { 1.0 } else { -1.0 };
+                    t.decision_timer = self.rng.range_f32(1.4, 2.8);
+                }
+                (
+                    t.faction,
+                    t.class,
+                    t.position,
+                    t.target_cp,
+                    t.patrol_offset,
+                    t.strafe_sign,
+                    t.yaw,
+                    t.pitch,
+                    t.forward_horizontal(),
+                    t.move_speed(),
+                    t.walk_phase,
+                )
             };
 
-            let mut best_enemy: Option<(Vec3, f32)> = None;
-            for &(other_idx, other_faction, other_pos, _) in &trooper_targets {
-                if other_idx == idx || other_faction == faction || other_faction == Faction::Neutral
-                {
-                    continue;
+            // Find closest enemy trooper or tank (preferring enemies with clear line-of-sight!)
+            let engage_range = match class {
+                InfantryClass::Marksman => 175.0,
+                InfantryClass::Heavy => 125.0,
+                InfantryClass::Engineer => 85.0,
+                InfantryClass::Trooper => 115.0,
+            };
+
+            let eye_pos = pos + Vec3::new(0.0, 1.55, 0.0);
+            let mut best_visible: Option<(Vec3, f32)> = None;
+            let mut best_occluded: Option<(Vec3, f32)> = None;
+            let mut consider_target = |aim: Vec3, d: f32, max_r: f32| {
+                if d >= max_r || best_visible.is_some_and(|(_, bd)| d >= bd) {
+                    return;
                 }
-                let d = pos.distance(other_pos);
-                if d < engage_range && best_enemy.is_none_or(|(_, bd)| d < bd) {
-                    best_enemy = Some((other_pos + Vec3::new(0.0, 1.25, 0.0), d));
+                if world.has_line_of_sight(eye_pos, aim) {
+                    best_visible = Some((aim, d));
+                } else if best_occluded.is_none_or(|(_, bd)| d < bd) {
+                    best_occluded = Some((aim, d));
+                }
+            };
+            for &(other_idx, other_faction, other_pos, _) in &trooper_targets {
+                if other_idx != idx && other_faction != faction && other_faction != Faction::Neutral
+                {
+                    consider_target(
+                        other_pos + Vec3::new(0.0, 1.25, 0.0),
+                        pos.distance(other_pos),
+                        engage_range,
+                    );
                 }
             }
             for &(tank_faction, tank_pos) in &tank_targets {
-                if tank_faction == faction || tank_faction == Faction::Neutral {
-                    continue;
-                }
-                let d = pos.distance(tank_pos);
-                if d < engage_range * 1.15 && best_enemy.is_none_or(|(_, bd)| d < bd) {
-                    best_enemy = Some((tank_pos + Vec3::new(0.0, 1.4, 0.0), d));
+                if tank_faction != faction && tank_faction != Faction::Neutral {
+                    consider_target(
+                        tank_pos + Vec3::new(0.0, 1.4, 0.0),
+                        pos.distance(tank_pos),
+                        engage_range * 1.15,
+                    );
                 }
             }
+            let (best_enemy, has_los) = if let Some(v) = best_visible {
+                (Some(v), true)
+            } else {
+                (best_occluded, false)
+            };
 
-            let target_cp = world.troopers[idx].target_cp;
-            let cp_goal = cp_info[target_cp].0 + world.troopers[idx].patrol_offset;
+            let cp_goal = cp_info[target_cp].0 + patrol_offset;
             let to_cp = cp_goal - pos;
             let cp_dist_xz = Vec3::new(to_cp.x, 0.0, to_cp.z).length();
 
             let ideal_combat_dist = match class {
-                InfantryClass::Marksman => 72.0,
-                InfantryClass::Heavy => 42.0,
-                InfantryClass::Engineer => 26.0,
+                InfantryClass::Marksman => 82.0,
+                InfantryClass::Heavy => 44.0,
+                InfantryClass::Engineer => 20.0,
                 InfantryClass::Trooper => 36.0,
             };
 
             let mut desired_move;
             let mut desired_aim_target: Option<Vec3> = None;
+            let ai_state;
 
             if let Some((enemy_aim, enemy_dist)) = best_enemy {
                 desired_aim_target = Some(enemy_aim);
                 let to_enemy =
                     Vec3::new(enemy_aim.x - pos.x, 0.0, enemy_aim.z - pos.z).normalize_or_zero();
                 let strafe_right = Vec3::new(-to_enemy.z, 0.0, to_enemy.x);
-                let strafe_sign = world.troopers[idx].strafe_sign;
 
-                if enemy_dist > ideal_combat_dist + 12.0 {
+                if !has_los {
+                    // Enemy is blocked by cover/bunker: flank laterally until LOS opens!
+                    desired_move = strafe_right * (0.95 * strafe_sign) + to_enemy * 0.45;
+                    ai_state = InfantryAiState::TakeCoverStrafe;
+                } else if enemy_dist > ideal_combat_dist + 12.0 {
                     desired_move = to_enemy * 0.8 + strafe_right * (0.45 * strafe_sign);
-                    world.troopers[idx].ai_state = InfantryAiState::EngageTarget;
+                    ai_state = InfantryAiState::EngageTarget;
                 } else if enemy_dist < ideal_combat_dist - 10.0 {
                     desired_move = -to_enemy * 0.55 + strafe_right * (0.8 * strafe_sign);
-                    world.troopers[idx].ai_state = InfantryAiState::TakeCoverStrafe;
+                    ai_state = InfantryAiState::TakeCoverStrafe;
                 } else {
                     desired_move = strafe_right * (0.85 * strafe_sign);
-                    world.troopers[idx].ai_state = InfantryAiState::TakeCoverStrafe;
+                    ai_state = InfantryAiState::TakeCoverStrafe;
                 }
 
                 // Still drift slightly toward uncaptured CP if nearby
@@ -222,12 +257,12 @@ impl AiController {
                 }
             } else if cp_dist_xz > 10.0 {
                 desired_move = Vec3::new(to_cp.x, 0.0, to_cp.z).normalize_or_zero();
-                world.troopers[idx].ai_state = InfantryAiState::AdvanceToObjective;
+                ai_state = InfantryAiState::AdvanceToObjective;
             } else {
                 // Guarding / capturing the Command Post
                 let orbit = Vec3::new(-to_cp.z, 0.0, to_cp.x).normalize_or_zero();
-                desired_move = orbit * 0.35 * world.troopers[idx].strafe_sign;
-                world.troopers[idx].ai_state = InfantryAiState::CapturePost;
+                desired_move = orbit * 0.35 * strafe_sign;
+                ai_state = InfantryAiState::CapturePost;
             }
 
             // Compute desired yaw/pitch
@@ -236,25 +271,20 @@ impl AiController {
             } else if desired_move.length_sq() > 1e-4 {
                 desired_move.normalize_or_zero()
             } else {
-                world.troopers[idx].forward_horizontal()
+                cur_fwd
             };
 
             let target_yaw = (-look_dir.x).atan2(-look_dir.z);
             let target_pitch = clamp(look_dir.y.asin(), -0.65, 0.65);
 
             // Smooth angular turn
-            let cur_yaw = world.troopers[idx].yaw;
             let yaw_diff = wrap_angle(target_yaw - cur_yaw);
             let new_yaw = cur_yaw + yaw_diff * clamp(dt * 8.5, 0.0, 1.0);
-            let new_pitch = lerp(
-                world.troopers[idx].pitch,
-                target_pitch,
-                clamp(dt * 8.5, 0.0, 1.0),
-            );
+            let new_pitch = lerp(cur_pitch, target_pitch, clamp(dt * 8.5, 0.0, 1.0));
 
             // Integrate movement and clamp to terrain + fortifications
-            let speed = world.troopers[idx].move_speed()
-                * if desired_aim_target.is_some() {
+            let speed = base_move_speed
+                * if desired_aim_target.is_some() && has_los {
                     0.78
                 } else {
                     0.95
@@ -267,33 +297,44 @@ impl AiController {
             next_pos.y = world.ground_support_y(next_pos.x, next_pos.z);
 
             let horiz_speed = move_vec.length();
-            let walk_phase = world.troopers[idx].walk_phase + horiz_speed * dt * 1.15;
+            let walk_phase = walk_phase_prev + horiz_speed * dt * 1.15;
 
-            {
+            let (can_fire, right_h, fwd_h) = {
                 let t = &mut world.troopers[idx];
+                t.ai_state = ai_state;
                 t.yaw = new_yaw;
                 t.pitch = new_pitch;
                 t.velocity = move_vec;
                 t.position = next_pos;
                 t.grounded = true;
                 t.walk_phase = walk_phase;
-            }
+                // Flip flanking direction cleanly if wedged against a bunker wall corner
+                if !has_los && next_pos.distance_sq(pos) < (speed * dt * 0.25).powi(2) {
+                    t.strafe_sign = -t.strafe_sign;
+                }
+                (
+                    t.fire_cooldown <= 0.0 && t.burst_pause <= 0.0,
+                    t.right_horizontal(),
+                    t.forward_horizontal(),
+                )
+            };
 
-            // Fire blaster bursts when aiming near enemy
-            if let Some((enemy_aim, enemy_dist)) = best_enemy
+            // Fire class-aligned blaster bursts ONLY when LOS from muzzle to target is unobstructed!
+            if has_los
+                && can_fire
                 && yaw_diff.abs() < 0.28
-                && world.troopers[idx].fire_cooldown <= 0.0
-                && world.troopers[idx].burst_pause <= 0.0
+                && let Some((enemy_aim, enemy_dist)) = best_enemy
             {
-                let muzzle = next_pos
-                    + Vec3::new(0.0, 1.38, 0.0)
-                    + world.troopers[idx].right_horizontal() * 0.26
-                    + world.troopers[idx].forward_horizontal() * 0.55;
+                let muzzle = next_pos + Vec3::new(0.0, 1.38, 0.0) + right_h * 0.26 + fwd_h * 0.55;
+                if !world.has_line_of_sight(muzzle, enemy_aim) {
+                    continue;
+                }
                 let base_dir = (enemy_aim - muzzle).normalize_or_zero();
                 let spread = match class {
-                    InfantryClass::Marksman => 0.018,
-                    InfantryClass::Heavy => 0.055,
-                    _ => 0.036,
+                    InfantryClass::Marksman => 0.015,
+                    InfantryClass::Heavy => 0.048,
+                    InfantryClass::Engineer => 0.022,
+                    InfantryClass::Trooper => 0.032,
                 };
                 let jitter = Vec3::new(
                     self.rng.range_f32(-spread, spread),
@@ -303,29 +344,47 @@ impl AiController {
                 let fire_dir = (base_dir + jitter).normalize_or_zero();
                 let (kind, bolt_speed, damage, cooldown, scale, bolt_color) =
                     infantry_bolt_profile(class, faction);
-
-                spawned_projectiles.push(Projectile {
-                    position: muzzle,
-                    origin: muzzle,
-                    velocity: fire_dir * bolt_speed,
-                    faction,
-                    kind,
-                    owner_is_player: false,
-                    damage,
-                    splash_radius: 0.0,
-                    ttl: (enemy_dist / bolt_speed + 0.6).min(2.2),
-                    max_ttl: 2.2,
-                    scale,
-                    color: bolt_color,
-                    homing_target: None,
-                });
+                let is_eng = class == InfantryClass::Engineer;
+                let ttl = if is_eng {
+                    0.95
+                } else {
+                    (enemy_dist / bolt_speed + 0.6).min(2.2)
+                };
+                let max_ttl = if is_eng { ttl } else { 2.2 };
+                let up_aim = right_h.cross(fire_dir).normalize_or_zero();
+                let pellets = if is_eng { 5 } else { 1 };
+                for i in 0..pellets {
+                    let (ox, oy) = scatter_offset(i);
+                    let d = (fire_dir + right_h * ox + up_aim * oy).normalize_or_zero();
+                    let vel = d * bolt_speed;
+                    push_ai_proj(
+                        &mut spawned_projectiles,
+                        &muzzle,
+                        &vel,
+                        faction,
+                        kind,
+                        damage,
+                        0.0,
+                        ttl,
+                        max_ttl,
+                        &scale.to_array(),
+                        &bolt_color,
+                        None,
+                    );
+                }
 
                 let t = &mut world.troopers[idx];
                 t.spawn_invuln_timer = 0.0;
                 t.fire_cooldown = cooldown;
                 if t.burst_remaining <= 1 {
-                    t.burst_remaining = self.rng.range_usize(3, 7) as u8;
-                    t.burst_pause = self.rng.range_f32(0.45, 1.05);
+                    let (b_lo, b_hi, p_lo, p_hi) = match class {
+                        InfantryClass::Heavy => (6usize, 10usize, 0.45f32, 0.90f32),
+                        InfantryClass::Marksman => (2, 4, 0.55, 1.05),
+                        InfantryClass::Engineer => (2, 4, 0.35, 0.75),
+                        InfantryClass::Trooper => (3, 7, 0.45, 0.95),
+                    };
+                    t.burst_remaining = self.rng.range_usize(b_lo, b_hi) as u8;
+                    t.burst_pause = self.rng.range_f32(p_lo, p_hi);
                 } else {
                     t.burst_remaining -= 1;
                 }
@@ -353,10 +412,31 @@ impl AiController {
             .collect();
 
         for idx in 0..world.hover_tanks.len() {
-            if !world.hover_tanks[idx].alive {
-                world.hover_tanks[idx].respawn_timer -= dt;
+            let (alive, faction, phase, pos, cur_yaw) = {
+                let tank = &mut world.hover_tanks[idx];
+                if !tank.alive {
+                    tank.respawn_timer -= dt;
+                    (false, tank.faction, 0.0, Vec3::ZERO, 0.0)
+                } else {
+                    tank.fire_cooldown = (tank.fire_cooldown - dt).max(0.0);
+                    tank.hit_flash = (tank.hit_flash - dt).max(0.0);
+                    tank.patrol_phase += dt * 0.24;
+                    if tank.shield_regen_delay > 0.0 {
+                        tank.shield_regen_delay -= dt;
+                    } else if tank.shield < tank.max_shield {
+                        tank.shield = (tank.shield + 14.0 * dt).min(tank.max_shield);
+                    }
+                    (
+                        true,
+                        tank.faction,
+                        tank.patrol_phase,
+                        tank.position,
+                        tank.yaw,
+                    )
+                }
+            };
+            if !alive {
                 if world.hover_tanks[idx].respawn_timer <= 0.0 {
-                    let faction = world.hover_tanks[idx].faction;
                     let lane_idx = usize::from(faction != Faction::Vanguard);
                     let start = world.map.tank_lanes[lane_idx][0];
                     let gy = world.map.terrain_height(start.x, start.y);
@@ -369,21 +449,7 @@ impl AiController {
                 continue;
             }
 
-            let faction = world.hover_tanks[idx].faction;
-            {
-                let tank = &mut world.hover_tanks[idx];
-                tank.fire_cooldown = (tank.fire_cooldown - dt).max(0.0);
-                tank.hit_flash = (tank.hit_flash - dt).max(0.0);
-                tank.patrol_phase += dt * 0.24;
-                if tank.shield_regen_delay > 0.0 {
-                    tank.shield_regen_delay -= dt;
-                } else if tank.shield < tank.max_shield {
-                    tank.shield = (tank.shield + 14.0 * dt).min(tank.max_shield);
-                }
-            }
-
             // Smooth patrol loop along faction's seeded corridor waypoints
-            let phase = world.hover_tanks[idx].patrol_phase;
             let lane_idx = usize::from(faction != Faction::Vanguard);
             let lane = &world.map.tank_lanes[lane_idx];
             let seg_f = (phase * 0.45).rem_euclid(4.0);
@@ -392,25 +458,26 @@ impl AiController {
             let goal = lane[wi].lerp(lane[wn], seg_f.fract());
             let (goal_x, goal_z) = (goal.x, goal.y);
 
-            let pos = world.hover_tanks[idx].position;
             let to_goal = Vec3::new(goal_x - pos.x, 0.0, goal_z - pos.z);
             let move_dir = to_goal.normalize_or_zero();
             let desired_yaw = (-move_dir.x).atan2(-move_dir.z);
-            let yaw_diff = wrap_angle(desired_yaw - world.hover_tanks[idx].yaw);
-            let new_yaw = world.hover_tanks[idx].yaw + yaw_diff * clamp(dt * 2.4, 0.0, 1.0);
+            let yaw_diff = wrap_angle(desired_yaw - cur_yaw);
+            let new_yaw = cur_yaw + yaw_diff * clamp(dt * 2.4, 0.0, 1.0);
             let vel = move_dir * 16.5;
             let mut next_pos = pos + vel * dt;
             next_pos.y = world.map.terrain_height(next_pos.x, next_pos.z) + 1.45;
 
-            // Find best target (prioritize opposing hover tank, then enemy troopers)
+            // Find best visible target (prioritize opposing hover tank, then enemy troopers)
+            let tank_eye = next_pos + Vec3::new(0.0, 2.35, 0.0);
             let mut best_target: Option<(Vec3, f32)> = None;
             for &(other_idx, other_faction, other_pos, other_alive) in &tank_positions {
                 if !other_alive || other_idx == idx || other_faction == faction {
                     continue;
                 }
                 let d = next_pos.distance(other_pos);
-                if d < 560.0 {
-                    best_target = Some((other_pos + Vec3::new(0.0, 1.4, 0.0), d));
+                let aim = other_pos + Vec3::new(0.0, 1.4, 0.0);
+                if d < 560.0 && world.has_line_of_sight(tank_eye, aim) {
+                    best_target = Some((aim, d));
                 }
             }
             if best_target.is_none() {
@@ -420,23 +487,24 @@ impl AiController {
                     }
                     let d = next_pos.distance(tp);
                     if d < 240.0 && best_target.is_none_or(|(_, bd)| d < bd) {
-                        best_target = Some((tp + Vec3::new(0.0, 1.1, 0.0), d));
+                        let aim = tp + Vec3::new(0.0, 1.1, 0.0);
+                        if world.has_line_of_sight(tank_eye, aim) {
+                            best_target = Some((aim, d));
+                        }
                     }
                 }
             }
 
-            {
-                let tank = &mut world.hover_tanks[idx];
-                tank.yaw = new_yaw;
-                tank.position = next_pos;
-                tank.velocity = vel;
-            }
+            let tank = &mut world.hover_tanks[idx];
+            tank.yaw = new_yaw;
+            tank.position = next_pos;
+            tank.velocity = vel;
 
             if let Some((target_pos, dist)) = best_target {
                 let to_t = (target_pos - (next_pos + Vec3::new(0.0, 2.2, 0.0))).normalize_or_zero();
-                world.hover_tanks[idx].turret_yaw = (-to_t.x).atan2(-to_t.z);
+                tank.turret_yaw = (-to_t.x).atan2(-to_t.z);
 
-                if world.hover_tanks[idx].fire_cooldown <= 0.0 {
+                if tank.fire_cooldown <= 0.0 {
                     let muzzle = next_pos + Vec3::new(0.0, 2.35, 0.0) + to_t * 5.2;
                     let spread = Vec3::new(
                         self.rng.range_f32(-0.02, 0.02),
@@ -449,22 +517,21 @@ impl AiController {
                     } else {
                         [1.0, 0.30, 0.22, 1.0]
                     };
-                    spawned.push(Projectile {
-                        position: muzzle,
-                        origin: muzzle,
-                        velocity: fire_dir * 260.0,
+                    push_ai_proj(
+                        &mut spawned,
+                        &muzzle,
+                        &(fire_dir * 260.0),
                         faction,
-                        kind: ProjectileKind::TankShell,
-                        owner_is_player: false,
-                        damage: 65.0,
-                        splash_radius: 6.5,
-                        ttl: (dist / 260.0 + 0.8).min(3.0),
-                        max_ttl: 3.0,
-                        scale: Vec3::new(1.3, 1.3, 2.2),
-                        color,
-                        homing_target: None,
-                    });
-                    world.hover_tanks[idx].fire_cooldown = self.rng.range_f32(1.4, 2.1);
+                        ProjectileKind::TankShell,
+                        65.0,
+                        6.5,
+                        (dist / 260.0 + 0.8).min(3.0),
+                        3.0,
+                        &[1.3, 1.3, 2.2],
+                        &color,
+                        None,
+                    );
+                    tank.fire_cooldown = self.rng.range_f32(1.4, 2.1);
                 }
             }
         }
@@ -512,9 +579,16 @@ impl AiController {
             }
 
             if !world.starfighters[idx].alive {
-                world.starfighters[idx].respawn_timer -= dt;
+                let faction = world.starfighters[idx].faction;
+                let home_ci = usize::from(faction != Faction::Vanguard);
+                let engines_alive = world
+                    .capital_ships
+                    .get(home_ci)
+                    .is_none_or(|c| c.engines_alive());
+                // Destroyed Cruiser Engines slow AI fighter orbital reinforcements by 1.5x (+50%!)
+                let rate = if engines_alive { 1.0 } else { 1.0 / 1.5 };
+                world.starfighters[idx].respawn_timer -= dt * rate;
                 if world.starfighters[idx].respawn_timer <= 0.0 {
-                    let faction = world.starfighters[idx].faction;
                     let home = if faction == Faction::Vanguard {
                         world.capital_ships[0].position
                     } else {
@@ -732,21 +806,21 @@ impl AiController {
                     for &wing in &[-3.6f32, 3.6] {
                         let muzzle = new_pos + right * wing + new_fwd * 4.5;
                         let bolt_dir = (aim_pt - muzzle).normalize_or_zero();
-                        spawned.push(Projectile {
-                            position: muzzle,
-                            origin: muzzle,
-                            velocity: bolt_dir * 540.0,
+                        let vel = bolt_dir * 540.0;
+                        push_ai_proj(
+                            &mut spawned,
+                            &muzzle,
+                            &vel,
                             faction,
-                            kind: ProjectileKind::FighterLaser,
-                            owner_is_player: false,
-                            damage: 18.0,
-                            splash_radius: 1.5,
-                            ttl: 1.85,
-                            max_ttl: 1.85,
-                            scale: Vec3::new(0.95, 0.95, 2.0),
-                            color,
-                            homing_target: None,
-                        });
+                            ProjectileKind::FighterLaser,
+                            18.0,
+                            1.5,
+                            1.85,
+                            1.85,
+                            &[0.95, 0.95, 2.0],
+                            &color,
+                            None,
+                        );
                     }
                     world.starfighters[idx].fire_cooldown = self.rng.range_f32(0.28, 0.52);
 
@@ -756,21 +830,21 @@ impl AiController {
                         && self.rng.next_bool(0.18)
                     {
                         let mpos = new_pos + new_fwd * 5.0 - new_rot.up() * 1.2;
-                        spawned.push(Projectile {
-                            position: mpos,
-                            origin: mpos,
-                            velocity: new_fwd * 240.0,
+                        let mvel = new_fwd * 240.0;
+                        push_ai_proj(
+                            &mut spawned,
+                            &mpos,
+                            &mvel,
                             faction,
-                            kind: ProjectileKind::Missile,
-                            owner_is_player: false,
-                            damage: 55.0,
-                            splash_radius: 10.0,
-                            ttl: 4.0,
-                            max_ttl: 4.0,
-                            scale: Vec3::new(1.3, 1.3, 2.4),
-                            color: [1.0, 0.78, 0.25, 1.0],
-                            homing_target: lock_opt,
-                        });
+                            ProjectileKind::Missile,
+                            55.0,
+                            10.0,
+                            4.0,
+                            4.0,
+                            &[1.3, 1.3, 2.4],
+                            &[1.0, 0.78, 0.25, 1.0],
+                            lock_opt,
+                        );
                         world.starfighters[idx].missile_cooldown = 7.5;
                     }
                 }
@@ -801,36 +875,35 @@ impl AiController {
             let enemy_pos = world.capital_ships[enemy_idx].position;
             let enemy_rot = world.capital_ships[enemy_idx].rotation;
 
-            // Regenerate shields if ShieldGenerator is alive
-            {
-                let ship = &mut world.capital_ships[idx];
-                ship.shield_flash = (ship.shield_flash - dt).max(0.0);
-                ship.broadside_cooldown -= dt;
-                ship.flak_cooldown -= dt;
-                for sub in &mut ship.subsystems {
-                    sub.hit_flash = (sub.hit_flash - dt).max(0.0);
-                    if sub.destroyed {
-                        sub.smoke_timer -= dt;
-                    }
-                }
-
-                if ship.shield_generator_alive() {
-                    if ship.shield_regen_delay > 0.0 {
-                        ship.shield_regen_delay -= dt;
-                    } else if ship.shield < ship.max_shield {
-                        ship.shield = (ship.shield + 26.0 * dt).min(ship.max_shield);
-                    }
-                } else {
-                    ship.shield = 0.0;
+            // Regenerate shields & step cruiser broadside/flak with one indexed borrow
+            let ship = &mut world.capital_ships[idx];
+            ship.shield_flash = (ship.shield_flash - dt).max(0.0);
+            ship.broadside_cooldown -= dt;
+            ship.flak_cooldown -= dt;
+            for sub in &mut ship.subsystems {
+                sub.hit_flash = (sub.hit_flash - dt).max(0.0);
+                if sub.destroyed {
+                    sub.smoke_timer -= dt;
                 }
             }
 
-            let faction = world.capital_ships[idx].faction;
-            let turrets_alive = world.capital_ships[idx].turrets_alive();
-            let bridge_alive = world.capital_ships[idx].bridge_alive();
+            if ship.shield_generator_alive() {
+                if ship.shield_regen_delay > 0.0 {
+                    ship.shield_regen_delay -= dt;
+                } else if ship.shield < ship.max_shield {
+                    ship.shield = (ship.shield + 26.0 * dt).min(ship.max_shield);
+                }
+            } else {
+                ship.shield = 0.0;
+            }
+
+            let faction = ship.faction;
+            let turrets_alive = ship.turrets_alive();
+            let bridge_alive = ship.bridge_alive();
+            let cd_mul = if turrets_alive { 1.0 } else { 4.0 };
 
             // Dramatic long-range Turbolaser Broadside volleys across orbit!
-            if world.capital_ships[idx].broadside_cooldown <= 0.0 {
+            if ship.broadside_cooldown <= 0.0 {
                 let volley = if turrets_alive { 3 } else { 1 };
                 let color = if faction == Faction::Vanguard {
                     [0.24, 0.85, 1.0, 1.0]
@@ -849,7 +922,7 @@ impl AiController {
                         self.rng.range_f32(14.0, 32.0),
                         self.rng.range_f32(-110.0, 60.0),
                     );
-                    let origin = world.capital_ships[idx].local_to_world(local_origin);
+                    let origin = ship.local_to_world(local_origin);
                     let spread_scale = if bridge_alive { 48.0 } else { 115.0 };
                     let target_local = Vec3::new(
                         self.rng.range_f32(-spread_scale, spread_scale),
@@ -858,43 +931,37 @@ impl AiController {
                     );
                     let target_world = enemy_pos + enemy_rot.mul_vec3(target_local);
                     let dir = (target_world - origin).normalize_or_zero();
-                    let speed = 520.0;
 
-                    spawned.push(Projectile {
-                        position: origin,
-                        origin,
-                        velocity: dir * speed,
+                    let vel = dir * 520.0;
+                    push_ai_proj(
+                        &mut spawned,
+                        &origin,
+                        &vel,
                         faction,
-                        kind: ProjectileKind::Turbolaser,
-                        owner_is_player: false,
-                        damage: 14.0,
-                        splash_radius: 14.0,
-                        ttl: 3.0,
-                        max_ttl: 3.0,
-                        scale: Vec3::new(9.5, 9.5, 20.0),
-                        color,
-                        homing_target: None,
-                    });
+                        ProjectileKind::Turbolaser,
+                        14.0,
+                        14.0,
+                        3.0,
+                        3.0,
+                        &[9.5, 9.5, 20.0],
+                        &color,
+                        None,
+                    );
                 }
 
-                world.capital_ships[idx].broadside_cooldown = if turrets_alive {
-                    self.rng.range_f32(0.85, 1.45)
-                } else {
-                    self.rng.range_f32(2.6, 3.8)
-                };
+                ship.broadside_cooldown = self.rng.range_f32(0.85, 1.45) * cd_mul;
             }
 
-            // Defensive flak against nearby enemy starfighters
-            if turrets_alive && world.capital_ships[idx].flak_cooldown <= 0.0 {
-                let ship_pos = world.capital_ships[idx].position;
+            // Defensive flak against nearby enemy starfighters (4.0x slower when Turrets destroyed!)
+            if ship.flak_cooldown <= 0.0 {
+                let ship_pos = ship.position;
                 if let Some(&(_, fpos, _, _)) = fighter_snap.iter().find(|&&(ff, fp, alive, pk)| {
                     alive
                         && pk != PilotKind::Parked
                         && ff != faction
                         && fp.distance(ship_pos) < 680.0
                 }) {
-                    let origin =
-                        world.capital_ships[idx].local_to_world(Vec3::new(0.0, 30.0, -55.0));
+                    let origin = ship.local_to_world(Vec3::new(0.0, 30.0, -55.0));
                     let jitter = if bridge_alive { 0.05 } else { 0.14 };
                     let dir = ((fpos - origin).normalize_or_zero()
                         + Vec3::new(
@@ -908,22 +975,22 @@ impl AiController {
                     } else {
                         [1.0, 0.36, 0.22, 1.0]
                     };
-                    spawned.push(Projectile {
-                        position: origin,
-                        origin,
-                        velocity: dir * 480.0,
+                    let vel = dir * 480.0;
+                    push_ai_proj(
+                        &mut spawned,
+                        &origin,
+                        &vel,
                         faction,
-                        kind: ProjectileKind::Turbolaser,
-                        owner_is_player: false,
-                        damage: 16.0,
-                        splash_radius: 6.0,
-                        ttl: 1.9,
-                        max_ttl: 1.9,
-                        scale: Vec3::new(2.8, 2.8, 7.5),
-                        color,
-                        homing_target: None,
-                    });
-                    world.capital_ships[idx].flak_cooldown = self.rng.range_f32(0.75, 1.35);
+                        ProjectileKind::Turbolaser,
+                        16.0,
+                        6.0,
+                        1.9,
+                        1.9,
+                        &[2.8, 2.8, 7.5],
+                        &color,
+                        None,
+                    );
+                    ship.flak_cooldown = self.rng.range_f32(0.75, 1.35) * cd_mul;
                 }
             }
         }
@@ -990,6 +1057,50 @@ pub fn wrap_angle(mut a: f32) -> f32 {
     a
 }
 
+#[inline]
+fn scatter_offset(i: usize) -> (f32, f32) {
+    match i {
+        1 => (-0.032, 0.0),
+        2 => (0.032, 0.0),
+        3 => (0.0, 0.032),
+        4 => (0.0, -0.032),
+        _ => (0.0, 0.0),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+#[inline(never)]
+fn push_ai_proj(
+    out: &mut Vec<Projectile>,
+    position: &Vec3,
+    velocity: &Vec3,
+    faction: Faction,
+    kind: ProjectileKind,
+    damage: f32,
+    splash_radius: f32,
+    ttl: f32,
+    max_ttl: f32,
+    scale: &[f32; 3],
+    color: &[f32; 4],
+    homing_target: Option<LockTarget>,
+) {
+    out.push(Projectile {
+        position: *position,
+        origin: *position,
+        velocity: *velocity,
+        faction,
+        kind,
+        owner_is_player: false,
+        damage,
+        splash_radius,
+        ttl,
+        max_ttl,
+        scale: Vec3::from_array(*scale),
+        color: *color,
+        homing_target,
+    });
+}
+
 fn infantry_bolt_profile(
     class: InfantryClass,
     faction: Faction,
@@ -1002,18 +1113,18 @@ fn infantry_bolt_profile(
     match class {
         InfantryClass::Heavy => (
             ProjectileKind::HeavyBolt,
-            195.0,
+            220.0,
             14.0,
-            0.13,
-            Vec3::new(0.75, 0.75, 1.25),
+            0.115,
+            Vec3::new(0.78, 0.78, 1.35),
             color,
         ),
         InfantryClass::Marksman => (
             ProjectileKind::SniperBolt,
-            340.0,
-            42.0,
-            0.68,
-            Vec3::new(0.60, 0.60, 2.2),
+            440.0,
+            52.0,
+            0.62,
+            Vec3::new(0.62, 0.62, 2.5),
             if faction == Faction::Vanguard {
                 [0.45, 0.96, 1.0, 1.0]
             } else {
@@ -1021,19 +1132,19 @@ fn infantry_bolt_profile(
             },
         ),
         InfantryClass::Engineer => (
-            ProjectileKind::InfantryBlaster,
-            180.0,
-            22.0,
-            0.26,
-            Vec3::new(0.70, 0.70, 1.0),
+            ProjectileKind::ScatterPellet,
+            205.0,
+            10.0,
+            0.45,
+            Vec3::new(0.60, 0.60, 1.05),
             color,
         ),
         InfantryClass::Trooper => (
             ProjectileKind::InfantryBlaster,
-            225.0,
-            18.0,
-            0.19,
-            Vec3::new(0.65, 0.65, 1.35),
+            240.0,
+            19.0,
+            0.18,
+            Vec3::new(0.65, 0.65, 1.40),
             color,
         ),
     }

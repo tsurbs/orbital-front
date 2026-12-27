@@ -740,7 +740,7 @@ pub struct Projectile {
 
 impl Projectile {
     /// Effective damage after range falloff (Scatter Blaster CQB falloff: 1.0x <=28m -> 0.35x >=65m).
-    #[inline]
+    #[inline(never)]
     pub fn effective_damage(&self, hit_pos: Vec3) -> f32 {
         if self.kind == ProjectileKind::ScatterPellet {
             let dist = self.origin.distance(hit_pos);

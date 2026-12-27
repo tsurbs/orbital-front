@@ -426,19 +426,16 @@ pub fn step_projectiles_and_explosions(dt: f32, world: &mut World, state: &mut M
                             0.35,
                         );
                         if proj.owner_is_player {
-                            if headshot {
-                                state.on_player_kill(0.58, "HEADSHOT", 125, proj.faction);
-                                state.push_feed_parts(
-                                    &["PLAYER HEADSHOT ", victim_fac.name(), " ", victim_class],
-                                    proj.faction,
-                                );
+                            let (km, lbl, pts, verb) = if headshot {
+                                (0.58, "HEADSHOT", 125, "PLAYER HEADSHOT ")
                             } else {
-                                state.on_player_kill(0.4, "ELIMINATION", 100, proj.faction);
-                                state.push_feed_parts(
-                                    &["PLAYER ELIMINATED ", victim_fac.name(), " ", victim_class],
-                                    proj.faction,
-                                );
-                            }
+                                (0.4, "ELIMINATION", 100, "PLAYER ELIMINATED ")
+                            };
+                            state.on_player_kill(km, lbl, pts, proj.faction);
+                            state.push_feed_parts(
+                                &[verb, victim_fac.name(), " ", victim_class],
+                                proj.faction,
+                            );
                         }
                     } else {
                         push_exp(
