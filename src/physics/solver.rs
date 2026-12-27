@@ -215,9 +215,19 @@ pub fn move_and_slide_infantry(
             let on_artificial_deck = pad_y.is_some_and(|py| py >= fp.center_y - 0.15)
                 || arch_y.is_some_and(|ay| ay >= fp.center_y - 0.15);
 
+            let in_water_shore = matches!(
+                world.map.liquid_kind,
+                crate::terrain_math::LiquidKind::Water | crate::terrain_math::LiquidKind::IceWater
+            ) && world.map.liquid_level.is_some_and(|ly| pos.y <= ly + 0.35);
+            let slope_cos_lim = if in_water_shore {
+                0.56 // ~56 deg exit climb so wading/swimming troopers never trap on riverbanks!
+            } else {
+                INFANTRY_MAX_SLOPE_COS
+            };
+
             // Check steep hill intrusion: block uphill motion into cliffs > 46 deg & slide along contour!
             if !on_artificial_deck
-                && fp.steepest_normal.y < INFANTRY_MAX_SLOPE_COS
+                && fp.steepest_normal.y < slope_cos_lim
                 && (pos.y <= fp.max_y + 0.15 || pos.y <= fp.center_y + 0.15)
             {
                 let h_rise = fp.max_y - prev_pos.y;
@@ -1118,7 +1128,7 @@ pub fn raycast_camera_fraction(world: &World, pivot: Vec3, desired_eye: Vec3) ->
     }
 
     if hit {
-        clamp((best_t - 0.38).max(0.42) / dist, 0.12, 1.0)
+        clamp((best_t - 0.38).max(0.42) / dist, 0.04, 1.0)
     } else {
         1.0
     }
@@ -1387,16 +1397,30 @@ pub fn probe_ground_obstacle(
                 (cx + right.x * flank_off, cz + right.z * flank_off),
                 (cx - right.x * flank_off, cz - right.z * flank_off),
             ];
+            let water_bed_limit = if !is_vehicle
+                && matches!(
+                    world.map.liquid_kind,
+                    crate::terrain_math::LiquidKind::Water
+                        | crate::terrain_math::LiquidKind::IceWater
+                ) {
+                world.map.liquid_level.map(|ly| ly + 0.25)
+            } else {
+                None
+            };
             let lava_limit =
                 if !is_vehicle && world.map.liquid_kind == crate::terrain_math::LiquidKind::Lava {
-                    world.map.liquid_level.map(|ly| ly + 0.15)
+                    world.map.liquid_level.map(|ly| ly - 0.30)
                 } else {
                     None
                 };
+            let feet_y = origin.y - 0.72;
             for &(sx, sz) in &samples {
                 let (sy, sn) = world.terrain.sample(&world.map, sx, sz);
-                let steep_hit = sn.y < min_slope_cos && (dir.x * sn.x + dir.z * sn.z) < -0.05;
-                let lava_hit = lava_limit.is_some_and(|ll| sy < ll);
+                let submerged_water = water_bed_limit.is_some_and(|wl| sy < wl);
+                let steep_hit = !submerged_water
+                    && sn.y < min_slope_cos
+                    && (dir.x * sn.x + dir.z * sn.z) < -0.05;
+                let lava_hit = lava_limit.is_some_and(|ll| sy < ll && sy < feet_y - 0.10);
                 if steep_hit || lava_hit {
                     let on_deck = landing_pad_support_y(world, sx, sz)
                         .is_some_and(|py| py >= sy - 0.15)

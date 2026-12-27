@@ -3,7 +3,7 @@
 
 use crate::math::{Mat4, Quat, Rng, TAU, Vec2, Vec3, clamp};
 use crate::physics::Obb;
-use crate::terrain_math::{BiomeId, MapArchetype, MapSpec};
+use crate::terrain_math::{BiomeId, MapSpec};
 pub use crate::terrain_math::{fbm2d, perlin2d, ridged_fbm2d};
 use crate::types::{MeshId, RenderInstance};
 use crate::world::{ArchitectureWorld, StructureProp};
@@ -288,6 +288,16 @@ fn is_clear_of_world(
             && z >= prop.aabb.min.z - s_pad
             && z <= prop.aabb.max.z + s_pad
         {
+            return false;
+        }
+    }
+
+    // 7. Outdoor NavGraph waypoints (never place trees/rocks directly onto AI routing nodes!)
+    let nav_r2 = (4.5 + footprint_r).powi(2);
+    for nd in &arch.nav.nodes {
+        let dx = x - nd.pos.x;
+        let dz = z - nd.pos.z;
+        if dx * dx + dz * dz < nav_r2 {
             return false;
         }
     }
@@ -893,7 +903,7 @@ pub fn generate_natural_obstacles(
     arch: &ArchitectureWorld,
     structures: &[StructureProp],
 ) -> (Vec<NaturalObstacle>, Vec<RenderInstance>) {
-    if map.archetype == MapArchetype::IndoorBase || arch.is_indoor_base {
+    if map.is_indoor() || arch.is_indoor_base {
         return (Vec::new(), Vec::new());
     }
 
@@ -1067,7 +1077,9 @@ mod tests {
         raycast_camera_fraction,
     };
     use crate::sim::combat::{MatchState, step_projectiles_and_explosions};
-    use crate::terrain_math::{BuildingDensity, IndoorLayoutKind, MapOverrides};
+    use crate::terrain_math::{
+        BuildingDensity, IndoorLayoutKind, MapArchetype, MapOverrides, MapSize,
+    };
     use crate::types::Faction;
     use crate::world::{PilotKind, Projectile, ProjectileKind, World};
 
@@ -1236,12 +1248,12 @@ mod tests {
 
     #[test]
     fn clearance_invariants_across_outdoor_seeds_densities_and_indoor_skip() {
-        // 1. IndoorBase must strictly generate ZERO outdoor trees/rocks across all 6 indoor layouts
+        // 1. BuildingDensity::Indoor must strictly generate ZERO outdoor trees/rocks across all 6 indoor layouts
         for (i, layout) in IndoorLayoutKind::ALL.iter().enumerate() {
             let map = MapSpec::generate(
                 500 + (i as u64) * 19,
                 MapOverrides {
-                    archetype: Some(MapArchetype::IndoorBase),
+                    building_density: Some(BuildingDensity::Indoor),
                     indoor_layout: Some(*layout),
                     ..MapOverrides::default()
                 },
@@ -1249,23 +1261,21 @@ mod tests {
             let world = World::from_map(map);
             assert!(
                 world.natural_obstacles.is_empty() && world.natural_visuals.is_empty(),
-                "IndoorBase {layout:?} must have zero outdoor trees/rocks"
+                "Indoor {layout:?} must have zero outdoor trees/rocks"
             );
         }
 
-        // 2. Outdoor clearance invariants across all 5 archetypes, all 5 biomes, and Urban density
-        let densities = [
-            BuildingDensity::Normal,
-            BuildingDensity::Dense,
-            BuildingDensity::Urban,
-        ];
+        // 2. Outdoor & Mixed clearance invariants across all 5 archetypes, all 5 biomes, and all 3 MapSizes
+        let densities = [BuildingDensity::Outdoor, BuildingDensity::Mixed];
+        let sizes = [MapSize::Small, MapSize::Medium, MapSize::Large];
         for i in 0..15usize {
             let map = MapSpec::generate(
                 42 + (i as u64) * 131,
                 MapOverrides {
-                    archetype: Some(MapArchetype::OUTDOOR[i % 5]),
+                    archetype: Some(MapArchetype::ALL[i % 5]),
                     biome: Some(BiomeId::ALL[i % 5]),
-                    building_density: Some(densities[i % 3]),
+                    building_density: Some(densities[i % 2]),
+                    map_size: Some(sizes[i % 3]),
                     ..MapOverrides::default()
                 },
             );
@@ -1881,11 +1891,11 @@ mod tests {
             }
         }
 
-        // IndoorBase strictly has LiquidKind::None and liquid_level == None
+        // BuildingDensity::Indoor strictly has LiquidKind::None and liquid_level == None
         let indoor_map = MapSpec::generate(
             42,
             MapOverrides {
-                archetype: Some(MapArchetype::IndoorBase),
+                building_density: Some(BuildingDensity::Indoor),
                 ..MapOverrides::default()
             },
         );

@@ -431,6 +431,31 @@ pub struct FloorplanRect {
     pub kind: u8,
 }
 
+/// Live timed Blast Door status projected for corner minimap and expanded tactical map (PRD 029).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct BlastDoorHud {
+    pub x: f32,
+    pub z: f32,
+    pub half_w: f32,
+    pub axis_x: bool,
+    /// `0` = Closed (Red), `1` = Opening/Closing (Amber), `2` = Open (Cyan).
+    pub status: u8,
+    pub open_frac: f32,
+}
+
+/// Lightweight oriented 2D footprint in player-heading radar space for capital cruiser
+/// interiors (`0..=4`), outdoor buildings (`5`), and landing pads (`6`) (PRD 029).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct MinimapBox {
+    pub rel_x: f32,
+    pub rel_z: f32,
+    pub half_x: f32,
+    pub half_z: f32,
+    pub ux: f32,
+    pub uy: f32,
+    pub kind: u8,
+}
+
 /// Shared pure-math logical layout and pixel-accurate hit-testing for `GamePhase::Respawn`.
 pub mod respawn_layout {
     use super::ORBITAL_SPAWN_ID;
@@ -843,12 +868,23 @@ pub struct HudState {
     pub orbital_spawn_available: bool,
     pub weather_label: &'static str,
     pub density_label: &'static str,
+    pub map_size_label: &'static str,
     // Performance-Unlocked Bonus Classes state (PRD 021)
     pub player_score: u32,
     pub cloak_frac: f32,
     pub jet_fuel: f32,
     pub unlocked_jet: bool,
     pub unlocked_infiltrator: bool,
+    // Live Indoor Floorplan Minimap & Expandable Full-Map Tactical Overlay (PRD 029)
+    pub map_expanded: bool,
+    pub radar_player_pos: Vec2,
+    pub player_map_pos: Vec2,
+    pub map_extent: f32,
+    pub floorplan_rects: Vec<FloorplanRect>,
+    pub blast_doors: Vec<BlastDoorHud>,
+    pub minimap_boxes: Vec<MinimapBox>,
+    pub map_buildings: Vec<FloorplanRect>,
+    pub hangar_mouths: [Option<(Vec2, Vec2, Faction)>; 2],
 }
 
 impl Default for HudState {
@@ -942,12 +978,22 @@ impl Default for HudState {
             hovered_spawn_id: None,
             orbital_spawn_available: false,
             weather_label: "CLEAR SKIES",
-            density_label: "NORMAL",
+            density_label: "MIXED",
+            map_size_label: "MEDIUM",
             player_score: 0,
             cloak_frac: 0.0,
             jet_fuel: 1.0,
             unlocked_jet: false,
             unlocked_infiltrator: false,
+            map_expanded: false,
+            radar_player_pos: Vec2::ZERO,
+            player_map_pos: Vec2::new(0.5, 0.5),
+            map_extent: 420.0,
+            floorplan_rects: Vec::new(),
+            blast_doors: Vec::new(),
+            minimap_boxes: Vec::new(),
+            map_buildings: Vec::new(),
+            hangar_mouths: [None, None],
         }
     }
 }

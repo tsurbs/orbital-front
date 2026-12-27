@@ -56,7 +56,7 @@ impl World {
         let mut rng_props = Rng::from_seed(seed ^ 0x574F_524C_445F_3031);
         let mut rng_units = Rng::from_seed(seed ^ 0x574F_524C_445F_554E);
 
-        let is_indoor = map.archetype == crate::terrain_math::MapArchetype::IndoorBase;
+        let is_indoor = map.is_indoor();
         let terrain = TerrainCollider::from_map(&map);
         let arch = ArchitectureWorld::generate(&map, &mut rng_props);
 
@@ -561,6 +561,9 @@ impl World {
     ) -> Vec3 {
         let bx = clamp(anchor.x, -1080.0, 1080.0);
         let bz = clamp(anchor.z, -1080.0, 1080.0);
+        if self.map.terrain_normal(bx, bz).y < 0.84 {
+            return self.safe_spawn_point_for_cp(fallback_cp, preferred_dir, faction, seed_angle);
+        }
         let mut pos = Vec3::new(bx, self.ground_support_y(bx, bz), bz);
         if !self.overlaps_any_structure(pos, 0.85, 1.85) {
             return pos;
@@ -569,7 +572,9 @@ impl World {
             pos = self.resolve_structure_collision(pos, 1.35, 1.85);
             pos.y = self.ground_support_y(pos.x, pos.z);
         }
-        if !self.overlaps_any_structure(pos, 0.5, 1.85) {
+        if self.map.terrain_normal(pos.x, pos.z).y >= 0.84
+            && !self.overlaps_any_structure(pos, 0.5, 1.85)
+        {
             return pos;
         }
         self.safe_spawn_point_for_cp(fallback_cp, preferred_dir, faction, seed_angle)
@@ -1233,6 +1238,7 @@ fn build_fortifications(
         (ox * c + oz * s, -ox * s + oz * c)
     };
 
+    let is_outdoor = map.building_density == crate::terrain_math::BuildingDensity::Outdoor;
     for cp in command_posts {
         let tint = match cp.owner {
             Faction::Vanguard => [0.76, 0.82, 0.90, 1.0],
@@ -1242,26 +1248,29 @@ fn build_fortifications(
         let (cx, cz) = (cp.position.x, cp.position.z);
 
         let to_c = Vec2::new(cp2.x - cx, cp2.z - cz).normalize_or_zero();
-        let (layout, frame_yaw, yaw_base): (&[FortEntry], f32, f32) = if cp.spec.id == center_id {
-            (&CITADEL, axis_yaw, axis_yaw)
-        } else if cp.spec.id == van_id || cp.spec.id == dom_id {
-            let fwd_yaw = (-to_c.x).atan2(-to_c.y);
-            (&BASE, fwd_yaw + PI, fwd_yaw)
-        } else {
-            (&FLANK, (-to_c.y).atan2(to_c.x), (-to_c.x).atan2(-to_c.y))
-        };
-        for &(k, ox, oz, dyaw) in layout {
-            let (rx, rz) = rot_offset(ox, oz, frame_yaw);
-            push_struct(
-                map,
-                arch,
-                &mut props,
-                k,
-                cx + rx,
-                cz + rz,
-                yaw_base + dyaw,
-                &tint,
-            );
+        if !is_outdoor {
+            let (layout, frame_yaw, yaw_base): (&[FortEntry], f32, f32) = if cp.spec.id == center_id
+            {
+                (&CITADEL, axis_yaw, axis_yaw)
+            } else if cp.spec.id == van_id || cp.spec.id == dom_id {
+                let fwd_yaw = (-to_c.x).atan2(-to_c.y);
+                (&BASE, fwd_yaw + PI, fwd_yaw)
+            } else {
+                (&FLANK, (-to_c.y).atan2(to_c.x), (-to_c.x).atan2(-to_c.y))
+            };
+            for &(k, ox, oz, dyaw) in layout {
+                let (rx, rz) = rot_offset(ox, oz, frame_yaw);
+                push_struct(
+                    map,
+                    arch,
+                    &mut props,
+                    k,
+                    cx + rx,
+                    cz + rz,
+                    yaw_base + dyaw,
+                    &tint,
+                );
+            }
         }
         if cp.spec.id == center_id {
             for k in 0..6 {
@@ -1350,15 +1359,22 @@ fn build_fortifications(
         }
     }
 
-    // Biome-tinted natural rock outcrops / boulder cover across tightened battlefield flanks
+    // Biome-tinted natural rock outcrops / boulder cover scaled cleanly with MapSize
     let bcol = map.biome.def().boulder;
+    let map_scale = map.map_size.outdoor_scale();
+    let target_boulders = match map.map_size {
+        crate::terrain_math::MapSize::Small => 24usize,
+        crate::terrain_math::MapSize::Medium => 34usize,
+        crate::terrain_math::MapSize::Large => 48usize,
+    };
+    let boulder_extent = (740.0 * map_scale).min(980.0);
     let mut boulders = 0usize;
     let mut attempts = 0usize;
-    while boulders < 34 && attempts < 260 {
+    while boulders < target_boulders && attempts < 320 {
         attempts += 1;
-        let x = rng.range_f32(-740.0, 740.0);
-        let z = rng.range_f32(-740.0, 740.0);
-        if (x * x + z * z).sqrt() > 760.0 {
+        let x = rng.range_f32(-boulder_extent, boulder_extent);
+        let z = rng.range_f32(-boulder_extent, boulder_extent);
+        if (x * x + z * z).sqrt() > boulder_extent + 20.0 {
             continue;
         }
         let r = rng.range_f32(3.6, 7.6);

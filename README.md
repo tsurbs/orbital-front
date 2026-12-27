@@ -19,10 +19,12 @@ A single-player, continuous space-to-ground sci-fi combined-arms combat game ins
 # Or directly via Cargo
 cargo run --release
 
-# Or run the prebuilt release binary with custom resolution / seeded map, weather, density, or Indoor Base mode
-./target/release/orbital-front --width 1920 --height 1080 --seed HOTH-7 --biome cryo --archetype caldera --weather snow --building-density urban
+# Or run the prebuilt release binary with custom resolution / seeded map, mode, size, or weather
+./target/release/orbital-front --width 1920 --height 1080 --seed HOTH-7 --biome cryo --archetype caldera --density mixed --map-size large --weather snow
 
 # Launch Procedural Indoor Base mode (scratch-built room/corridor floorplan, timed Blast Doors & Launch Hangar Bays)
+./target/release/orbital-front --density indoor --map-size medium --seed 42 --biome cryo
+# Legacy alias also supported:
 ./target/release/orbital-front --indoor-base --seed 42 --biome cryo
 ```
 
@@ -57,7 +59,7 @@ cargo run --release
 | Input | Action |
 |---|---|
 | `Enter` / `Space` / `F` / `Left-Click` | Deploy from Title screen / Confirm Respawn |
-| `N` / `B` / `M` / `W` / `D` (Title screen) | Roll New Seed / Cycle Biome / Cycle Terrain / Cycle Weather / Cycle Building Density (live preview) |
+| `D` / `S` / `L` / `M` / `N` / `B` / `W` (Title screen) | Cycle Mode (`OUTDOOR`/`MIXED`/`INDOOR`) / Cycle Map Size (`SMALL`/`MEDIUM`/`LARGE`) / Cycle Indoor Layout / Cycle Terrain / New Seed / Biome / Weather |
 | `1` / `2` / `3` / `4` | Select Class (`Trooper` / `Heavy` / `Marksman` / `Engineer`) |
 | `Tab` / `A` / `D` / `←` / `→` | Cycle spawn Command Post on Respawn screen |
 | `[` / `]` | Decrease / Increase look & flight sensitivity (`40%`–`220%`) |

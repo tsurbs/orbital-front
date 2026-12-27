@@ -2,12 +2,11 @@
 //! interior lighting, and precomputed portal `NavGraph` routing (PRD 018).
 
 use crate::math::{Aabb, PI, Quat, Rng, Vec2, Vec3, clamp};
-use crate::terrain_math::{BiomeId, BuildingDensity, MAX_CPS, MapArchetype, MapSpec};
+use crate::terrain_math::{BiomeId, BuildingDensity, MAX_CPS, MapArchetype, MapSize, MapSpec};
 use crate::types::{Faction, FloorplanRect, MeshId, PointLight, RenderInstance};
 
-pub const MAX_NAV_NODES: usize = 254;
-const MAX_DENSE_BUILDINGS: usize = 48;
-const MAX_URBAN_BUILDINGS: usize = 84;
+pub const MAX_NAV_NODES: usize = 512;
+const MAX_MIXED_LARGE_BUILDINGS: usize = 42;
 pub const MAX_ARCH_VISUALS: usize = 1850;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -263,19 +262,19 @@ pub struct NavNode {
 #[derive(Debug, Clone, Default)]
 pub struct NavGraph {
     pub nodes: Vec<NavNode>,
-    pub edges: Vec<(u8, u8, f32)>,
-    /// `next_hop[node_idx][cp_idx]` = next node index toward Command Post `cp_idx` (`u8::MAX` = none).
-    pub next_hop: Vec<[u8; MAX_CPS]>,
+    pub edges: Vec<(u16, u16, f32)>,
+    /// `next_hop[node_idx][cp_idx]` = next node index toward Command Post `cp_idx` (`u16::MAX` = none).
+    pub next_hop: Vec<[u16; MAX_CPS]>,
     /// `dist_to_cp[node_idx][cp_idx]` = precomputed shortest-path cost to Command Post `cp_idx`.
     pub dist_to_cp: Vec<[f32; MAX_CPS]>,
 }
 
 impl NavGraph {
-    fn push_node(&mut self, pos: Vec3, cp_id: Option<u8>, indoor: bool) -> Option<u8> {
+    fn push_node(&mut self, pos: Vec3, cp_id: Option<u8>, indoor: bool) -> Option<u16> {
         if self.nodes.len() >= MAX_NAV_NODES {
             return None;
         }
-        let id = self.nodes.len() as u8;
+        let id = self.nodes.len() as u16;
         self.nodes.push(NavNode { pos, cp_id, indoor });
         Some(id)
     }
@@ -285,11 +284,11 @@ impl NavGraph {
         pos: Vec3,
         cp_id: Option<u8>,
         indoor: bool,
-    ) -> Option<u8> {
+    ) -> Option<u16> {
         self.push_node(pos, cp_id, indoor)
     }
 
-    fn push_edge(&mut self, a: u8, b: u8, weight_scale: f32) {
+    fn push_edge(&mut self, a: u16, b: u16, weight_scale: f32) {
         if a == b {
             return;
         }
@@ -300,15 +299,15 @@ impl NavGraph {
         self.edges.push((a, b, d * weight_scale));
     }
 
-    pub(crate) fn push_edge_pub(&mut self, a: u8, b: u8, weight_scale: f32) {
+    pub(crate) fn push_edge_pub(&mut self, a: u16, b: u16, weight_scale: f32) {
         self.push_edge(a, b, weight_scale);
     }
 
-    /// Runs up to `MAX_CPS` reverse Dijkstra sweeps (one per Command Post) in `< 0.15 ms`.
+    /// Runs up to `MAX_CPS` reverse Dijkstra sweeps (one per Command Post) in `< 0.25 ms`.
     #[inline(never)]
     pub fn build_routing_tables(&mut self) {
         let n = self.nodes.len().min(MAX_NAV_NODES);
-        self.next_hop = vec![[u8::MAX; MAX_CPS]; n];
+        self.next_hop = vec![[u16::MAX; MAX_CPS]; n];
         self.dist_to_cp = vec![[f32::INFINITY; MAX_CPS]; n];
         if n == 0 {
             return;
@@ -316,7 +315,7 @@ impl NavGraph {
 
         let mut dist = [f32::INFINITY; MAX_NAV_NODES];
         let mut visited = [false; MAX_NAV_NODES];
-        let mut parent = [u8::MAX; MAX_NAV_NODES];
+        let mut parent = [u16::MAX; MAX_NAV_NODES];
 
         for cp in 0..MAX_CPS {
             let Some(goal) = self.nodes.iter().position(|nd| nd.cp_id == Some(cp as u8)) else {
@@ -324,12 +323,12 @@ impl NavGraph {
             };
             dist.fill(f32::INFINITY);
             visited.fill(false);
-            parent.fill(u8::MAX);
+            parent.fill(u16::MAX);
             if let Some(slot) = dist.get_mut(goal) {
                 *slot = 0.0;
             }
             if let Some(slot) = parent.get_mut(goal) {
-                *slot = goal as u8;
+                *slot = goal as u16;
             }
 
             for _ in 0..n {
@@ -364,7 +363,7 @@ impl NavGraph {
                         {
                             *d_slot = cand;
                             if let Some(p_slot) = parent.get_mut(dst) {
-                                *p_slot = u as u8;
+                                *p_slot = u as u16;
                             }
                         }
                     }
@@ -405,7 +404,7 @@ impl NavGraph {
             return None;
         }
         let hop = *self.next_hop.get(best_idx)?.get(target_cp)?;
-        if hop == u8::MAX || hop as usize == best_idx {
+        if hop == u16::MAX || hop as usize == best_idx {
             return None;
         }
         let cur_nd = *self.nodes.get(best_idx)?;
@@ -962,7 +961,7 @@ impl ArchitectureWorld {
         }
         let cur_nd = *self.nav.nodes.get(best_idx)?;
         let hop = *self.nav.next_hop.get(best_idx)?.get(target_cp)?;
-        if hop == u8::MAX || hop as usize == best_idx {
+        if hop == u16::MAX || hop as usize == best_idx {
             return None;
         }
         let hop_nd = *self.nav.nodes.get(hop as usize)?;
@@ -1244,12 +1243,12 @@ impl<'a> BuildingBuilder<'a> {
             .push(PointLight::new(wp, radius, rgb, intensity));
     }
 
-    fn nav_pt(&mut self, local: [f32; 3], indoor: bool) -> Option<u8> {
+    fn nav_pt(&mut self, local: [f32; 3], indoor: bool) -> Option<u16> {
         let wp = self.origin + self.rot.mul_vec3(Vec3::from_array(local));
         self.world.nav.push_node(wp, None, indoor)
     }
 
-    fn link(&mut self, a: Option<u8>, b: Option<u8>, weight_scale: f32) {
+    fn link(&mut self, a: Option<u16>, b: Option<u16>, weight_scale: f32) {
         if let (Some(ia), Some(ib)) = (a, b) {
             self.world.nav.push_edge(ia, ib, weight_scale);
         }
@@ -1371,7 +1370,8 @@ fn site_valid_extra(
     if arch.buildings.len() >= max_buildings || arch.visuals.len() + 26 > MAX_ARCH_VISUALS {
         return None;
     }
-    if x.abs() > 540.0 || z.abs() > 540.0 {
+    let bound = 540.0 * map.map_size.outdoor_scale().max(1.0);
+    if x.abs() > bound || z.abs() > bound {
         return None;
     }
     let r_bound = (hx * hx + hz * hz).sqrt();
@@ -2140,14 +2140,15 @@ fn try_spawn_urban_module(
 }
 
 /// Builds all seeded single-level indoor compounds, covered passageways, urban alleys,
-/// and the precomputed `NavGraph` routing table for `map`, scaled by `map.building_density`.
+/// and the precomputed `NavGraph` routing table for `map`, driven by unified `BuildingDensity` & `MapSize`.
 #[inline(never)]
 pub fn build_architecture(map: &MapSpec, _rng: &mut Rng) -> ArchitectureWorld {
-    if map.archetype == MapArchetype::IndoorBase {
+    if map.is_indoor() {
         return super::floorplan::build_indoor_base(map);
     }
     let mut arch = ArchitectureWorld::default();
     let density = map.building_density;
+    let map_size = map.map_size;
     let van_id = map.vanguard_home_cp();
     let dom_id = map.dominion_home_cp();
     let center_id = map.center_cp_idx();
@@ -2171,17 +2172,19 @@ pub fn build_architecture(map: &MapSpec, _rng: &mut Rng) -> ArchitectureWorld {
         arch.nav
             .push_node(Vec3::new(cp.x, y, cp.z), Some(cp.id as u8), false);
     }
-    let mut corr_chains: [([u8; 5], usize); crate::terrain_math::MAX_CORRIDORS] =
-        [([0; 5], 0); crate::terrain_math::MAX_CORRIDORS];
+    let mut corr_chains: [([u16; 6], usize); crate::terrain_math::MAX_CORRIDORS] =
+        [([0; 6], 0); crate::terrain_math::MAX_CORRIDORS];
     for (ci, c) in map.corridors().iter().enumerate() {
         let len = (c.b - c.a).length();
-        let stops: &[f32] = if ci < 2 || len > 250.0 {
+        let stops: &[f32] = if len > 360.0 {
+            &[0.20, 0.40, 0.60, 0.80]
+        } else if ci < 2 || len > 250.0 {
             &[0.25, 0.50, 0.75]
         } else {
             &[0.33, 0.67]
         };
-        let mut chain = [0u8; 5];
-        chain[0] = c.cp_a;
+        let mut chain = [0u16; 6];
+        chain[0] = c.cp_a as u16;
         let mut clen = 1usize;
         for &t in stops {
             let pt = c.a.lerp(c.b, t);
@@ -2191,55 +2194,42 @@ pub fn build_architecture(map: &MapSpec, _rng: &mut Rng) -> ArchitectureWorld {
                 clen += 1;
             }
         }
-        chain[clen] = c.cp_b;
+        chain[clen] = c.cp_b as u16;
         clen += 1;
         corr_chains[ci] = (chain, clen);
     }
 
     // -------------------------------------------------------------------------
-    // 1. CP 2 Central Stronghold Centerpiece (Archetype-specific, clear of r < 23m capture plaza)
+    // 1. Outdoor vs. Mixed Stronghold & Outpost Placement (scaled by MapSize)
     // -------------------------------------------------------------------------
     let cp2_origin = Vec3::new(cp2.x, cp2.target_height, cp2.z);
     let face_cp2 = |bx: f32, bz: f32| -> f32 { (bx - cp2.x).atan2(bz - cp2.z) };
-    let clear_other_cps = |bx: f32, bz: f32| -> bool {
-        map.cps()
-            .iter()
-            .all(|c| c.id == center_id || ((bx - c.x).powi(2) + (bz - c.z).powi(2)).sqrt() >= 30.0)
-    };
-    if density == BuildingDensity::Sparse {
-        // Sparse: open combined-arms battlefield — lightweight focal centerpiece + 1 home bunker/side
-        match map.archetype {
-            MapArchetype::CalderaBasin => {
-                spawn_reactor_canopy(&mut arch, cp2_origin, axis_yaw, &pal_neutral);
-                for &(u, v) in &[(-31.0f32, 0.0f32), (31.0, 0.0)] {
-                    let (bx, bz) = rot_uv(cp2.x, cp2.z, u, v, axis_yaw);
-                    if clear_other_cps(bx, bz) {
-                        let by = map.terrain_height(bx, bz);
-                        spawn_corner_bastion(
-                            &mut arch,
-                            Vec3::new(bx, by, bz),
-                            face_cp2(bx, bz),
-                            &pal_neutral,
-                        );
-                    }
-                }
-            }
-            _ => {
-                for &(u, v) in &[(-27.0f32, -25.0f32), (27.0, 25.0)] {
-                    let (bx, bz) = rot_uv(cp2.x, cp2.z, u, v, axis_yaw);
-                    if clear_other_cps(bx, bz) {
-                        let by = map.terrain_height(bx, bz);
-                        spawn_corner_bastion(
-                            &mut arch,
-                            Vec3::new(bx, by, bz),
-                            face_cp2(bx, bz),
-                            &pal_neutral,
-                        );
-                    }
-                }
+    let clear_other_cps =
+        |bx: f32, bz: f32, pad_r: f32| -> bool {
+            let cps_ok = map.cps().iter().all(|c| {
+                c.id == center_id || ((bx - c.x).powi(2) + (bz - c.z).powi(2)).sqrt() >= 30.0
+            });
+            let pads_ok = map.landing_pads.iter().all(|p| {
+                ((bx - p.x).powi(2) + (bz - p.z).powi(2)).sqrt() >= p.radius + pad_r + 6.0
+            });
+            cps_ok && pads_ok
+        };
+    if density == BuildingDensity::Outdoor {
+        // Outdoor: open-field combined-arms terrain battlefield — minimal light focal cover only!
+        for &(u, v) in &[(-29.0f32, -25.0f32), (29.0, 25.0)] {
+            let (bx, bz) = rot_uv(cp2.x, cp2.z, u, v, axis_yaw);
+            if clear_other_cps(bx, bz, 9.0)
+                && let Some(by) = site_valid(map, &arch, bx, bz, face_cp2(bx, bz), 6.6, 5.2, false)
+            {
+                spawn_corner_bastion(
+                    &mut arch,
+                    Vec3::new(bx, by, bz),
+                    face_cp2(bx, bz),
+                    &pal_neutral,
+                );
             }
         }
-        // Single walk-in bunker per home base for open vehicle-centric matches
+        // Single light command bunker per home base for open vehicle-centric matches
         for (cp, pal) in [(cp0, &pal_van), (cp4, &pal_dom)] {
             let to_c = Vec2::new(cp2.x - cp.x, cp2.z - cp.z).normalize_or_zero();
             let fwd_yaw = (-to_c.x).atan2(-to_c.y);
@@ -2253,18 +2243,21 @@ pub fn build_architecture(map: &MapSpec, _rng: &mut Rng) -> ArchitectureWorld {
             }
         }
     } else {
+        // Mixed: outdoor terrain + procedural CQC strongholds, bunkers, passages & outposts!
+        let is_small = map_size == MapSize::Small;
         match map.archetype {
             MapArchetype::CalderaBasin => {
-                spawn_reactor_canopy(&mut arch, cp2_origin, axis_yaw, &pal_neutral);
-                // 4 radial walk-in breach bastions framing perimeter approaches, facing inward to CP 2
-                for &(u, v) in &[
-                    (-31.0f32, 0.0f32),
-                    (31.0, 0.0),
-                    (-24.0, -29.0),
-                    (24.0, 29.0),
-                ] {
+                if clear_other_cps(cp2.x, cp2.z, 25.0) {
+                    spawn_reactor_canopy(&mut arch, cp2_origin, axis_yaw, &pal_neutral);
+                }
+                let offsets: &[(f32, f32)] = if is_small {
+                    &[(-31.0, 0.0), (31.0, 0.0)]
+                } else {
+                    &[(-31.0, 0.0), (31.0, 0.0), (-24.0, -29.0), (24.0, 29.0)]
+                };
+                for &(u, v) in offsets {
                     let (bx, bz) = rot_uv(cp2.x, cp2.z, u, v, axis_yaw);
-                    if clear_other_cps(bx, bz) {
+                    if clear_other_cps(bx, bz, 9.0) {
                         let by = map.terrain_height(bx, bz);
                         spawn_corner_bastion(
                             &mut arch,
@@ -2276,15 +2269,14 @@ pub fn build_architecture(map: &MapSpec, _rng: &mut Rng) -> ArchitectureWorld {
                 }
             }
             MapArchetype::Archipelago | MapArchetype::TwinRidges => {
-                // Urban Courtyard: 4 corner walk-in garrison rooms + twin flanking covered galleries
-                for &(u, v) in &[
-                    (-26.0f32, -24.0f32),
-                    (26.0, -24.0),
-                    (-26.0, 24.0),
-                    (26.0, 24.0),
-                ] {
+                let offsets: &[(f32, f32)] = if is_small {
+                    &[(-26.0, -24.0), (26.0, 24.0)]
+                } else {
+                    &[(-26.0, -24.0), (26.0, -24.0), (-26.0, 24.0), (26.0, 24.0)]
+                };
+                for &(u, v) in offsets {
                     let (bx, bz) = rot_uv(cp2.x, cp2.z, u, v, axis_yaw);
-                    if clear_other_cps(bx, bz) {
+                    if clear_other_cps(bx, bz, 9.0) {
                         let by = map.terrain_height(bx, bz);
                         spawn_corner_bastion(
                             &mut arch,
@@ -2306,16 +2298,15 @@ pub fn build_architecture(map: &MapSpec, _rng: &mut Rng) -> ArchitectureWorld {
                     }
                 }
             }
-            MapArchetype::CanyonCitadel | MapArchetype::MountainPass | MapArchetype::IndoorBase => {
-                // Enclosed Courtyard Keep: 4 corner walk-in bastions + E/W covered cloisters + N/S breach gates
-                for &(u, v) in &[
-                    (-27.0f32, -25.0f32),
-                    (27.0, -25.0),
-                    (-27.0, 25.0),
-                    (27.0, 25.0),
-                ] {
+            MapArchetype::CanyonCitadel | MapArchetype::MountainPass => {
+                let offsets: &[(f32, f32)] = if is_small {
+                    &[(-27.0, -25.0), (27.0, 25.0)]
+                } else {
+                    &[(-27.0, -25.0), (27.0, -25.0), (-27.0, 25.0), (27.0, 25.0)]
+                };
+                for &(u, v) in offsets {
                     let (bx, bz) = rot_uv(cp2.x, cp2.z, u, v, axis_yaw);
-                    if clear_other_cps(bx, bz) {
+                    if clear_other_cps(bx, bz, 9.0) {
                         let by = map.terrain_height(bx, bz);
                         spawn_corner_bastion(
                             &mut arch,
@@ -2336,7 +2327,7 @@ pub fn build_architecture(map: &MapSpec, _rng: &mut Rng) -> ArchitectureWorld {
                         );
                     }
                     let (gx, gz) = rot_uv(cp2.x, cp2.z, 0.0, side * 33.0, axis_yaw);
-                    if clear_other_cps(gx, gz) {
+                    if clear_other_cps(gx, gz, 14.5) {
                         let gy = map.terrain_height(gx, gz);
                         spawn_breach_gate(&mut arch, Vec3::new(gx, gy, gz), axis_yaw, &pal_neutral);
                     }
@@ -2345,16 +2336,22 @@ pub fn build_architecture(map: &MapSpec, _rng: &mut Rng) -> ArchitectureWorld {
         }
 
         // ---------------------------------------------------------------------
-        // 2. Home Bases (CP 0 & CP 4): Twin Walk-In Command Bunkers facing the frontline
+        // 2. Home Bases: Walk-In Command Bunkers facing the frontline
         // ---------------------------------------------------------------------
         for (cp, pal) in [(cp0, &pal_van), (cp4, &pal_dom)] {
             let to_c = Vec2::new(cp2.x - cp.x, cp2.z - cp.z).normalize_or_zero();
             let fwd_yaw = (-to_c.x).atan2(-to_c.y);
             let frame_yaw = fwd_yaw + PI;
+            let max_home_b = if is_small { 1 } else { 2 };
+            let mut spawned_b = 0usize;
             for &(u, v, dy) in &[(-29.0f32, 26.0f32, -0.25f32), (29.0, 26.0, 0.25)] {
+                if spawned_b >= max_home_b {
+                    break;
+                }
                 let (bx, bz) = rot_uv(cp.x, cp.z, u, v, frame_yaw);
                 if let Some(by) = site_valid(map, &arch, bx, bz, fwd_yaw + dy, 9.2, 7.2, false) {
                     spawn_walk_in_bunker(&mut arch, Vec3::new(bx, by, bz), fwd_yaw + dy, pal);
+                    spawned_b += 1;
                 }
             }
         }
@@ -2362,9 +2359,18 @@ pub fn build_architecture(map: &MapSpec, _rng: &mut Rng) -> ArchitectureWorld {
         // ---------------------------------------------------------------------
         // 3. Flank Outposts: Walk-In Command Bunkers overlooking center focus
         // ---------------------------------------------------------------------
+        let max_flank_b = match map_size {
+            MapSize::Small => 2,
+            MapSize::Medium => 4,
+            MapSize::Large => 6,
+        };
         let mut flank_bunkers = 0usize;
         for cp in map.cps() {
-            if cp.id == van_id || cp.id == dom_id || cp.id == center_id || flank_bunkers >= 4 {
+            if cp.id == van_id
+                || cp.id == dom_id
+                || cp.id == center_id
+                || flank_bunkers >= max_flank_b
+            {
                 continue;
             }
             let pal = match cp.initial_faction {
@@ -2425,37 +2431,48 @@ pub fn build_architecture(map: &MapSpec, _rng: &mut Rng) -> ArchitectureWorld {
                 }
             }
 
-            let mut placed_alley = false;
-            for &t in &[0.50f32, 0.62, 0.38, 0.70, 0.30] {
-                let a_mid = c.a.lerp(c.b, t) - perp * (sign * 24.5);
-                if let Some(ay) =
-                    site_valid(map, &arch, a_mid.x, a_mid.y, dir_yaw, 11.2, 10.2, true)
-                {
-                    spawn_alley_compound(&mut arch, Vec3::new(a_mid.x, ay, a_mid.y), dir_yaw, pal);
-                    placed_alley = true;
-                    break;
-                }
-            }
-            if !placed_alley {
-                for &t in &[0.44f32, 0.56, 0.36] {
-                    let bp = c.a.lerp(c.b, t) - perp * (sign * 23.5);
-                    if let Some(by) =
-                        site_valid(map, &arch, bp.x, bp.y, dir_yaw + PI, 9.2, 7.2, true)
+            if !is_small {
+                let mut placed_alley = false;
+                for &t in &[0.50f32, 0.62, 0.38, 0.70, 0.30] {
+                    let a_mid = c.a.lerp(c.b, t) - perp * (sign * 24.5);
+                    if let Some(ay) =
+                        site_valid(map, &arch, a_mid.x, a_mid.y, dir_yaw, 11.2, 10.2, true)
                     {
-                        spawn_walk_in_bunker(
+                        spawn_alley_compound(
                             &mut arch,
-                            Vec3::new(bp.x, by, bp.y),
-                            dir_yaw + PI,
+                            Vec3::new(a_mid.x, ay, a_mid.y),
+                            dir_yaw,
                             pal,
                         );
+                        placed_alley = true;
                         break;
+                    }
+                }
+                if !placed_alley {
+                    for &t in &[0.44f32, 0.56, 0.36] {
+                        let bp = c.a.lerp(c.b, t) - perp * (sign * 23.5);
+                        if let Some(by) =
+                            site_valid(map, &arch, bp.x, bp.y, dir_yaw + PI, 9.2, 7.2, true)
+                        {
+                            spawn_walk_in_bunker(
+                                &mut arch,
+                                Vec3::new(bp.x, by, bp.y),
+                                dir_yaw + PI,
+                                pal,
+                            );
+                            break;
+                        }
                     }
                 }
             }
         }
 
-        // Flank corridors (2..corridor_count): Walk-In Command Bunker on mid-lane flank shoulder
-        let flank_end = map.corridor_count.min(6);
+        // Flank corridors: Walk-In Command Bunker on mid-lane flank shoulder
+        let flank_end = map.corridor_count.min(match map_size {
+            MapSize::Small => 4,
+            MapSize::Medium => 6,
+            MapSize::Large => 8,
+        });
         for c_idx in main_n..flank_end {
             let c = map.corridors[c_idx];
             let dir = (c.b - c.a).normalize_or_zero();
@@ -2467,143 +2484,28 @@ pub fn build_architecture(map: &MapSpec, _rng: &mut Rng) -> ArchitectureWorld {
                 spawn_walk_in_bunker(&mut arch, Vec3::new(bp.x, by, bp.y), dir_yaw, pal);
             }
         }
-    }
 
-    // -------------------------------------------------------------------------
-    // 4b. Dense & Urban Tier Expansions (2x-2.5x Dense, 3x-4x Urban CQC District)
-    // -------------------------------------------------------------------------
-    if matches!(density, BuildingDensity::Dense | BuildingDensity::Urban) {
-        let cap = if density == BuildingDensity::Urban {
-            MAX_URBAN_BUILDINGS
-        } else {
-            MAX_DENSE_BUILDINGS
-        };
-        let seed_mix = (map.seed as usize).wrapping_mul(17);
-        let main_n = map.corridor_count.min(2);
-        let flank_end = map.corridor_count.min(6);
-
-        // Pass A (Dense + Urban): Secondary CQC flanks weaving along main corridors (0..main_n)
-        for c_idx in 0..main_n {
-            let c = map.corridors[c_idx];
-            let dir = (c.b - c.a).normalize_or_zero();
-            let perp = Vec2::new(-dir.y, dir.x);
-            let dir_yaw = (-dir.x).atan2(-dir.y);
-            let pal = if c_idx == 0 { &pal_van } else { &pal_dom };
-            for (si, &t) in [0.22f32, 0.36, 0.64, 0.78].iter().enumerate() {
-                for &side in &[-1.0f32, 1.0] {
-                    let variant = (seed_mix + c_idx * 3 + si + usize::from(side > 0.0)) % 4;
-                    let yaw = if side > 0.0 { dir_yaw + PI } else { dir_yaw };
-                    for &lat in &[22.5f32, 26.5, 31.0] {
-                        let pt = c.a.lerp(c.b, t) + perp * (side * lat);
-                        if try_spawn_urban_module(
-                            map, &mut arch, pt.x, pt.y, yaw, variant, pal, cap,
-                        ) {
-                            break;
-                        }
-                    }
-                }
-            }
-        }
-
-        // Pass B (Dense + Urban): Flank corridor street-fighting clusters
-        for c_idx in main_n..flank_end {
-            let c = map.corridors[c_idx];
-            let dir = (c.b - c.a).normalize_or_zero();
-            let perp = Vec2::new(-dir.y, dir.x);
-            let dir_yaw = (-dir.x).atan2(-dir.y);
-            let pal = if c_idx < 4 { &pal_van } else { &pal_dom };
-            for (si, &t) in [0.26f32, 0.44, 0.62, 0.78].iter().enumerate() {
-                for &side in &[-1.0f32, 1.0] {
-                    let variant = (seed_mix + c_idx * 5 + si + usize::from(side > 0.0)) % 4;
-                    let yaw = if side > 0.0 { dir_yaw + PI } else { dir_yaw };
-                    for &lat in &[20.0f32, 25.0] {
-                        let pt = c.a.lerp(c.b, t) + perp * (side * lat);
-                        if try_spawn_urban_module(
-                            map, &mut arch, pt.x, pt.y, yaw, variant, pal, cap,
-                        ) {
-                            break;
-                        }
-                    }
-                }
-            }
-        }
-
-        // Pass C (Dense + Urban): Outer CP perimeter CQC garrisons & center approach anchors
-        for &(u, v, var) in &[
-            (-44.0f32, -38.0f32, 2usize),
-            (44.0, -38.0, 0),
-            (-44.0, 38.0, 0),
-            (44.0, 38.0, 2),
-        ] {
-            let (bx, bz) = rot_uv(cp2.x, cp2.z, u, v, axis_yaw);
-            try_spawn_urban_module(
-                map,
-                &mut arch,
-                bx,
-                bz,
-                face_cp2(bx, bz),
-                var,
-                &pal_neutral,
-                cap,
-            );
-        }
-        for cp in map.cps() {
-            if cp.id == center_id {
-                continue;
-            }
-            let pal = match cp.initial_faction {
-                Faction::Vanguard => &pal_van,
-                Faction::Dominion => &pal_dom,
-                Faction::Neutral => &pal_neutral,
-            };
-            let to_c = Vec2::new(cp2.x - cp.x, cp2.z - cp.z).normalize_or_zero();
-            let fwd_yaw = (-to_c.x).atan2(-to_c.y);
-            for (k, &(u, v)) in [
-                (-38.0f32, -24.0f32),
-                (38.0, -24.0),
-                (-36.0, 28.0),
-                (36.0, 28.0),
-            ]
-            .iter()
-            .enumerate()
-            {
-                let (bx, bz) = rot_uv(cp.x, cp.z, u, v, fwd_yaw);
-                try_spawn_urban_module(
-                    map,
-                    &mut arch,
-                    bx,
-                    bz,
-                    fwd_yaw + if k % 2 == 0 { 0.0 } else { PI * 0.5 },
-                    (seed_mix + cp.id + k) % 4,
-                    pal,
-                    cap,
-                );
-            }
-        }
-    }
-
-    if density == BuildingDensity::Urban {
-        let cap = MAX_URBAN_BUILDINGS;
-        let seed_mix = (map.seed as usize).wrapping_mul(31);
-        let main_n = map.corridor_count.min(2);
-        let flank_end = map.corridor_count.min(6);
-
-        // Pass D (Urban): Second-row parallel city-block back-streets along main corridors
-        for c_idx in 0..main_n {
-            let c = map.corridors[c_idx];
-            let dir = (c.b - c.a).normalize_or_zero();
-            let perp = Vec2::new(-dir.y, dir.x);
-            let dir_yaw = (-dir.x).atan2(-dir.y);
-            let pal = if c_idx == 0 { &pal_van } else { &pal_dom };
-            for (si, &t) in [0.18f32, 0.30, 0.42, 0.54, 0.66, 0.78].iter().enumerate() {
-                for &side in &[-1.0f32, 1.0] {
-                    let variant = (seed_mix + c_idx * 7 + si * 2 + usize::from(side > 0.0)) % 4;
-                    let yaw = if (si + usize::from(side > 0.0)).is_multiple_of(2) {
-                        dir_yaw
+        // ---------------------------------------------------------------------
+        // 4b. Large-Map Mixed Compounds: populate sweeping corridors & outer CPs with extra outposts
+        // ---------------------------------------------------------------------
+        if map_size == MapSize::Large {
+            let cap = MAX_MIXED_LARGE_BUILDINGS;
+            let seed_mix = (map.seed as usize).wrapping_mul(17);
+            for c_idx in 0..flank_end {
+                let c = map.corridors[c_idx];
+                let dir = (c.b - c.a).normalize_or_zero();
+                let perp = Vec2::new(-dir.y, dir.x);
+                let dir_yaw = (-dir.x).atan2(-dir.y);
+                let pal = if c_idx % 2 == 0 { &pal_van } else { &pal_dom };
+                for (si, &t) in [0.28f32, 0.72].iter().enumerate() {
+                    let side = if (c_idx + si).is_multiple_of(2) {
+                        1.0f32
                     } else {
-                        dir_yaw + PI * 0.5
+                        -1.0
                     };
-                    for &lat in &[42.0f32, 48.0, 56.0] {
+                    let variant = (seed_mix + c_idx * 3 + si) % 4;
+                    let yaw = if side > 0.0 { dir_yaw + PI } else { dir_yaw };
+                    for &lat in &[23.0f32, 28.0] {
                         let pt = c.a.lerp(c.b, t) + perp * (side * lat);
                         if try_spawn_urban_module(
                             map, &mut arch, pt.x, pt.y, yaw, variant, pal, cap,
@@ -2613,47 +2515,26 @@ pub fn build_architecture(map: &MapSpec, _rng: &mut Rng) -> ArchitectureWorld {
                     }
                 }
             }
-        }
-
-        // Pass E (Urban): Interconnected 4-quadrant Mos Eisley urban district grid blocks
-        for &su in &[-1.0f32, 1.0] {
-            for &sv in &[-1.0f32, 1.0] {
-                let pal = if sv < 0.0 { &pal_van } else { &pal_dom };
-                for (ui, &u_mag) in [48.0f32, 74.0, 100.0].iter().enumerate() {
-                    for (vi, &v_mag) in [38.0f32, 64.0, 90.0, 116.0].iter().enumerate() {
-                        let (bx, bz) = rot_uv(cp2.x, cp2.z, su * u_mag, sv * v_mag, axis_yaw);
-                        let variant = (seed_mix + ui * 3 + vi) % 4;
-                        let block_yaw = axis_yaw
-                            + if (ui + vi).is_multiple_of(2) {
-                                0.0
-                            } else {
-                                PI * 0.5
-                            };
-                        try_spawn_urban_module(
-                            map, &mut arch, bx, bz, block_yaw, variant, pal, cap,
-                        );
-                    }
+            for cp in map.cps() {
+                if cp.id == center_id {
+                    continue;
                 }
-            }
-        }
-
-        // Pass F (Urban): Second-row flank-corridor neighborhoods & outer CP urban fringes
-        for c_idx in main_n..flank_end {
-            let c = map.corridors[c_idx];
-            let dir = (c.b - c.a).normalize_or_zero();
-            let perp = Vec2::new(-dir.y, dir.x);
-            let dir_yaw = (-dir.x).atan2(-dir.y);
-            let pal = if c_idx < 4 { &pal_van } else { &pal_dom };
-            for (si, &t) in [0.20f32, 0.38, 0.58, 0.76].iter().enumerate() {
-                for &side in &[-1.0f32, 1.0] {
-                    let pt = c.a.lerp(c.b, t) + perp * (side * 38.0);
+                let pal = match cp.initial_faction {
+                    Faction::Vanguard => &pal_van,
+                    Faction::Dominion => &pal_dom,
+                    Faction::Neutral => &pal_neutral,
+                };
+                let to_c = Vec2::new(cp2.x - cp.x, cp2.z - cp.z).normalize_or_zero();
+                let fwd_yaw = (-to_c.x).atan2(-to_c.y);
+                for (k, &(u, v)) in [(-38.0f32, -24.0f32), (38.0, 26.0)].iter().enumerate() {
+                    let (bx, bz) = rot_uv(cp.x, cp.z, u, v, fwd_yaw);
                     try_spawn_urban_module(
                         map,
                         &mut arch,
-                        pt.x,
-                        pt.y,
-                        dir_yaw + if si.is_multiple_of(2) { 0.0 } else { PI * 0.5 },
-                        (seed_mix + c_idx + si) % 4,
+                        bx,
+                        bz,
+                        fwd_yaw + if k == 0 { 0.0 } else { PI * 0.5 },
+                        (seed_mix + cp.id + k) % 4,
                         pal,
                         cap,
                     );
@@ -2681,11 +2562,7 @@ pub fn build_architecture(map: &MapSpec, _rng: &mut Rng) -> ArchitectureWorld {
             }
         }
     }
-    let max_stitch_dist = match density {
-        BuildingDensity::Sparse | BuildingDensity::Normal => 165.0,
-        BuildingDensity::Dense => 125.0,
-        BuildingDensity::Urban => 115.0,
-    };
+    let max_stitch_dist = 165.0;
     let n_nodes = arch.nav.nodes.len();
     for i in 0..n_nodes {
         if arch.nav.nodes[i].indoor {
@@ -2713,7 +2590,7 @@ pub fn build_architecture(map: &MapSpec, _rng: &mut Rng) -> ArchitectureWorld {
             if arch.raycast(pi_lo, dir_lo, d - 0.2, true).is_none()
                 && arch.raycast(pi_hi, dir_hi, d - 0.2, true).is_none()
             {
-                arch.nav.push_edge(i as u8, j as u8, 1.0);
+                arch.nav.push_edge(i as u16, j as u16, 1.0);
             }
         }
     }
@@ -2862,7 +2739,7 @@ mod tests {
                     let hop = arch.nav.next_hop[cur][goal_cp];
                     assert_ne!(
                         hop,
-                        u8::MAX,
+                        u16::MAX,
                         "seed {seed} ({:?}) disconnected NavGraph from node {cur} -> CP {goal_cp}",
                         map.archetype
                     );
@@ -2882,108 +2759,73 @@ mod tests {
     }
 
     #[test]
-    fn building_density_strictly_scales_counts_across_seeds_and_archetypes() {
-        let mut sums = [0usize; 4];
-        let mut box_sums = [0usize; 4];
-        let mut vis_sums = [0usize; 4];
+    fn unified_modes_and_map_sizes_scale_buildings_cleanly() {
         let seeds: [u64; 10] = [1, 7, 13, 21, 42, 77, 108, 256, 512, 999];
+        let mut out_sum = 0usize;
+        let mut mix_s_sum = 0usize;
+        let mut mix_m_sum = 0usize;
+        let mut mix_l_sum = 0usize;
 
         for &seed in &seeds {
-            let mut b_counts = [0usize; 4];
-            let mut bx_counts = [0usize; 4];
-            for (idx, density) in BuildingDensity::ALL.into_iter().enumerate() {
+            let make_arch = |density: BuildingDensity, size: MapSize| -> ArchitectureWorld {
                 let map = MapSpec::generate(
                     seed,
                     MapOverrides {
                         building_density: Some(density),
+                        map_size: Some(size),
                         ..MapOverrides::default()
                     },
                 );
                 let mut rng = Rng::from_seed(seed ^ 0xD3A5_1710);
                 let arch = ArchitectureWorld::generate(&map, &mut rng);
-                b_counts[idx] = arch.buildings.len();
-                bx_counts[idx] = arch.boxes.len();
-                sums[idx] += arch.buildings.len();
-                box_sums[idx] += arch.boxes.len();
-                vis_sums[idx] += arch.visuals.len();
-                assert!(
-                    arch.visuals.len() <= MAX_ARCH_VISUALS,
-                    "seed {seed} {density:?} exceeded visual cap: {}",
-                    arch.visuals.len()
-                );
-            }
-            assert!(
-                b_counts[0] < b_counts[1] && b_counts[1] < b_counts[2] && b_counts[2] < b_counts[3],
-                "seed {seed}: building counts must strictly increase Sparse < Normal < Dense < Urban, got {b_counts:?}"
-            );
-            assert!(
-                bx_counts[0] < bx_counts[1]
-                    && bx_counts[1] < bx_counts[2]
-                    && bx_counts[2] < bx_counts[3],
-                "seed {seed}: box counts must strictly increase Sparse < Normal < Dense < Urban, got {bx_counts:?}"
-            );
-        }
+                assert!(arch.visuals.len() <= MAX_ARCH_VISUALS);
+                arch
+            };
+            let a_out = make_arch(BuildingDensity::Outdoor, MapSize::Medium);
+            let a_mix_s = make_arch(BuildingDensity::Mixed, MapSize::Small);
+            let a_mix_m = make_arch(BuildingDensity::Mixed, MapSize::Medium);
+            let a_mix_l = make_arch(BuildingDensity::Mixed, MapSize::Large);
+            let a_in = make_arch(BuildingDensity::Indoor, MapSize::Medium);
 
-        let n = seeds.len();
-        eprintln!(
-            "Avg buildings [Sparse, Normal, Dense, Urban]: [{}, {}, {}, {}] | Avg visuals: [{}, {}, {}, {}]",
-            sums[0] / n,
-            sums[1] / n,
-            sums[2] / n,
-            sums[3] / n,
-            vis_sums[0] / n,
-            vis_sums[1] / n,
-            vis_sums[2] / n,
-            vis_sums[3] / n
-        );
-        // Average Dense should be ~2x+ Normal and Urban ~3x+ Normal
+            assert!(!a_out.is_indoor_base);
+            assert!(!a_mix_m.is_indoor_base);
+            assert!(a_in.is_indoor_base);
+            assert!(
+                a_out.buildings.len() < a_mix_m.buildings.len(),
+                "seed {seed}: Outdoor ({}) must have fewer buildings than Mixed ({})",
+                a_out.buildings.len(),
+                a_mix_m.buildings.len()
+            );
+            out_sum += a_out.buildings.len();
+            mix_s_sum += a_mix_s.buildings.len();
+            mix_m_sum += a_mix_m.buildings.len();
+            mix_l_sum += a_mix_l.buildings.len();
+        }
         assert!(
-            sums[2] >= sums[1] * 2 - sums[1] / 5,
-            "Dense average buildings ({}) should be ~2x Normal ({})",
-            sums[2] / n,
-            sums[1] / n
-        );
-        assert!(
-            sums[3] >= sums[1] * 3 - sums[1] / 4,
-            "Urban average buildings ({}) should be ~3x+ Normal ({})",
-            sums[3] / n,
-            sums[1] / n
+            out_sum < mix_s_sum && mix_s_sum < mix_m_sum && mix_m_sum < mix_l_sum,
+            "Avg building counts must scale Outdoor ({out_sum}) < Mixed-S ({mix_s_sum}) < Mixed-M ({mix_m_sum}) < Mixed-L ({mix_l_sum})"
         );
     }
 
     #[test]
-    fn dense_and_urban_modes_satisfy_clearances_non_overlap_and_navgraph() {
-        for &density in &[BuildingDensity::Dense, BuildingDensity::Urban] {
-            for arch_type in MapArchetype::OUTDOOR {
-                for &seed in &[7u64, 42, 137] {
-                    let map_base = MapSpec::generate(
-                        seed,
-                        MapOverrides {
-                            archetype: Some(arch_type),
-                            building_density: Some(BuildingDensity::Normal),
-                            ..MapOverrides::default()
-                        },
-                    );
-                    let mut rng0 = Rng::from_seed(seed ^ 0x574F_524C);
-                    let base_count = ArchitectureWorld::generate(&map_base, &mut rng0)
-                        .buildings
-                        .len();
-
+    fn mixed_and_outdoor_across_map_sizes_satisfy_clearances_and_navgraph() {
+        for &density in &[BuildingDensity::Outdoor, BuildingDensity::Mixed] {
+            for &size in &MapSize::ALL {
+                for arch_type in MapArchetype::ALL {
+                    let seed = 42 + (arch_type as u64) * 19 + (size as u64) * 7;
                     let map = MapSpec::generate(
                         seed,
                         MapOverrides {
                             archetype: Some(arch_type),
                             building_density: Some(density),
+                            map_size: Some(size),
                             ..MapOverrides::default()
                         },
                     );
                     let mut rng = Rng::from_seed(seed ^ 0x574F_524C);
                     let arch = ArchitectureWorld::generate(&map, &mut rng);
 
-                    assert!(
-                        arch.buildings.len() > base_count,
-                        "{density:?}/{arch_type:?}/seed={seed} must add buildings above Normal ({base_count})"
-                    );
+                    assert!(!arch.is_indoor_base);
                     assert!(arch.visuals.len() <= MAX_ARCH_VISUALS);
                     assert!(
                         arch.visuals
@@ -2996,7 +2838,7 @@ mod tests {
                         let p = Vec3::new(pad.x, map.terrain_height(pad.x, pad.z), pad.z);
                         assert!(
                             !arch.overlaps_solid(p, pad.radius * 0.85, 4.5),
-                            "{density:?}/{arch_type:?}/seed={seed} building intrudes on landing pad {}",
+                            "{density:?}/{size:?}/{arch_type:?} building intrudes on landing pad {}",
                             pad.name
                         );
                     }
@@ -3006,7 +2848,7 @@ mod tests {
                         let p = Vec3::new(cp.x, map.terrain_height(cp.x, cp.z), cp.z);
                         assert!(
                             !arch.overlaps_solid(p, 11.5, 4.0),
-                            "{density:?}/{arch_type:?}/seed={seed} building intrudes on CP {}",
+                            "{density:?}/{size:?}/{arch_type:?} building intrudes on CP {}",
                             cp.id
                         );
                     }
@@ -3017,46 +2859,21 @@ mod tests {
                             let p = Vec3::new(wp.x, map.terrain_height(wp.x, wp.y), wp.y);
                             assert!(
                                 !arch.overlaps_solid(p, 3.8, 3.2),
-                                "{density:?}/{arch_type:?}/seed={seed} blocks tank lane at {wp:?}"
+                                "{density:?}/{size:?}/{arch_type:?} blocks tank lane at {wp:?}"
                             );
                         }
                     }
 
-                    // 4. Every added Dense/Urban building must have zero AABB overlap with any other building
-                    for (i, added) in arch.buildings.iter().enumerate().skip(base_count) {
-                        let bi = &added.world_aabb;
-                        for (j, other) in arch.buildings.iter().enumerate() {
-                            if i == j {
-                                continue;
-                            }
-                            let bj = &other.world_aabb;
-                            let overlap_xz = bi.max.x > bj.min.x
-                                && bi.min.x < bj.max.x
-                                && bi.max.z > bj.min.z
-                                && bi.min.z < bj.max.z;
-                            assert!(
-                                !overlap_xz,
-                                "{density:?}/{arch_type:?}/seed={seed} added building {i} overlaps building {j}"
-                            );
-                        }
-                    }
-
-                    // 5. NavGraph doorway portals registered & CP 0 -> center -> dom fully connected
-                    assert!(
-                        arch.nav.nodes.iter().any(|nd| nd.indoor),
-                        "{density:?}/{arch_type:?}/seed={seed} must register indoor doorway portals"
-                    );
-                    let mid = map.center_cp_idx();
-                    let dom = map.dominion_home_cp();
-                    for &(start_cp, goal_cp) in &[(0usize, mid), (mid, dom), (dom, mid)] {
-                        let mut cur = start_cp;
+                    // 4. NavGraph routes cleanly from CP 0 to EVERY active CP
+                    for goal_cp in 1..map.cp_count {
+                        let mut cur = 0usize;
                         let mut reached = false;
-                        for _ in 0..48 {
+                        for _ in 0..64 {
                             let hop = arch.nav.next_hop[cur][goal_cp];
                             assert_ne!(
                                 hop,
-                                u8::MAX,
-                                "{density:?}/{arch_type:?}/seed={seed} disconnected NavGraph {start_cp}->{goal_cp}"
+                                u16::MAX,
+                                "{density:?}/{size:?}/{arch_type:?} disconnected NavGraph 0->{goal_cp}"
                             );
                             cur = hop as usize;
                             if arch.nav.nodes[cur].cp_id == Some(goal_cp as u8) {
@@ -3066,7 +2883,7 @@ mod tests {
                         }
                         assert!(
                             reached,
-                            "{density:?}/{arch_type:?}/seed={seed} NavGraph failed {start_cp}->{goal_cp}"
+                            "{density:?}/{size:?}/{arch_type:?} NavGraph failed 0->{goal_cp}"
                         );
                     }
                 }

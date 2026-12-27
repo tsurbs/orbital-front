@@ -42,7 +42,7 @@ Zero new Metal shaders, pipelines, or `MeshId` variants. Every visual is pre-bak
 All trunks and rock bases embed `-1.2 m` below `terrain_height(x, z)` so no obstacle floats on sloped foothills.
 
 ### 2.4 Strict Clearance & Mode Invariants
-- **Indoor Mode Skip**: zero natural obstacles or visuals are generated whenever `map.archetype == MapArchetype::IndoorBase` or `arch.is_indoor_base`.
+- **Indoor Mode Skip**: zero natural obstacles or visuals are generated whenever `map.is_indoor()` (`BuildingDensity::Indoor`) or `arch.is_indoor_base`.
 - **Command Post Capture Rings**: strictly `dist >= 26.0 m + footprint_radius` from every Command Post.
 - **Starfighter Landing Pads & Takeoff Lanes**: strictly `dist >= 32.0 m + footprint_radius` from every Landing Pad center, plus a `55 m` long × `36 m` wide forward takeoff runway corridor along each pad's launch yaw.
 - **Hover Tank Spawns & Primary Corridors**: clear of all `map.tank_lanes` patrol segments (`>= 12.0 m + footprint_radius`), primary corridor centerlines (`>= 15.0 m + footprint_radius`), and home-base parked tank shoulder zones.
@@ -84,7 +84,7 @@ All trunks and rock bases embed `-1.2 m` below `terrain_height(x, z)` so no obst
 ---
 
 ## 3. Guardrails & Acceptance Criteria
-- **Guardrails**: zero external crates, zero `core::num::flt2dec`, pure uppercase ASCII HUD (`32..=95`), zero new Metal shaders/pipelines, zero per-frame hot-loop heap allocations, stripped release binary strictly `<= 720 KiB` (`737,280` bytes).
+- **Guardrails**: zero external crates, zero `core::num::flt2dec`, pure uppercase ASCII HUD (`32..=95`), zero new Metal shaders/pipelines, zero per-frame hot-loop heap allocations, stripped release binary strictly `<= 760 KiB` (`778,240` bytes; combined across PR #34 + PR #35 + PRD 028).
 - **Tests**:
   1. Seeded determinism, Perlin spatial clustering correlation, biome visual/density variety, and slope/elevation topology rules across all 5 biomes.
   2. Multi-seed clearance invariants across CPs (`>= 26 m`), Landing Pads (`>= 32 m`), buildings (`+6 m`), structures, and zero obstacles in `IndoorBase`.
