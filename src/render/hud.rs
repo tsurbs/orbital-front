@@ -2645,6 +2645,8 @@ fn draw_title_overlay(b: &mut HudBuilder<'_>, hud: &HudState) {
     b.buf.push_bytes(hud.biome_label.as_bytes());
     b.buf.push_bytes(b"  //  ");
     b.buf.push_bytes(hud.archetype_label.as_bytes());
+    b.buf.push_bytes(b"  //  ");
+    b.buf.push_bytes(hud.weather_label.as_bytes());
     b.buf.push_bytes(b"  //  SEED ");
     fmt_fixed_bytes(
         &mut b.buf,
@@ -2660,7 +2662,7 @@ fn draw_title_overlay(b: &mut HudBuilder<'_>, hud: &HudState) {
         cx,
         108.0,
         AMBER_ACCENT,
-        "[N] NEW SEED    [B] CYCLE BIOME    [M] CYCLE TERRAIN",
+        "[N] NEW SEED   [B] BIOME   [M] TERRAIN   [W] WEATHER",
         S12 | ALIGN_CENTER,
     );
 
