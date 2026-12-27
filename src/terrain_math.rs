@@ -506,8 +506,8 @@ impl MapSpec {
             freq_scale: rng_terr.range_f32(0.88, 1.18),
             fbm_amp: rng_terr.range_f32(20.0, 29.0),
             ridge_amp: rng_terr.range_f32(30.0, 44.0),
-            meander_freq: rng_terr.range_f32(0.0024, 0.0038),
-            meander_amp: rng_terr.range_f32(55.0, 115.0),
+            meander_freq: rng_terr.range_f32(0.0028, 0.0044),
+            meander_amp: rng_terr.range_f32(35.0, 75.0),
             wall_boost: rng_terr.range_f32(0.0, 18.0),
             terrace_amp: if archetype == MapArchetype::MountainPass {
                 rng_terr.range_f32(2.6, 4.2)
@@ -523,10 +523,10 @@ impl MapSpec {
             Vec2::new(u * cos_axis + v * sin_axis, -u * sin_axis + v * cos_axis)
         };
 
-        // 1. Place the 5 Command Posts according to archetype + symmetry
-        let home_dist = rng_obj.range_f32(620.0, 725.0);
-        let flank_u = rng_obj.range_f32(455.0, 560.0);
-        let flank_v = rng_obj.range_f32(100.0, 210.0);
+        // 1. Place the 5 Command Posts according to archetype + symmetry (PRD 012 tightened pacing)
+        let home_dist = rng_obj.range_f32(350.0, 415.0);
+        let flank_u = rng_obj.range_f32(250.0, 315.0);
+        let flank_v = rng_obj.range_f32(65.0, 125.0);
 
         let (h_home, h_flank, h_center) = match archetype {
             MapArchetype::CanyonCitadel => (
@@ -551,8 +551,8 @@ impl MapSpec {
             ),
             MapArchetype::MountainPass => (
                 rng_obj.range_f32(22.0, 28.0),
-                rng_obj.range_f32(44.0, 54.0),
-                rng_obj.range_f32(68.0, 80.0),
+                rng_obj.range_f32(40.0, 50.0),
+                rng_obj.range_f32(56.0, 68.0),
             ),
         };
 
@@ -568,21 +568,21 @@ impl MapSpec {
             SymmetryMode::MirrorAxis => (
                 Vec2::new(0.0, -home_dist),
                 Vec2::new(-flank_u, -flank_v * 0.55),
-                Vec2::new(rng_obj.range_f32(-45.0, 45.0), 0.0),
+                Vec2::new(rng_obj.range_f32(-28.0, 28.0), 0.0),
                 Vec2::new(flank_u, -flank_v * 0.55),
                 Vec2::new(0.0, home_dist),
                 [h_home, h_flank, h_center, h_flank, h_home],
             ),
             SymmetryMode::Asymmetric => {
-                let c_u = rng_obj.range_f32(-80.0, 80.0);
-                let c_v = rng_obj.range_f32(-60.0, 60.0);
+                let c_u = rng_obj.range_f32(-42.0, 42.0);
+                let c_v = rng_obj.range_f32(-32.0, 32.0);
                 let dom_elev_bonus = rng_obj.range_f32(8.0, 18.0);
                 (
-                    Vec2::new(rng_obj.range_f32(-70.0, 70.0), -home_dist),
-                    Vec2::new(-flank_u, -flank_v + rng_obj.range_f32(-55.0, 55.0)),
+                    Vec2::new(rng_obj.range_f32(-42.0, 42.0), -home_dist),
+                    Vec2::new(-flank_u, -flank_v + rng_obj.range_f32(-28.0, 28.0)),
                     Vec2::new(c_u, c_v),
-                    Vec2::new(flank_u, flank_v + rng_obj.range_f32(-55.0, 55.0)),
-                    Vec2::new(rng_obj.range_f32(-70.0, 70.0), home_dist),
+                    Vec2::new(flank_u, flank_v + rng_obj.range_f32(-28.0, 28.0)),
+                    Vec2::new(rng_obj.range_f32(-42.0, 42.0), home_dist),
                     [
                         h_home,
                         h_flank,
@@ -595,7 +595,7 @@ impl MapSpec {
         };
 
         let raw_uvs = [cp0_uv, cp1_uv, cp2_uv, cp3_uv, cp4_uv];
-        let radii = [72.0f32, 56.0, 68.0, 56.0, 72.0];
+        let radii = [56.0f32, 46.0, 54.0, 46.0, 56.0];
         let factions = [
             Faction::Vanguard,
             Faction::Vanguard,
@@ -627,15 +627,15 @@ impl MapSpec {
             };
         }
 
-        // 2. Place 6 dedicated starfighter Landing Pads cleanly on level flanking aprons
+        // 2. Place 6 dedicated starfighter Landing Pads cleanly tucked beside Home & Flank CPs
         //    matching their owner CP elevation so transitions onto pads stay strictly level.
         let pad_uv_defs: [(usize, Vec2, f32); 6] = [
-            (0, cp0_uv + Vec2::new(-68.0, -56.0), 26.0),
-            (0, cp0_uv + Vec2::new(68.0, -56.0), 26.0),
-            (1, cp1_uv + Vec2::new(-66.0, -48.0), 24.0),
-            (3, cp3_uv + Vec2::new(66.0, 48.0), 24.0),
-            (4, cp4_uv + Vec2::new(-68.0, 56.0), 26.0),
-            (4, cp4_uv + Vec2::new(68.0, 56.0), 26.0),
+            (0, cp0_uv + Vec2::new(-58.0, -42.0), 24.0),
+            (0, cp0_uv + Vec2::new(58.0, -42.0), 24.0),
+            (1, cp1_uv + Vec2::new(-52.0, -38.0), 22.0),
+            (3, cp3_uv + Vec2::new(52.0, 38.0), 22.0),
+            (4, cp4_uv + Vec2::new(-58.0, 42.0), 24.0),
+            (4, cp4_uv + Vec2::new(58.0, 42.0), 24.0),
         ];
 
         let mut landing_pads = [LandingPadSpec {
@@ -667,12 +667,12 @@ impl MapSpec {
 
         // 3. Build 6 explicit walkable/drivable corridor links connecting adjacent Command Posts
         let links: [(usize, usize, f32, f32); 6] = [
-            (0, 2, 46.0, 74.0), // Vanguard main assault lane -> Center
-            (2, 4, 46.0, 74.0), // Center -> Dominion main assault lane
-            (0, 1, 36.0, 62.0), // Vanguard base -> West flank
-            (1, 2, 36.0, 62.0), // West flank -> Center
-            (4, 3, 36.0, 62.0), // Dominion base -> East flank
-            (3, 2, 36.0, 62.0), // East flank -> Center
+            (0, 2, 36.0, 52.0), // Vanguard main assault lane -> Center
+            (2, 4, 36.0, 52.0), // Center -> Dominion main assault lane
+            (0, 1, 28.0, 44.0), // Vanguard base -> West flank
+            (1, 2, 28.0, 44.0), // West flank -> Center
+            (4, 3, 28.0, 44.0), // Dominion base -> East flank
+            (3, 2, 28.0, 44.0), // East flank -> Center
         ];
         let mut corridors = [CorridorSpec {
             a: Vec2::ZERO,
@@ -695,25 +695,25 @@ impl MapSpec {
             };
         }
 
-        // 4. Derive smooth 4-point hover-tank patrol loops along each faction's home corridor
+        // 4. Derive smooth 4-point hover-tank patrol loops inside the clear 22m central thoroughfare
         let van_lane = [
-            to_world(-34.0, -home_dist * 0.62),
-            to_world(34.0, -home_dist * 0.44),
-            to_world(-28.0, -home_dist * 0.28),
-            to_world(-62.0, -home_dist * 0.46),
+            to_world(-7.0, -home_dist * 0.70),
+            to_world(7.0, -home_dist * 0.50),
+            to_world(-6.0, -home_dist * 0.28),
+            to_world(-9.0, -home_dist * 0.48),
         ];
         let dom_lane = [
-            to_world(34.0, home_dist * 0.62),
-            to_world(-34.0, home_dist * 0.44),
-            to_world(28.0, home_dist * 0.28),
-            to_world(62.0, home_dist * 0.46),
+            to_world(7.0, home_dist * 0.70),
+            to_world(-7.0, home_dist * 0.50),
+            to_world(6.0, home_dist * 0.28),
+            to_world(9.0, home_dist * 0.48),
         ];
         let tank_lanes = [van_lane, dom_lane];
 
-        // 5. Seeded Orbital Arena: symmetric Capital Cruiser standoff + asteroid pattern
+        // 5. Seeded Orbital Arena: tighter symmetric Capital Cruiser standoff + asteroid pattern
         let orb_yaw = axis_yaw + rng_orb.range_f32(-0.48, 0.48);
         let (os, oc) = orb_yaw.sin_cos();
-        let orb_half_sep = rng_orb.range_f32(590.0, 740.0);
+        let orb_half_sep = rng_orb.range_f32(460.0, 560.0);
         let orb_base_y = rng_orb.range_f32(3520.0, 3680.0);
         let orb_delta_y = rng_orb.range_f32(-70.0, 70.0);
         let vanguard_pos = Vec3::new(
@@ -852,34 +852,34 @@ impl MapSpec {
         let fbm = self.analytical_fbm(x, z);
         let ridge = self.canyon_ridge(x, z);
 
-        // 1. Macro Archetype Silhouette
+        // 1. Macro Archetype Silhouette (scaled tightly around the ~850m active theater)
         let mut h = match self.archetype {
             MapArchetype::CanyonCitadel => {
                 let vc = u - (v * self.noise.meander_freq).sin() * self.noise.meander_amp;
-                let wall = smoothstep(140.0, 470.0, vc.abs());
+                let wall = smoothstep(95.0, 320.0, vc.abs());
                 let mesa = 42.0
                     + self.noise.wall_boost
                     + 32.0 * ridge
-                    + 14.0 * ((v * 0.0044).cos() * 0.5 + 0.5);
+                    + 14.0 * ((v * 0.0052).cos() * 0.5 + 0.5);
                 let mut bh = 18.0 + fbm * self.noise.fbm_amp + ridge * self.noise.ridge_amp;
                 bh += wall * mesa;
                 let cp2 = self.command_posts[2];
                 let d2 = ((x - cp2.x).powi(2) + (z - cp2.z).powi(2)).sqrt();
-                lerp(bh, cp2.target_height, 1.0 - smoothstep(68.0, 185.0, d2))
+                lerp(bh, cp2.target_height, 1.0 - smoothstep(54.0, 145.0, d2))
             }
             MapArchetype::CalderaBasin => {
-                let rim = smoothstep(210.0, 500.0, dist_center)
-                    * (1.0 - smoothstep(730.0, 980.0, dist_center));
+                let rim = smoothstep(140.0, 330.0, dist_center)
+                    * (1.0 - smoothstep(520.0, 760.0, dist_center));
                 let rim_h = 54.0 + self.noise.wall_boost + 42.0 * ridge;
-                let basin_damp = lerp(0.32, 1.0, smoothstep(150.0, 420.0, dist_center));
+                let basin_damp = lerp(0.32, 1.0, smoothstep(110.0, 300.0, dist_center));
                 20.0 + fbm * self.noise.fbm_amp * basin_damp
                     + ridge * self.noise.ridge_amp * 0.55 * basin_damp
                     + rim * rim_h
             }
             MapArchetype::TwinRidges => {
                 let ridge_band =
-                    smoothstep(145.0, 325.0, u.abs()) * (1.0 - smoothstep(495.0, 740.0, u.abs()));
-                let chasm = 1.0 - smoothstep(58.0, 215.0, u.abs());
+                    smoothstep(95.0, 225.0, u.abs()) * (1.0 - smoothstep(350.0, 540.0, u.abs()));
+                let chasm = 1.0 - smoothstep(42.0, 150.0, u.abs());
                 let mut bh =
                     22.0 + fbm * self.noise.fbm_amp * 0.78 + ridge * self.noise.ridge_amp * 0.72;
                 bh += ridge_band * (50.0 + self.noise.wall_boost + 28.0 * ridge);
@@ -888,22 +888,22 @@ impl MapSpec {
             MapArchetype::Archipelago => {
                 let flats = 17.0 + fbm * 6.5;
                 // Dramatic isolated flat-topped butte formations in the open basin quadrants
-                let q1 = ((u.abs() - 320.0).powi(2) + (v.abs() - 370.0).powi(2)).sqrt();
-                let q2 = ((u.abs() - 620.0).powi(2) + (v.abs() - 520.0).powi(2)).sqrt();
-                let butte1 = (1.0 - smoothstep(75.0, 195.0, q1)) * (44.0 + 22.0 * ridge);
-                let butte2 = (1.0 - smoothstep(90.0, 225.0, q2)) * (56.0 + 26.0 * ridge);
+                let q1 = ((u.abs() - 210.0).powi(2) + (v.abs() - 240.0).powi(2)).sqrt();
+                let q2 = ((u.abs() - 430.0).powi(2) + (v.abs() - 360.0).powi(2)).sqrt();
+                let butte1 = (1.0 - smoothstep(55.0, 145.0, q1)) * (44.0 + 22.0 * ridge);
+                let butte2 = (1.0 - smoothstep(65.0, 165.0, q2)) * (56.0 + 26.0 * ridge);
                 let mut bh = flats + butte1.max(butte2);
                 for cp in &self.command_posts {
                     let d = ((x - cp.x).powi(2) + (z - cp.z).powi(2)).sqrt();
-                    let island = 1.0 - smoothstep(cp.flat_radius + 10.0, cp.flat_radius + 150.0, d);
+                    let island = 1.0 - smoothstep(cp.flat_radius + 8.0, cp.flat_radius + 115.0, d);
                     bh = bh.max(lerp(flats, cp.target_height, island));
                 }
                 bh
             }
             MapArchetype::MountainPass => {
                 let spine_d = (u * 0.78 - v * 0.62).abs();
-                let spine = 1.0 - smoothstep(130.0, 520.0, spine_d);
-                let crest_falloff = 1.0 - smoothstep(320.0, 920.0, dist_center);
+                let spine = 1.0 - smoothstep(95.0, 360.0, spine_d);
+                let crest_falloff = 1.0 - smoothstep(230.0, 680.0, dist_center);
                 let mut bh =
                     20.0 + fbm * self.noise.fbm_amp * 0.85 + ridge * self.noise.ridge_amp * 0.85;
                 bh += spine * (38.0 + 30.0 * crest_falloff + 24.0 * ridge);
@@ -926,22 +926,22 @@ impl MapSpec {
             let d = (p - closest).length();
             let mask = 1.0 - smoothstep(c.half_width, c.half_width + c.skirt, d);
             if mask > 0.0 {
-                let target_h = lerp(c.ha, c.hb, smoothstep(0.0, 1.0, t)) + fbm * 2.2;
-                h = lerp(h, target_h, mask * 0.88);
+                let target_h = lerp(c.ha, c.hb, smoothstep(0.0, 1.0, t)) + fbm * 2.0;
+                h = lerp(h, target_h, mask * 0.94);
             }
         }
 
-        // 3. Dramatic outer mountain ring framing the battlefield (r = 980m .. 2850m)
-        let outer_ring = smoothstep(980.0, 1480.0, dist_center)
-            * (1.0 - smoothstep(2050.0, 2900.0, dist_center));
+        // 3. Dramatic outer mountain ring framing the tighter ~850m battlefield (r = 680m .. 2350m)
+        let outer_ring = smoothstep(680.0, 980.0, dist_center)
+            * (1.0 - smoothstep(1550.0, 2350.0, dist_center));
         let mountain_peaks =
             self.noise.outer_ring_amp + 125.0 * self.canyon_ridge(x * 0.85, z * 0.85) + 40.0 * fbm;
         h += outer_ring * mountain_peaks;
 
-        // 4. Smooth planetary curvature dropoff across the far outer apron (r > 1900m)
-        if dist_center > 1900.0 {
-            let over = dist_center - 1900.0;
-            h -= (over * over) * 0.000048;
+        // 4. Smooth planetary curvature dropoff across the far outer apron (r > 1350m)
+        if dist_center > 1350.0 {
+            let over = dist_center - 1350.0;
+            h -= (over * over) * 0.000038;
         }
 
         // 5. Flatten Command Post plateaus cleanly (zero floating/clipping structures)
@@ -949,7 +949,7 @@ impl MapSpec {
             let dx = x - cp.x;
             let dz = z - cp.z;
             let d = (dx * dx + dz * dz).sqrt();
-            let blend = 1.0 - smoothstep(cp.flat_radius, cp.flat_radius + 54.0, d);
+            let blend = 1.0 - smoothstep(cp.flat_radius, cp.flat_radius + 44.0, d);
             if blend > 0.0 {
                 h = lerp(h, cp.target_height, blend);
             }
@@ -960,7 +960,7 @@ impl MapSpec {
             let dx = x - pad.x;
             let dz = z - pad.z;
             let d = (dx * dx + dz * dz).sqrt();
-            let blend = 1.0 - smoothstep(pad.radius, pad.radius + 26.0, d);
+            let blend = 1.0 - smoothstep(pad.radius, pad.radius + 22.0, d);
             if blend > 0.0 {
                 h = lerp(h, pad.target_height, blend);
             }
@@ -1075,14 +1075,25 @@ mod tests {
                     < 0.1
             );
 
-            // 2. Minimum inter-CP separation >= 320m
+            // 2. Minimum inter-CP separation >= 250m & tightened PRD 012 pacing bands
+            let home_to_center = (c0 - c2).length();
+            let flank_to_center = (c1 - c2).length();
+            assert!(
+                (340.0..=430.0).contains(&home_to_center),
+                "seed {seed}: home->center {home_to_center}m outside 340..430m"
+            );
+            assert!(
+                (240.0..=340.0).contains(&flank_to_center),
+                "seed {seed}: flank->center {flank_to_center}m outside 240..340m"
+            );
             for i in 0..5 {
                 for j in (i + 1)..5 {
                     let pi = Vec2::new(map.command_posts[i].x, map.command_posts[i].z);
                     let pj = Vec2::new(map.command_posts[j].x, map.command_posts[j].z);
                     assert!(
-                        (pi - pj).length() >= 320.0,
-                        "seed {seed}: CPs {i} & {j} too close"
+                        (pi - pj).length() >= 250.0,
+                        "seed {seed}: CPs {i} & {j} too close ({:.1}m)",
+                        (pi - pj).length()
                     );
                 }
             }
@@ -1172,6 +1183,93 @@ mod tests {
                 max_h - min_h > 55.0,
                 "{arch:?} relief too flat: {min_h}..{max_h}"
             );
+        }
+    }
+
+    #[test]
+    fn tightened_pacing_and_zero_pad_overlaps_across_all_archetypes_and_symmetries() {
+        const SYMS: [SymmetryMode; 3] = [
+            SymmetryMode::Rotational180,
+            SymmetryMode::MirrorAxis,
+            SymmetryMode::Asymmetric,
+        ];
+        for arch in MapArchetype::ALL {
+            for sym in SYMS {
+                for s in 0..4u64 {
+                    let map = MapSpec::generate(
+                        500 + s * 97 + (arch as u64) * 13 + (sym as u64) * 3,
+                        MapOverrides {
+                            archetype: Some(arch),
+                            symmetry: Some(sym),
+                            biome: None,
+                        },
+                    );
+                    let c0 = Vec2::new(map.command_posts[0].x, map.command_posts[0].z);
+                    let c1 = Vec2::new(map.command_posts[1].x, map.command_posts[1].z);
+                    let c2 = Vec2::new(map.command_posts[2].x, map.command_posts[2].z);
+
+                    if sym == SymmetryMode::Rotational180 {
+                        let d_home = (c0 - c2).length();
+                        let d_flank = (c1 - c2).length();
+                        assert!(
+                            (340.0..=430.0).contains(&d_home),
+                            "{arch:?} home->center {d_home}m"
+                        );
+                        assert!(
+                            (240.0..=340.0).contains(&d_flank),
+                            "{arch:?} flank->center {d_flank}m"
+                        );
+                    }
+
+                    // Orbital cruiser separation tightened to 920..1120m (half_sep 460..560m)
+                    let orb_sep = map.orbital.vanguard_pos.distance(map.orbital.dominion_pos);
+                    assert!(
+                        (910.0..=1140.0).contains(&orb_sep),
+                        "{arch:?}/{sym:?} cruiser sep {orb_sep}m"
+                    );
+
+                    // Home->Pad < 90m, zero pad overlap with any CP plinth (r=15m) or other pad
+                    for (i, pad) in map.landing_pads.iter().enumerate() {
+                        let pp = Vec2::new(pad.x, pad.z);
+                        let owner = map.command_posts[pad.owner_cp];
+                        let d_owner = (pp - Vec2::new(owner.x, owner.z)).length();
+                        assert!(
+                            d_owner < 90.0,
+                            "{arch:?}/{sym:?} pad {i} too far from owner CP: {d_owner}m"
+                        );
+                        for cp in &map.command_posts {
+                            let d_cp = (pp - Vec2::new(cp.x, cp.z)).length();
+                            assert!(
+                                d_cp >= pad.radius + 15.0,
+                                "{arch:?}/{sym:?} pad {i} overlaps CP {} plinth ({d_cp}m)",
+                                cp.id
+                            );
+                        }
+                        for (j, other) in map.landing_pads.iter().enumerate() {
+                            if i < j {
+                                let d = (pp - Vec2::new(other.x, other.z)).length();
+                                assert!(
+                                    d >= pad.radius + other.radius + 10.0,
+                                    "{arch:?}/{sym:?} pads {i} & {j} overlap ({d}m)"
+                                );
+                            }
+                        }
+                        let h_pad = map.terrain_height(pad.x, pad.z);
+                        assert!((h_pad - pad.target_height).abs() < 0.05);
+                    }
+
+                    // Walkable corridors across all archetypes & symmetry modes
+                    for c in &map.corridors {
+                        for step in 1..10 {
+                            let p = c.a.lerp(c.b, (step as f32) / 10.0);
+                            assert!(
+                                map.terrain_normal(p.x, p.y).y >= 0.80,
+                                "{arch:?}/{sym:?} steep corridor slope"
+                            );
+                        }
+                    }
+                }
+            }
         }
     }
 }
