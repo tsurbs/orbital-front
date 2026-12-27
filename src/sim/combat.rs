@@ -703,7 +703,13 @@ pub fn step_projectiles_and_explosions(dt: f32, world: &mut World, state: &mut M
                 let hit_pt = if headshot { head } else { chest };
                 let mut dmg = proj.effective_damage(hit_pt);
                 if headshot {
-                    dmg *= proj.headshot_multiplier();
+                    let f_hs_bonus = if matches!(proj.kind, ProjectileKind::WeaponShot { .. }) {
+                        crate::world::factions::FactionProfile::for_faction(proj.faction)
+                            .headshot_bonus
+                    } else {
+                        0.0
+                    };
+                    dmg *= proj.headshot_multiplier() + f_hs_bonus;
                 }
                 let bypass_shield = headshot
                     && (flags & (FLAG_AMBUSH | FLAG_SHIELD_BYPASS_HS))
