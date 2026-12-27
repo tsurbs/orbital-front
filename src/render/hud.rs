@@ -10,7 +10,7 @@ use crate::render::font::{GLYPH_ADVANCE, GLYPH_H, GLYPH_W, glyph_uv};
 use crate::types::{
     ActiveCaptureHud, AlertSeverity, AltitudeRegime, Faction, GamePhase, HudState, InfantryClass,
     ORBITAL_SPAWN_ID, OffscreenMarkerKind, RadarBlipKind, SubsystemKind, TargetInfoHud,
-    respawn_layout,
+    menu_layout, respawn_layout,
 };
 
 pub const HUD_MODE_RECT: f32 = 0.0;
@@ -29,7 +29,6 @@ const S11: u8 = 9 << 2; // 1.125
 const S12: u8 = 10 << 2; // 1.250
 const S13: u8 = 11 << 2; // 1.375
 const S15: u8 = 12 << 2; // 1.500
-const S16: u8 = 13 << 2; // 1.625
 const S17: u8 = 14 << 2; // 1.750
 const S18: u8 = 15 << 2; // 1.875
 const S20: u8 = 16 << 2; // 2.000
@@ -3166,27 +3165,31 @@ fn draw_title_overlay(b: &mut HudBuilder<'_>, hud: &HudState) {
             "VANGUARD COALITION VS IRON DOMINION  //  SEAMLESS SPACE-TO-GROUND COMBINED ARMS",
         ),
     ];
-    let cx = b.vw * 0.5;
-    b.run_ops(cx, 0.0, 0, &OPS);
-    if hud.using_gamepad {
-        b.txt(cx, 20.0, TEXT_WHITE, "ORBITAL FRONT", S52 | ALIGN_CENTER);
-        b.txt(
-            cx,
-            b.vh - 46.0,
+    const GP_TITLE_ROWS: [(f32, u8, u32, &str); 3] = [
+        (20.0, S52, TEXT_WHITE, "ORBITAL FRONT"),
+        (
+            -46.0,
+            S12,
             TEXT_MUTED,
             "[A] DEPLOY  [DPAD] MODE/MAP  [X] SEED  [Y] BIOME  [RB] WEATHER",
-            S12 | ALIGN_CENTER,
-        );
-        b.txt(
-            cx,
-            b.vh - 24.0,
+        ),
+        (
+            -24.0,
+            S10,
             TEXT_MUTED,
             "VANGUARD COALITION VS IRON DOMINION  //  SEAMLESS SPACE-TO-GROUND COMBINED ARMS",
-            S10 | ALIGN_CENTER,
-        );
-    } else {
-        b.draw_centered_rows(0.0, &TITLE_ROWS);
-    }
+        ),
+    ];
+    let cx = b.vw * 0.5;
+    b.run_ops(cx, 0.0, 0, &OPS);
+    b.draw_centered_rows(
+        0.0,
+        if hud.using_gamepad {
+            &GP_TITLE_ROWS
+        } else {
+            &TITLE_ROWS
+        },
+    );
     if hud.gamepad_connected {
         b.set_str("XBOX PAD");
         b.text_box(
@@ -3282,59 +3285,119 @@ fn draw_title_overlay(b: &mut HudBuilder<'_>, hud: &HudState) {
     b.rbox(cx - cta_w * 0.5, cta_y, cta_w, 40.0, cta_col, 5.0, 1.75);
 }
 
+/// Draws a crisp clickable holographic menu button with distinct hover highlight.
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn draw_menu_button(
+    b: &mut HudBuilder<'_>,
+    r: menu_layout::UiRect,
+    label: &str,
+    fill: u32,
+    hover_fill: u32,
+    border: u32,
+    text_col: u32,
+    sa: u8,
+    hovered: bool,
+) {
+    let bg = if hovered { hover_fill } else { fill };
+    let bd = if hovered {
+        b.pulse_col(border, false)
+    } else {
+        border
+    };
+    b.box_ui(r.x, r.y, r.w, r.h, bg, bd, BOX_PANEL);
+    if hovered {
+        b.rbox(r.x, r.y, r.w, r.h, bd, 3.0, 1.75);
+    }
+    let scale = (sa >> 2) as f32 * 0.125;
+    let ty = r.y + (r.h - GLYPH_H * scale) * 0.5;
+    b.txt(
+        r.x + r.w * 0.5,
+        ty,
+        if hovered { TEXT_WHITE } else { text_col },
+        label,
+        sa | ALIGN_CENTER,
+    );
+}
+
 fn draw_pause_overlay(b: &mut HudBuilder<'_>, hud: &HudState) {
+    let layout = menu_layout::PauseMenuLayout::from_logical(b.vw, b.vh, b.s);
+    let (cx, py) = (b.vw * 0.5, layout.card.y);
     const OPS: [Op; 4] = [
         op_rect(F_VW | F_VH, 0.0, 0.0, 0.0, 0.0, DARK_PILL, 138, 0.0),
         op_panel(
             -310.0,
             0.0,
             620.0,
-            218.0,
+            274.0,
             GLASS_DARK,
             CYAN_ACCENT,
             0,
             BOX_PANEL,
         ),
-        op_rect(0, -180.0, 64.0, 360.0, 2.0, CYAN_ACCENT, 180, 1.0),
-        op_rect(0, -280.0, 172.0, 560.0, 1.0, GLASS_BORDER, 110, 0.0),
+        op_rect(0, -180.0, 60.0, 360.0, 2.0, CYAN_ACCENT, 180, 1.0),
+        op_rect(0, -280.0, 228.0, 560.0, 1.0, GLASS_BORDER, 110, 0.0),
     ];
-    const ROWS: [(f32, u8, u32, &str); 3] = [
-        (22.0, S45, TEXT_WHITE, "PAUSED"),
-        (140.0, S15, AMBER_ACCENT, "[R] RESTART MATCH"),
-        (
-            188.0,
-            S10,
-            TEXT_MUTED,
-            "WASD MOVE/FLY  F/LMB FIRE  Z/ALT ADS  Q/RMB MSL  E BOARD  [/] SENS  T INV",
-        ),
-    ];
-    const GP_ROWS: [(f32, u8, u32, &str); 3] = [
-        (22.0, S45, TEXT_WHITE, "PAUSED"),
-        (140.0, S15, AMBER_ACCENT, "[X] RESTART   [Y] MAIN MENU"),
-        (
-            188.0,
-            S10,
-            TEXT_MUTED,
-            "LS MOVE  RS AIM  RT FIRE  LT ADS  RB SEC  LB ROLL  A JUMP  X BOARD",
-        ),
-    ];
-    let (cx, py) = (b.vw * 0.5, b.vh * 0.5 - 109.0);
     b.run_ops(cx, py, 0, &OPS);
-    b.draw_centered_rows(py, if hud.using_gamepad { &GP_ROWS } else { &ROWS });
-    b.set_str(if hud.using_gamepad {
-        "[MENU / A / B] RESUME"
-    } else {
-        "[ESC / P / CLICK] RESUME"
-    });
-    b.text_box(
-        cx,
-        py + 84.0,
-        38.0,
-        44.0,
+    b.txt(cx, py + 20.0, TEXT_WHITE, "PAUSED", S45 | ALIGN_CENTER);
+
+    let hov = hud.hovered_menu_btn;
+    draw_menu_button(
+        b,
+        layout.resume_btn,
+        if hud.using_gamepad {
+            "[MENU / A / B] RESUME"
+        } else {
+            "[ESC / P] RESUME"
+        },
         0x143D_6BE6,
+        0x1D58_96F2,
         CYAN_ACCENT,
         TEXT_WHITE,
-        tb_meta(BOX_PANEL, ALIGN_CENTER, 12),
+        S13,
+        hov == Some(menu_layout::PauseButton::Resume as u8),
+    );
+    draw_menu_button(
+        b,
+        layout.restart_btn,
+        if hud.using_gamepad {
+            "[X] RESTART MATCH"
+        } else {
+            "[R] RESTART MATCH"
+        },
+        0x2B21_0DE0,
+        0x4433_12F0,
+        AMBER_ACCENT,
+        AMBER_ACCENT,
+        S13,
+        hov == Some(menu_layout::PauseButton::Restart as u8),
+    );
+    draw_menu_button(
+        b,
+        layout.main_menu_btn,
+        if hud.using_gamepad {
+            "[Y] MAIN MENU"
+        } else {
+            "[M] MAIN MENU"
+        },
+        0x0C1C_30E0,
+        0x1735_57F0,
+        GLASS_BORDER,
+        VANGUARD_LABEL,
+        S13,
+        hov == Some(menu_layout::PauseButton::MainMenu as u8),
+    );
+
+    b.txt(
+        cx,
+        py + 244.0,
+        TEXT_MUTED,
+        if hud.using_gamepad {
+            "LS MOVE  RS AIM  RT FIRE  LT ADS  RB SEC  LB ROLL  A JUMP  X BOARD"
+        } else {
+            "WASD MOVE/FLY  F/LMB FIRE  Z/ALT ADS  Q/RMB MSL  E BOARD  [/] SENS  T INV"
+        },
+        S10 | ALIGN_CENTER,
     );
 }
 
@@ -3927,11 +3990,12 @@ fn draw_respawn_overlay(b: &mut HudBuilder<'_>, hud: &HudState) {
 }
 
 fn draw_endgame_overlay(b: &mut HudBuilder<'_>, hud: &HudState) {
+    let layout = menu_layout::EndgameLayout::from_logical(b.vw, b.vh, b.s);
     const OPS: [Op; 4] = [
         op_rect(F_VW | F_VH, 0.0, 0.0, 0.0, 0.0, DARK_PILL, 140, 0.0),
-        op_rect(F_VW, 0.0, 0.0, 0.0, 210.0, GLASS_DARK, 0, 0.0),
+        op_rect(F_VW, 0.0, 0.0, 0.0, 240.0, GLASS_DARK, 0, 0.0),
         op_rect(F_VW, 0.0, 0.0, 0.0, 3.0, 0, 0, 0.0),
-        op_rect(F_VW, 0.0, 207.0, 0.0, 3.0, 0, 0, 0.0),
+        op_rect(F_VW, 0.0, 237.0, 0.0, 3.0, 0, 0, 0.0),
     ];
     const END_CFG: [(u32, &str, &str); 2] = [
         (DOMINION_RED, "DEFEAT", "IRON DOMINION OVERRAN THE SECTOR"),
@@ -3941,23 +4005,22 @@ fn draw_endgame_overlay(b: &mut HudBuilder<'_>, hud: &HudState) {
             "VANGUARD COALITION SECURED THE ORBITAL FRONT",
         ),
     ];
-    const END_ROWS: [(f32, u8, u32, &str, usize); 3] = [
-        (96.0, S17, TEXT_WHITE, "VANGUARD ~00  -  ~00 DOMINION", 0),
+    const END_ROWS: [(f32, u8, u32, &str, usize); 2] = [
+        (94.0, S17, TEXT_WHITE, "VANGUARD ~00  -  ~00 DOMINION", 0),
         (
-            130.0,
+            126.0,
             S13,
             CYAN_ACCENT,
             "KILLS: ~00    CAPTURES: ~00    SUBSYSTEMS: ~00",
             2,
         ),
-        (168.0, S16, AMBER_ACCENT, "[R / ENTER] PLAY AGAIN", 0),
     ];
-    let (cx, by) = (b.vw * 0.5, b.vh * 0.5 - 105.0);
+    let (cx, by) = (b.vw * 0.5, layout.banner.y);
     let (accent, title, sub) = END_CFG[usize::from(hud.game_phase == GamePhase::Victory)];
     b.run_ops(0.0, by, accent, &OPS);
 
-    b.txt(cx, by + 22.0, accent, title, S45 | ALIGN_CENTER);
-    b.txt(cx, by + 64.0, TEXT_WHITE, sub, S15 | ALIGN_CENTER);
+    b.txt(cx, by + 20.0, accent, title, S45 | ALIGN_CENTER);
+    b.txt(cx, by + 62.0, TEXT_WHITE, sub, S15 | ALIGN_CENTER);
     let vals = [
         hud.vanguard_tickets.max(0) as f32,
         hud.dominion_tickets.max(0) as f32,
@@ -3966,11 +4029,6 @@ fn draw_endgame_overlay(b: &mut HudBuilder<'_>, hud: &HudState) {
         hud.player_subsystems_destroyed as f32,
     ];
     for &(dy, sa, col, pat, off) in &END_ROWS {
-        let pat = if hud.using_gamepad && dy > 160.0 {
-            "[A] REMATCH   [B / Y] MAIN MENU"
-        } else {
-            pat
-        };
         b.fmt_txt(
             cx,
             by + dy,
@@ -3981,6 +4039,38 @@ fn draw_endgame_overlay(b: &mut HudBuilder<'_>, hud: &HudState) {
             "",
         );
     }
+
+    let hov = hud.hovered_menu_btn;
+    draw_menu_button(
+        b,
+        layout.rematch_btn,
+        if hud.using_gamepad {
+            "[A] REMATCH"
+        } else {
+            "[ENTER / R] REMATCH"
+        },
+        0x143D_6BE6,
+        0x1E5A_96F4,
+        AMBER_ACCENT,
+        AMBER_ACCENT,
+        S13,
+        hov == Some(menu_layout::EndgameButton::Rematch as u8),
+    );
+    draw_menu_button(
+        b,
+        layout.main_menu_btn,
+        if hud.using_gamepad {
+            "[B / Y] MAIN MENU"
+        } else {
+            "[M / ESC] MAIN MENU"
+        },
+        0x0C1C_30E4,
+        0x1735_57F4,
+        CYAN_ACCENT,
+        TEXT_WHITE,
+        S13,
+        hov == Some(menu_layout::EndgameButton::MainMenu as u8),
+    );
 }
 
 #[cfg(test)]
@@ -4319,11 +4409,12 @@ mod tests {
                 assert!(q.params.iter().all(|v| v.is_finite()));
             }
 
-            // Locate the centered 620x218 pause card and verify all card glyphs sit cleanly inside
-            let card_x = (w * 0.5) - 310.0 * s;
-            let card_y = (h * 0.5) - 109.0 * s;
-            let card_w = 620.0 * s;
-            let card_h = 218.0 * s;
+            // Locate the centered 620x274 pause card via shared layout and verify all card glyphs sit cleanly inside
+            let layout = menu_layout::PauseMenuLayout::from_screen(w, h);
+            let card_x = layout.card.x * s;
+            let card_y = layout.card.y * s;
+            let card_w = layout.card.w * s;
+            let card_h = layout.card.h * s;
             let mut card_glyphs = 0usize;
             for q in &quads {
                 if q.params[0] == HUD_MODE_GLYPH && q.rect[1] >= card_y - 1.0 {
@@ -4350,8 +4441,67 @@ mod tests {
             }
             assert!(
                 card_glyphs >= 90,
-                "expected PAUSED title + buttons + controls glyphs, got {card_glyphs}"
+                "expected PAUSED title + 3 buttons + controls glyphs, got {card_glyphs}"
             );
+        }
+    }
+
+    #[test]
+    fn endgame_overlay_renders_side_by_side_buttons_and_hover_cleanly() {
+        for phase in [GamePhase::Victory, GamePhase::Defeat] {
+            for hovered in [None, Some(0), Some(1)] {
+                for &(w, h) in &[(1280.0f32, 720.0f32), (2560.0f32, 1440.0f32)] {
+                    let s = clamp(h / 720.0, 0.75, 2.5);
+                    let hud = HudState {
+                        game_phase: phase,
+                        vanguard_tickets: if phase == GamePhase::Victory { 84 } else { 0 },
+                        dominion_tickets: if phase == GamePhase::Victory { 0 } else { 61 },
+                        player_kills: 14,
+                        player_captures: 3,
+                        player_subsystems_destroyed: 2,
+                        hovered_menu_btn: hovered,
+                        ..HudState::default()
+                    };
+                    let mut quads = Vec::new();
+                    build_hud_quads(&hud, Vec3::ZERO, w, h, 4.0, &mut quads);
+                    assert!(quads.len() > 80 && quads.len() < 1000);
+                    let layout = menu_layout::EndgameLayout::from_screen(w, h);
+                    let by = layout.banner.y * s;
+                    let bh = layout.banner.h * s;
+                    let mut rematch_glyphs = 0usize;
+                    let mut menu_glyphs = 0usize;
+                    let rb = layout.rematch_btn;
+                    let mb = layout.main_menu_btn;
+                    for q in &quads {
+                        assert!(q.rect.iter().all(|v| v.is_finite()));
+                        if q.params[0] == HUD_MODE_GLYPH && q.rect[1] >= by - 1.0 {
+                            assert!(q.rect[1] + q.rect[3] <= by + bh - 4.0 * s);
+                            if q.rect[0] >= rb.x * s
+                                && q.rect[0] + q.rect[2] <= (rb.x + rb.w) * s
+                                && q.rect[1] >= rb.y * s
+                                && q.rect[1] + q.rect[3] <= (rb.y + rb.h) * s
+                            {
+                                rematch_glyphs += 1;
+                            }
+                            if q.rect[0] >= mb.x * s
+                                && q.rect[0] + q.rect[2] <= (mb.x + mb.w) * s
+                                && q.rect[1] >= mb.y * s
+                                && q.rect[1] + q.rect[3] <= (mb.y + mb.h) * s
+                            {
+                                menu_glyphs += 1;
+                            }
+                        }
+                    }
+                    assert!(
+                        rematch_glyphs >= 14,
+                        "expected REMATCH button glyphs inside rect, got {rematch_glyphs}"
+                    );
+                    assert!(
+                        menu_glyphs >= 14,
+                        "expected MAIN MENU button glyphs inside rect, got {menu_glyphs}"
+                    );
+                }
+            }
         }
     }
 
@@ -5392,12 +5542,13 @@ mod tests {
                     }
                 }
 
-                // Pause card glyphs must still sit cleanly inside the 620x218 card
+                // Pause card glyphs must still sit cleanly inside the 620x274 Pause card
                 if phase == GamePhase::Paused {
-                    let card_x = (w * 0.5) - 310.0 * s;
-                    let card_y = (h * 0.5) - 109.0 * s;
-                    let card_w = 620.0 * s;
-                    let card_h = 218.0 * s;
+                    let p_layout = menu_layout::PauseMenuLayout::from_screen(w, h);
+                    let card_x = p_layout.card.x * s;
+                    let card_y = p_layout.card.y * s;
+                    let card_w = p_layout.card.w * s;
+                    let card_h = p_layout.card.h * s;
                     for q in &q_gp {
                         if q.params[0] == HUD_MODE_GLYPH && q.rect[1] >= card_y - 1.0 {
                             assert!(q.rect[0] >= card_x + 8.0 * s);

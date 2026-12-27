@@ -166,28 +166,28 @@ impl GamepadState {
         let lt_held = update_trigger_hysteresis(self.lt, self.down(GamepadButton::Lt));
         let rt_held = update_trigger_hysteresis(self.rt, self.down(GamepadButton::Rt));
 
-        let mut cur: u16 = 0;
-        let bits: [(bool, GamepadButton); 16] = [
-            (snap.a, GamepadButton::A),
-            (snap.b, GamepadButton::B),
-            (snap.x, GamepadButton::X),
-            (snap.y, GamepadButton::Y),
-            (snap.lb, GamepadButton::Lb),
-            (snap.rb, GamepadButton::Rb),
-            (snap.l3, GamepadButton::L3),
-            (snap.r3, GamepadButton::R3),
-            (snap.dpad_up, GamepadButton::DpadUp),
-            (snap.dpad_down, GamepadButton::DpadDown),
-            (snap.dpad_left, GamepadButton::DpadLeft),
-            (snap.dpad_right, GamepadButton::DpadRight),
-            (snap.menu, GamepadButton::Menu),
-            (snap.view, GamepadButton::View),
-            (lt_held, GamepadButton::Lt),
-            (rt_held, GamepadButton::Rt),
+        let cur_bools = [
+            snap.a,
+            snap.b,
+            snap.x,
+            snap.y,
+            snap.lb,
+            snap.rb,
+            snap.l3,
+            snap.r3,
+            snap.dpad_up,
+            snap.dpad_down,
+            snap.dpad_left,
+            snap.dpad_right,
+            snap.menu,
+            snap.view,
+            lt_held,
+            rt_held,
         ];
-        for (pressed, btn) in bits {
+        let mut cur: u16 = 0;
+        for (i, &pressed) in cur_bools.iter().enumerate() {
             if pressed {
-                cur |= btn as u16;
+                cur |= 1u16 << i;
             }
         }
 
@@ -259,6 +259,7 @@ impl GamepadState {
 
 #[cfg(target_os = "macos")]
 mod macos_gc {
+    use core::ffi::CStr;
     use core::mem::transmute;
 
     use crate::platform::objc::{
@@ -271,14 +272,14 @@ mod macos_gc {
     #[link(name = "GameController", kind = "framework")]
     unsafe extern "C" {}
 
-    #[inline]
+    #[inline(never)]
     unsafe fn msg_f32(obj: Id, s: Sel) -> f32 {
         let f: unsafe extern "C" fn(Id, Sel) -> f32 =
             unsafe { transmute(objc_msgSend as *const ()) };
         unsafe { f(obj, s) }
     }
 
-    #[inline]
+    #[inline(never)]
     unsafe fn responds_to(obj: Id, sel_responds: Sel, target: Sel) -> bool {
         if obj.is_null() {
             return false;
@@ -288,92 +289,65 @@ mod macos_gc {
         unsafe { f(obj, sel_responds, target) != 0 }
     }
 
+    const SEL_NAMES: [&CStr; 28] = [
+        c"controllers",           // 0
+        c"count",                 // 1
+        c"objectAtIndex:",        // 2
+        c"extendedGamepad",       // 3
+        c"respondsToSelector:",   // 4
+        c"leftThumbstick",        // 5
+        c"rightThumbstick",       // 6
+        c"dpad",                  // 7
+        c"xAxis",                 // 8
+        c"yAxis",                 // 9
+        c"value",                 // 10
+        c"isPressed",             // 11
+        c"leftTrigger",           // 12
+        c"rightTrigger",          // 13
+        c"buttonA",               // 14
+        c"buttonB",               // 15
+        c"buttonX",               // 16
+        c"buttonY",               // 17
+        c"leftShoulder",          // 18
+        c"rightShoulder",         // 19
+        c"leftThumbstickButton",  // 20 (optional)
+        c"rightThumbstickButton", // 21 (optional)
+        c"up",                    // 22 (dpad)
+        c"down",                  // 23 (dpad)
+        c"left",                  // 24 (dpad)
+        c"right",                 // 25 (dpad)
+        c"buttonMenu",            // 26 (optional)
+        c"buttonOptions",         // 27 (optional)
+    ];
+
     /// Zero-allocation native macOS `GameController.framework` poller with cached ObjC selectors.
     pub struct GamepadPoller {
         cls_gc_controller: Class,
-        sel_controllers: Sel,
-        sel_count: Sel,
-        sel_object_at_index: Sel,
-        sel_extended_gamepad: Sel,
-        sel_responds: Sel,
-        sel_left_thumbstick: Sel,
-        sel_right_thumbstick: Sel,
-        sel_dpad: Sel,
-        sel_x_axis: Sel,
-        sel_y_axis: Sel,
-        sel_value: Sel,
-        sel_is_pressed: Sel,
-        sel_left_trigger: Sel,
-        sel_right_trigger: Sel,
-        sel_left_shoulder: Sel,
-        sel_right_shoulder: Sel,
-        sel_button_a: Sel,
-        sel_button_b: Sel,
-        sel_button_x: Sel,
-        sel_button_y: Sel,
-        sel_up: Sel,
-        sel_down: Sel,
-        sel_left: Sel,
-        sel_right: Sel,
-        sel_button_menu: Sel,
-        sel_button_options: Sel,
-        sel_left_thumbstick_btn: Sel,
-        sel_right_thumbstick_btn: Sel,
+        s: [Sel; 28],
     }
 
     impl GamepadPoller {
+        #[inline(never)]
         pub fn new() -> Self {
             Self {
                 cls_gc_controller: cls(c"GCController"),
-                sel_controllers: sel(c"controllers"),
-                sel_count: sel(c"count"),
-                sel_object_at_index: sel(c"objectAtIndex:"),
-                sel_extended_gamepad: sel(c"extendedGamepad"),
-                sel_responds: sel(c"respondsToSelector:"),
-                sel_left_thumbstick: sel(c"leftThumbstick"),
-                sel_right_thumbstick: sel(c"rightThumbstick"),
-                sel_dpad: sel(c"dpad"),
-                sel_x_axis: sel(c"xAxis"),
-                sel_y_axis: sel(c"yAxis"),
-                sel_value: sel(c"value"),
-                sel_is_pressed: sel(c"isPressed"),
-                sel_left_trigger: sel(c"leftTrigger"),
-                sel_right_trigger: sel(c"rightTrigger"),
-                sel_left_shoulder: sel(c"leftShoulder"),
-                sel_right_shoulder: sel(c"rightShoulder"),
-                sel_button_a: sel(c"buttonA"),
-                sel_button_b: sel(c"buttonB"),
-                sel_button_x: sel(c"buttonX"),
-                sel_button_y: sel(c"buttonY"),
-                sel_up: sel(c"up"),
-                sel_down: sel(c"down"),
-                sel_left: sel(c"left"),
-                sel_right: sel(c"right"),
-                sel_button_menu: sel(c"buttonMenu"),
-                sel_button_options: sel(c"buttonOptions"),
-                sel_left_thumbstick_btn: sel(c"leftThumbstickButton"),
-                sel_right_thumbstick_btn: sel(c"rightThumbstickButton"),
+                s: core::array::from_fn(|i| sel(SEL_NAMES[i])),
             }
         }
 
-        #[inline]
-        unsafe fn read_btn(&self, parent: Id, getter: Sel) -> bool {
+        #[inline(never)]
+        unsafe fn read_btn(&self, parent: Id, getter: Sel, check_opt: bool) -> bool {
             if parent.is_null() {
                 return false;
             }
-            let btn = unsafe { msg_id(parent, getter) };
-            !btn.is_null() && unsafe { msg_u8(btn, self.sel_is_pressed) != 0 }
-        }
-
-        #[inline]
-        unsafe fn read_opt_btn(&self, parent: Id, getter: Sel) -> bool {
-            if !unsafe { responds_to(parent, self.sel_responds, getter) } {
+            if check_opt && !unsafe { responds_to(parent, self.s[4], getter) } {
                 return false;
             }
-            unsafe { self.read_btn(parent, getter) }
+            let btn = unsafe { msg_id(parent, getter) };
+            !btn.is_null() && unsafe { msg_u8(btn, self.s[11]) != 0 }
         }
 
-        #[inline]
+        #[inline(never)]
         unsafe fn read_val(&self, parent: Id, getter: Sel) -> f32 {
             if parent.is_null() {
                 return 0.0;
@@ -382,18 +356,15 @@ mod macos_gc {
             if elem.is_null() {
                 0.0
             } else {
-                unsafe { msg_f32(elem, self.sel_value) }
+                unsafe { msg_f32(elem, self.s[10]) }
             }
         }
 
-        #[inline]
+        #[inline(never)]
         unsafe fn read_stick(&self, eg: Id, getter: Sel) -> (f32, f32) {
             let stick = unsafe { msg_id(eg, getter) };
-            if stick.is_null() {
-                return (0.0, 0.0);
-            }
-            (unsafe { self.read_val(stick, self.sel_x_axis) }, unsafe {
-                self.read_val(stick, self.sel_y_axis)
+            (unsafe { self.read_val(stick, self.s[8]) }, unsafe {
+                self.read_val(stick, self.s[9])
             })
         }
 
@@ -405,30 +376,35 @@ mod macos_gc {
             }
             let _pool = AutoreleasePool::new();
             unsafe {
-                let list = msg_id(self.cls_gc_controller, self.sel_controllers);
+                let list = msg_id(self.cls_gc_controller, self.s[0]);
                 if list.is_null() {
                     return GamepadSnapshot::default();
                 }
-                let count = msg_usize(list, self.sel_count);
+                let count = msg_usize(list, self.s[1]);
                 let mut eg = crate::platform::objc::NIL;
                 for i in 0..count {
-                    let ctrl = msg_id_usize(list, self.sel_object_at_index, i);
-                    if ctrl.is_null() {
-                        continue;
-                    }
-                    let cand = msg_id(ctrl, self.sel_extended_gamepad);
-                    if !cand.is_null() {
-                        eg = cand;
-                        break;
+                    let ctrl = msg_id_usize(list, self.s[2], i);
+                    if !ctrl.is_null() {
+                        let cand = msg_id(ctrl, self.s[3]);
+                        if !cand.is_null() {
+                            eg = cand;
+                            break;
+                        }
                     }
                 }
                 if eg.is_null() {
                     return GamepadSnapshot::default();
                 }
 
-                let (lx, ly) = self.read_stick(eg, self.sel_left_thumbstick);
-                let (rx, ry) = self.read_stick(eg, self.sel_right_thumbstick);
-                let dpad = msg_id(eg, self.sel_dpad);
+                let (lx, ly) = self.read_stick(eg, self.s[5]);
+                let (rx, ry) = self.read_stick(eg, self.s[6]);
+                let dpad = msg_id(eg, self.s[7]);
+                let mut b = [false; 14];
+                for (i, slot) in b.iter_mut().enumerate() {
+                    let parent = if (8..12).contains(&i) { dpad } else { eg };
+                    let opt = i == 6 || i == 7 || i >= 12;
+                    *slot = self.read_btn(parent, self.s[14 + i], opt);
+                }
 
                 GamepadSnapshot {
                     connected: true,
@@ -436,22 +412,22 @@ mod macos_gc {
                     ly,
                     rx,
                     ry,
-                    lt: self.read_val(eg, self.sel_left_trigger),
-                    rt: self.read_val(eg, self.sel_right_trigger),
-                    a: self.read_btn(eg, self.sel_button_a),
-                    b: self.read_btn(eg, self.sel_button_b),
-                    x: self.read_btn(eg, self.sel_button_x),
-                    y: self.read_btn(eg, self.sel_button_y),
-                    lb: self.read_btn(eg, self.sel_left_shoulder),
-                    rb: self.read_btn(eg, self.sel_right_shoulder),
-                    l3: self.read_opt_btn(eg, self.sel_left_thumbstick_btn),
-                    r3: self.read_opt_btn(eg, self.sel_right_thumbstick_btn),
-                    dpad_up: self.read_btn(dpad, self.sel_up),
-                    dpad_down: self.read_btn(dpad, self.sel_down),
-                    dpad_left: self.read_btn(dpad, self.sel_left),
-                    dpad_right: self.read_btn(dpad, self.sel_right),
-                    menu: self.read_opt_btn(eg, self.sel_button_menu),
-                    view: self.read_opt_btn(eg, self.sel_button_options),
+                    lt: self.read_val(eg, self.s[12]),
+                    rt: self.read_val(eg, self.s[13]),
+                    a: b[0],
+                    b: b[1],
+                    x: b[2],
+                    y: b[3],
+                    lb: b[4],
+                    rb: b[5],
+                    l3: b[6],
+                    r3: b[7],
+                    dpad_up: b[8],
+                    dpad_down: b[9],
+                    dpad_left: b[10],
+                    dpad_right: b[11],
+                    menu: b[12],
+                    view: b[13],
                 }
             }
         }
