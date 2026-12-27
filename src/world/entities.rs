@@ -523,6 +523,11 @@ pub struct Trooper {
     pub aiming: bool,
     pub jet_fuel: f32,
     pub cloak_timer: f32,
+    // Directional forearm riot shield state (PRD 039)
+    pub riot_shield_hp: f32,
+    pub riot_shield_max_hp: f32,
+    pub riot_shield_regen_delay: f32,
+    pub riot_shield_flash: f32,
     pub walk_phase: f32,
     pub hit_flash: f32,
     pub spawn_invuln_timer: f32,
@@ -603,6 +608,10 @@ impl Trooper {
             shield: max_shield,
             max_shield,
             shield_regen_delay: 0.0,
+            riot_shield_hp: crate::sim::shields::riot_shield_max_for(class, false),
+            riot_shield_max_hp: crate::sim::shields::riot_shield_max_for(class, false),
+            riot_shield_regen_delay: 0.0,
+            riot_shield_flash: 0.0,
             weapon_heat: 0.0,
             overheated: false,
             fire_cooldown: 0.0,
@@ -658,6 +667,7 @@ impl Trooper {
         self.max_shield = class.max_shield() * profile.shield_mul;
         self.health = self.max_health;
         self.shield = self.max_shield;
+        self.init_riot_shield();
         self.weapon_heat = 0.0;
         self.overheated = false;
         self.fire_cooldown = 0.0;
@@ -668,6 +678,17 @@ impl Trooper {
         self.ammo = MAX_SECONDARY_AMMO;
         self.resupply_timer = 0.0;
         self.cloak_timer = 0.0;
+    }
+
+    /// Initializes/refills the trooper's forearm riot shield for its current class and marine role.
+    #[inline]
+    pub fn init_riot_shield(&mut self) {
+        let max_hp =
+            crate::sim::shields::riot_shield_max_for(self.class, self.cruiser_home.is_some());
+        self.riot_shield_max_hp = max_hp;
+        self.riot_shield_hp = max_hp;
+        self.riot_shield_regen_delay = 0.0;
+        self.riot_shield_flash = 0.0;
     }
 
     #[inline]
@@ -717,6 +738,7 @@ impl Trooper {
             InfantryClass::Engineer => 13.2,
             InfantryClass::Jet => 12.8,
             InfantryClass::Infiltrator => 13.8,
+            InfantryClass::Aegis => 11.4,
         };
         let spec = crate::sim::weapons::weapon_spec(self.class, self.weapon_variant);
         let firing_mul =

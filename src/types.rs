@@ -49,6 +49,7 @@ pub enum InfantryClass {
     Engineer,
     Jet,
     Infiltrator,
+    Aegis,
 }
 
 impl InfantryClass {
@@ -61,6 +62,19 @@ impl InfantryClass {
         Self::Infiltrator,
     ];
 
+    /// Maps every class onto its `0..6` loadout/mastery slot (`Aegis` and `Infiltrator` share slot 5).
+    #[inline]
+    pub const fn slot_index(self) -> usize {
+        match self {
+            Self::Trooper => 0,
+            Self::Heavy => 1,
+            Self::Marksman => 2,
+            Self::Engineer => 3,
+            Self::Jet => 4,
+            Self::Infiltrator | Self::Aegis => 5,
+        }
+    }
+
     pub const fn name(self) -> &'static str {
         match self {
             Self::Trooper => "TROOPER",
@@ -69,6 +83,7 @@ impl InfantryClass {
             Self::Engineer => "ENGINEER",
             Self::Jet => "JET",
             Self::Infiltrator => "INFILTRATOR",
+            Self::Aegis => "AEGIS WARDEN",
         }
     }
 
@@ -80,6 +95,7 @@ impl InfantryClass {
             Self::Engineer => 105.0,
             Self::Jet => 115.0,
             Self::Infiltrator => 95.0,
+            Self::Aegis => 135.0,
         }
     }
 
@@ -91,6 +107,7 @@ impl InfantryClass {
             Self::Engineer => 55.0,
             Self::Jet => 55.0,
             Self::Infiltrator => 45.0,
+            Self::Aegis => 90.0,
         }
     }
 
@@ -102,13 +119,14 @@ impl InfantryClass {
             Self::Engineer => "REPAIR BURST",
             Self::Jet => "EMP MICRO-ROCKET",
             Self::Infiltrator => "OPTICAL CAMO",
+            Self::Aegis => "DOME SHIELD",
         }
     }
 
     pub const fn unlock_threshold(self) -> u32 {
         match self {
             Self::Jet => 400,
-            Self::Infiltrator => 750,
+            Self::Infiltrator | Self::Aegis => 750,
             _ => 0,
         }
     }
@@ -1146,6 +1164,14 @@ pub struct HudState {
     pub weapon_charge_is_spool: bool,
     pub class_weapon_variants: [WeaponVariant; 6],
     pub class_mastery: [u32; 6],
+    // Physical Shields & Asymmetric Faction Elite Classes (PRD 039)
+    pub riot_shield_hp: f32,
+    pub riot_shield_max_hp: f32,
+    pub riot_shield_active: bool,
+    pub dome_shield_hp: f32,
+    pub dome_shield_max_hp: f32,
+    pub dome_shield_ttl: f32,
+    pub dome_shield_max_ttl: f32,
 }
 
 impl Default for HudState {
@@ -1268,6 +1294,13 @@ impl Default for HudState {
             weapon_charge_is_spool: false,
             class_weapon_variants: [WeaponVariant::PrimaryA; 6],
             class_mastery: [0; 6],
+            riot_shield_hp: 0.0,
+            riot_shield_max_hp: 0.0,
+            riot_shield_active: false,
+            dome_shield_hp: 0.0,
+            dome_shield_max_hp: 0.0,
+            dome_shield_ttl: 0.0,
+            dome_shield_max_ttl: 0.0,
         }
     }
 }

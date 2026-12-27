@@ -2842,7 +2842,7 @@ fn draw_radar_and_pad_cue(b: &mut HudBuilder<'_>, hud: &HudState, time: f32, acc
 fn class_unlocked(hud: &HudState, cls: InfantryClass) -> bool {
     match cls {
         InfantryClass::Jet => hud.unlocked_jet || hud.player_score >= cls.unlock_threshold(),
-        InfantryClass::Infiltrator => {
+        InfantryClass::Infiltrator | InfantryClass::Aegis => {
             hud.unlocked_infiltrator || hud.player_score >= cls.unlock_threshold()
         }
         _ => true,
@@ -2896,8 +2896,9 @@ fn draw_status_cluster(b: &mut HudBuilder<'_>, hud: &HudState, accent: u32) {
     let (px, py) = (b.vw - 302.0, b.vh - 164.0);
     // Compact Score / Next Bonus Class Unlock readout directly above the status cluster
     let sy = py - 22.0;
+    let slot6_cls = crate::sim::shields::class_for_slot(hud.player_faction, 5);
     let jet_ok = class_unlocked(hud, InfantryClass::Jet);
-    let inf_ok = class_unlocked(hud, InfantryClass::Infiltrator);
+    let inf_ok = class_unlocked(hud, slot6_cls);
     let (s_col, s_frac, s_pat) = if !jet_ok {
         (
             CYAN_ACCENT,
@@ -2908,10 +2909,14 @@ fn draw_status_cluster(b: &mut HudBuilder<'_>, hud: &HudState, accent: u32) {
         (
             AMBER_ACCENT,
             hud.player_score as f32 / 750.0,
-            "PTS ~00 // INF 750",
+            if slot6_cls == InfantryClass::Aegis {
+                "PTS ~00 // AEG 750"
+            } else {
+                "PTS ~00 // INF 750"
+            },
         )
     } else {
-        (0xFFD2_4DFA, 1.0, "PTS ~00 // ELITE READY")
+        (0xFFD2_4DFA, 1.0, "PTS ~00 // ELITE")
     };
     b.box_ui(px, sy, 286.0, 18.0, GLASS_DARK, ca(s_col, 180), BOX_CHIP);
     b.num1(
@@ -2923,6 +2928,74 @@ fn draw_status_cluster(b: &mut HudBuilder<'_>, hud: &HudState, accent: u32) {
         hud.player_score as f32,
     );
     b.bar(px + 178.0, sy + 6.5, 98.0, 5.0, s_frac, s_col, 0);
+
+    // Compact physical shield integrity gauges (`R-SHD` / `DOME`) stacked cleanly above Score strip
+    let mut stack_y = sy - 20.0;
+    if !hud.in_ship && !hud.in_tank && hud.riot_shield_max_hp > 0.0 {
+        let r_frac = saturate(hud.riot_shield_hp / hud.riot_shield_max_hp.max(1.0));
+        let r_col = if hud.riot_shield_hp <= 0.0 {
+            RED_ACCENT
+        } else if hud.riot_shield_active {
+            CYAN_ACCENT
+        } else {
+            TEXT_MUTED
+        };
+        b.box_ui(
+            px,
+            stack_y,
+            286.0,
+            16.0,
+            GLASS_DARK,
+            ca(r_col, 185),
+            BOX_CHIP,
+        );
+        b.t1(px + 10.0, stack_y + 2.5, r_col, "R-SHD");
+        b.bar(px + 56.0, stack_y + 5.5, 162.0, 5.0, r_frac, r_col, 4 << 1);
+        b.num1(
+            px + 275.0,
+            stack_y + 2.5,
+            if hud.riot_shield_hp <= 0.0 {
+                RED_ACCENT
+            } else {
+                TEXT_WHITE
+            },
+            S10 | ALIGN_RIGHT,
+            if hud.riot_shield_hp <= 0.0 {
+                "BRK"
+            } else {
+                "~00"
+            },
+            hud.riot_shield_hp.max(0.0),
+        );
+        stack_y -= 18.0;
+    }
+    if hud.dome_shield_ttl > 0.0 && hud.dome_shield_max_hp > 0.0 {
+        let d_frac = saturate(hud.dome_shield_hp / hud.dome_shield_max_hp.max(1.0));
+        let d_col = if d_frac < 0.30 {
+            AMBER_ACCENT
+        } else {
+            0x4FE8_FFFA
+        };
+        b.box_ui(
+            px,
+            stack_y,
+            286.0,
+            16.0,
+            GLASS_DARK,
+            ca(d_col, 185),
+            BOX_CHIP,
+        );
+        b.t1(px + 10.0, stack_y + 2.5, d_col, "DOME");
+        b.bar(px + 56.0, stack_y + 5.5, 162.0, 5.0, d_frac, d_col, 0);
+        b.num1(
+            px + 275.0,
+            stack_y + 2.5,
+            d_col,
+            S10 | ALIGN_RIGHT,
+            "~00S",
+            hud.dome_shield_ttl.ceil(),
+        );
+    }
 
     b.run_ops(px, py, accent, &OPS);
     let tier_col = match hud.weapon_tier {
@@ -3166,10 +3239,10 @@ fn draw_status_cluster(b: &mut HudBuilder<'_>, hud: &HudState, accent: u32) {
 
     let foot_y = py + 125.0;
     if !hud.in_ship && !hud.in_tank && hud.can_switch_class {
-        const SHORT_PACKED: &str = "[1]TRP[2]HVY[3]MRK[4]ENG[5]JET[6]INF";
-        for (i, cls) in InfantryClass::ALL.iter().enumerate() {
-            let unlocked = class_unlocked(hud, *cls);
-            let col = if *cls == hud.player_class {
+        for i in 0..6 {
+            let cls = crate::sim::shields::class_for_slot(hud.player_faction, i);
+            let unlocked = class_unlocked(hud, cls);
+            let col = if cls == hud.player_class {
                 CYAN_ACCENT
             } else if !unlocked {
                 ca(TEXT_MUTED, 92)
@@ -3182,7 +3255,7 @@ fn draw_status_cluster(b: &mut HudBuilder<'_>, hud: &HudState, accent: u32) {
                 px + 28.0 + (i as f32) * 46.0,
                 foot_y,
                 col,
-                &SHORT_PACKED[i * 6..i * 6 + 6],
+                crate::sim::shields::class_short_tag(hud.player_faction, i),
             );
         }
     } else {
@@ -4051,16 +4124,13 @@ fn draw_respawn_overlay(b: &mut HudBuilder<'_>, hud: &HudState) {
     );
 
     const ELITE_GOLD: u32 = 0xFFD2_4DFA;
-    for (i, (&cls, &card)) in InfantryClass::ALL
-        .iter()
-        .zip(layout.class_cards.iter())
-        .enumerate()
-    {
+    for (i, &card) in layout.class_cards.iter().enumerate() {
+        let cls = crate::sim::shields::class_for_slot(hud.player_faction, i);
         let thresh = cls.unlock_threshold();
         let is_bonus = thresh > 0;
         let unlocked = class_unlocked(hud, cls);
         let active = cls == hud.player_class && unlocked;
-        let cls_tier = AwardTier::from_mastery(hud.class_mastery[cls as usize]);
+        let cls_tier = AwardTier::from_mastery(hud.class_mastery[cls.slot_index()]);
         let accent_bd = if is_bonus { ELITE_GOLD } else { CYAN_ACCENT };
         let (bg, bd, style, tc) = if !unlocked {
             (
@@ -4087,10 +4157,8 @@ fn draw_respawn_overlay(b: &mut HudBuilder<'_>, hud: &HudState) {
                 1.0,
             );
         }
-        const ROLES: &str = "ASSAULTHEAVY AVSNIPERSUPPORTAERIALSTEALTH";
-        const ROLE_SPAN: [(u8, u8); 6] = [(0, 7), (7, 15), (15, 21), (21, 28), (28, 34), (34, 41)];
-        let (ra, rb) = ROLE_SPAN[cls as usize];
-        let role = &ROLES[ra as usize..rb as usize];
+        let role = crate::sim::shields::class_role_label(cls);
+        let display_name = crate::sim::shields::class_display_name(hud.player_faction, cls);
         b.fmt_txt(
             card.x + 8.0,
             card.y + 7.0,
@@ -4098,7 +4166,7 @@ fn draw_respawn_overlay(b: &mut HudBuilder<'_>, hud: &HudState) {
             S10,
             "[~00] ~s",
             &[(i + 1) as f32],
-            cls.name(),
+            display_name,
         );
         b.t1(
             card.x + 8.0,
@@ -4183,8 +4251,8 @@ fn draw_respawn_overlay(b: &mut HudBuilder<'_>, hud: &HudState) {
 
     // Compact 2-Primary Loadout Selector Strip (clickable halves + [R] toggle)
     let ws = layout.weapon_strip;
-    let sel_var = hud.class_weapon_variants[hud.player_class as usize];
-    let sel_tier = AwardTier::from_mastery(hud.class_mastery[hud.player_class as usize]);
+    let sel_var = hud.class_weapon_variants[hud.player_class.slot_index()];
+    let sel_tier = AwardTier::from_mastery(hud.class_mastery[hud.player_class.slot_index()]);
     let spec_a = crate::sim::weapons::weapon_spec(hud.player_class, WeaponVariant::PrimaryA);
     let spec_b = crate::sim::weapons::weapon_spec(hud.player_class, WeaponVariant::PrimaryB);
     b.t1(

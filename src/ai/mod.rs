@@ -142,34 +142,44 @@ impl AiController {
                             self.rng.range_f32(0.0, TAU),
                         );
                         // Symmetric mid-match escalation: once tickets < 115 or player unlocks a
-                        // bonus class, allow up to `MAX_BONUS_AI_PER_SIDE` AI troopers per side to field Jet / Infiltrator.
+                        // bonus class, allow up to `MAX_BONUS_AI_PER_SIDE` AI troopers per side to
+                        // field Jet + faction slot-[6] elite (Vanguard: Aegis Warden, Dominion:
+                        // Shadow Infiltrator).
                         let faction_tickets = if faction == Faction::Vanguard {
                             vanguard_tickets
                         } else {
                             dominion_tickets
                         };
+                        let faction_elite = crate::sim::shields::class_for_slot(faction, 5);
                         let escalated = faction_tickets < 115 || bonus_unlocked;
                         let mut jet_n = 0usize;
-                        let mut inf_n = 0usize;
+                        let mut elite_n = 0usize;
                         for (ti, other) in world.troopers.iter().enumerate().skip(1) {
                             if ti != idx && other.faction == faction {
                                 match other.class {
                                     InfantryClass::Jet => jet_n += 1,
-                                    InfantryClass::Infiltrator => inf_n += 1,
+                                    InfantryClass::Infiltrator | InfantryClass::Aegis => {
+                                        elite_n += 1
+                                    }
                                     _ => {}
                                 }
                             }
                         }
                         let cur_class = world.troopers[idx].class;
                         let next_class = if escalated
-                            && (jet_n + inf_n) < crate::world::factions::MAX_BONUS_AI_PER_SIDE
-                            && !matches!(cur_class, InfantryClass::Jet | InfantryClass::Infiltrator)
+                            && (jet_n + elite_n) < crate::world::factions::MAX_BONUS_AI_PER_SIDE
+                            && !matches!(
+                                cur_class,
+                                InfantryClass::Jet
+                                    | InfantryClass::Infiltrator
+                                    | InfantryClass::Aegis
+                            )
                             && self.rng.next_bool(0.45)
                         {
-                            if jet_n == 0 && (inf_n > 0 || self.rng.next_bool(0.55)) {
+                            if jet_n == 0 && (elite_n > 0 || self.rng.next_bool(0.55)) {
                                 InfantryClass::Jet
                             } else {
-                                InfantryClass::Infiltrator
+                                faction_elite
                             }
                         } else {
                             cur_class
@@ -236,10 +246,12 @@ impl AiController {
             ) = {
                 let t = &mut world.troopers[idx];
                 t.fire_cooldown = (t.fire_cooldown - dt).max(0.0);
+                t.secondary_cooldown = (t.secondary_cooldown - dt).max(0.0);
                 t.burst_pause = (t.burst_pause - dt).max(0.0);
                 t.hit_flash = (t.hit_flash - dt).max(0.0);
                 t.spawn_invuln_timer = (t.spawn_invuln_timer - dt).max(0.0);
                 t.cloak_timer = (t.cloak_timer - dt).max(0.0);
+                crate::sim::shields::tick_riot_shield(t, dt);
                 t.detour_timer = (t.detour_timer - dt).max(0.0);
                 t.escape_timer = (t.escape_timer - dt).max(0.0);
                 t.decision_timer -= dt;
@@ -295,11 +307,47 @@ impl AiController {
                 )
             };
 
+            // AI Aegis Warden deploys a team Dome Shield on contested CPs, inside Cruisers,
+            // or when taking fire (`hp < 85%`) (PRD 039).
+            if class == InfantryClass::Aegis {
+                let (owner_id, sec_cd, hp_low, on_cruiser, grounded) = {
+                    let t = &world.troopers[idx];
+                    (
+                        t.id,
+                        t.secondary_cooldown,
+                        t.health < t.max_health * 0.85,
+                        t.cruiser_home.is_some(),
+                        t.grounded,
+                    )
+                };
+                if grounded && sec_cd <= 0.0 {
+                    let near_contested_cp = world.command_posts.iter().any(|cp| {
+                        cp.contested
+                            && (cp.position.x - pos.x).powi(2) + (cp.position.z - pos.z).powi(2)
+                                <= 24.0 * 24.0
+                    });
+                    if near_contested_cp || on_cruiser || hp_low {
+                        crate::sim::shields::deploy_dome_shield(
+                            world, owner_id, faction, pos, false,
+                        );
+                        world.troopers[idx].secondary_cooldown =
+                            crate::sim::shields::DOME_SHIELD_COOLDOWN;
+                        let col = if faction == Faction::Dominion {
+                            [1.0, 0.28, 0.28, 0.85]
+                        } else {
+                            [0.24, 0.86, 1.0, 0.85]
+                        };
+                        crate::world::push_explosion(&mut world.explosions, &pos, 4.2, &col, 0.35);
+                    }
+                }
+            }
+
             // Find closest enemy trooper or tank (preferring enemies with clear line-of-sight!)
             let engage_range = match class {
                 InfantryClass::Marksman => 175.0,
                 InfantryClass::Jet => 130.0,
                 InfantryClass::Heavy => 125.0,
+                InfantryClass::Aegis => 118.0,
                 InfantryClass::Trooper => 115.0,
                 InfantryClass::Infiltrator => 95.0,
                 InfantryClass::Engineer => 85.0,
@@ -369,6 +417,7 @@ impl AiController {
                 InfantryClass::Heavy => 44.0,
                 InfantryClass::Jet => 40.0,
                 InfantryClass::Trooper => 36.0,
+                InfantryClass::Aegis => 32.0,
                 InfantryClass::Infiltrator => 24.0,
                 InfantryClass::Engineer => 20.0,
             };
@@ -992,6 +1041,7 @@ impl AiController {
                     InfantryClass::Infiltrator => 0.020,
                     InfantryClass::Engineer => 0.022,
                     InfantryClass::Jet => 0.024,
+                    InfantryClass::Aegis => 0.026,
                     InfantryClass::Trooper => 0.032,
                     InfantryClass::Heavy => 0.048,
                 } * f_prof.spread_mul;
@@ -1076,6 +1126,7 @@ impl AiController {
                     let (b_lo, b_hi, p_lo, p_hi) = match class {
                         InfantryClass::Heavy => (6usize, 10usize, 0.45f32, 0.90f32),
                         InfantryClass::Infiltrator => (5, 9, 0.32, 0.70),
+                        InfantryClass::Aegis => (4, 8, 0.38, 0.80),
                         InfantryClass::Jet => (4, 7, 0.40, 0.85),
                         InfantryClass::Marksman => (2, 4, 0.55, 1.05),
                         InfantryClass::Engineer => (2, 4, 0.35, 0.75),

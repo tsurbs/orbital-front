@@ -183,6 +183,28 @@ impl MatchState<'_> {
     }
 
     #[inline]
+    pub fn push_spatial_sound_pitched(
+        &mut self,
+        event: SoundEvent,
+        world_pos: Vec3,
+        ref_dist: f32,
+        max_dist: f32,
+        pitch_mul: f32,
+    ) {
+        if let Some(mut cue) = spatialize_cue(
+            event,
+            world_pos,
+            self.listener_pos,
+            self.listener_right,
+            ref_dist,
+            max_dist,
+        ) {
+            cue.pitch_mul = pitch_mul;
+            self.sounds.push(cue);
+        }
+    }
+
+    #[inline]
     fn push_splash_explosion(&mut self, world_pos: Vec3, owner_is_player: bool) {
         let (ref_d, max_d) = if owner_is_player {
             (45.0, 320.0)
@@ -193,7 +215,7 @@ impl MatchState<'_> {
     }
 
     #[inline(never)]
-    fn on_player_hit(
+    pub(crate) fn on_player_hit(
         &mut self,
         shield_hit: bool,
         marker: f32,
@@ -521,6 +543,18 @@ pub fn step_projectiles_and_explosions(dt: f32, world: &mut World, state: &mut M
             }
         }
 
+        // 2b. Check Deployable Team Dome Shields (enemy projectiles entering from outside!)
+        if crate::sim::shields::try_intercept_dome_shield(
+            &mut world.dome_shields,
+            &mut world.explosions,
+            prev_pos,
+            seg_end,
+            &proj,
+            state,
+        ) {
+            continue;
+        }
+
         // 3. Check Starfighters
         let mut hit_entity = false;
         let hit_r_ship = if proj.kind == ProjectileKind::Turbolaser {
@@ -711,13 +745,63 @@ pub fn step_projectiles_and_explosions(dt: f32, world: &mut World, state: &mut M
                     };
                     dmg *= proj.headshot_multiplier() + f_hs_bonus;
                 }
+                let is_player_victim = t.is_player;
+                let was_protected = t.spawn_invuln_timer > 0.0;
+                // Directional Forearm Riot Shield (PRD 039): blocks frontal cone direct hits
+                // (`+-58 deg` hip / `+-72 deg` ADS), bypassed by flanks, splash, & Charged Rail!
+                if !was_protected
+                    && let Some(broke) =
+                        crate::sim::shields::try_block_with_riot_shield(t, &proj, dmg)
+                {
+                    let aim_xz = Vec3::new(t.aim_dir().x, 0.0, t.aim_dir().z).normalize_or_zero();
+                    let spark_pos = t.position + aim_xz * 0.68 + Vec3::new(0.0, 1.15, 0.0);
+                    let spark_col = if broke {
+                        [1.0, 0.42, 0.16, 1.0]
+                    } else if t.faction == Faction::Dominion {
+                        [1.0, 0.54, 0.20, 1.0]
+                    } else {
+                        [0.58, 0.96, 1.0, 1.0]
+                    };
+                    push_exp(
+                        &mut world.explosions,
+                        &spark_pos,
+                        if broke { 2.4 } else { 1.35 },
+                        &spark_col,
+                        if broke { 0.30 } else { 0.18 },
+                    );
+                    let pitch = if broke {
+                        1.52
+                    } else {
+                        0.96 + 0.32 * (t.riot_shield_hp / t.riot_shield_max_hp.max(1.0))
+                    };
+                    state.push_spatial_sound_pitched(
+                        SoundEvent::ShieldHit,
+                        spark_pos,
+                        18.0,
+                        120.0,
+                        pitch,
+                    );
+                    if is_player_victim {
+                        state.push_damage_direction(-proj.velocity);
+                    }
+                    if proj.owner_is_player {
+                        state.on_player_hit(
+                            true,
+                            0.18,
+                            t.riot_shield_hp,
+                            t.riot_shield_max_hp,
+                            false,
+                            false,
+                        );
+                    }
+                    hit_entity = true;
+                    continue;
+                }
                 let bypass_shield = headshot
                     && (flags & (FLAG_AMBUSH | FLAG_SHIELD_BYPASS_HS))
                         == (FLAG_AMBUSH | FLAG_SHIELD_BYPASS_HS);
-                let is_player_victim = t.is_player;
                 let victim_fac = t.faction;
                 let victim_class = t.class.name();
-                let was_protected = t.spawn_invuln_timer > 0.0;
                 let (shield_hit, killed) =
                     t.take_damage_with_effects(dmg, shield_mul, bypass_shield, emp_stall);
                 last_hit_id = t.id as u8;
