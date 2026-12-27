@@ -8,7 +8,7 @@ using namespace metal;
 struct VertexIn{packed_float3 position;packed_float3 normal;packed_float2 uv;packed_float4 color;};
 struct GpuInstance{float4x4 model;float4 color;float4 material;};
 struct PointLight{float4 pos_radius;float4 color_intensity;};
-struct FrameUniforms{float4x4 view_proj;float4x4 shadow_vp;float4 camera_pos;float4 camera_fwd;float4 camera_right;float4 camera_up;float4 sun_dir;float4 sun_color;float4 screen_params;float4 fx_params;float4 b_zen;float4 b_hor;float4 b_pol;float4 b_ocn;};
+struct FrameUniforms{float4x4 view_proj;float4x4 shadow_vp;float4 camera_pos;float4 camera_fwd;float4 camera_right;float4 camera_up;float4 sun_dir;float4 sun_color;float4 screen_params;float4 fx_params;float4 b_zen;float4 b_hor;float4 b_pol;float4 b_ocn;float4 w_params;};
 struct HudQuad{float4 rect;float4 uv_rect;float4 color;float4 params;};
 struct FullscreenOut{float4 position [[position]];float2 uv;};
 struct SceneOut{float4 position [[position]];float3 world_pos;float3 local_pos;float3 world_normal;float2 uv;float4 vert_color;float4 inst_color;float4 material;float4 shadow_pos;};
@@ -25,7 +25,8 @@ vertex float4 vs_shadow(const device VertexIn* verts [[buffer(0)]],const device 
 vertex FullscreenOut vs_fullscreen(uint vid [[vertex_id]]){FullscreenOut o;if(vid==0){o.position=float4(-1,1,0,1);o.uv=float2(0,0);}else if(vid==1){o.position=float4(-1,-3,0,1);o.uv=float2(0,2);}else{o.position=float4(3,1,0,1);o.uv=float2(2,0);}return o;}
 static inline float3 eval_star_layer(float3 dir,float scale,float density,float time){float3 p=dir*scale,cell=floor(p),f=fract(p)-0.5,rnd=hash33(cell);float exist=step(density,rnd.z);float d=length(f-(rnd-0.5)*0.68);float core=exp(-d*d*85.0)*exist;float tw=0.82+0.18*sin(time*(2.5+rnd.x*5.0)+rnd.y*40.0);float lum=pow(rnd.x,2.0)*5.5+0.45;return mix(float3(0.45,0.72,1.0),float3(1.0,0.72,0.42),rnd.y)*(core*lum*tw);}
 static inline float3 compute_atmo_sky(float3 rd,float3 sd,float3 sc,float alt,float3 bz,float3 bh){float st=smoothstep(900.0,2750.0,alt),ht=smoothstep(200.0,1600.0,alt);float hy=-0.02-0.14*smoothstep(250.0,3200.0,alt);float el=saturate((rd.y-hy)/max(1.0-hy,0.15));float sdot=max(dot(rd,sd),0.0),sh=pow(sdot,3.0);float3 zen=mix(bz,bz*0.18,ht);float3 warm_h=mix(bh*1.35,sc*0.76,0.58);float3 hor=mix(bh,warm_h,0.20+0.68*sh);float3 sky=mix(hor,zen,pow(el,0.40));if(rd.y<hy){sky=mix(hor,mix(bh*0.36,bz*0.42,ht),saturate((hy-rd.y)*5.5));}sky+=sc*(pow(sdot,8.0)*0.35+pow(sdot,64.0)*1.10)*(1.0-0.65*st);float lb=exp(-pow((rd.y-hy)*14.0,2.0));float lv=smoothstep(600.0,1800.0,alt)*(1.0-smoothstep(2600.0,3900.0,alt));return sky*(1.0-st)+mix(float3(0.08,0.52,1.35),bh*2.2,0.35)*lb*lv*(0.45+0.55*sh);}
-fragment float4 fs_sky(FullscreenOut in [[stage_in]],constant FrameUniforms& u [[buffer(0)]]){float2 ndc=float2(in.uv.x*2.0-1.0,1.0-in.uv.y*2.0);float3 rd=normalize(u.camera_fwd.xyz+ndc.x*u.camera_right.w*u.camera_right.xyz+ndc.y*u.camera_up.w*u.camera_up.xyz);float alt=u.camera_pos.w;float3 sd=normalize(u.sun_dir.xyz),sc=to_linear(u.sun_color.rgb);float t=u.sun_color.w;float st=smoothstep(900.0,2750.0,alt),sv=smoothstep(750.0,2400.0,alt);float3 col=compute_atmo_sky(rd,sd,sc,alt,u.b_zen.rgb,u.b_hor.rgb);float3 sbg=float3(0.0012,0.0020,0.0055);if(sv>0.005){float gd=dot(rd,normalize(float3(0.32,0.80,-0.50)));float band=exp(-gd*gd*10.0);float nn=fbm3(rd*3.8+float3(1.2,4.5,2.1)),nd=fbm3(rd*9.0-float3(2.0,1.0,3.0));float3 neb=mix(float3(0.008,0.022,0.068),float3(0.042,0.018,0.062),nd)*band*smoothstep(0.30,0.85,nn)*1.25;float3 stars=eval_star_layer(rd,125.0,0.945,t)+eval_star_layer(rd,235.0,0.958,t)*0.75+eval_star_layer(rd,380.0,0.968,t)*0.48;col+=(sbg+neb)*st+stars*(sv*mix(saturate(rd.y*2.5+0.15),1.0,st));}else{col+=sbg*st;}float sdot=max(dot(rd,sd),0.0);col+=sc*(smoothstep(0.9988,0.9996,sdot)*20.0+pow(sdot,280.0)*2.8+pow(sdot,24.0)*0.28*st);return float4(col,1.0);}
+static inline float3 weather_fog_col(int wk,float3 bh){if(wk==1)return mix(bh,float3(0.14,0.19,0.28),0.74);if(wk==2)return float3(0.58,0.66,0.78);if(wk==3)return float3(0.56,0.36,0.18);if(wk==4)return float3(0.24,0.12,0.10);return bh;}
+fragment float4 fs_sky(FullscreenOut in [[stage_in]],constant FrameUniforms& u [[buffer(0)]]){float2 ndc=float2(in.uv.x*2.0-1.0,1.0-in.uv.y*2.0);float3 rd=normalize(u.camera_fwd.xyz+ndc.x*u.camera_right.w*u.camera_right.xyz+ndc.y*u.camera_up.w*u.camera_up.xyz);float alt=u.camera_pos.w;float3 sd=normalize(u.sun_dir.xyz),sc=to_linear(u.sun_color.rgb);float t=u.sun_color.w;float st=smoothstep(900.0,2750.0,alt),sv=smoothstep(750.0,2400.0,alt);float3 col=compute_atmo_sky(rd,sd,sc,alt,u.b_zen.rgb,u.b_hor.rgb);float3 sbg=float3(0.0012,0.0020,0.0055);if(sv>0.005){float gd=dot(rd,normalize(float3(0.32,0.80,-0.50)));float band=exp(-gd*gd*10.0);float nn=fbm3(rd*3.8+float3(1.2,4.5,2.1)),nd=fbm3(rd*9.0-float3(2.0,1.0,3.0));float3 neb=mix(float3(0.008,0.022,0.068),float3(0.042,0.018,0.062),nd)*band*smoothstep(0.30,0.85,nn)*1.25;float3 stars=eval_star_layer(rd,125.0,0.945,t)+eval_star_layer(rd,235.0,0.958,t)*0.75+eval_star_layer(rd,380.0,0.968,t)*0.48;col+=(sbg+neb)*st+stars*(sv*mix(saturate(rd.y*2.5+0.15),1.0,st));}else{col+=sbg*st;}int wk=int(round(u.w_params.x));float wi=u.w_params.y,wl=u.w_params.z;float sdot=max(dot(rd,sd),0.0);col+=sc*(smoothstep(0.9988,0.9996,sdot)*20.0+pow(sdot,280.0)*2.8+pow(sdot,24.0)*0.28*st)*(1.0-wi*0.74);if(wi>0.01){float3 wc=weather_fog_col(wk,u.b_hor.rgb);float3 ov=mix(wc*0.38,wc*1.06,pow(1.0-saturate(rd.y),1.6));col=mix(col,ov,wi*0.68);}if(wl>0.01){float3 lc=mix(float3(0.68,0.84,1.20),float3(1.20,0.52,0.22),step(3.5,u.w_params.x));col+=lc*wl*(0.24+0.55*saturate(rd.y+0.15));}return float4(col,1.0);}
 vertex SceneOut vs_scene(const device VertexIn* verts [[buffer(0)]],const device GpuInstance* insts [[buffer(1)]],constant FrameUniforms& u [[buffer(2)]],uint vid [[vertex_id]],uint iid [[instance_id]]){VertexIn v=verts[vid];GpuInstance inst=insts[iid];float3 lp=float3(v.position),ln=float3(v.normal);float4 wp=inst.model*float4(lp,1.0);float3 wn=cofactor3x3(inst.model)*ln;float wl=length(wn);wn=(wl>1e-5)?(wn/wl):float3(0,1,0);float3 os=float3(length(inst.model[0].xyz),length(inst.model[1].xyz),length(inst.model[2].xyz));SceneOut o;o.position=u.view_proj*wp;o.world_pos=wp.xyz;o.local_pos=lp*os;o.world_normal=wn;o.uv=float2(v.uv);o.vert_color=float4(v.color);o.inst_color=inst.color;o.material=inst.material;o.shadow_pos=u.shadow_vp*wp;return o;}
 constant float2 POISSON_9[9]={float2(0.0,0.0),float2(0.52,0.24),float2(-0.56,0.34),float2(0.14,-0.62),float2(-0.38,-0.52),float2(0.84,-0.32),float2(-0.82,-0.18),float2(0.28,0.86),float2(-0.18,0.82)};
 static inline float sample_shadow_pcf(depth2d<float> stex,float4 sp,float3 wp,float3 N,float3 L,float sf){if(sf<=0.01)return 1.0;float3 pr=sp.xyz/max(sp.w,1e-5);float2 uv=float2(pr.x*0.5+0.5,0.5-pr.y*0.5);if(uv.x<0.01||uv.x>0.99||uv.y<0.01||uv.y>0.99||pr.z<=0.0||pr.z>=1.0)return 1.0;float2 ed=min(uv,1.0-uv);float bf=smoothstep(0.01,0.08,min(ed.x,ed.y));float bias=0.0008+0.0022*(1.0-max(dot(N,L),0.0));float ref=saturate(pr.z-bias);float ang=hash21(floor(wp.xz*2.0))*6.2831853;float s=sin(ang),c=cos(ang);float2x2 rot=float2x2(c,-s,s,c);constexpr sampler ss(coord::normalized,address::clamp_to_edge,filter::linear,compare_func::less_equal);float acc=0.0;for(int i=0;i<9;++i){acc+=stex.sample_compare(ss,uv+(rot*POISSON_9[i])*(1.65/2048.0),ref);}return mix(1.0,acc*(1.0/9.0),sf*bf);}
@@ -120,18 +121,22 @@ float3 lav=oc0*(1.0-lm)*(1.0-cld)*smoothstep(0.7,0.95,u.b_hor.w)*1.4;
 return float4(surf*(sc*max(nl,0.0)*2.05+float3(0.012,0.024,0.055))+sc*ospec+rlimb+slimb+lav,1.0);
 }
 float sh=sample_shadow_pcf(shadow_tex,in.shadow_pos,in.world_pos,N,Ls,u.sun_dir.w);
-float3 Lo=eval_pbr_light(N,V,Ls,sc*3.4,alb,met,rgh)*sh;
+int wk=int(round(u.w_params.x));float wi=u.w_params.y,wl=u.w_params.z,wet=u.w_params.w;
+if(wet>0.01&&did!=3){float uw=wet*saturate(N.y*1.4-0.15)*mix(0.22,1.0,sh);rgh=mix(rgh,0.14,uw*0.78);alb*=1.0-uw*0.22;}
+float3 Lo=eval_pbr_light(N,V,Ls,sc*(3.4*(1.0-wi*0.50)),alb,met,rgh)*sh;
 float st=smoothstep(900.0,2700.0,ca);
-float3 samb=mix(u.b_zen.rgb*0.68+u.b_hor.rgb*0.36,float3(0.016,0.028,0.062),st)*mix(mix(0.46,1.0,sh),1.0,st);
+float3 wcol=weather_fog_col(wk,u.b_hor.rgb);
+float3 samb=mix(mix(u.b_zen.rgb*0.68+u.b_hor.rgb*0.36,wcol*0.85,wi*0.62),float3(0.016,0.028,0.062),st)*mix(mix(0.46,1.0,sh),1.0,st);
 float3 gamb=mix(to_linear(u.b_pol.rgb)*0.24,float3(0.04,0.12,0.28),st);
 Lo+=mix(gamb,samb,N.y*0.5+0.5)*alb*(1.0-met*0.7)*ao;
 float3 R=reflect(-V,N),F0=mix(float3(0.04),alb,met);
 float3 Fibl=F0+(max(float3(1.0-rgh),F0)-F0)*pow(1.0-max(dot(N,V),0.0),5.0);
 Lo+=mix(gamb*0.90,samb*1.45,saturate(R.y*0.5+0.5))*Fibl*(1.0-rgh*0.65)*ao*0.72;
+if(wl>0.01){float3 lc=mix(float3(0.68,0.84,1.20),float3(1.20,0.52,0.22),step(3.5,u.w_params.x));Lo+=alb*lc*(wl*(0.24+0.44*saturate(N.y))*(1.0-met*0.6));}
 int lc=min(int(u.fx_params.w),32);
 for(int i=0;i<lc;++i){float3 to_l=lights[i].pos_radius.xyz-in.world_pos;float rad=max(lights[i].pos_radius.w,1.0);float d2=dot(to_l,to_l);if(d2>=rad*rad)continue;float d=sqrt(max(d2,1e-4));float fl=saturate(1.0-d/rad);float att=(fl*fl)/(1.0+0.030*d2);Lo+=eval_pbr_light(N,V,to_l/d,to_linear(lights[i].color_intensity.rgb)*(lights[i].color_intensity.w*att*2.6),alb,met,rgh);}
 Lo+=alb*em+x_em;
-if(did!=3){float af=1.0-smoothstep(650.0,1550.0,ca);if(af>0.005){float ft=(1.0-exp(-max(dist-160.0,0.0)*0.00030*u.b_zen.w))*af*0.84;float sa=pow(max(dot(normalize(in.world_pos-ce),Ls),0.0),4.0);Lo=mix(Lo,mix(u.b_hor.rgb,mix(u.b_hor.rgb,sc*0.70,0.58),0.22+0.58*sa),ft);}}
+if(did!=3){float af=1.0-smoothstep(650.0,1550.0,ca);if(af>0.005){float fst=mix(160.0,24.0,wi);float frt=0.00030*u.b_zen.w*(1.0+wi*(wk==3?6.5:(wk==2?5.2:2.8)));float ft=(1.0-exp(-max(dist-fst,0.0)*frt))*af*mix(0.84,0.93,wi);float sa=pow(max(dot(normalize(in.world_pos-ce),Ls),0.0),4.0);float3 fc=mix(mix(u.b_hor.rgb,mix(u.b_hor.rgb,sc*0.70,0.58),0.22+0.58*sa),wcol,wi*0.86);Lo=mix(Lo,fc,ft);}}
 if(did==1&&ca>1500.0){float ov=smoothstep(1500.0,3000.0,ca);float nv=max(dot(pN,V),0.0);float rim=pow(1.0-nv,5.2)*smoothstep(0.46,0.04,nv);Lo+=mix(float3(0.05,0.48,1.95),u.b_hor.rgb*2.6,0.30)*rim*ov*1.8;}
 return float4(Lo,1.0);}
 fragment float4 fs_transparent(SceneOut in [[stage_in]],bool ff [[front_facing]],constant FrameUniforms& u [[buffer(0)]]){
@@ -139,6 +144,14 @@ if(!ff)discard_fragment();
 int did=int(round(in.material.w));
 float3 N=normalize(in.world_normal);float3 ce=u.camera_pos.xyz;float3 tc=ce-in.world_pos;float dist=length(tc);float3 V=tc/max(dist,1e-4);
 float3 Ls=normalize(u.sun_dir.xyz),sc=to_linear(u.sun_color.rgb);float t=u.sun_color.w;float nv=max(dot(N,V),0.0);
+if(did==7){
+float3 bc=to_linear(in.vert_color.rgb*in.inst_color.rgb);
+float em=max(in.material.z,0.0);
+float fade=smoothstep(3.5,7.8,dist)*(1.0-smoothstep(24.0,40.0,dist));
+float a=saturate(in.inst_color.a*fade);
+if(a<0.01)discard_fragment();
+return float4(bc*(0.85+em+u.w_params.z*0.95),a);
+}
 if(did==5){
 float3 wp=in.world_pos;float3 wind=float3(t*0.022,0.0,t*0.011);
 float3 p1=wp*0.0085+wind,p2=wp*0.023-wind*1.4;
@@ -213,6 +226,9 @@ col+=fire*fil*0.95;
 }
 float sf=saturate(u.fx_params.z);
 if(sf>0.01){float ed=smoothstep(0.68,1.38,r);float rays=pow(noise3(float3(dir*15.0,t*7.5-r*2.4)),3.2);col+=float3(0.32,0.72,1.20)*ed*rays*sf*0.62;col*=1.0-ed*sf*0.10;}
+float wi=u.w_params.y;
+if(wi>0.05){float3 wc=weather_fog_col(int(round(u.w_params.x)),u.b_hor.rgb);col=mix(col,wc*0.82,smoothstep(0.76,1.48,r)*wi*0.22);}
+if(u.w_params.z>0.01){col+=mix(float3(0.45,0.60,0.85),float3(0.80,0.35,0.14),step(3.5,u.w_params.x))*(u.w_params.z*0.10);}
 col*=1.0-smoothstep(0.88,1.62,r)*0.14;
 float3 srgb=pow(max(aces_filmic(col*0.92),float3(0.0)),float3(1.0/2.2));
 float dmg=saturate(u.fx_params.y);

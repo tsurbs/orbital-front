@@ -117,7 +117,7 @@ mod tests {
     use super::*;
     use crate::audio::synth::{MAX_VOICES, SAMPLE_RATE, SynthState};
 
-    const ALL_EVENTS: [SoundEvent; 13] = [
+    const ALL_EVENTS: [SoundEvent; 14] = [
         SoundEvent::BlasterFire,
         SoundEvent::HeavyFire,
         SoundEvent::SniperFire,
@@ -131,6 +131,7 @@ mod tests {
         SoundEvent::ReentryWhoosh,
         SoundEvent::Victory,
         SoundEvent::Defeat,
+        SoundEvent::Thunder,
     ];
 
     fn peak_and_rms(samples: &[f32]) -> (f32, f32) {
@@ -390,13 +391,9 @@ mod tests {
 
         // 1. Ground sprinting produces subtle warm canyon wind ambience
         synth.update_engine(&EngineAudioState {
-            in_ship: false,
-            throttle: 0.0,
             speed: 16.0,
-            boosting: false,
             altitude: 25.0,
-            reentry_intensity: 0.0,
-            muted: false,
+            ..EngineAudioState::default()
         });
         synth.render_block(&mut buf);
         synth.render_block(&mut buf);
@@ -411,10 +408,8 @@ mod tests {
             in_ship: true,
             throttle: 0.4,
             speed: 80.0,
-            boosting: false,
             altitude: 250.0,
-            reentry_intensity: 0.0,
-            muted: false,
+            ..EngineAudioState::default()
         });
         for _ in 0..3 {
             synth.render_block(&mut buf);
@@ -433,7 +428,7 @@ mod tests {
             boosting: true,
             altitude: 2100.0,
             reentry_intensity: 0.85,
-            muted: false,
+            ..EngineAudioState::default()
         });
         for _ in 0..3 {
             synth.render_block(&mut buf);
@@ -446,13 +441,9 @@ mod tests {
 
         // 4. Transition to Low Orbit vacuum: external wind fades smoothly to zero
         synth.update_engine(&EngineAudioState {
-            in_ship: false,
-            throttle: 0.0,
             speed: 180.0,
-            boosting: false,
             altitude: 3600.0,
-            reentry_intensity: 0.0,
-            muted: false,
+            ..EngineAudioState::default()
         });
         for _ in 0..8 {
             synth.render_block(&mut buf);
@@ -467,13 +458,8 @@ mod tests {
         let measure_brightness = |altitude: f32, ev: SoundEvent| -> f32 {
             let mut s = SynthState::new();
             s.update_engine(&EngineAudioState {
-                in_ship: false,
-                throttle: 0.0,
-                speed: 0.0,
-                boosting: false,
                 altitude,
-                reentry_intensity: 0.0,
-                muted: false,
+                ..EngineAudioState::default()
             });
             let mut warm = vec![0.0f32; 4096 * 2];
             for _ in 0..6 {
@@ -507,6 +493,7 @@ mod tests {
             altitude: 1200.0,
             reentry_intensity: 0.85,
             muted: true,
+            ..EngineAudioState::default()
         });
         for _ in 0..8 {
             synth.render_block(&mut buf);
@@ -515,6 +502,63 @@ mod tests {
         assert!(
             muted_peak < 0.005,
             "muted synth should be silent, got peak={muted_peak:.4}"
+        );
+    }
+
+    #[test]
+    fn weather_wind_and_rain_beds_attenuate_when_sheltered_indoors_or_in_orbit() {
+        let mut synth = SynthState::new();
+        let mut buf = vec![0.0f32; 4096 * 2];
+
+        // 1. Standing outdoors in a Monsoon Storm generates audible rain + wind bed
+        synth.update_engine(&EngineAudioState {
+            altitude: 40.0,
+            weather_wind: 0.65,
+            rain_level: 0.90,
+            sheltered: false,
+            ..EngineAudioState::default()
+        });
+        for _ in 0..5 {
+            synth.render_block(&mut buf);
+        }
+        let (_, outdoor_rms) = peak_and_rms(&buf);
+        assert!(
+            outdoor_rms > 0.015,
+            "outdoor monsoon storm must synthesize audible wind & rain bed (rms={outdoor_rms:.4})"
+        );
+
+        // 2. Stepping indoors beneath a bunker roof muffles storm audio substantially!
+        synth.update_engine(&EngineAudioState {
+            altitude: 40.0,
+            weather_wind: 0.65,
+            rain_level: 0.90,
+            sheltered: true,
+            ..EngineAudioState::default()
+        });
+        for _ in 0..6 {
+            synth.render_block(&mut buf);
+        }
+        let (_, indoor_rms) = peak_and_rms(&buf);
+        assert!(
+            indoor_rms < outdoor_rms * 0.55,
+            "indoor shelter must muffle storm bed (indoor={indoor_rms:.4}, outdoor={outdoor_rms:.4})"
+        );
+
+        // 3. Low Orbit vacuum silences external storm wind/rain completely
+        synth.update_engine(&EngineAudioState {
+            altitude: 3600.0,
+            weather_wind: 0.0,
+            rain_level: 0.0,
+            sheltered: false,
+            ..EngineAudioState::default()
+        });
+        for _ in 0..8 {
+            synth.render_block(&mut buf);
+        }
+        let (orb_peak, _) = peak_and_rms(&buf);
+        assert!(
+            orb_peak < 0.005,
+            "Low Orbit must silence storm audio (peak={orb_peak:.4})"
         );
     }
 
@@ -545,8 +589,7 @@ mod tests {
             speed: 200.0,
             boosting: true,
             altitude: 1200.0,
-            reentry_intensity: 0.0,
-            muted: false,
+            ..EngineAudioState::default()
         });
 
         let mut buf = vec![0.0f32; 1024 * 2];
@@ -567,10 +610,9 @@ mod tests {
             in_ship: true,
             throttle: 0.5,
             speed: 100.0,
-            boosting: false,
             altitude: 300.0,
-            reentry_intensity: 0.0,
             muted: true,
+            ..EngineAudioState::default()
         });
         engine.push_events(&[SoundEvent::BlasterFire]);
         // Briefly hold the synth mutex while AudioQueue callbacks run to exercise try_lock fallback

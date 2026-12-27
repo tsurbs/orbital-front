@@ -130,6 +130,7 @@ struct FrameUniforms {
     biome_horizon: [f32; 4],
     biome_pole: [f32; 4],
     biome_ocean: [f32; 4],
+    weather_params: [f32; 4],
 }
 
 struct GpuMesh {
@@ -649,6 +650,7 @@ impl MetalRenderer {
             biome_horizon: snapshot.biome_uniforms[1],
             biome_pole: snapshot.biome_uniforms[2],
             biome_ocean: snapshot.biome_uniforms[3],
+            weather_params: snapshot.weather_params,
         };
 
         // 2. Partition instances into shadow, opaque, sorted transparent (CloudPuff/ShieldDome), & additive.
@@ -898,6 +900,7 @@ impl MetalRenderer {
             inst.mesh == MeshId::CloudPuff
                 || inst.mesh == MeshId::ShieldDome
                 || (inst.material[3] - 5.0).abs() < 0.25
+                || (inst.material[3] - 7.0).abs() < 0.25
         };
 
         let to_gpu = |inst: &RenderInstance| -> GpuInstance {
@@ -1748,7 +1751,7 @@ unsafe fn draw_mesh_batch(
 const _: () = {
     assert!(size_of::<Vertex>() == 48);
     assert!(size_of::<GpuInstance>() == 96);
-    assert!(size_of::<FrameUniforms>() == 320);
+    assert!(size_of::<FrameUniforms>() == 336);
     assert!(size_of::<PointLight>() == 32);
     assert!(size_of::<HudQuad>() == 64);
 };

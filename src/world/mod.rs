@@ -1,5 +1,6 @@
 pub mod architecture;
 pub mod entities;
+pub mod weather;
 
 use crate::math::{Aabb, PI, Quat, Rng, TAU, Vec2, Vec3, clamp};
 use crate::terrain_math::{AsteroidPattern, MapOverrides, MapSpec};
@@ -9,6 +10,7 @@ pub use architecture::{
     ArchBox, ArchBoxKind, ArchitectureWorld, BuildingInstance, NavGraph, NavNode,
 };
 pub use entities::*;
+pub use weather::WeatherState;
 
 /// Giant curved planet backdrop centered beneath the sculpted terrain apron.
 pub const PLANET_CENTER: Vec3 = Vec3::new(0.0, -12_060.0, 0.0);
@@ -21,6 +23,7 @@ pub struct World {
     pub command_posts: Vec<CommandPostState>,
     pub landing_pads: Vec<LandingPadState>,
     pub arch: ArchitectureWorld,
+    pub weather: WeatherState,
     pub structures: Vec<StructureProp>,
     pub clouds: Vec<CloudBank>,
     pub asteroids: Vec<AsteroidProp>,
@@ -73,6 +76,7 @@ impl World {
         }
 
         let arch = architecture::build_architecture(&map, &mut rng_props);
+        let weather = WeatherState::from_map(&map);
         let structures = build_fortifications(&map, &command_posts, &arch, &mut rng_props);
         let clouds = build_cloud_deck(&map, &mut rng_props);
         let capital_ships = vec![
@@ -99,6 +103,7 @@ impl World {
             command_posts,
             landing_pads,
             arch,
+            weather,
             structures,
             clouds,
             asteroids,

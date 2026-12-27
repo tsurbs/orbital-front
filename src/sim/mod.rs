@@ -369,9 +369,24 @@ impl Simulation {
         self.score_popups
             .retain(|sp| sp.age_sec < SCORE_POPUP_DURATION);
 
-        // Drift clouds & gently spin orbital asteroids continuously
+        // Step dynamic weather squalls, lightning strikes & thunder cues; drift clouds & asteroids
+        let (listener_pos, listener_right) = self.listener_frame();
+        if let Some(thunder_pos) = self.world.weather.step(dt, self.time, listener_pos)
+            && self.game_phase == GamePhase::Playing
+            && let Some(cue) = spatialize_cue(
+                SoundEvent::Thunder,
+                thunder_pos,
+                listener_pos,
+                listener_right,
+                220.0,
+                1600.0,
+            )
+        {
+            sounds.push(cue);
+        }
+        let (_, cloud_drift_mul) = self.world.weather.cloud_tint_and_drift();
         for cloud in &mut self.world.clouds {
-            cloud.position += cloud.drift_vel * dt;
+            cloud.position += cloud.drift_vel * (dt * cloud_drift_mul);
             if cloud.position.x > 3400.0 {
                 cloud.position.x -= 6800.0;
             }
@@ -414,6 +429,11 @@ impl Simulation {
                 } else if input.just_pressed(Key::M) {
                     let mut ovr = self.map_overrides;
                     ovr.archetype = Some(self.world.map.archetype.next());
+                    self.rebuild_map(self.world.seed, ovr, GamePhase::Title);
+                    return (sounds, self.build_engine_audio_state());
+                } else if input.just_pressed(Key::W) {
+                    let mut ovr = self.map_overrides;
+                    ovr.weather = Some(self.world.map.weather.next());
                     self.rebuild_map(self.world.seed, ovr, GamePhase::Title);
                     return (sounds, self.build_engine_audio_state());
                 } else if input.just_pressed(Key::Enter)
@@ -1523,6 +1543,7 @@ impl Simulation {
         if let Some(ship_id) = self.world.player().in_ship_id
             && let Some(ship) = self.world.fighter_by_id(ship_id)
         {
+            let (weather_wind, rain_level) = self.world.weather.audio_levels(ship.position.y);
             return EngineAudioState {
                 in_ship: true,
                 throttle: ship.throttle,
@@ -1530,6 +1551,9 @@ impl Simulation {
                 boosting: ship.boosting,
                 altitude: ship.position.y,
                 reentry_intensity: ship.reentry_intensity,
+                weather_wind: weather_wind * 0.65,
+                rain_level: rain_level * 0.55,
+                sheltered: false,
                 muted,
             };
         }
@@ -1537,6 +1561,7 @@ impl Simulation {
             && let Some(tank) = self.world.tank_by_id(tank_id)
         {
             let spd = tank.velocity.xz().length();
+            let (weather_wind, rain_level) = self.world.weather.audio_levels(tank.position.y);
             return EngineAudioState {
                 in_ship: true,
                 throttle: clamp(spd / 42.0, 0.14, 0.55),
@@ -1544,16 +1569,24 @@ impl Simulation {
                 boosting: tank.boosting,
                 altitude: tank.position.y,
                 reentry_intensity: 0.0,
+                weather_wind: weather_wind * 0.7,
+                rain_level: rain_level * 0.7,
+                sheltered: self.world.arch.is_indoors(tank.position),
                 muted,
             };
         }
+        let p = self.world.player();
+        let (weather_wind, rain_level) = self.world.weather.audio_levels(p.position.y);
         EngineAudioState {
             in_ship: false,
             throttle: 0.0,
-            speed: self.world.player().velocity.length(),
+            speed: p.velocity.length(),
             boosting: false,
-            altitude: self.world.player().position.y,
+            altitude: p.position.y,
             reentry_intensity: 0.0,
+            weather_wind,
+            rain_level,
+            sheltered: self.world.arch.is_indoors(p.position),
             muted,
         }
     }
@@ -1583,6 +1616,7 @@ impl Simulation {
             sun_dir: self.world.map.sun_dir,
             sun_color: self.world.map.sun_color,
             biome_uniforms: self.world.map.biome_uniforms(),
+            weather_params: self.world.weather.shader_params(cam.eye.y),
             opaque: Vec::with_capacity(440),
             additive: Vec::with_capacity(240),
             lights: Vec::with_capacity(32),
@@ -1742,19 +1776,55 @@ impl Simulation {
         }
 
         // 6. Volumetric Cloud Deck (`detail_id = 5.0` in `snapshot.additive` for alpha blending)
+        let (ctint, _) = self.world.weather.cloud_tint_and_drift();
         for cloud in &self.world.clouds {
             let sc = cloud.scale.to_array();
+            let col = [
+                cloud.color[0] * ctint[0],
+                cloud.color[1] * ctint[1],
+                cloud.color[2] * ctint[2],
+                cloud.color[3],
+            ];
             push_inst(
                 &mut snap.additive,
                 MeshId::CloudPuff,
                 &cloud.position,
                 &cloud.rotation,
                 &sc,
-                &cloud.color,
+                &col,
                 &MAT_CLOUD,
                 false,
             );
         }
+
+        // 6b. Indoor-Aware Camera-Relative Weather Particles (`detail_id = 7.0`) & Sky Lightning
+        let cam_fwd = (cam.target - eye).normalize_or_zero();
+        let mut lightning_bolts: Vec<RenderInstance> = Vec::new();
+        if let Some(llight) = self.world.weather.emit_particles(
+            &self.world.arch,
+            eye,
+            cam_fwd,
+            self.time,
+            &mut snap.additive,
+            &mut lightning_bolts,
+        ) {
+            let lp = Vec3::new(
+                llight.pos_radius[0],
+                llight.pos_radius[1],
+                llight.pos_radius[2],
+            );
+            push_light(
+                &mut snap.lights,
+                &mut light_scores,
+                &eye,
+                &lp,
+                llight.pos_radius[3],
+                &llight.color_intensity,
+                llight.color_intensity[3],
+                2.5,
+            );
+        }
+        snap.additive.extend_from_slice(&lightning_bolts);
 
         // 7. Orbital Capital Cruisers, Destructible Subsystems, and Translucent Shield Domes
         for ship in &self.world.capital_ships {
@@ -2495,6 +2565,7 @@ impl Simulation {
         hud.sector_num = self.world.map.sector_num;
         hud.biome_label = self.world.map.biome.label();
         hud.archetype_label = self.world.map.archetype.label();
+        hud.weather_label = self.world.weather.kind.label();
 
         // Interactive Tactical Respawn Map state (populated strictly during GamePhase::Respawn)
         hud.respawn_dots.clear();
@@ -9065,6 +9136,145 @@ mod tests {
         assert!(
             moved >= 10.0,
             "AI trooper starting inside a building must navigate out through doorways (moved={moved:.2}m)"
+        );
+    }
+
+    #[test]
+    fn weather_cli_title_cycling_particles_indoor_shelter_and_orbit_cutoff_work() {
+        use crate::terrain_math::WeatherKind;
+
+        // 1. CLI parsing covers all 5 weather regimes
+        assert_eq!(WeatherKind::from_cli("clear"), Some(WeatherKind::Clear));
+        assert_eq!(WeatherKind::from_cli("rain"), Some(WeatherKind::Rainstorm));
+        assert_eq!(WeatherKind::from_cli("snow"), Some(WeatherKind::Blizzard));
+        assert_eq!(WeatherKind::from_cli("sand"), Some(WeatherKind::Sandstorm));
+        assert_eq!(WeatherKind::from_cli("ash"), Some(WeatherKind::Ashfall));
+
+        // 2. Title screen [W] live-cycles all 5 weather regimes cleanly
+        let mut sim = Simulation::new_with_overrides(
+            42,
+            MapOverrides {
+                weather: Some(WeatherKind::Clear),
+                ..MapOverrides::default()
+            },
+        );
+        assert_eq!(sim.world.weather.kind, WeatherKind::Clear);
+        let mut press_w = InputState::default();
+        press_w.set_key(Key::W, true);
+        let expected_seq = [
+            WeatherKind::Rainstorm,
+            WeatherKind::Blizzard,
+            WeatherKind::Sandstorm,
+            WeatherKind::Ashfall,
+            WeatherKind::Clear,
+        ];
+        for expected in expected_seq {
+            sim.step(1.0 / 60.0, &press_w);
+            assert_eq!(sim.world.weather.kind, expected);
+            let snap = sim.build_snapshot(&TelemetrySnapshot::default(), 16.0 / 9.0);
+            assert_eq!(snap.hud.weather_label, expected.label());
+        }
+
+        // 3. Monsoon Storm emits rain streaks (`detail_id == 7.0`), wetness sheen, and shelters indoors
+        let mut rain_sim = Simulation::new_with_overrides(
+            42,
+            MapOverrides {
+                weather: Some(WeatherKind::Rainstorm),
+                ..MapOverrides::default()
+            },
+        );
+        rain_sim.game_phase = GamePhase::Playing;
+        let gnd_snap = rain_sim.build_snapshot(&TelemetrySnapshot::default(), 16.0 / 9.0);
+        let rain_count = gnd_snap
+            .additive
+            .iter()
+            .filter(|i| (i.material[3] - 7.0).abs() < 0.25)
+            .count();
+        assert!(
+            rain_count >= 40,
+            "Rainstorm on ground must emit dense rain streaks, got {rain_count}"
+        );
+        assert!(gnd_snap.weather_params[1] > 0.5 && gnd_snap.weather_params[3] > 0.5);
+
+        // Inside a roofed building -> EngineAudioState marks sheltered = true!
+        let roofed = rain_sim
+            .world
+            .arch
+            .buildings
+            .iter()
+            .find(|b| {
+                b.is_roofed
+                    && rain_sim
+                        .world
+                        .arch
+                        .is_indoors(b.origin + Vec3::new(0.0, 0.2, 0.0))
+            })
+            .expect("roofed building")
+            .clone();
+        rain_sim.world.player_mut().position = Vec3::new(
+            roofed.origin.x,
+            rain_sim
+                .world
+                .ground_support_y(roofed.origin.x, roofed.origin.z),
+            roofed.origin.z,
+        );
+        let (_, audio_in) = rain_sim.step(1.0 / 60.0, &InputState::default());
+        assert!(
+            audio_in.sheltered,
+            "roofed interior must report sheltered=true"
+        );
+        assert!(audio_in.rain_level > 0.4);
+
+        // 4. Low Orbit altitude fades all weather parameters & particles cleanly to zero!
+        let orb_cam = CameraOverride {
+            eye: Vec3::new(0.0, 3600.0, 0.0),
+            target: Vec3::new(0.0, 3600.0, -100.0),
+            up: Vec3::UP,
+            fov_deg: 65.0,
+            reentry_intensity: 0.0,
+            speed_factor: 0.0,
+            damage_flash: 0.0,
+        };
+        let orb_snap = rain_sim.build_snapshot_with_override(
+            &TelemetrySnapshot::default(),
+            16.0 / 9.0,
+            Some(&orb_cam),
+        );
+        assert_eq!(orb_snap.weather_params[1], 0.0);
+        assert_eq!(orb_snap.weather_params[3], 0.0);
+        assert_eq!(
+            orb_snap
+                .additive
+                .iter()
+                .filter(|i| (i.material[3] - 7.0).abs() < 0.25)
+                .count(),
+            0,
+            "Low Orbit must emit zero precipitation particles"
+        );
+
+        // 5. Stepping Rainstorm long enough triggers both lightning flash and delayed SoundEvent::Thunder
+        let mut saw_lightning = false;
+        let mut saw_thunder = false;
+        let idle = InputState::default();
+        for _ in 0..720 {
+            let (cues, _) = rain_sim.step(1.0 / 60.0, &idle);
+            if rain_sim.world.weather.lightning_flash > 0.5 {
+                saw_lightning = true;
+            }
+            if cues.iter().any(|c| c.event == SoundEvent::Thunder) {
+                saw_thunder = true;
+            }
+            if saw_lightning && saw_thunder {
+                break;
+            }
+        }
+        assert!(
+            saw_lightning,
+            "Rainstorm must produce periodic lightning flashes"
+        );
+        assert!(
+            saw_thunder,
+            "Lightning strike must trigger delayed SoundEvent::Thunder"
         );
     }
 }
