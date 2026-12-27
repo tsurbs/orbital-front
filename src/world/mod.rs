@@ -78,7 +78,7 @@ impl World {
         }
 
         let terrain = TerrainCollider::from_map(&map);
-        let arch = architecture::build_architecture(&map, &mut rng_props);
+        let arch = ArchitectureWorld::generate(&map, &mut rng_props);
         let weather = WeatherState::from_map(&map);
         let structures = build_fortifications(&map, &command_posts, &arch, &mut rng_props);
         let clouds = build_cloud_deck(&map, &mut rng_props);

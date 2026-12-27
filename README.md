@@ -19,8 +19,8 @@ A single-player, continuous space-to-ground sci-fi combined-arms combat game ins
 # Or directly via Cargo
 cargo run --release
 
-# Or run the prebuilt release binary with custom resolution / seeded map & weather options
-./target/release/orbital-front --width 1920 --height 1080 --seed HOTH-7 --biome cryo --archetype caldera --weather snow
+# Or run the prebuilt release binary with custom resolution / seeded map, weather & density options
+./target/release/orbital-front --width 1920 --height 1080 --seed HOTH-7 --biome cryo --archetype caldera --weather snow --building-density urban
 ```
 
 ### macOS Window & Focus Tips
@@ -54,7 +54,7 @@ cargo run --release
 | Input | Action |
 |---|---|
 | `Enter` / `Space` / `F` / `Left-Click` | Deploy from Title screen / Confirm Respawn |
-| `N` / `B` / `M` / `W` (Title screen) | Roll New Seed / Cycle Biome / Cycle Terrain / Cycle Weather (live preview) |
+| `N` / `B` / `M` / `W` / `D` (Title screen) | Roll New Seed / Cycle Biome / Cycle Terrain / Cycle Weather / Cycle Building Density (live preview) |
 | `1` / `2` / `3` / `4` | Select Class (`Trooper` / `Heavy` / `Marksman` / `Engineer`) |
 | `Tab` / `A` / `D` / `←` / `→` | Cycle spawn Command Post on Respawn screen |
 | `[` / `]` | Decrease / Increase look & flight sensitivity (`40%`–`220%`) |

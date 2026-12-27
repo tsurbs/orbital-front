@@ -293,12 +293,64 @@ impl WeatherKind {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+#[repr(u8)]
+pub enum BuildingDensity {
+    Sparse = 0,
+    #[default]
+    Normal = 1,
+    Dense = 2,
+    Urban = 3,
+}
+
+impl BuildingDensity {
+    pub const ALL: [Self; 4] = [Self::Sparse, Self::Normal, Self::Dense, Self::Urban];
+
+    #[inline]
+    pub const fn label(self) -> &'static str {
+        const LABELS: [&str; 4] = ["SPARSE", "NORMAL", "DENSE", "URBAN"];
+        LABELS[self as usize]
+    }
+
+    #[inline]
+    pub const fn cli_key(self) -> &'static str {
+        const KEYS: [&str; 4] = ["sparse", "normal", "dense", "urban"];
+        KEYS[self as usize]
+    }
+
+    #[inline]
+    pub const fn next(self) -> Self {
+        Self::ALL[((self as usize) + 1) % Self::ALL.len()]
+    }
+
+    pub fn from_cli_str(s: &str) -> Option<Self> {
+        const PAIRS: [(&str, u8); 14] = [
+            ("sparse", 0),
+            ("low", 0),
+            ("normal", 1),
+            ("standard", 1),
+            ("default", 1),
+            ("medium", 1),
+            ("dense", 2),
+            ("high", 2),
+            ("heavy", 2),
+            ("cqc", 2),
+            ("urban", 3),
+            ("city", 3),
+            ("max", 3),
+            ("extreme", 3),
+        ];
+        match_cli_table(s, &PAIRS).map(|i| Self::ALL[i as usize])
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct MapOverrides {
     pub biome: Option<BiomeId>,
     pub archetype: Option<MapArchetype>,
     pub symmetry: Option<SymmetryMode>,
     pub weather: Option<WeatherKind>,
+    pub building_density: Option<BuildingDensity>,
 }
 
 /// Compact data-driven visual palette & atmospheric recipe for one planetary biome.
@@ -544,6 +596,7 @@ pub struct MapSpec {
     pub archetype: MapArchetype,
     pub biome: BiomeId,
     pub weather: WeatherKind,
+    pub building_density: BuildingDensity,
     pub symmetry: SymmetryMode,
     pub axis_yaw: f32,
     cos_axis: f32,
@@ -598,6 +651,7 @@ impl MapSpec {
         let weather = overrides
             .weather
             .unwrap_or_else(|| WeatherKind::roll_for_biome(biome, &mut rng_wth));
+        let building_density = overrides.building_density.unwrap_or_default();
         // Random seeds strictly default to 180-degree rotational symmetry for fair Conquest.
         let symmetry = overrides.symmetry.unwrap_or(SymmetryMode::Rotational180);
 
@@ -862,6 +916,7 @@ impl MapSpec {
             archetype,
             biome,
             weather,
+            building_density,
             symmetry,
             axis_yaw,
             cos_axis,
@@ -1388,5 +1443,59 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn building_density_cli_parsing_cycling_and_ascii_labels() {
+        assert_eq!(BuildingDensity::default(), BuildingDensity::Normal);
+
+        // Full cycle order: Sparse -> Normal -> Dense -> Urban -> Sparse
+        assert_eq!(BuildingDensity::Sparse.next(), BuildingDensity::Normal);
+        assert_eq!(BuildingDensity::Normal.next(), BuildingDensity::Dense);
+        assert_eq!(BuildingDensity::Dense.next(), BuildingDensity::Urban);
+        assert_eq!(BuildingDensity::Urban.next(), BuildingDensity::Sparse);
+
+        // Pure uppercase ASCII labels in 32..=95
+        for d in BuildingDensity::ALL {
+            assert!(!d.label().is_empty());
+            assert!(
+                d.label().bytes().all(|b| (32..=95).contains(&b)),
+                "density label {:?} must be pure uppercase ASCII 32..=95",
+                d.label()
+            );
+            assert_eq!(BuildingDensity::from_cli_str(d.cli_key()), Some(d));
+        }
+        assert_eq!(BuildingDensity::Sparse.label(), "SPARSE");
+        assert_eq!(BuildingDensity::Normal.label(), "NORMAL");
+        assert_eq!(BuildingDensity::Dense.label(), "DENSE");
+        assert_eq!(BuildingDensity::Urban.label(), "URBAN");
+
+        // All documented CLI aliases (case-insensitive)
+        for s in ["sparse", "LOW", "Low"] {
+            assert_eq!(
+                BuildingDensity::from_cli_str(s),
+                Some(BuildingDensity::Sparse)
+            );
+        }
+        for s in ["normal", "standard", "DEFAULT", "Medium"] {
+            assert_eq!(
+                BuildingDensity::from_cli_str(s),
+                Some(BuildingDensity::Normal)
+            );
+        }
+        for s in ["dense", "high", "HEAVY", "cqc"] {
+            assert_eq!(
+                BuildingDensity::from_cli_str(s),
+                Some(BuildingDensity::Dense)
+            );
+        }
+        for s in ["urban", "city", "MAX", "extreme"] {
+            assert_eq!(
+                BuildingDensity::from_cli_str(s),
+                Some(BuildingDensity::Urban)
+            );
+        }
+        assert_eq!(BuildingDensity::from_cli_str(""), None);
+        assert_eq!(BuildingDensity::from_cli_str("megacity"), None);
     }
 }
