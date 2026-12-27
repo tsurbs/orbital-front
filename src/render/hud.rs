@@ -31,6 +31,7 @@ const S15: u8 = 12 << 2; // 1.500
 const S16: u8 = 13 << 2; // 1.625
 const S17: u8 = 14 << 2; // 1.750
 const S18: u8 = 15 << 2; // 1.875
+const S20: u8 = 16 << 2; // 2.000
 const S25: u8 = 20 << 2; // 2.500
 const S45: u8 = 36 << 2; // 4.500
 const S52: u8 = 42 << 2; // 5.250
@@ -426,6 +427,17 @@ impl<'a> HudBuilder<'a> {
     }
 
     #[inline(never)]
+    fn hp_col(&self, hp_frac: f32) -> u32 {
+        if hp_frac > 0.60 {
+            GREEN_ACCENT
+        } else if hp_frac > 0.30 {
+            AMBER_ACCENT
+        } else {
+            self.pulse_col(HOSTILE_RED, true)
+        }
+    }
+
+    #[inline(never)]
     fn measure_n(&self, len: usize, scale: f32) -> f32 {
         if len == 0 {
             0.0
@@ -565,9 +577,10 @@ impl<'a> HudBuilder<'a> {
     }
 
     /// Curved reticle-flanking gauge centered at 9 o'clock (`!right`) or 3 o'clock (`right`).
-    /// `alpha == 0` uses full starfighter `TRACK_BG` + `fill`; `> 0` scales both for infantry.
+    /// `alpha == 0` uses full `TRACK_BG` + `fill`; `> 0` scales both for dimmed/secondary arcs.
     #[inline(never)]
-    fn flank_arc(&mut self, r: f32, right: bool, frac: f32, fill: u32, alpha: u8) {
+    #[allow(clippy::too_many_arguments)]
+    fn flank_arc(&mut self, r: f32, inner: f32, right: bool, frac: f32, fill: u32, alpha: u8) {
         let (cx, cy) = (self.vw * 0.5, self.vh * 0.5);
         let span = if r > 55.0 { 0.25 } else { 70.0 / 360.0 };
         let start = if right { PI * 0.5 } else { PI * 1.5 } - span * PI;
@@ -576,14 +589,14 @@ impl<'a> HudBuilder<'a> {
         } else {
             (ca(TRACK_BG, alpha >> 1), ca(fill, alpha))
         };
-        self.arc_at(cx, cy, r, bg, 0.91, start, span);
+        self.arc_at(cx, cy, r, bg, inner, start, span);
         let sw = span * saturate(frac);
         self.arc_at(
             cx,
             cy,
             r,
             fg,
-            0.91,
+            inner,
             if right {
                 start + (span - sw) * TAU
             } else {
@@ -591,6 +604,27 @@ impl<'a> HudBuilder<'a> {
             },
             sw,
         );
+    }
+
+    #[inline(never)]
+    fn low_hp_badge(&mut self, ax: f32, y: f32, hp: f32, hp_frac: f32) {
+        if hp_frac < 0.35 {
+            let crit = hp_frac <= 0.30;
+            let bd = self.pulse_col(if crit { HOSTILE_RED } else { AMBER_ACCENT }, true);
+            let bg = if crit { 0x3D08_0AD6 } else { 0x331C_05CC };
+            let tc = if crit { 0xFFDB_D6FA } else { 0xFFEB_B3FA };
+            self.fmt_buf("HP ~00", &[hp.max(0.0)], "");
+            self.text_box(
+                ax,
+                y,
+                17.0,
+                12.0,
+                bg,
+                bd,
+                tc,
+                tb_meta(BOX_CHIP, ALIGN_RIGHT, 10),
+            );
+        }
     }
 
     #[inline(never)]
@@ -1679,17 +1713,24 @@ fn draw_starfighter_horizon_and_arcs(
 
     let boost_col = b.boost_col(hud);
     let heat_col = b.heat_col(hud);
+    let hp_frac = saturate(hud.player_health / hud.player_max_health.max(1.0));
+    let sh_frac = saturate(hud.player_shield / hud.player_max_shield.max(1.0));
 
+    // Left vitality arcs: outer cyan Shield + bold Hull HP + cleanly tucked inner Boost
     b.flank_arc(
-        76.0,
+        76.5,
+        0.955,
         false,
-        hud.player_shield / hud.player_max_shield.max(1.0),
+        sh_frac,
         CYAN_ACCENT,
-        0,
+        if sh_frac > 0.01 { 0 } else { 88 },
     );
-    b.flank_arc(67.0, false, hud.boost, boost_col, 0);
-    b.flank_arc(76.0, true, hud.throttle, accent, 0);
-    b.flank_arc(67.0, true, hud.weapon_heat, heat_col, 0);
+    b.flank_arc(69.5, 0.908, false, hp_frac, b.hp_col(hp_frac), 0);
+    b.flank_arc(59.5, 0.945, false, hud.boost, boost_col, 0);
+    b.low_hp_badge(cx - 82.0, cy - 36.0, hud.player_health, hp_frac);
+
+    b.flank_arc(76.0, 0.92, true, hud.throttle, accent, 0);
+    b.flank_arc(67.0, 0.91, true, hud.weapon_heat, heat_col, 0);
 
     draw_flight_pill(b, false, hud.speed, hud.is_boosting, boost_col);
     draw_flight_pill(
@@ -1744,25 +1785,31 @@ fn draw_infantry_reticle_and_arcs(
         b.run_ops(cx, cy, ca(accent, (ads * 166.0) as u8), &MARKSMAN_OPS);
     }
 
+    let hp_frac = saturate(hud.player_health / hud.player_max_health.max(1.0));
     let sh_frac = saturate(hud.player_shield / hud.player_max_shield.max(1.0));
+    // Left dual vitality arcs: bold Health arc + sleek outer cyan Shield arc
     b.flank_arc(
-        46.0,
+        68.0,
+        0.95,
         false,
         sh_frac,
         CYAN_ACCENT,
-        if sh_frac < 0.95 { 224 } else { 64 },
+        if sh_frac > 0.01 { 235 } else { 80 },
     );
+    b.flank_arc(60.0, 0.89, false, hp_frac, b.hp_col(hp_frac), 0);
+    b.low_hp_badge(cx - 74.0, cy - 8.5, hud.player_health, hp_frac);
 
     let heat = saturate(hud.weapon_heat);
     b.flank_arc(
-        46.0,
+        60.0,
+        0.91,
         true,
         heat,
         b.heat_col(hud),
         if hud.weapon_overheated || heat > 0.08 {
             235
         } else {
-            56
+            64
         },
     );
 }
@@ -2187,20 +2234,20 @@ fn draw_stat_row(
     val: f32,
     pat: &str,
 ) {
-    let seg = dy < 50.0;
-    let (px, y) = (b.vw - 298.0, b.vh - 148.0 + dy);
+    let seg = dy < 35.0;
+    let (px, y) = (b.vw - 302.0, b.vh - 164.0 + dy);
     b.t1(px + 12.0, y, col, lbl);
     b.bar(
-        px + 42.0,
+        px + 44.0,
         y - 0.5,
         186.0,
-        if seg { 8.5 } else { 6.5 },
+        if seg { 7.0 } else { 6.0 },
         frac,
         col,
         if seg { 5 << 1 } else { 0 },
     );
     b.num1(
-        px + 271.0,
+        px + 275.0,
         y,
         if seg { TEXT_WHITE } else { TEXT_MUTED },
         S10 | ALIGN_RIGHT,
@@ -2213,17 +2260,19 @@ fn draw_stat_row(
     );
 }
 
-/// Sleek redesigned bottom-right Status & Loadout Cluster with segmented bars, ordnance, and contextual hints.
+/// Sleek redesigned bottom-right Status & Loadout Cluster with prominent 2.0x HP headline,
+/// separated cyan Shield bar, thick segmented HP gauge, ordnance, and contextual hints.
 fn draw_status_cluster(b: &mut HudBuilder<'_>, hud: &HudState, accent: u32) {
-    const OPS: [Op; 2] = [
-        op_panel(0.0, 0.0, 282.0, 132.0, GLASS_BG, 0, 0, BOX_PANEL),
-        op_rect(0, 10.0, 87.0, 262.0, 19.0, GLASS_DARK, 194, 2.5),
+    const OPS: [Op; 3] = [
+        op_panel(0.0, 0.0, 286.0, 148.0, GLASS_BG, 0, 0, BOX_PANEL),
+        op_rect(0, 10.0, 36.0, 266.0, 30.0, GLASS_DARK, 214, 2.5),
+        op_rect(0, 10.0, 99.0, 266.0, 19.0, GLASS_DARK, 194, 2.5),
     ];
-    let (px, py) = (b.vw - 298.0, b.vh - 148.0);
+    let (px, py) = (b.vw - 302.0, b.vh - 164.0);
     b.run_ops(px, py, accent, &OPS);
     b.txt(
         px + 12.0,
-        py + 9.0,
+        py + 8.0,
         accent,
         if hud.in_ship {
             "STARFIGHTER"
@@ -2236,8 +2285,8 @@ fn draw_status_cluster(b: &mut HudBuilder<'_>, hud: &HudState, accent: u32) {
     let reg_col = ALT_BANDS[regime_idx(hud.regime)].2;
     b.set_str(hud.regime.label());
     b.text_box(
-        px + 272.0,
-        py + 7.0,
+        px + 276.0,
+        py + 6.5,
         14.0,
         12.0,
         GLASS_DARK,
@@ -2246,27 +2295,38 @@ fn draw_status_cluster(b: &mut HudBuilder<'_>, hud: &HudState, accent: u32) {
         tb_meta(BOX_CHIP, ALIGN_RIGHT, 8),
     );
 
+    // Cleanly separated cyan Shield bar directly above prominent HP strip
     draw_stat_row(
         b,
-        28.0,
+        24.5,
         "SHD",
         CYAN_ACCENT,
         hud.player_shield / hud.player_max_shield.max(1.0),
         hud.player_shield,
         "~00",
     );
-    let hp_frac = hud.player_health / hud.player_max_health.max(1.0);
-    let hp_col = if hp_frac > 0.5 {
-        GREEN_ACCENT
-    } else if hp_frac > 0.25 {
-        AMBER_ACCENT
-    } else {
-        RED_ACCENT
-    };
-    draw_stat_row(b, 43.0, "HP", hp_col, hp_frac, hud.player_health, "~00");
+
+    // Prominent 2.0x HP headline + thick high-contrast segmented bar
+    let hp_frac = saturate(hud.player_health / hud.player_max_health.max(1.0));
+    let hp_col = b.hp_col(hp_frac);
+    b.rect(px + 10.0, py + 36.0, 3.0, 30.0, hp_col, 1.0);
+    if hp_frac <= 0.30 {
+        b.rbox(px + 10.0, py + 36.0, 266.0, 30.0, hp_col, 2.5, 1.25);
+    }
+    b.txt(px + 18.0, py + 47.0, hp_col, "HP", S11);
+    b.bar(px + 44.0, py + 44.0, 168.0, 14.0, hp_frac, hp_col, 5 << 1);
+    b.num1(
+        px + 271.0,
+        py + 44.0,
+        hp_col,
+        S20 | ALIGN_RIGHT,
+        "~00",
+        hud.player_health.max(0.0),
+    );
+
     draw_stat_row(
         b,
-        59.0,
+        72.0,
         "WPN",
         b.heat_col(hud),
         hud.weapon_heat,
@@ -2284,9 +2344,9 @@ fn draw_status_cluster(b: &mut HudBuilder<'_>, hud: &HudState, accent: u32) {
     } else {
         ("STM", GREEN_ACCENT, hud.stamina, -1.0, "~00%")
     };
-    draw_stat_row(b, 72.5, lbl, col, frac, val, pat);
+    draw_stat_row(b, 85.0, lbl, col, frac, val, pat);
 
-    let ord_y = py + 87.0;
+    let ord_y = py + 99.0;
     let ready = hud.secondary_cooldown <= 0.05;
     let ord_col = if ready { accent } else { TEXT_MUTED };
     b.fmt_txt(
@@ -2303,7 +2363,7 @@ fn draw_status_cluster(b: &mut HudBuilder<'_>, hud: &HudState, accent: u32) {
         },
     );
     b.num1(
-        px + 268.0,
+        px + 271.0,
         ord_y + 3.5,
         if ready { GREEN_ACCENT } else { AMBER_ACCENT },
         S10 | ALIGN_RIGHT,
@@ -2313,19 +2373,19 @@ fn draw_status_cluster(b: &mut HudBuilder<'_>, hud: &HudState, accent: u32) {
     b.bar(
         px + 15.0,
         ord_y + 13.5,
-        252.0,
+        256.0,
         3.0,
         saturate(1.0 - hud.secondary_cooldown * 0.125),
         ord_col,
         0,
     );
 
-    let foot_y = py + 113.0;
+    let foot_y = py + 125.0;
     if !hud.in_ship && hud.can_switch_class {
         const SHORT: [&str; 4] = ["[1]TRP", "[2]HVY", "[3]MRK", "[4]ENG"];
         for (i, cls) in InfantryClass::ALL.iter().enumerate() {
             b.tc1(
-                px + 44.25 + (i as f32) * 64.5,
+                px + 45.0 + (i as f32) * 65.5,
                 foot_y,
                 if *cls == hud.player_class {
                     CYAN_ACCENT
@@ -2347,7 +2407,7 @@ fn draw_status_cluster(b: &mut HudBuilder<'_>, hud: &HudState, accent: u32) {
             },
         );
         b.num1(
-            px + 271.0,
+            px + 275.0,
             foot_y,
             accent,
             S10 | ALIGN_RIGHT,
@@ -3203,5 +3263,75 @@ mod tests {
             has_ally_diamond,
             "expected friendly blue-green diamond ring around center dot"
         );
+    }
+
+    #[test]
+    fn vitality_arcs_shift_green_amber_crimson_and_emit_low_hp_badge() {
+        let find_hp_arc = |quads: &[HudQuad], r: f32| {
+            quads
+                .iter()
+                .rfind(|q| {
+                    q.params[0] == HUD_MODE_CIRCLE
+                        && (q.rect[2] - r * 2.0).abs() < 1.0
+                        && q.params[2] > 0.01
+                        && q.params[3] > 3.0 // left side (~1.25*PI = 3.93 rad)
+                        && (q.color[0] > 0.15 || q.color[1] > 0.15) // fill, not dark track
+                })
+                .copied()
+        };
+
+        let mut hud = HudState {
+            game_phase: GamePhase::Playing,
+            in_ship: false,
+            player_health: 85.0,
+            player_max_health: 100.0,
+            player_shield: 0.0,
+            player_max_shield: 40.0,
+            ..HudState::default()
+        };
+        let mut q_green = Vec::new();
+        build_hud_quads(&hud, Vec3::ZERO, 1280.0, 720.0, 0.25, &mut q_green);
+        let arc_g = find_hp_arc(&q_green, 60.0).expect("emerald HP arc at 85%");
+        assert!(arc_g.color[1] > 0.85 && arc_g.color[0] < 0.35);
+
+        // 2.0x bottom-right HP numeric headline (height ~ 14 px at 720p)
+        assert!(
+            q_green.iter().any(|q| {
+                q.params[0] == HUD_MODE_GLYPH
+                    && q.rect[0] > 1100.0
+                    && q.rect[1] > 580.0
+                    && q.rect[3] >= 13.5
+                    && q.color[1] > 0.85
+            }),
+            "expected prominent 2.0x emerald HP headline in bottom-right cluster"
+        );
+
+        // Mid health (45%) -> Bright Amber HP arc
+        hud.player_health = 45.0;
+        let mut q_amber = Vec::new();
+        build_hud_quads(&hud, Vec3::ZERO, 1280.0, 720.0, 0.25, &mut q_amber);
+        let arc_a = find_hp_arc(&q_amber, 60.0).expect("amber HP arc at 45%");
+        assert!(arc_a.color[0] > 0.90 && arc_a.color[1] > 0.65 && arc_a.color[2] < 0.35);
+
+        // Critical health (20%) -> Pulsing Crimson HP arc + extra low-HP label beside left arc
+        hud.player_health = 20.0;
+        let mut q_red = Vec::new();
+        build_hud_quads(&hud, Vec3::ZERO, 1280.0, 720.0, 0.25, &mut q_red);
+        let arc_r = find_hp_arc(&q_red, 60.0).expect("crimson HP arc at 20%");
+        assert!(arc_r.color[0] > 0.95 && arc_r.color[1] < 0.30 && arc_r.color[2] < 0.30);
+        assert!(
+            q_red.len() > q_green.len() + 4,
+            "low health (< 35%) should emit pulsing HP numeric chip beside left vitality arc"
+        );
+
+        // Starfighter at 20% hull & 0 shields -> bold crimson hull HP arc at r = 69.5
+        hud.in_ship = true;
+        hud.player_health = 40.0;
+        hud.player_max_health = 200.0;
+        hud.player_shield = 0.0;
+        let mut q_ship = Vec::new();
+        build_hud_quads(&hud, Vec3::ZERO, 1280.0, 720.0, 0.25, &mut q_ship);
+        let arc_ship = find_hp_arc(&q_ship, 69.5).expect("crimson starfighter hull HP arc");
+        assert!(arc_ship.color[0] > 0.95 && arc_ship.color[1] < 0.30);
     }
 }

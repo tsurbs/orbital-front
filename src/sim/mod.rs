@@ -2327,6 +2327,15 @@ impl Simulation {
                     );
                 }
             }
+            if player.alive && (hud.player_health / hud.player_max_health.max(1.0)) < 0.25 {
+                let hp_frac = hud.player_health / hud.player_max_health.max(1.0);
+                push_alert(
+                    alerts,
+                    "CRITICAL HEALTH",
+                    AlertSeverity::Critical,
+                    clamp(1.0 - hp_frac * 3.0, 0.5, 1.0),
+                );
+            }
             if hud.weapon_overheated {
                 push_alert(alerts, "WEAPON OVERHEAT", AlertSeverity::Critical, 1.0);
             }
@@ -2477,6 +2486,13 @@ impl Simulation {
                     );
                 }
             }
+        }
+
+        // Subtle pulsing low-health crimson heartbeat edge glow via damage_flash floor
+        let hp_frac = snap.hud.player_health / snap.hud.player_max_health.max(1.0);
+        if self.game_phase == GamePhase::Playing && player.alive && hp_frac < 0.28 {
+            let hb = 0.35 + 0.65 * (0.5 + 0.5 * (self.time * 6.5).sin());
+            snap.damage_flash = snap.damage_flash.max(0.22 * hb);
         }
     }
 
@@ -6933,5 +6949,50 @@ mod tests {
             assert!((0.0..=1.0).contains(&m.screen_pos.y));
             assert!(m.health_frac > 0.0 && m.health_frac <= 1.0);
         }
+    }
+
+    #[test]
+    fn low_health_triggers_critical_alert_and_heartbeat_damage_flash() {
+        let mut sim = Simulation::new(152);
+        sim.game_phase = GamePhase::Playing;
+        sim.damage_flash = 0.0;
+        sim.time = 0.24; // sin(0.24 * 6.5) ~ 1.0 -> near peak heartbeat
+        let tel = TelemetrySnapshot::default();
+
+        // Healthy player (85% HP): no CRITICAL HEALTH alert, no heartbeat flash
+        {
+            let p = sim.world.player_mut();
+            p.alive = true;
+            p.in_ship_id = None;
+            p.health = 85.0;
+            p.max_health = 100.0;
+        }
+        let snap_ok = sim.build_snapshot(&tel, 16.0 / 9.0);
+        assert!(
+            !snap_ok
+                .hud
+                .combat_alerts
+                .iter()
+                .any(|a| a.text == "CRITICAL HEALTH")
+        );
+        assert_eq!(snap_ok.damage_flash, 0.0);
+
+        // Critical player (18% HP): CRITICAL HEALTH critical alert + pulsing heartbeat flash floor
+        sim.world.player_mut().health = 18.0;
+        let snap_low = sim.build_snapshot(&tel, 16.0 / 9.0);
+        assert!(
+            snap_low
+                .hud
+                .combat_alerts
+                .iter()
+                .any(|a| a.text == "CRITICAL HEALTH" && a.severity == AlertSeverity::Critical),
+            "expected CRITICAL HEALTH alert, got {:?}",
+            snap_low.hud.combat_alerts
+        );
+        assert!(
+            snap_low.damage_flash >= 0.07 && snap_low.damage_flash <= 0.23,
+            "expected pulsing low-HP damage_flash floor in [0.07, 0.23], got {}",
+            snap_low.damage_flash
+        );
     }
 }
