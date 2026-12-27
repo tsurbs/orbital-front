@@ -769,18 +769,22 @@ fn multi_seed_live_match_stress_test_has_zero_prolonged_wall_pinning() {
 }
 
 #[test]
-fn dense_and_urban_live_match_stress_test_has_zero_prolonged_wall_pinning() {
-    use crate::terrain_math::{BuildingDensity, MapOverrides};
+fn mixed_large_and_outdoor_live_match_stress_test_has_zero_prolonged_wall_pinning() {
+    use crate::terrain_math::{BuildingDensity, MapOverrides, MapSize};
 
     let dt = 1.0 / 60.0;
     let idle = InputState::default();
 
-    for &density in &[BuildingDensity::Dense, BuildingDensity::Urban] {
+    for &(density, size) in &[
+        (BuildingDensity::Mixed, MapSize::Large),
+        (BuildingDensity::Outdoor, MapSize::Medium),
+    ] {
         for &seed in &[42u64, 1337] {
             let mut sim = Simulation::new_with_overrides(
                 seed,
                 MapOverrides {
                     building_density: Some(density),
+                    map_size: Some(size),
                     ..MapOverrides::default()
                 },
             );

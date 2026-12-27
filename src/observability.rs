@@ -5,7 +5,7 @@ use std::path::PathBuf;
 use crate::math::Vec3;
 use crate::terrain_math::{
     BiomeId, BuildingDensity, IndoorLayoutKind, MAX_CPS, MIN_CPS, MapArchetype, MapOverrides,
-    SymmetryMode, WeatherKind, parse_seed_str,
+    MapSize, SymmetryMode, WeatherKind, parse_seed_str,
 };
 use crate::types::{AltitudeRegime, TelemetrySnapshot};
 
@@ -50,13 +50,14 @@ impl Config {
            --telemetry-log <path>  Write structured JSONL telemetry log to <path>\n\
            --seed <u64|text>       Deterministic map/AI seed (default: 42; accepts text e.g. HOTH-7)\n\
            --biome <name>          Override biome: canyon|cryo|volcanic|highland|dusk\n\
-           --archetype <name>      Override terrain: canyon|caldera|ridges|archipelago|pass|indoor\n\
-           --indoor-base           Launch procedural building-only Indoor Base mode\n\
+           --archetype <name>      Override terrain: canyon|caldera|ridges|archipelago|pass\n\
+           --density <mode>        Override mode: outdoor|mixed|indoor (alias --building-density)\n\
+           --map-size <size>       Override map scale: small|medium|large (alias --size)\n\
+           --indoor-base           Launch procedural Indoor Base mode (alias for --density indoor)\n\
            --indoor-layout <name>  Override indoor layout: auto|ring|twins|lanes|labyrinth|diagonal|hub\n\
            --cps <3..=9>           Override Command Post count (3 to 9, labeled A..I)\n\
-           --weather <name>          Override weather: clear|rain|snow|sand|ash\n\
-           --building-density <mode> Override building density: sparse|normal|dense|urban\n\
-           --symmetry <mode>         Override symmetry: rotational|mirror|asymmetric\n\
+           --weather <name>        Override weather: clear|rain|snow|sand|ash\n\
+           --symmetry <mode>       Override symmetry: rotational|mirror|asymmetric\n\
            --width <u32>           Viewport / capture width in pixels (default: 1280)\n\
            --height <u32>          Viewport / capture height in pixels (default: 720)\n\
            -h, --help              Print this help text and exit"
@@ -150,13 +151,21 @@ fn parse_args_slice(args: &[String]) -> Result<Config, String> {
             }
             "--archetype" => {
                 let val = next_val(&mut i, arg)?;
-                cfg.map_overrides.archetype = Some(
-                    MapArchetype::from_cli_str(val)
-                        .ok_or_else(|| err_msg("invalid --archetype value: ", val))?,
-                );
+                if val.eq_ignore_ascii_case("indoor")
+                    || val.eq_ignore_ascii_case("indoor-base")
+                    || val.eq_ignore_ascii_case("base")
+                    || val.eq_ignore_ascii_case("interior")
+                {
+                    cfg.map_overrides.building_density = Some(BuildingDensity::Indoor);
+                } else {
+                    cfg.map_overrides.archetype = Some(
+                        MapArchetype::from_cli_str(val)
+                            .ok_or_else(|| err_msg("invalid --archetype value: ", val))?,
+                    );
+                }
             }
             "--indoor-base" => {
-                cfg.map_overrides.archetype = Some(MapArchetype::IndoorBase);
+                cfg.map_overrides.building_density = Some(BuildingDensity::Indoor);
             }
             "--indoor-layout" => {
                 let val = next_val(&mut i, arg)?;
@@ -186,11 +195,18 @@ fn parse_args_slice(args: &[String]) -> Result<Config, String> {
                         .ok_or_else(|| err_msg("invalid --weather value: ", val))?,
                 );
             }
-            "--building-density" => {
+            "--density" | "--building-density" => {
                 let val = next_val(&mut i, arg)?;
                 cfg.map_overrides.building_density = Some(
                     BuildingDensity::from_cli_str(val)
-                        .ok_or_else(|| err_msg("invalid --building-density value: ", val))?,
+                        .ok_or_else(|| err_msg("invalid --density value: ", val))?,
+                );
+            }
+            "--map-size" | "--size" => {
+                let val = next_val(&mut i, arg)?;
+                cfg.map_overrides.map_size = Some(
+                    MapSize::from_cli_str(val)
+                        .ok_or_else(|| err_msg("invalid --map-size value: ", val))?,
                 );
             }
             "--symmetry" => {
@@ -636,13 +652,47 @@ mod tests {
         assert_eq!(cfg.map_overrides.symmetry, Some(SymmetryMode::Asymmetric));
         assert_eq!(
             cfg.map_overrides.building_density,
-            Some(BuildingDensity::Urban)
+            Some(BuildingDensity::Indoor)
         );
         assert!(Config::from_args(["--biome", "marsh"]).is_err());
         assert!(Config::from_args(["--archetype", "flat"]).is_err());
         assert!(Config::from_args(["--symmetry", "random"]).is_err());
         assert!(Config::from_args(["--building-density", "megacity"]).is_err());
-        assert!(Config::usage().contains("--building-density"));
+        assert!(Config::from_args(["--density", "megacity"]).is_err());
+        assert!(Config::from_args(["--map-size", "colossal"]).is_err());
+        assert!(Config::usage().contains("--density"));
+        assert!(Config::usage().contains("--map-size"));
+    }
+
+    #[test]
+    fn cli_parser_supports_unified_density_and_map_size_flags() {
+        for (flag, val, expected) in [
+            ("--density", "outdoor", BuildingDensity::Outdoor),
+            ("--density", "open", BuildingDensity::Outdoor),
+            ("--building-density", "sparse", BuildingDensity::Outdoor),
+            ("--density", "mixed", BuildingDensity::Mixed),
+            ("--building-density", "normal", BuildingDensity::Mixed),
+            ("--density", "hybrid", BuildingDensity::Mixed),
+            ("--density", "indoor", BuildingDensity::Indoor),
+            ("--building-density", "dense", BuildingDensity::Indoor),
+            ("--building-density", "urban", BuildingDensity::Indoor),
+            ("--density", "base", BuildingDensity::Indoor),
+        ] {
+            let c = Config::from_args([flag, val]).expect("valid density flag");
+            assert_eq!(c.map_overrides.building_density, Some(expected));
+        }
+
+        for (flag, val, expected) in [
+            ("--map-size", "small", MapSize::Small),
+            ("--size", "s", MapSize::Small),
+            ("--map-size", "medium", MapSize::Medium),
+            ("--size", "med", MapSize::Medium),
+            ("--map-size", "large", MapSize::Large),
+            ("--size", "big", MapSize::Large),
+        ] {
+            let c = Config::from_args([flag, val]).expect("valid map-size flag");
+            assert_eq!(c.map_overrides.map_size, Some(expected));
+        }
     }
 
     #[test]
@@ -712,11 +762,17 @@ mod tests {
     #[test]
     fn cli_parser_supports_indoor_base_flag_and_archetype_aliases() {
         let cfg = Config::from_args(["--indoor-base", "--seed", "77"]).expect("indoor flag");
-        assert_eq!(cfg.map_overrides.archetype, Some(MapArchetype::IndoorBase));
+        assert_eq!(
+            cfg.map_overrides.building_density,
+            Some(BuildingDensity::Indoor)
+        );
         assert_eq!(cfg.seed, 77);
         for alias in ["indoor", "indoor-base", "base", "interior", "INDOOR"] {
             let c = Config::from_args(["--archetype", alias]).expect("indoor alias");
-            assert_eq!(c.map_overrides.archetype, Some(MapArchetype::IndoorBase));
+            assert_eq!(
+                c.map_overrides.building_density,
+                Some(BuildingDensity::Indoor)
+            );
         }
     }
 

@@ -868,6 +868,7 @@ pub struct HudState {
     pub orbital_spawn_available: bool,
     pub weather_label: &'static str,
     pub density_label: &'static str,
+    pub map_size_label: &'static str,
     // Performance-Unlocked Bonus Classes state (PRD 021)
     pub player_score: u32,
     pub cloak_frac: f32,
@@ -977,7 +978,8 @@ impl Default for HudState {
             hovered_spawn_id: None,
             orbital_spawn_available: false,
             weather_label: "CLEAR SKIES",
-            density_label: "NORMAL",
+            density_label: "MIXED",
+            map_size_label: "MEDIUM",
             player_score: 0,
             cloak_frac: 0.0,
             jet_fuel: 1.0,
