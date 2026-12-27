@@ -18,6 +18,7 @@ pub use terrain::{
     FootprintSample, TERRAIN_CELL_STEP, TERRAIN_INNER_CELLS, TERRAIN_INNER_HALF, TerrainCollider,
 };
 pub use world_colliders::{
+    CRUISER_CORE_COLLIDERS, CRUISER_INTERIOR_COVER, CRUISER_INTERIOR_WALLS,
     cruiser_capsule_contact, cruiser_sphere_contact, hover_tank_obb, landing_pad_support_y,
-    raycast_cruiser_hull, starfighter_obbs, structure_obb,
+    raycast_cruiser_hull, raycast_cruiser_interior, starfighter_obbs, structure_obb,
 };

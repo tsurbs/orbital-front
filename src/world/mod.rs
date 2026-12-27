@@ -230,6 +230,26 @@ impl World {
             }
         }
 
+        // 2b. 6 Cruiser Marine Defenders (3 on VCS RESOLUTE, 3 on IDS SOVEREIGN) guarding
+        //     the Hangar Doorways, Fore Engineering Corridor, and Aft Reactor Bay (PRD 024).
+        const MARINE_SLOTS: [([f32; 3], InfantryClass); 3] = [
+            ([0.0, -15.5, -12.0], InfantryClass::Trooper),
+            ([0.0, -15.5, -55.0], InfantryClass::Heavy),
+            ([0.0, -15.5, 96.0], InfantryClass::Trooper),
+        ];
+        for ci in 0..self.capital_ships.len() {
+            let ship_fac = self.capital_ships[ci].faction;
+            for (slot_i, &(lpos, cls)) in MARINE_SLOTS.iter().enumerate() {
+                let wpos = self.capital_ships[ci].local_to_world(Vec3::from_array(lpos));
+                let mut m = Trooper::new(self.alloc_id(), false, ship_fac, cls, wpos);
+                m.cruiser_home = Some(ci);
+                m.on_cruiser_hangar = Some(ci);
+                m.ai_state = InfantryAiState::CapturePost;
+                m.target_cp = slot_i;
+                self.troopers.push(m);
+            }
+        }
+
         // 3. Parked flyable starfighters on all 6 ground Landing Pads (facing inward toward CP2)
         for pad_idx in 0..self.landing_pads.len() {
             let pad_pos = self.landing_pads[pad_idx].position;
@@ -590,6 +610,24 @@ impl World {
             }
         }
 
+        if a.y > 2800.0 && b.y > 2800.0 {
+            for ship in &self.capital_ships {
+                if (ship.is_in_interior(a) || ship.is_in_interior(b))
+                    && physics::raycast_cruiser_interior(
+                        ship,
+                        a,
+                        dir,
+                        (dist - 0.1).max(0.0),
+                        0.0,
+                        true,
+                    )
+                    .is_some()
+                {
+                    return false;
+                }
+            }
+        }
+
         !(a.y < 1400.0
             && b.y < 1400.0
             && self
@@ -638,9 +676,17 @@ impl World {
         physics::raycast_camera_fraction(self, pivot, desired_eye)
     }
 
-    /// Lowest architectural ceiling underside directly above `pos`, if sheltered indoors.
+    /// Lowest architectural or Capital Cruiser interior ceiling underside directly above `pos`.
     #[inline]
     pub fn ceiling_limit_y(&self, pos: Vec3, radius: f32) -> Option<f32> {
+        if pos.y > 2800.0 {
+            for ship in &self.capital_ships {
+                if let Some(ceil_y) = ship.interior_ceiling_world_y(pos) {
+                    return Some(ceil_y);
+                }
+            }
+            return None;
+        }
         self.arch.ceiling_limit_y(pos, radius)
     }
 
@@ -661,7 +707,7 @@ impl World {
     pub fn support_surface_y(&self, pos: Vec3) -> (f32, Option<usize>) {
         if pos.y > 2800.0 {
             for (idx, ship) in self.capital_ships.iter().enumerate() {
-                if let Some(deck_y) = ship.hangar_deck_world_y(pos) {
+                if let Some(deck_y) = ship.interior_deck_world_y(pos) {
                     return (deck_y, Some(idx));
                 }
             }

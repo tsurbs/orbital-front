@@ -97,6 +97,10 @@ impl AiController {
         let count = world.troopers.len();
 
         for idx in 1..count {
+            // Interior Cruiser Marine Defenders are stepped inside their ship by Simulation
+            if world.troopers[idx].cruiser_home.is_some() {
+                continue;
+            }
             // Handle respawn if dead
             if !world.troopers[idx].alive {
                 world.troopers[idx].respawn_timer -= dt;

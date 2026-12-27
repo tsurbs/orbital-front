@@ -467,19 +467,21 @@ pub fn build_capital_cruiser_hull() -> MeshData {
     ];
     b.add_loft_rings(&bow_upper, true, true, palette::ARMOR_PRIMARY);
 
-    // Lower forward ventral armored keel (`y = -24 .. -4`)
+    // Lower forward ventral armored keel (`y = -24 .. -4`); aft end at `z = -22` left open
+    // so the carved 10m x 7m Fore Wing doorway connects seamlessly into the hangar bay.
     let bow_lower = [
         xy_bevel_rect_ring(0.0, -4.5, -206.0, 9.0, 4.5, 3.0, 2.0),
         xy_bevel_rect_ring(0.0, -9.5, -135.0, 28.0, 8.5, 7.0, 3.0),
         xy_bevel_rect_ring(0.0, -16.0, -22.0, 52.0, 10.0, 10.0, 4.0),
     ];
-    b.add_loft_rings(&bow_lower, true, true, palette::ARMOR_SECONDARY);
+    b.add_loft_rings(&bow_lower, true, false, palette::ARMOR_SECONDARY);
 
     // Dark recessed forward structural hull trench between upper & lower wedges
+    // (underside stays >= -6.5m so Fore interior ceiling at -7.5m is unobstructed)
     let bow_trench = [
         xy_bevel_rect_ring(0.0, 0.5, -202.0, 8.5, 4.5, 2.0, 1.0),
         xy_bevel_rect_ring(0.0, 0.0, -130.0, 25.0, 6.0, 4.0, 1.5),
-        xy_bevel_rect_ring(0.0, -1.5, -22.0, 46.0, 7.5, 6.0, 2.0),
+        xy_bevel_rect_ring(0.0, -0.25, -22.0, 46.0, 6.25, 6.0, 2.0),
     ];
     b.add_loft_rings(&bow_trench, false, true, palette::CHARCOAL);
 
@@ -584,6 +586,29 @@ pub fn build_capital_cruiser_hull() -> MeshData {
     );
     b.mirror_range_x(sv, si);
 
+    // Forward (`z = -22`) and Aft (`z = +66`) hangar bulkheads split cleanly around 10m x 7m doorways
+    // (`x in -5..+5, y in -15.5..-8.5`) so infantry walk straight into Fore & Aft interior wings!
+    for &(bz, half_w) in &[(-22.5f32, 46.0f32), (66.5f32, 58.0f32)] {
+        let side_w = half_w - 5.0;
+        let side_cx = 5.0 + side_w * 0.5;
+        b.add_box(
+            Vec3::new(-side_cx, -10.75, bz),
+            Vec3::new(side_w, 10.5, 1.0),
+            palette::ARMOR_SECONDARY,
+        );
+        b.add_box(
+            Vec3::new(side_cx, -10.75, bz),
+            Vec3::new(side_w, 10.5, 1.0),
+            palette::ARMOR_SECONDARY,
+        );
+        // Doorway overhead lintel (`y = -8.5 .. -5.5`)
+        b.add_box(
+            Vec3::new(0.0, -7.0, bz),
+            Vec3::new(10.0, 3.0, 1.0),
+            palette::GUNMETAL,
+        );
+    }
+
     // -------------------------------------------------------------------------
     // 3. STERN MAIN ARMORED HULL (`z = +66 .. +196`, widens to 170m at z = +155!)
     // -------------------------------------------------------------------------
@@ -599,13 +624,13 @@ pub fn build_capital_cruiser_hull() -> MeshData {
         xy_bevel_rect_ring(0.0, -15.0, 154.0, 76.0, 13.0, 12.0, 4.0),
         xy_bevel_rect_ring(0.0, -12.0, 196.0, 64.0, 11.0, 10.0, 4.0),
     ];
-    b.add_loft_rings(&stern_lower, true, true, palette::ARMOR_SECONDARY);
+    b.add_loft_rings(&stern_lower, false, true, palette::ARMOR_SECONDARY);
 
-    // Recessed stern side mechanical trench (`y = -5 .. +5`)
+    // Recessed stern side mechanical trench (underside >= -5.5m to keep Aft Wing clear)
     let stern_trench = [
-        xy_bevel_rect_ring(0.0, 0.0, 66.0, 64.0, 9.0, 8.0, 2.0),
-        xy_bevel_rect_ring(0.0, 0.0, 154.0, 74.0, 9.5, 8.0, 2.0),
-        xy_bevel_rect_ring(0.0, 0.0, 196.0, 62.0, 9.0, 8.0, 2.0),
+        xy_bevel_rect_ring(0.0, 1.75, 66.0, 64.0, 7.25, 8.0, 2.0),
+        xy_bevel_rect_ring(0.0, 1.75, 154.0, 74.0, 7.25, 8.0, 2.0),
+        xy_bevel_rect_ring(0.0, 1.75, 196.0, 62.0, 7.25, 8.0, 2.0),
     ];
     b.add_loft_rings(&stern_trench, true, true, palette::CHARCOAL);
 
