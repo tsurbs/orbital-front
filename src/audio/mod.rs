@@ -106,6 +106,22 @@ mod tests {
     use super::*;
     use crate::audio::synth::{MAX_VOICES, SAMPLE_RATE, SynthState};
 
+    const ALL_EVENTS: [SoundEvent; 13] = [
+        SoundEvent::BlasterFire,
+        SoundEvent::HeavyFire,
+        SoundEvent::SniperFire,
+        SoundEvent::Explosion,
+        SoundEvent::HitConfirm,
+        SoundEvent::CaptureTick,
+        SoundEvent::CaptureComplete,
+        SoundEvent::ShipBoard,
+        SoundEvent::MissileLaunch,
+        SoundEvent::ShieldHit,
+        SoundEvent::ReentryWhoosh,
+        SoundEvent::Victory,
+        SoundEvent::Defeat,
+    ];
+
     fn peak_and_rms(samples: &[f32]) -> (f32, f32) {
         let mut peak = 0.0f32;
         let mut sum_sq = 0.0f64;
@@ -122,38 +138,73 @@ mod tests {
         (peak, rms)
     }
 
-    #[test]
-    fn every_sound_event_synthesizes_bounded_non_silent_audio_and_decays() {
-        let all_events = [
-            SoundEvent::BlasterFire,
-            SoundEvent::HeavyFire,
-            SoundEvent::SniperFire,
-            SoundEvent::Explosion,
-            SoundEvent::HitConfirm,
-            SoundEvent::CaptureTick,
-            SoundEvent::CaptureComplete,
-            SoundEvent::ShipBoard,
-            SoundEvent::MissileLaunch,
-            SoundEvent::ShieldHit,
-            SoundEvent::ReentryWhoosh,
-            SoundEvent::Victory,
-            SoundEvent::Defeat,
-        ];
+    fn max_channel_step(samples: &[f32]) -> f32 {
+        let (frames, _) = samples.as_chunks::<2>();
+        let mut max_diff = 0.0f32;
+        let mut prev = [0.0f32; 2];
+        for &[l, r] in frames {
+            max_diff = max_diff.max((l - prev[0]).abs()).max((r - prev[1]).abs());
+            prev = [l, r];
+        }
+        max_diff
+    }
 
-        for event in all_events {
+    fn normalized_brightness(samples: &[f32]) -> f32 {
+        let (frames, _) = samples.as_chunks::<2>();
+        let mut sum_diff = 0.0f64;
+        let mut sum_sq = 0.0f64;
+        let mut prev = 0.0f32;
+        for &[l, r] in frames {
+            let m = 0.5 * (l + r);
+            sum_diff += (m - prev).abs() as f64;
+            sum_sq += (m as f64) * (m as f64);
+            prev = m;
+        }
+        let rms = (sum_sq / frames.len().max(1) as f64).sqrt();
+        let mean_diff = sum_diff / frames.len().max(1) as f64;
+        if rms > 1e-6 {
+            (mean_diff / rms) as f32
+        } else {
+            0.0
+        }
+    }
+
+    #[test]
+    fn every_sound_event_synthesizes_consistent_bounded_audio_and_decays() {
+        for event in ALL_EVENTS {
             let mut synth = SynthState::new();
             synth.trigger_event(event);
-            assert_eq!(synth.active_voice_count(), 1);
+            assert_eq!(synth.active_voice_count(), 1, "{event:?} failed to trigger");
 
             // Render first 1.5 seconds (enough for every one-shot event including Victory/Defeat)
             let total_frames = (SAMPLE_RATE * 1.5) as usize;
             let mut buf = vec![0.0f32; total_frames * 2];
             synth.render_block(&mut buf);
 
-            let (peak, rms) = peak_and_rms(&buf);
+            let (peak, full_rms) = peak_and_rms(&buf);
+            // Measure RMS over active frames (where magnitude > 1% of peak) for loudness consistency
+            let active_thresh = peak * 0.01;
+            let mut active_sq = 0.0f64;
+            let mut active_n = 0usize;
+            for &s in &buf {
+                if s.abs() > active_thresh {
+                    active_sq += (s as f64) * (s as f64);
+                    active_n += 1;
+                }
+            }
+            let active_rms = (active_sq / active_n.max(1) as f64).sqrt() as f32;
+
             assert!(
-                peak > 0.04 && rms > 0.004,
-                "{event:?} produced too-quiet output: peak={peak}, rms={rms}"
+                (0.16..=0.88).contains(&peak),
+                "{event:?} peak out of calibrated consistency range: peak={peak:.3}"
+            );
+            assert!(
+                (0.04..=0.45).contains(&active_rms),
+                "{event:?} active RMS out of calibrated consistency range: active_rms={active_rms:.3}"
+            );
+            assert!(
+                full_rms > 0.010,
+                "{event:?} full-window RMS too quiet: full_rms={full_rms:.4}"
             );
             assert_eq!(
                 synth.active_voice_count(),
@@ -161,8 +212,10 @@ mod tests {
                 "{event:?} voice failed to finish within 1.5s"
             );
 
-            // Render trailing silence block after completion
-            let mut tail = vec![0.0f32; 1024];
+            // Render trailing block after completion to confirm reverb tail decays cleanly
+            let mut settle = vec![0.0f32; 4096 * 2];
+            synth.render_block(&mut settle);
+            let mut tail = vec![0.0f32; 1024 * 2];
             synth.render_block(&mut tail);
             let (tail_peak, _) = peak_and_rms(&tail);
             assert!(
@@ -173,11 +226,176 @@ mod tests {
     }
 
     #[test]
-    fn continuous_engine_boost_reentry_and_mute_behave_smoothly() {
+    fn tonal_ui_and_fanfare_cues_are_click_free() {
+        let tonal_cases = [
+            (SoundEvent::HitConfirm, 0.24f32),
+            (SoundEvent::CaptureTick, 0.10f32),
+            (SoundEvent::CaptureComplete, 0.14f32),
+            (SoundEvent::ShipBoard, 0.14f32),
+            (SoundEvent::Victory, 0.12f32),
+            (SoundEvent::Defeat, 0.12f32),
+        ];
+
+        for (event, max_allowed_step) in tonal_cases {
+            let mut synth = SynthState::new();
+            synth.trigger_event(event);
+            let mut buf = vec![0.0f32; (SAMPLE_RATE * 1.5) as usize * 2];
+            synth.render_block(&mut buf);
+            let (peak, _) = peak_and_rms(&buf);
+            let step = max_channel_step(&buf);
+            assert!(peak > 0.16, "{event:?} too quiet: peak={peak:.3}");
+            assert!(
+                step <= max_allowed_step,
+                "{event:?} exhibited click discontinuity: max_step={step:.3} > {max_allowed_step:.3}"
+            );
+        }
+    }
+
+    #[test]
+    fn cooldown_deduplication_and_concurrency_caps_prevent_voice_spam_clipping() {
+        // 1. Firing 10 identical blasters in the same frame coalesces cleanly to 1 voice
+        let mut synth = SynthState::new();
+        for _ in 0..10 {
+            synth.trigger_event(SoundEvent::BlasterFire);
+        }
+        assert_eq!(
+            synth.active_voice_count(),
+            1,
+            "same-frame BlasterFire spam must coalesce via cooldown"
+        );
+        let mut single_buf = vec![0.0f32; 4096 * 2];
+        synth.render_block(&mut single_buf);
+        let (single_peak, single_rms) = peak_and_rms(&single_buf);
+        assert!(
+            single_peak < 0.72 && single_rms < 0.25,
+            "coalesced blaster should not slam limiter: peak={single_peak:.3}, rms={single_rms:.3}"
+        );
+
+        // 2. Staggered rapid fire (30 ms spacing > 28 ms cooldown) caps at max_concurrent = 5
+        //    and widens stereo pan without harsh distortion.
+        let mut rapid = SynthState::new();
+        let step_frames = (SAMPLE_RATE * 0.030) as usize;
+        let mut step_buf = vec![0.0f32; step_frames * 2];
+        let mut stereo_diff = 0.0f32;
+        for _ in 0..8 {
+            rapid.trigger_event(SoundEvent::BlasterFire);
+            assert!(
+                rapid.active_event_count(SoundEvent::BlasterFire) <= 5,
+                "BlasterFire concurrency exceeded cap of 5"
+            );
+            rapid.render_block(&mut step_buf);
+            let (p, _) = peak_and_rms(&step_buf);
+            assert!(p <= 0.96, "rapid blaster burst over-saturated: peak={p:.3}");
+            for &[l, r] in step_buf.as_chunks::<2>().0 {
+                stereo_diff = stereo_diff.max((l - r).abs());
+            }
+        }
+        assert!(
+            stereo_diff > 0.03,
+            "overlapping blaster bursts should widen across stereo field: diff={stereo_diff:.4}"
+        );
+    }
+
+    #[test]
+    fn priority_voice_stealing_protects_ui_cues_under_heavy_combat_saturation() {
+        let mut synth = SynthState::new();
+        let step_frames = (SAMPLE_RATE * 0.060) as usize; // 60 ms > blaster/heavy/explosion cooldowns
+        let mut buf = vec![0.0f32; step_frames * 2];
+
+        // Fill the 24-voice pool with staggered Tier 1 & Tier 2 combat voices
+        let combat = [
+            SoundEvent::Explosion,
+            SoundEvent::ReentryWhoosh,
+            SoundEvent::MissileLaunch,
+            SoundEvent::SniperFire,
+            SoundEvent::ShieldHit,
+            SoundEvent::HeavyFire,
+            SoundEvent::BlasterFire,
+        ];
+        for round in 0..6 {
+            for &ev in &combat {
+                synth.trigger_event(ev);
+            }
+            if round < 5 {
+                // Advance 60 ms between waves (shorter than Explosion/Reentry/Missile/Sniper/Shield tails)
+                let short_step = (SAMPLE_RATE * 0.056) as usize;
+                let mut short_buf = vec![0.0f32; short_step * 2];
+                synth.render_block(&mut short_buf);
+                peak_and_rms(&short_buf);
+            }
+        }
+        assert!(
+            synth.active_voice_count() >= 18,
+            "expected heavy combat pool saturation, got {}",
+            synth.active_voice_count()
+        );
+
+        // High-priority UI feedback MUST acquire slots cleanly even under saturation
+        synth.trigger_event(SoundEvent::CaptureComplete);
+        synth.trigger_event(SoundEvent::HitConfirm);
+        assert_eq!(
+            synth.active_event_count(SoundEvent::CaptureComplete),
+            1,
+            "CaptureComplete (prio 4) must not be blocked by combat load"
+        );
+        assert_eq!(
+            synth.active_event_count(SoundEvent::HitConfirm),
+            1,
+            "HitConfirm (prio 3) must not be blocked by combat load"
+        );
+
+        // Advance past weapon cooldowns and hammer with Tier 1 spam; CaptureComplete MUST survive
+        let burst_step = (SAMPLE_RATE * 0.036) as usize;
+        let mut burst_buf = vec![0.0f32; burst_step * 2];
+        for _ in 0..5 {
+            synth.render_block(&mut burst_buf);
+            let (p, rms) = peak_and_rms(&burst_buf);
+            assert!(
+                p <= 1.0 && rms > 0.08,
+                "saturated mix unhealthy: p={p}, rms={rms}"
+            );
+            synth.trigger_event(SoundEvent::BlasterFire);
+            synth.trigger_event(SoundEvent::HeavyFire);
+            synth.trigger_event(SoundEvent::ShieldHit);
+            assert_eq!(
+                synth.active_event_count(SoundEvent::CaptureComplete),
+                1,
+                "low-priority combat spam must NEVER steal CaptureComplete"
+            );
+        }
+
+        // Verify compressor keeps full battle load controlled and finite
+        synth.render_block(&mut buf);
+        let (peak, rms) = peak_and_rms(&buf);
+        assert!(peak > 0.25 && peak <= 1.0, "heavy mix peak={peak:.3}");
+        assert!(rms > 0.05 && rms < 0.70, "heavy mix rms={rms:.3}");
+        assert!(synth.active_voice_count() <= MAX_VOICES);
+    }
+
+    #[test]
+    fn continuous_engine_altitude_vacuum_and_orbital_hull_filter_behave_smoothly() {
         let mut synth = SynthState::new();
         let mut buf = vec![0.0f32; 4096 * 2];
 
-        // 1. Starfighter idle/cruise hum
+        // 1. Ground sprinting produces subtle warm canyon wind ambience
+        synth.update_engine(&EngineAudioState {
+            in_ship: false,
+            throttle: 0.0,
+            speed: 16.0,
+            boosting: false,
+            altitude: 25.0,
+            reentry_intensity: 0.0,
+            muted: false,
+        });
+        synth.render_block(&mut buf);
+        synth.render_block(&mut buf);
+        let (canyon_peak, _) = peak_and_rms(&buf);
+        assert!(
+            (0.005..=0.14).contains(&canyon_peak),
+            "canyon ground breeze should be subtle and warm: peak={canyon_peak:.4}"
+        );
+
+        // 2. Starfighter cruise hum
         synth.update_engine(&EngineAudioState {
             in_ship: true,
             throttle: 0.4,
@@ -187,16 +405,16 @@ mod tests {
             reentry_intensity: 0.0,
             muted: false,
         });
-        // Warm up parameter slewing
-        synth.render_block(&mut buf);
-        synth.render_block(&mut buf);
+        for _ in 0..3 {
+            synth.render_block(&mut buf);
+        }
         let (cruise_peak, cruise_rms) = peak_and_rms(&buf);
         assert!(
             cruise_peak > 0.04 && cruise_rms > 0.015,
-            "cruise engine too quiet: peak={cruise_peak}, rms={cruise_rms}"
+            "cruise engine too quiet: peak={cruise_peak:.3}, rms={cruise_rms:.3}"
         );
 
-        // 2. Afterburner boost + atmospheric re-entry increases energy dramatically
+        // 3. Afterburner boost + atmospheric re-entry increases energy smoothly
         synth.update_engine(&EngineAudioState {
             in_ship: true,
             throttle: 1.0,
@@ -206,21 +424,76 @@ mod tests {
             reentry_intensity: 0.85,
             muted: false,
         });
-        synth.render_block(&mut buf);
-        synth.render_block(&mut buf);
+        for _ in 0..3 {
+            synth.render_block(&mut buf);
+        }
         let (_, boost_rms) = peak_and_rms(&buf);
         assert!(
             boost_rms > cruise_rms * 1.4,
-            "boost+reentry rms ({boost_rms}) should exceed cruise rms ({cruise_rms})"
+            "boost+reentry rms ({boost_rms:.3}) should exceed cruise rms ({cruise_rms:.3})"
         );
 
-        // 3. Muting smoothly fades audio down to near-zero silence
+        // 4. Transition to Low Orbit vacuum: external wind fades smoothly to zero
+        synth.update_engine(&EngineAudioState {
+            in_ship: false,
+            throttle: 0.0,
+            speed: 180.0,
+            boosting: false,
+            altitude: 3600.0,
+            reentry_intensity: 0.0,
+            muted: false,
+        });
+        for _ in 0..8 {
+            synth.render_block(&mut buf);
+        }
+        let (vacuum_peak, _) = peak_and_rms(&buf);
+        assert!(
+            vacuum_peak < 0.005,
+            "external wind must fade to silence in Low Orbit vacuum: peak={vacuum_peak:.4}"
+        );
+
+        // 5. Low Orbit cockpit hull filter warms world BlasterFire while keeping UI HitConfirm crisp
+        let measure_brightness = |altitude: f32, ev: SoundEvent| -> f32 {
+            let mut s = SynthState::new();
+            s.update_engine(&EngineAudioState {
+                in_ship: false,
+                throttle: 0.0,
+                speed: 0.0,
+                boosting: false,
+                altitude,
+                reentry_intensity: 0.0,
+                muted: false,
+            });
+            let mut warm = vec![0.0f32; 4096 * 2];
+            for _ in 0..6 {
+                s.render_block(&mut warm);
+            }
+            s.trigger_event(ev);
+            let mut out = vec![0.0f32; 6144 * 2];
+            s.render_block(&mut out);
+            peak_and_rms(&out);
+            normalized_brightness(&out)
+        };
+        let blaster_gnd = measure_brightness(30.0, SoundEvent::BlasterFire);
+        let blaster_orb = measure_brightness(3600.0, SoundEvent::BlasterFire);
+        let hit_gnd = measure_brightness(30.0, SoundEvent::HitConfirm);
+        let hit_orb = measure_brightness(3600.0, SoundEvent::HitConfirm);
+        assert!(
+            blaster_orb < blaster_gnd * 0.82,
+            "Low Orbit hull LPF should warm world blasters: gnd={blaster_gnd:.3}, orb={blaster_orb:.3}"
+        );
+        assert!(
+            (hit_orb - hit_gnd).abs() < hit_gnd * 0.12,
+            "UI HitConfirm must stay crisp in Low Orbit: gnd={hit_gnd:.3}, orb={hit_orb:.3}"
+        );
+
+        // 6. Muting smoothly fades engine audio to silence
         synth.update_engine(&EngineAudioState {
             in_ship: true,
             throttle: 1.0,
             speed: 320.0,
             boosting: true,
-            altitude: 2100.0,
+            altitude: 1200.0,
             reentry_intensity: 0.85,
             muted: true,
         });
@@ -230,33 +503,8 @@ mod tests {
         let (muted_peak, _) = peak_and_rms(&buf);
         assert!(
             muted_peak < 0.005,
-            "muted synth should be silent, got peak={muted_peak}"
+            "muted synth should be silent, got peak={muted_peak:.4}"
         );
-    }
-
-    #[test]
-    fn polyphonic_voice_stealing_and_soft_limiter_survive_heavy_battle_load() {
-        let mut synth = SynthState::new();
-        // Trigger 40 overlapping heavy events (> MAX_VOICES = 24)
-        for i in 0..40 {
-            let ev = match i % 4 {
-                0 => SoundEvent::Explosion,
-                1 => SoundEvent::BlasterFire,
-                2 => SoundEvent::HeavyFire,
-                _ => SoundEvent::MissileLaunch,
-            };
-            synth.trigger_event(ev);
-        }
-        assert_eq!(synth.active_voice_count(), MAX_VOICES);
-
-        let mut buf = vec![0.0f32; 2048 * 2];
-        synth.render_block(&mut buf);
-        let (peak, rms) = peak_and_rms(&buf);
-        assert!(
-            peak > 0.5 && peak <= 1.0,
-            "unexpected heavy mix peak={peak}"
-        );
-        assert!(rms > 0.15, "unexpected heavy mix rms={rms}");
     }
 
     #[test]
@@ -284,14 +532,13 @@ mod tests {
             muted: false,
         });
 
-        // Verify AudioEngine's internal synth actually produces valid audio samples
         let mut buf = vec![0.0f32; 1024 * 2];
         engine.lock_synth().render_block(&mut buf);
         let (peak, _) = peak_and_rms(&buf);
         assert!(peak > 0.05, "headless engine synth produced silence");
 
         engine.shutdown();
-        engine.shutdown(); // shutdown must be idempotent
+        engine.shutdown();
     }
 
     #[cfg(target_os = "macos")]
@@ -299,7 +546,6 @@ mod tests {
     fn macos_audio_queue_lifecycle_starts_pumps_and_shuts_down_cleanly() {
         let mut engine = AudioEngine::new(false);
         assert!(!engine.is_headless());
-        // Mute immediately so automated tests stay silent while exercising real AudioQueue callbacks
         engine.update_engine(&EngineAudioState {
             in_ship: true,
             throttle: 0.5,
@@ -310,7 +556,12 @@ mod tests {
             muted: true,
         });
         engine.push_events(&[SoundEvent::BlasterFire]);
-        std::thread::sleep(std::time::Duration::from_millis(35));
+        // Briefly hold the synth mutex while AudioQueue callbacks run to exercise try_lock fallback
+        {
+            let _hold = engine.lock_synth();
+            std::thread::sleep(std::time::Duration::from_millis(25));
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
         engine.shutdown();
         assert!(engine.output.is_none());
     }
