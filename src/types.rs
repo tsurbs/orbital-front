@@ -738,10 +738,20 @@ pub enum Key {
     Right = 22,
     Up = 23,
     Down = 24,
+    F = 25,
+    I = 26,
+    J = 27,
+    K = 28,
+    L = 29,
+    Z = 30,
+    Alt = 31,
+    BracketLeft = 32,
+    BracketRight = 33,
+    T = 34,
 }
 
 impl Key {
-    pub const COUNT: usize = 25;
+    pub const COUNT: usize = 35;
 
     #[inline]
     pub const fn index(self) -> usize {
@@ -760,6 +770,10 @@ pub struct InputState {
     pub mouse_right_down: bool,
     pub mouse_right_pressed: bool,
     pub scroll_delta: f32,
+    #[allow(dead_code)]
+    pub scroll_delta_x: f32,
+    #[allow(dead_code)]
+    pub has_precise_scroll: bool,
     pub window_width: u32,
     pub window_height: u32,
     pub cursor_locked: bool,
@@ -777,6 +791,8 @@ impl Default for InputState {
             mouse_right_down: false,
             mouse_right_pressed: false,
             scroll_delta: 0.0,
+            scroll_delta_x: 0.0,
+            has_precise_scroll: false,
             window_width: 1280,
             window_height: 720,
             cursor_locked: false,
@@ -785,13 +801,24 @@ impl Default for InputState {
 }
 
 impl InputState {
-    /// Clears one-frame transient flags (`pressed`, `mouse_delta`, `scroll_delta`).
+    /// Clears one-frame transient flags (`pressed`, `mouse_delta`, `scroll_delta`, `scroll_delta_x`).
+    /// Note: `has_precise_scroll` stays latched once precise trackpad scrolling is observed.
     pub fn begin_frame(&mut self) {
         self.keys_pressed = [false; Key::COUNT];
         self.mouse_delta = Vec2::ZERO;
         self.mouse_left_pressed = false;
         self.mouse_right_pressed = false;
         self.scroll_delta = 0.0;
+        self.scroll_delta_x = 0.0;
+    }
+
+    /// Clears all held keys, mouse buttons, and per-frame deltas (e.g. when the window loses focus).
+    #[allow(dead_code)]
+    pub fn clear_held_inputs(&mut self) {
+        self.begin_frame();
+        self.keys_down = [false; Key::COUNT];
+        self.mouse_left_down = false;
+        self.mouse_right_down = false;
     }
 
     #[inline]
@@ -827,6 +854,63 @@ impl InputState {
     #[inline]
     pub fn just_pressed(&self, key: Key) -> bool {
         self.keys_pressed[key.index()]
+    }
+
+    #[allow(dead_code)]
+    #[inline]
+    pub fn primary_fire_down(&self) -> bool {
+        self.mouse_left_down || self.is_down(Key::F)
+    }
+
+    #[allow(dead_code)]
+    #[inline]
+    pub fn primary_fire_pressed(&self) -> bool {
+        self.mouse_left_pressed || self.just_pressed(Key::F)
+    }
+
+    #[allow(dead_code)]
+    #[inline]
+    pub fn secondary_aim_down(&self) -> bool {
+        self.mouse_right_down || self.is_down(Key::Z) || self.is_down(Key::Alt)
+    }
+
+    #[allow(dead_code)]
+    #[inline]
+    pub fn secondary_aim_pressed(&self) -> bool {
+        self.mouse_right_pressed || self.just_pressed(Key::Z) || self.just_pressed(Key::Alt)
+    }
+
+    #[allow(dead_code)]
+    #[inline]
+    pub fn secondary_missile_pressed(&self) -> bool {
+        self.mouse_right_pressed || self.just_pressed(Key::Q) || self.just_pressed(Key::G)
+    }
+
+    /// Returns `(yaw_right, pitch_up)` in `[-1.0, 1.0]` combining Arrow keys and `I/J/K/L`.
+    #[allow(dead_code)]
+    #[inline]
+    pub fn look_keyboard_axis(&self) -> Vec2 {
+        let right = if self.is_down(Key::Right) || self.is_down(Key::L) {
+            1.0
+        } else {
+            0.0
+        };
+        let left = if self.is_down(Key::Left) || self.is_down(Key::J) {
+            1.0
+        } else {
+            0.0
+        };
+        let up = if self.is_down(Key::Up) || self.is_down(Key::I) {
+            1.0
+        } else {
+            0.0
+        };
+        let down = if self.is_down(Key::Down) || self.is_down(Key::K) {
+            1.0
+        } else {
+            0.0
+        };
+        Vec2::new(right - left, up - down)
     }
 }
 
@@ -909,6 +993,62 @@ mod tests {
         assert!(!input.just_pressed(Key::E));
         input.set_key(Key::E, false);
         assert!(!input.is_down(Key::E));
+    }
+
+    #[test]
+    fn input_state_trackpad_helpers_scroll_reset_and_focus_clear_work() {
+        let mut input = InputState::default();
+        assert_eq!(Key::T.index() + 1, Key::COUNT);
+        assert!(!input.has_precise_scroll);
+        assert_eq!(input.scroll_delta_x, 0.0);
+
+        // Clickless primary fire via F and keyboard ADS via Z / Alt
+        input.set_key(Key::F, true);
+        assert!(input.primary_fire_down());
+        assert!(input.primary_fire_pressed());
+        input.set_key(Key::Alt, true);
+        assert!(input.secondary_aim_down());
+        assert!(input.secondary_aim_pressed());
+        input.set_key(Key::Q, true);
+        assert!(input.secondary_missile_pressed());
+
+        // Arrow + I/J/K/L look axes
+        input.set_key(Key::I, true);
+        input.set_key(Key::J, true);
+        assert_eq!(input.look_keyboard_axis(), Vec2::new(-1.0, 1.0));
+        input.set_key(Key::L, true);
+        assert_eq!(input.look_keyboard_axis(), Vec2::new(0.0, 1.0));
+        input.set_key(Key::K, true);
+        assert_eq!(input.look_keyboard_axis(), Vec2::new(0.0, 0.0));
+
+        // Scroll deltas reset on begin_frame while has_precise_scroll stays latched
+        input.scroll_delta = 1.5;
+        input.scroll_delta_x = -0.75;
+        input.has_precise_scroll = true;
+        input.begin_frame();
+        assert_eq!(input.scroll_delta, 0.0);
+        assert_eq!(input.scroll_delta_x, 0.0);
+        assert!(input.has_precise_scroll);
+        assert!(input.primary_fire_down());
+        assert!(!input.primary_fire_pressed());
+        assert!(input.secondary_aim_down());
+        assert!(!input.secondary_aim_pressed());
+
+        // Focus loss clears held keys/buttons/deltas while preserving has_precise_scroll
+        input.set_mouse_left(true);
+        input.set_mouse_right(true);
+        input.mouse_delta = Vec2::new(12.0, -4.0);
+        input.scroll_delta = 2.0;
+        input.scroll_delta_x = 1.0;
+        input.clear_held_inputs();
+        assert!(!input.primary_fire_down());
+        assert!(!input.secondary_aim_down());
+        assert!(!input.mouse_left_down);
+        assert!(!input.mouse_right_down);
+        assert_eq!(input.mouse_delta, Vec2::ZERO);
+        assert_eq!(input.scroll_delta, 0.0);
+        assert_eq!(input.scroll_delta_x, 0.0);
+        assert!(input.has_precise_scroll);
     }
 
     #[test]

@@ -52,7 +52,14 @@ const NS_EVENT_OTHER_MOUSE_DRAGGED: usize = 27;
 
 const NS_EVENT_MODIFIER_SHIFT: usize = 1 << 17;
 const NS_EVENT_MODIFIER_CONTROL: usize = 1 << 18;
+const NS_EVENT_MODIFIER_OPTION: usize = 1 << 19;
 const NS_EVENT_MODIFIER_COMMAND: usize = 1 << 20;
+
+const PRECISE_SCROLL_SCALE: f32 = 0.08;
+const WHEEL_SCROLL_SCALE: f32 = 1.0;
+const MAX_SCROLL_EVENT_DELTA: f32 = 8.0;
+const MAX_MOUSE_EVENT_DELTA: f32 = 120.0;
+const CURSOR_LOCK_SETTLE_EVENTS: u8 = 2;
 
 /// Probes the default system Metal GPU device with zero external crate dependencies.
 pub fn probe_device() -> Result<String, String> {
@@ -80,18 +87,27 @@ pub const fn map_macos_keycode(code: u16) -> Option<Key> {
         0 => Some(Key::A),
         1 => Some(Key::S),
         2 => Some(Key::D),
+        3 => Some(Key::F),
         5 => Some(Key::G),
+        6 => Some(Key::Z),
         8 => Some(Key::C),
         9 => Some(Key::V),
         12 => Some(Key::Q),
         13 => Some(Key::W),
         14 => Some(Key::E),
         15 => Some(Key::R),
+        17 => Some(Key::T),
         18 => Some(Key::Num1),
         19 => Some(Key::Num2),
         20 => Some(Key::Num3),
         21 => Some(Key::Num4),
+        30 => Some(Key::BracketRight),
+        33 => Some(Key::BracketLeft),
+        34 => Some(Key::I),
         36 | 76 => Some(Key::Enter),
+        37 => Some(Key::L),
+        38 => Some(Key::J),
+        40 => Some(Key::K),
         48 => Some(Key::Tab),
         49 => Some(Key::Space),
         53 => Some(Key::Escape),
@@ -104,6 +120,55 @@ pub const fn map_macos_keycode(code: u16) -> Option<Key> {
     }
 }
 
+/// Normalizes macOS `NSEvent` scroll deltas so precise trackpad gestures and stepped mouse wheels
+/// produce consistent, smooth magnitudes.
+#[inline]
+pub fn normalize_scroll_delta(raw: f64, precise: bool) -> f32 {
+    if !raw.is_finite() {
+        return 0.0;
+    }
+    let scale = if precise {
+        PRECISE_SCROLL_SCALE
+    } else {
+        WHEEL_SCROLL_SCALE
+    };
+    crate::math::clamp(
+        (raw as f32) * scale,
+        -MAX_SCROLL_EVENT_DELTA,
+        MAX_SCROLL_EVENT_DELTA,
+    )
+}
+
+/// Filters raw macOS mouse-move deltas: drops initial warp-spike events right after cursor lock
+/// engages, ignores unlocked non-drag cursor motion, and clamps extreme event spikes.
+#[inline]
+fn filter_mouse_delta(
+    dx: f64,
+    dy: f64,
+    cursor_locked: bool,
+    dragging: bool,
+    lock_settle_events: &mut u8,
+) -> Vec2 {
+    if *lock_settle_events > 0 {
+        *lock_settle_events -= 1;
+        return Vec2::ZERO;
+    }
+    if !cursor_locked && !dragging {
+        return Vec2::ZERO;
+    }
+    let fx = if dx.is_finite() {
+        crate::math::clamp(dx as f32, -MAX_MOUSE_EVENT_DELTA, MAX_MOUSE_EVENT_DELTA)
+    } else {
+        0.0
+    };
+    let fy = if dy.is_finite() {
+        crate::math::clamp(dy as f32, -MAX_MOUSE_EVENT_DELTA, MAX_MOUSE_EVENT_DELTA)
+    } else {
+        0.0
+    };
+    Vec2::new(fx, fy)
+}
+
 /// Native macOS `NSWindow` hosting a Retina-aware `CAMetalLayer`.
 pub struct PlatformWindow {
     app: Id,
@@ -113,6 +178,7 @@ pub struct PlatformWindow {
     drawable_h: u32,
     backing_scale: f64,
     cursor_locked: bool,
+    lock_settle_events: u8,
     closed: bool,
 }
 
@@ -195,6 +261,7 @@ impl PlatformWindow {
                 drawable_h: height.max(1),
                 backing_scale: 1.0,
                 cursor_locked: false,
+                lock_settle_events: 0,
                 closed: false,
             };
             win.sync_drawable_size();
@@ -267,7 +334,9 @@ impl PlatformWindow {
             let sel_mod = sel(c"modifierFlags");
             let sel_dx = sel(c"deltaX");
             let sel_dy = sel(c"deltaY");
-            let sel_scroll = sel(c"scrollingDeltaY");
+            let sel_scroll_x = sel(c"scrollingDeltaX");
+            let sel_scroll_y = sel(c"scrollingDeltaY");
+            let sel_precise = sel(c"hasPreciseScrollingDeltas");
             let sel_loc = sel(c"locationInWindow");
 
             loop {
@@ -284,17 +353,20 @@ impl PlatformWindow {
                     NS_EVENT_KEY_DOWN => {
                         let code = msg_u16(event, sel_keycode);
                         let flags = msg_usize(event, sel_mod);
-                        if (flags & NS_EVENT_MODIFIER_COMMAND) != 0 && (code == 12 || code == 13) {
-                            // Cmd+Q or Cmd+W closes cleanly
-                            self.closed = true;
-                            self.set_cursor_locked(false);
-                            return false;
+                        if (flags & NS_EVENT_MODIFIER_COMMAND) != 0 {
+                            if code == 12 || code == 13 {
+                                // Cmd+Q or Cmd+W closes cleanly
+                                self.closed = true;
+                                self.set_cursor_locked(false);
+                                return false;
+                            }
+                        } else {
+                            if let Some(key) = map_macos_keycode(code) {
+                                input.set_key(key, true);
+                            }
+                            // Suppress unhandled NSWindow key beep during gameplay.
+                            forward_to_app = false;
                         }
-                        if let Some(key) = map_macos_keycode(code) {
-                            input.set_key(key, true);
-                        }
-                        // Suppress unhandled NSWindow key beep during gameplay.
-                        forward_to_app = false;
                     }
                     NS_EVENT_KEY_UP => {
                         let code = msg_u16(event, sel_keycode);
@@ -307,6 +379,7 @@ impl PlatformWindow {
                         let flags = msg_usize(event, sel_mod);
                         input.set_key(Key::Shift, (flags & NS_EVENT_MODIFIER_SHIFT) != 0);
                         input.set_key(Key::Ctrl, (flags & NS_EVENT_MODIFIER_CONTROL) != 0);
+                        input.set_key(Key::Alt, (flags & NS_EVENT_MODIFIER_OPTION) != 0);
                     }
                     NS_EVENT_LEFT_MOUSE_DOWN => {
                         input.set_mouse_left(true);
@@ -328,15 +401,29 @@ impl PlatformWindow {
                     | NS_EVENT_LEFT_MOUSE_DRAGGED
                     | NS_EVENT_RIGHT_MOUSE_DRAGGED
                     | NS_EVENT_OTHER_MOUSE_DRAGGED => {
-                        let dx = msg_f64(event, sel_dx) as f32;
-                        let dy = msg_f64(event, sel_dy) as f32;
-                        input.mouse_delta.x += dx;
-                        input.mouse_delta.y += dy;
+                        let dx = msg_f64(event, sel_dx);
+                        let dy = msg_f64(event, sel_dy);
+                        let dragging = input.mouse_left_down || input.mouse_right_down;
+                        let delta = filter_mouse_delta(
+                            dx,
+                            dy,
+                            self.cursor_locked,
+                            dragging,
+                            &mut self.lock_settle_events,
+                        );
+                        input.mouse_delta.x += delta.x;
+                        input.mouse_delta.y += delta.y;
                         self.update_mouse_pos(event, sel_loc, input);
                     }
                     NS_EVENT_SCROLL_WHEEL => {
-                        let sy = msg_f64(event, sel_scroll) as f32;
-                        input.scroll_delta += sy;
+                        let precise = msg_u8(event, sel_precise) != 0;
+                        if precise {
+                            input.has_precise_scroll = true;
+                        }
+                        input.scroll_delta_x +=
+                            normalize_scroll_delta(msg_f64(event, sel_scroll_x), precise);
+                        input.scroll_delta +=
+                            normalize_scroll_delta(msg_f64(event, sel_scroll_y), precise);
                     }
                     _ => {}
                 }
@@ -355,9 +442,12 @@ impl PlatformWindow {
                 return false;
             }
 
-            // Release pointer lock automatically if window loses key focus.
-            if self.cursor_locked && msg_u8(self.window, sel(c"isKeyWindow")) == 0 {
-                self.set_cursor_locked(false);
+            // Release pointer lock and clear held keys/buttons if window loses key focus.
+            if msg_u8(self.window, sel(c"isKeyWindow")) == 0 {
+                if self.cursor_locked {
+                    self.set_cursor_locked(false);
+                }
+                input.clear_held_inputs();
             }
 
             input.window_width = self.drawable_w;
@@ -398,6 +488,11 @@ impl PlatformWindow {
             return;
         }
         self.cursor_locked = want_locked;
+        self.lock_settle_events = if want_locked {
+            CURSOR_LOCK_SETTLE_EVENTS
+        } else {
+            0
+        };
         unsafe {
             let display = CGMainDisplayID();
             if want_locked {
@@ -446,15 +541,25 @@ mod tests {
         assert_eq!(map_macos_keycode(0), Some(Key::A));
         assert_eq!(map_macos_keycode(1), Some(Key::S));
         assert_eq!(map_macos_keycode(2), Some(Key::D));
+        assert_eq!(map_macos_keycode(3), Some(Key::F));
         assert_eq!(map_macos_keycode(12), Some(Key::Q));
         assert_eq!(map_macos_keycode(14), Some(Key::E));
         assert_eq!(map_macos_keycode(15), Some(Key::R));
+        assert_eq!(map_macos_keycode(17), Some(Key::T));
         assert_eq!(map_macos_keycode(9), Some(Key::V));
         assert_eq!(map_macos_keycode(8), Some(Key::C));
         assert_eq!(map_macos_keycode(5), Some(Key::G));
+        assert_eq!(map_macos_keycode(6), Some(Key::Z));
+        assert_eq!(map_macos_keycode(33), Some(Key::BracketLeft));
+        assert_eq!(map_macos_keycode(30), Some(Key::BracketRight));
+        assert_eq!(map_macos_keycode(34), Some(Key::I));
+        assert_eq!(map_macos_keycode(38), Some(Key::J));
+        assert_eq!(map_macos_keycode(40), Some(Key::K));
+        assert_eq!(map_macos_keycode(37), Some(Key::L));
         assert_eq!(map_macos_keycode(49), Some(Key::Space));
         assert_eq!(map_macos_keycode(48), Some(Key::Tab));
         assert_eq!(map_macos_keycode(36), Some(Key::Enter));
+        assert_eq!(map_macos_keycode(76), Some(Key::Enter));
         assert_eq!(map_macos_keycode(53), Some(Key::Escape));
         assert_eq!(map_macos_keycode(99), Some(Key::F3));
         assert_eq!(map_macos_keycode(18), Some(Key::Num1));
@@ -466,5 +571,64 @@ mod tests {
         assert_eq!(map_macos_keycode(125), Some(Key::Down));
         assert_eq!(map_macos_keycode(126), Some(Key::Up));
         assert_eq!(map_macos_keycode(255), None);
+    }
+
+    #[test]
+    fn scroll_normalization_scales_trackpad_and_clamps_spikes() {
+        let precise_up = normalize_scroll_delta(12.5, true);
+        assert!((precise_up - 1.0).abs() < 1e-5);
+        let precise_down = normalize_scroll_delta(-10.0, true);
+        assert!((precise_down + 0.8).abs() < 1e-5);
+        assert_eq!(normalize_scroll_delta(250.0, true), MAX_SCROLL_EVENT_DELTA);
+        assert_eq!(
+            normalize_scroll_delta(-250.0, true),
+            -MAX_SCROLL_EVENT_DELTA
+        );
+
+        assert_eq!(normalize_scroll_delta(1.0, false), 1.0);
+        assert_eq!(normalize_scroll_delta(-3.0, false), -3.0);
+        assert_eq!(normalize_scroll_delta(20.0, false), MAX_SCROLL_EVENT_DELTA);
+        assert_eq!(normalize_scroll_delta(f64::NAN, true), 0.0);
+        assert_eq!(normalize_scroll_delta(f64::INFINITY, false), 0.0);
+    }
+
+    #[test]
+    fn mouse_delta_filter_suppresses_lock_spike_and_gates_unlocked_motion() {
+        let mut settle = CURSOR_LOCK_SETTLE_EVENTS;
+        // First 2 events after cursor lock are swallowed even if huge warp spikes occur
+        assert_eq!(
+            filter_mouse_delta(640.0, -360.0, true, false, &mut settle),
+            Vec2::ZERO
+        );
+        assert_eq!(settle, 1);
+        assert_eq!(
+            filter_mouse_delta(-420.0, 310.0, true, false, &mut settle),
+            Vec2::ZERO
+        );
+        assert_eq!(settle, 0);
+
+        // Subsequent locked deltas pass through clamped to [-120, 120]
+        assert_eq!(
+            filter_mouse_delta(14.5, -8.25, true, false, &mut settle),
+            Vec2::new(14.5, -8.25)
+        );
+        assert_eq!(
+            filter_mouse_delta(500.0, -500.0, true, false, &mut settle),
+            Vec2::new(MAX_MOUSE_EVENT_DELTA, -MAX_MOUSE_EVENT_DELTA)
+        );
+        assert_eq!(
+            filter_mouse_delta(f64::NAN, f64::NEG_INFINITY, true, false, &mut settle),
+            Vec2::ZERO
+        );
+
+        // Unlocked cursor travel is ignored unless dragging with a mouse button held
+        assert_eq!(
+            filter_mouse_delta(22.0, -15.0, false, false, &mut settle),
+            Vec2::ZERO
+        );
+        assert_eq!(
+            filter_mouse_delta(22.0, -15.0, false, true, &mut settle),
+            Vec2::new(22.0, -15.0)
+        );
     }
 }
