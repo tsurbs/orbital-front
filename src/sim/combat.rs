@@ -60,6 +60,7 @@ pub struct MatchState<'a> {
     pub player_kills: &'a mut u32,
     pub player_captures: &'a mut u32,
     pub player_subsystems_destroyed: &'a mut u32,
+    pub player_score: &'a mut u32,
     pub hit_marker: &'a mut f32,
     pub kill_marker: &'a mut f32,
     pub damage_flash: &'a mut f32,
@@ -126,6 +127,9 @@ impl MatchState<'_> {
                 .any(|p| p.text == "SUBSYSTEM HIT" && p.age_sec < 0.65)
         {
             return;
+        }
+        if points > 0 {
+            *self.player_score = self.player_score.saturating_add(points as u32);
         }
         self.score_popups.push(ScorePopup {
             text,
@@ -235,6 +239,7 @@ pub fn step_projectiles_and_explosions(dt: f32, world: &mut World, state: &mut M
 
     let mut survivors = Vec::with_capacity(world.projectiles.len());
     let projectiles = core::mem::take(&mut world.projectiles);
+    let player_is_infiltrator = world.player().class == crate::types::InfantryClass::Infiltrator;
 
     for mut proj in projectiles {
         proj.ttl -= dt;
@@ -353,7 +358,7 @@ pub fn step_projectiles_and_explosions(dt: f32, world: &mut World, state: &mut M
                     && !ship.is_in_hangar(next_pos);
 
                 if in_shield {
-                    ship.shield = (ship.shield - proj.damage).max(0.0);
+                    ship.shield = (ship.shield - proj.damage * proj.shield_multiplier()).max(0.0);
                     ship.shield_regen_delay = 4.0;
                     ship.shield_flash = 0.28;
                     let fc = ship.faction.color();
@@ -389,7 +394,14 @@ pub fn step_projectiles_and_explosions(dt: f32, world: &mut World, state: &mut M
                 }
             }
             if let Some((ci, si)) = hit_sub {
-                let sub_dmg = proj.damage * proj.subsystem_multiplier();
+                let mut sub_mul = proj.subsystem_multiplier();
+                if proj.owner_is_player
+                    && player_is_infiltrator
+                    && proj.kind != ProjectileKind::SuppressedBolt
+                {
+                    sub_mul *= 1.35;
+                }
+                let sub_dmg = proj.damage * sub_mul;
                 damage_cruiser_subsystem(world, ci, si, sub_dmg, proj.owner_is_player, state);
             }
             if hit_cruiser {
@@ -476,7 +488,14 @@ pub fn step_projectiles_and_explosions(dt: f32, world: &mut World, state: &mut M
             if segment_sphere_hit(prev_pos, seg_end, center, 5.2) {
                 let is_player_tank = tank.pilot == PilotKind::Player;
                 let victim_fac = tank.faction;
-                let tank_dmg = proj.effective_damage(center) * proj.armor_multiplier_tank();
+                let mut tank_mul = proj.armor_multiplier_tank();
+                if proj.owner_is_player
+                    && player_is_infiltrator
+                    && proj.kind != ProjectileKind::SuppressedBolt
+                {
+                    tank_mul *= 1.35;
+                }
+                let tank_dmg = proj.effective_damage(center) * tank_mul;
                 let (shield_hit, killed) = tank.take_damage(tank_dmg);
                 if is_player_tank {
                     state.on_player_damaged(0.42, -proj.velocity, shield_hit);
@@ -534,7 +553,8 @@ pub fn step_projectiles_and_explosions(dt: f32, world: &mut World, state: &mut M
                     let victim_fac = t.faction;
                     let victim_class = t.class.name();
                     let was_protected = t.spawn_invuln_timer > 0.0;
-                    let (shield_hit, killed) = t.take_damage(dmg);
+                    let (shield_hit, killed) =
+                        t.take_damage_with_shield_mul(dmg, proj.shield_multiplier());
 
                     if !was_protected {
                         if is_player_victim {
@@ -829,7 +849,8 @@ fn detonate_splash(
             let victim_pos = t.position;
             let victim_fac = t.faction;
             let was_protected = t.spawn_invuln_timer > 0.0;
-            let (shield_hit, killed) = t.take_damage(dmg);
+            let (shield_hit, killed) =
+                t.take_damage_with_shield_mul(dmg, proj.shield_multiplier());
             if !was_protected {
                 if is_player_victim {
                     state.on_player_damaged(0.35, center - victim_pos, shield_hit);

@@ -74,6 +74,7 @@ pub fn try_board_hover_tank(
         player.legs_yaw = turret_yaw;
         player.pitch = turret_pitch;
         player.on_cruiser_hangar = None;
+        player.cloak_timer = 0.0;
     }
     AudioCue::push_ui(sounds, SoundEvent::ShipBoard);
     true

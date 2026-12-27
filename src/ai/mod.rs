@@ -38,11 +38,19 @@ impl AiController {
         world: &mut World,
         vanguard_tickets: i32,
         dominion_tickets: i32,
+        bonus_unlocked: bool,
     ) -> AiStepOutcome {
         self.ticks += 1;
         let mut outcome = AiStepOutcome::default();
 
-        self.tick_infantry(dt, world, vanguard_tickets, dominion_tickets, &mut outcome);
+        self.tick_infantry(
+            dt,
+            world,
+            vanguard_tickets,
+            dominion_tickets,
+            bonus_unlocked,
+            &mut outcome,
+        );
         self.tick_hover_tanks(dt, world);
         self.tick_ai_starfighters(dt, world);
         self.tick_capital_ships(dt, world);
@@ -56,15 +64,16 @@ impl AiController {
         world: &mut World,
         vanguard_tickets: i32,
         dominion_tickets: i32,
+        bonus_unlocked: bool,
         outcome: &mut AiStepOutcome,
     ) {
-        // Snapshot alive ground combatant positions & factions for lock-free target queries
-        let trooper_targets: Vec<(usize, Faction, Vec3, bool)> = world
+        // Snapshot alive ground combatant positions, factions & cloak state for target queries
+        let trooper_targets: Vec<(usize, Faction, Vec3, bool, bool)> = world
             .troopers
             .iter()
             .enumerate()
             .filter(|(_, t)| t.alive && !t.in_vehicle())
-            .map(|(i, t)| (i, t.faction, t.position, t.is_player))
+            .map(|(i, t)| (i, t.faction, t.position, t.is_player, t.is_cloaked()))
             .collect();
 
         let tank_targets: Vec<(Faction, Vec3)> = world
@@ -101,16 +110,45 @@ impl AiController {
                             faction,
                             self.rng.range_f32(0.0, TAU),
                         );
+                        // Symmetric mid-match escalation: once tickets < 115 or player unlocks a
+                        // bonus class, allow up to 2 AI troopers per side to field Jet / Infiltrator.
+                        let faction_tickets = if faction == Faction::Vanguard {
+                            vanguard_tickets
+                        } else {
+                            dominion_tickets
+                        };
+                        let escalated = faction_tickets < 115 || bonus_unlocked;
+                        let mut jet_n = 0usize;
+                        let mut inf_n = 0usize;
+                        for (ti, other) in world.troopers.iter().enumerate().skip(1) {
+                            if ti != idx && other.faction == faction {
+                                match other.class {
+                                    InfantryClass::Jet => jet_n += 1,
+                                    InfantryClass::Infiltrator => inf_n += 1,
+                                    _ => {}
+                                }
+                            }
+                        }
+                        let cur_class = world.troopers[idx].class;
+                        let next_class = if escalated
+                            && (jet_n + inf_n) < 2
+                            && !matches!(cur_class, InfantryClass::Jet | InfantryClass::Infiltrator)
+                            && self.rng.next_bool(0.45)
+                        {
+                            if jet_n == 0 && (inf_n > 0 || self.rng.next_bool(0.55)) {
+                                InfantryClass::Jet
+                            } else {
+                                InfantryClass::Infiltrator
+                            }
+                        } else {
+                            cur_class
+                        };
                         let t = &mut world.troopers[idx];
+                        t.apply_class(next_class);
                         t.alive = true;
                         t.position = spawn_pos;
                         t.velocity = Vec3::ZERO;
-                        t.health = t.max_health;
-                        t.shield = t.max_shield;
-                        t.weapon_heat = 0.0;
-                        t.overheated = false;
                         t.spawn_invuln_timer = 1.2;
-                        t.resupply_timer = 0.0;
                         t.on_cruiser_hangar = None;
                         t.target_cp = self.pick_objective_cp(&cp_info, faction, spawn_pos);
                         if faction == Faction::Vanguard {
@@ -142,6 +180,7 @@ impl AiController {
                 t.burst_pause = (t.burst_pause - dt).max(0.0);
                 t.hit_flash = (t.hit_flash - dt).max(0.0);
                 t.spawn_invuln_timer = (t.spawn_invuln_timer - dt).max(0.0);
+                t.cloak_timer = (t.cloak_timer - dt).max(0.0);
                 t.decision_timer -= dt;
                 if t.shield_regen_delay > 0.0 {
                     t.shield_regen_delay -= dt;
@@ -152,6 +191,13 @@ impl AiController {
                     t.target_cp = self.pick_objective_cp(&cp_info, t.faction, t.position);
                     t.strafe_sign = if self.rng.next_bool(0.5) { 1.0 } else { -1.0 };
                     t.decision_timer = self.rng.range_f32(1.4, 2.8);
+                    if t.class == InfantryClass::Infiltrator
+                        && t.ai_state == InfantryAiState::AdvanceToObjective
+                        && t.cloak_timer <= 0.0
+                        && self.rng.next_bool(0.28)
+                    {
+                        t.cloak_timer = 4.5;
+                    }
                 }
                 (
                     t.faction,
@@ -171,9 +217,11 @@ impl AiController {
             // Find closest enemy trooper or tank (preferring enemies with clear line-of-sight!)
             let engage_range = match class {
                 InfantryClass::Marksman => 175.0,
+                InfantryClass::Jet => 130.0,
                 InfantryClass::Heavy => 125.0,
-                InfantryClass::Engineer => 85.0,
                 InfantryClass::Trooper => 115.0,
+                InfantryClass::Infiltrator => 95.0,
+                InfantryClass::Engineer => 85.0,
             };
 
             let eye_pos = pos + Vec3::new(0.0, 1.55, 0.0);
@@ -189,14 +237,14 @@ impl AiController {
                     best_occluded = Some((aim, d));
                 }
             };
-            for &(other_idx, other_faction, other_pos, _) in &trooper_targets {
+            for &(other_idx, other_faction, other_pos, _, other_cloaked) in &trooper_targets {
                 if other_idx != idx && other_faction != faction && other_faction != Faction::Neutral
                 {
-                    consider_target(
-                        other_pos + Vec3::new(0.0, 1.25, 0.0),
-                        pos.distance(other_pos),
-                        engage_range,
-                    );
+                    let d = pos.distance(other_pos);
+                    if other_cloaked && d > crate::world::CLOAK_DETECT_DIST {
+                        continue;
+                    }
+                    consider_target(other_pos + Vec3::new(0.0, 1.25, 0.0), d, engage_range);
                 }
             }
             for &(tank_faction, tank_pos) in &tank_targets {
@@ -221,8 +269,10 @@ impl AiController {
             let ideal_combat_dist = match class {
                 InfantryClass::Marksman => 82.0,
                 InfantryClass::Heavy => 44.0,
-                InfantryClass::Engineer => 20.0,
+                InfantryClass::Jet => 40.0,
                 InfantryClass::Trooper => 36.0,
+                InfantryClass::Infiltrator => 24.0,
+                InfantryClass::Engineer => 20.0,
             };
 
             let mut desired_move;
@@ -383,9 +433,11 @@ impl AiController {
                 let base_dir = (enemy_aim - muzzle).normalize_or_zero();
                 let spread = match class {
                     InfantryClass::Marksman => 0.015,
-                    InfantryClass::Heavy => 0.048,
+                    InfantryClass::Infiltrator => 0.020,
                     InfantryClass::Engineer => 0.022,
+                    InfantryClass::Jet => 0.024,
                     InfantryClass::Trooper => 0.032,
+                    InfantryClass::Heavy => 0.048,
                 };
                 let jitter = Vec3::new(
                     self.rng.range_f32(-spread, spread),
@@ -426,10 +478,13 @@ impl AiController {
 
                 let t = &mut world.troopers[idx];
                 t.spawn_invuln_timer = 0.0;
+                t.cloak_timer = 0.0;
                 t.fire_cooldown = cooldown;
                 if t.burst_remaining <= 1 {
                     let (b_lo, b_hi, p_lo, p_hi) = match class {
                         InfantryClass::Heavy => (6usize, 10usize, 0.45f32, 0.90f32),
+                        InfantryClass::Infiltrator => (5, 9, 0.32, 0.70),
+                        InfantryClass::Jet => (4, 7, 0.40, 0.85),
                         InfantryClass::Marksman => (2, 4, 0.55, 1.05),
                         InfantryClass::Engineer => (2, 4, 0.35, 0.75),
                         InfantryClass::Trooper => (3, 7, 0.45, 0.95),
@@ -449,11 +504,11 @@ impl AiController {
 
     fn tick_hover_tanks(&mut self, dt: f32, world: &mut World) {
         let mut spawned: Vec<Projectile> = Vec::new();
-        let enemy_troopers: Vec<(Faction, Vec3)> = world
+        let enemy_troopers: Vec<(Faction, Vec3, bool)> = world
             .troopers
             .iter()
             .filter(|t| t.alive && !t.in_vehicle())
-            .map(|t| (t.faction, t.position))
+            .map(|t| (t.faction, t.position, t.is_cloaked()))
             .collect();
         let tank_positions: Vec<(usize, Faction, Vec3, bool)> = world
             .hover_tanks
@@ -554,11 +609,14 @@ impl AiController {
                 }
             }
             if best_target.is_none() {
-                for &(tf, tp) in &enemy_troopers {
+                for &(tf, tp, cloaked) in &enemy_troopers {
                     if tf == faction || tf == Faction::Neutral {
                         continue;
                     }
                     let d = next_pos.distance(tp);
+                    if cloaked && d > crate::world::CLOAK_DETECT_DIST {
+                        continue;
+                    }
                     if d < 240.0 && best_target.is_none_or(|(_, bd)| d < bd) {
                         let aim = tp + Vec3::new(0.0, 1.1, 0.0);
                         if world.has_line_of_sight(tank_eye, aim) {
@@ -652,6 +710,13 @@ impl AiController {
             .command_posts
             .iter()
             .map(|cp| (cp.position, cp.owner))
+            .collect();
+
+        let ground_troopers: Vec<(Faction, Vec3, bool)> = world
+            .troopers
+            .iter()
+            .filter(|t| t.alive && !t.in_vehicle() && t.position.y < 1200.0)
+            .map(|t| (t.faction, t.position, t.is_cloaked()))
             .collect();
 
         let mut spawned: Vec<Projectile> = Vec::new();
@@ -812,11 +877,26 @@ impl AiController {
                         cp_pos.z + (orbit_a * 0.9).sin() * 290.0,
                     );
                     let dist_cp = pos.distance(cp_pos);
+                    target_point = sweep;
                     if dist_cp < 420.0 && pos.y > cp_pos.y + 65.0 {
-                        target_point = sweep;
-                        fire_target = Some((cp_pos + Vec3::new(0.0, 6.0, 0.0), None));
-                    } else {
-                        target_point = sweep;
+                        let mut strafe_aim: Option<(Vec3, f32)> = None;
+                        for &(tf, tp, cloaked) in &ground_troopers {
+                            if tf == faction || tf == Faction::Neutral {
+                                continue;
+                            }
+                            let d_ship = pos.distance(tp);
+                            if cloaked && d_ship > crate::world::CLOAK_DETECT_DIST {
+                                continue;
+                            }
+                            if tp.distance(cp_pos) < 160.0
+                                && strafe_aim.is_none_or(|(_, bd)| d_ship < bd)
+                            {
+                                strafe_aim = Some((tp + Vec3::new(0.0, 1.2, 0.0), d_ship));
+                            }
+                        }
+                        if let Some((aim, _)) = strafe_aim {
+                            fire_target = Some((aim, None));
+                        }
                     }
                 }
             }
@@ -1226,6 +1306,22 @@ fn infantry_bolt_profile(
             10.0,
             0.45,
             Vec3::new(0.60, 0.60, 1.05),
+            color,
+        ),
+        InfantryClass::Jet => (
+            ProjectileKind::InfantryBlaster,
+            275.0,
+            21.0,
+            0.125,
+            Vec3::new(0.66, 0.66, 1.42),
+            color,
+        ),
+        InfantryClass::Infiltrator => (
+            ProjectileKind::SuppressedBolt,
+            265.0,
+            17.0,
+            0.092,
+            Vec3::new(0.50, 0.50, 1.18),
             color,
         ),
         InfantryClass::Trooper => (

@@ -127,6 +127,9 @@ pub struct Simulation {
     pub player_kills: u32,
     pub player_captures: u32,
     pub player_subsystems_destroyed: u32,
+    pub player_score: u32,
+    pub unlocked_jet: bool,
+    pub unlocked_infiltrator: bool,
     pub kill_feed: Vec<KillFeedEntry>,
     pub damage_sources: Vec<DamageSource>,
     pub score_popups: Vec<ScorePopup>,
@@ -180,6 +183,9 @@ impl Simulation {
             player_kills: 0,
             player_captures: 0,
             player_subsystems_destroyed: 0,
+            player_score: 0,
+            unlocked_jet: false,
+            unlocked_infiltrator: false,
             kill_feed: Vec::new(),
             damage_sources: Vec::new(),
             score_popups: Vec::new(),
@@ -231,6 +237,54 @@ impl Simulation {
             ..MapOverrides::default()
         };
         self.rebuild_map(seed, ovr, GamePhase::Playing);
+    }
+
+    #[inline]
+    pub fn is_class_unlocked(&self, class: InfantryClass) -> bool {
+        match class {
+            InfantryClass::Jet => {
+                self.unlocked_jet || self.player_score >= class.unlock_threshold()
+            }
+            InfantryClass::Infiltrator => {
+                self.unlocked_infiltrator || self.player_score >= class.unlock_threshold()
+            }
+            _ => true,
+        }
+    }
+
+    #[inline(never)]
+    fn check_bonus_unlocks(&mut self, sounds: &mut Vec<AudioCue>) {
+        if !self.unlocked_jet && self.player_score >= InfantryClass::Jet.unlock_threshold() {
+            self.unlocked_jet = true;
+            self.control_alert_text = "JET UNLOCKED [5]";
+            self.control_alert_timer = 3.2;
+            AudioCue::push_ui_pitched(sounds, SoundEvent::CaptureComplete, 1.18);
+        }
+        if !self.unlocked_infiltrator
+            && self.player_score >= InfantryClass::Infiltrator.unlock_threshold()
+        {
+            self.unlocked_infiltrator = true;
+            self.control_alert_text = "INFILTRATOR UNLOCKED [6]";
+            self.control_alert_timer = 3.2;
+            AudioCue::push_ui_pitched(sounds, SoundEvent::CaptureComplete, 1.32);
+        }
+    }
+
+    #[inline(never)]
+    fn try_select_class(&mut self, new_class: InfantryClass, apply_live: bool) {
+        if !self.is_class_unlocked(new_class) {
+            self.control_alert_text = match new_class {
+                InfantryClass::Jet => "JET LOCKED // 400 PTS",
+                InfantryClass::Infiltrator => "INFILTRATOR LOCKED // 750 PTS",
+                _ => "",
+            };
+            self.control_alert_timer = 2.0;
+            return;
+        }
+        self.selected_class = new_class;
+        if apply_live && self.world.player().alive && !self.world.player().in_vehicle() {
+            self.world.player_mut().apply_class(new_class);
+        }
     }
 
     #[inline(never)]
@@ -396,12 +450,10 @@ impl Simulation {
             rock.rotation = (delta * rock.rotation).normalize();
         }
 
-        // Handle class selection keys 1..4
+        // Check score-driven unlocks and handle class selection keys 1..6
+        self.check_bonus_unlocks(&mut sounds);
         if let Some(new_class) = read_class_hotkey(input) {
-            self.selected_class = new_class;
-            if self.world.player().alive && !self.world.player().in_vehicle() {
-                self.world.player_mut().apply_class(new_class);
-            }
+            self.try_select_class(new_class, true);
         }
 
         // Phase state machine
@@ -492,7 +544,7 @@ impl Simulation {
                         }
                     } else if let Some(cls_idx) = layout.hit_test_class(mp) {
                         if let Some(&cls) = InfantryClass::ALL.get(cls_idx) {
-                            self.selected_class = cls;
+                            self.try_select_class(cls, false);
                         }
                     } else if layout.hit_test_deploy(mp) && timer <= 0.0 {
                         trigger_deploy = true;
@@ -581,6 +633,7 @@ impl Simulation {
             &mut self.world,
             self.vanguard_tickets,
             self.dominion_tickets,
+            self.unlocked_jet || self.unlocked_infiltrator,
         );
         if self.game_phase == GamePhase::Playing || self.game_phase == GamePhase::Respawn {
             self.vanguard_tickets = (self.vanguard_tickets - ai_outcome.vanguard_spawns).max(0);
@@ -615,6 +668,7 @@ impl Simulation {
                 player_kills: &mut self.player_kills,
                 player_captures: &mut self.player_captures,
                 player_subsystems_destroyed: &mut self.player_subsystems_destroyed,
+                player_score: &mut self.player_score,
                 hit_marker: &mut self.hit_marker,
                 kill_marker: &mut self.kill_marker,
                 damage_flash: &mut self.damage_flash,
@@ -635,6 +689,7 @@ impl Simulation {
                 );
             }
         }
+        self.check_bonus_unlocks(&mut sounds);
 
         // If enemy fire destroyed the player's Hover Tank this tick, enter Respawn immediately
         if self.game_phase == GamePhase::Playing && handle_destroyed_player_tank(&mut self.world) {
@@ -734,7 +789,7 @@ impl Simulation {
             }
         }
 
-        // Two-finger trackpad scroll on foot: cycle class at friendly CP/hangar, else smooth 3P zoom
+        // Two-finger trackpad scroll on foot: cycle unlocked class at friendly CP/hangar, else 3P zoom
         if input.scroll_delta.abs() > 1e-4 {
             if self.player_can_switch_class() {
                 self.scroll_class_accum += input.scroll_delta;
@@ -745,9 +800,15 @@ impl Simulation {
                         .iter()
                         .position(|&c| c == self.selected_class)
                         .unwrap_or(0) as i32;
-                    let next = InfantryClass::ALL[(idx + step_dir).rem_euclid(4) as usize];
-                    self.selected_class = next;
-                    self.world.player_mut().apply_class(next);
+                    let n = InfantryClass::ALL.len() as i32;
+                    for k in 1..=n {
+                        let cand = InfantryClass::ALL[(idx + step_dir * k).rem_euclid(n) as usize];
+                        if self.is_class_unlocked(cand) {
+                            self.selected_class = cand;
+                            self.world.player_mut().apply_class(cand);
+                            break;
+                        }
+                    }
                 }
             } else if !self.first_person {
                 self.cam_zoom_offset =
@@ -804,8 +865,10 @@ impl Simulation {
             - (if input.is_down(Key::A) { 1.0 } else { 0.0 });
 
         let mut fire_primary = false;
+        let mut ambush_shot = false;
         let mut fire_secondary = false;
         let mut did_dodge = false;
+        let mut did_jet_dash = false;
         let mut landing_impact = 0.0f32;
         let is_sprinting_now;
         let is_dodging_now;
@@ -825,6 +888,7 @@ impl Simulation {
             p.secondary_cooldown = (p.secondary_cooldown - dt).max(0.0);
             p.hit_flash = (p.hit_flash - dt).max(0.0);
             p.spawn_invuln_timer = (p.spawn_invuln_timer - dt).max(0.0);
+            p.cloak_timer = (p.cloak_timer - dt).max(0.0);
             p.recoil_timer = (p.recoil_timer - dt).max(0.0);
             p.muzzle_flash_timer = (p.muzzle_flash_timer - dt).max(0.0);
             p.landing_squash = (p.landing_squash - dt * 4.5).max(0.0);
@@ -852,20 +916,39 @@ impl Simulation {
             let fwd = p.forward_horizontal();
             let right = p.right_horizontal();
             let move_wish = (fwd * fwd_in + right * right_in).normalize_or_zero();
+            let is_jet = p.class == InfantryClass::Jet;
 
-            // Combat dodge roll on C (eased sin-shaped velocity burst + 360 deg visual roll)
-            if input.just_pressed(Key::C) && p.dodge_timer <= 0.0 && p.grounded {
-                p.dodge_timer = 0.42;
-                did_dodge = true;
-                p.dodge_dir = if move_wish.length_sq() > 1e-4 {
-                    move_wish
-                } else {
-                    fwd
-                };
+            // Grounded combat dodge roll OR airborne Jet-Dash on C
+            if input.just_pressed(Key::C) && p.dodge_timer <= 0.0 {
+                if p.grounded {
+                    p.dodge_timer = 0.42;
+                    did_dodge = true;
+                    p.dodge_dir = if move_wish.length_sq() > 1e-4 {
+                        move_wish
+                    } else {
+                        fwd
+                    };
+                } else if is_jet && p.jet_fuel >= 0.22 && self.stamina >= 0.22 {
+                    p.dodge_timer = 0.30;
+                    p.jet_fuel = (p.jet_fuel - 0.22).max(0.0);
+                    p.velocity.y = p.velocity.y.max(1.8);
+                    did_jet_dash = true;
+                    p.dodge_dir = if move_wish.length_sq() > 1e-4 {
+                        move_wish
+                    } else {
+                        fwd
+                    };
+                }
             }
+            let air_jet_dashing = p.dodge_timer > 0.0 && !p.grounded && is_jet;
             is_dodging_now = p.dodge_timer > 0.0;
 
-            let (horiz_vel, accel_rate) = if p.dodge_timer > 0.0 {
+            let (horiz_vel, accel_rate) = if air_jet_dashing {
+                p.dodge_timer = (p.dodge_timer - dt).max(0.0);
+                let u = clamp(1.0 - p.dodge_timer / 0.30, 0.0, 1.0);
+                let burst = 16.0 + 16.0 * (u * PI).sin();
+                (p.dodge_dir * burst, 28.0)
+            } else if p.dodge_timer > 0.0 {
                 p.dodge_timer = (p.dodge_timer - dt).max(0.0);
                 let u = clamp(1.0 - p.dodge_timer / 0.42, 0.0, 1.0);
                 let burst = 11.0 + 13.5 * (u * PI).sin();
@@ -877,6 +960,8 @@ impl Simulation {
                     } else {
                         14.5
                     }
+                } else if is_jet {
+                    10.5
                 } else {
                     4.8
                 };
@@ -887,7 +972,7 @@ impl Simulation {
             p.velocity.x = lerp(p.velocity.x, horiz_vel.x, h_blend);
             p.velocity.z = lerp(p.velocity.z, horiz_vel.z, h_blend);
 
-            // Coyote time (0.12s) + Jump buffer (0.12s) + Jet-hop (`Space`)
+            // Coyote time (0.12s) + Jump buffer (0.12s) + Jet-hop / Jet Specialist flight (`Space`)
             if p.grounded {
                 p.coyote_timer = 0.12;
                 p.air_time = 0.0;
@@ -901,27 +986,32 @@ impl Simulation {
                 p.jump_buffer = (p.jump_buffer - dt).max(0.0);
             }
 
-            p.jet_active = false;
+            let (fuel_floor, climb_acc, climb_cap, burn_rate, recharge_rate) = if is_jet {
+                (0.02, 42.0, 16.0, 0.30, 0.95)
+            } else {
+                (0.05, 34.0, 12.5, 0.85, 0.55)
+            };
+            p.jet_active = air_jet_dashing;
             if p.jump_buffer > 0.0 && p.coyote_timer > 0.0 {
-                p.velocity.y = 10.5;
+                p.velocity.y = if is_jet { 11.8 } else { 10.5 };
                 p.grounded = false;
                 p.coyote_timer = 0.0;
                 p.jump_buffer = 0.0;
                 p.air_time = 0.0;
             } else if input.is_down(Key::Space)
                 && !p.grounded
-                && (p.velocity.y < 6.0 || p.air_time > 0.14)
-                && p.jet_fuel > 0.05
+                && (p.velocity.y < 6.0 || p.air_time > 0.14 || is_jet)
+                && p.jet_fuel > fuel_floor
             {
-                p.velocity.y = (p.velocity.y + 34.0 * dt).min(12.5);
-                p.jet_fuel = (p.jet_fuel - 0.85 * dt).max(0.0);
+                p.velocity.y = (p.velocity.y + climb_acc * dt).min(climb_cap);
+                p.jet_fuel = (p.jet_fuel - burn_rate * dt).max(0.0);
                 p.jet_active = true;
             } else if p.grounded {
-                p.jet_fuel = (p.jet_fuel + 0.55 * dt).min(1.0);
+                p.jet_fuel = (p.jet_fuel + recharge_rate * dt).min(1.0);
             }
 
-            // Gravity (position & CCD collision resolved immediately via `move_and_slide_infantry`)
-            p.velocity.y -= 24.0 * dt;
+            // Gravity (reduced briefly during horizontal mid-air Jet-Dash; CCD resolved via physics)
+            p.velocity.y -= if air_jet_dashing { 8.0 } else { 24.0 } * dt;
 
             if let Some(ci) = pre_hangar {
                 p.on_cruiser_hangar = Some(ci);
@@ -929,16 +1019,14 @@ impl Simulation {
                 p.on_cruiser_hangar = None;
             }
 
-            const CLASS_CD: [(f32, f32, f32); 4] = [
-                (0.14, 0.072, 4.5),
-                (0.095, 0.042, 5.5),
-                (0.44, 0.20, 5.0),
-                (0.36, 0.13, 3.5),
-            ];
-            let (cd, heat, sec_cd) = CLASS_CD[p.class as usize];
+            let (cd, heat, sec_cd) = class_fire_params(p.class);
             // Primary weapon fire (LMB or clickless F)
             if wants_fire && !p.overheated && p.fire_cooldown <= 0.0 {
                 fire_primary = true;
+                if p.cloak_timer > 0.0 {
+                    ambush_shot = true;
+                    p.cloak_timer = 0.0;
+                }
                 p.spawn_invuln_timer = 0.0;
                 p.fire_cooldown = cd;
                 p.recoil_timer = 0.12;
@@ -1023,6 +1111,9 @@ impl Simulation {
         // Update infantry stamina and ADS transition smoothly outside mutable player borrow
         if did_dodge {
             self.stamina = (self.stamina - 0.32).max(0.0);
+        } else if did_jet_dash {
+            self.stamina = (self.stamina - 0.25).max(0.0);
+            AudioCue::push_ui_pitched(sounds, SoundEvent::MissileLaunch, 1.45);
         }
         if is_sprinting_now {
             self.stamina = (self.stamina - 0.26 * dt).max(0.0);
@@ -1056,13 +1147,12 @@ impl Simulation {
             } else {
                 base_aim
             };
-            const KICKS: [(f32, f32); 4] =
-                [(0.26, 0.016), (0.22, 0.014), (0.48, 0.036), (0.34, 0.022)];
-            let (bloom_kick, recoil_kick) = KICKS[class as usize];
+            let (bloom_kick, recoil_kick) = class_recoil_kicks(class);
             self.fire_bloom = (self.fire_bloom + bloom_kick).min(1.0);
             self.cam_rig.recoil_pitch = (self.cam_rig.recoil_pitch + recoil_kick).min(0.085);
 
-            let spec = &PLAYER_WEAPONS[class as usize];
+            let spec = player_primary_weapon(class);
+            let dmg_mul = if ambush_shot { 1.35 } else { 1.0 };
             let up_aim = right_h.cross(aim).normalize_or_zero();
             if class == InfantryClass::Engineer {
                 const STAR: [(f32, f32); 5] = [
@@ -1074,7 +1164,7 @@ impl Simulation {
                 ];
                 for &(ox, oy) in &STAR {
                     let d = (aim + right_h * ox + up_aim * oy).normalize_or_zero();
-                    spawn_weapon_proj(&mut self.world, muzzle, d * spec.speed, faction, spec);
+                    spawn_weapon_proj(&mut self.world, muzzle, d * spec.speed, faction, spec, 1.0);
                 }
             } else {
                 let d = if class == InfantryClass::Heavy {
@@ -1088,9 +1178,24 @@ impl Simulation {
                 } else {
                     aim
                 };
-                spawn_weapon_proj(&mut self.world, muzzle, d * spec.speed, faction, spec);
+                spawn_weapon_proj(
+                    &mut self.world,
+                    muzzle,
+                    d * spec.speed,
+                    faction,
+                    spec,
+                    dmg_mul,
+                );
             }
-            AudioCue::push_ui(sounds, spec.sound);
+            AudioCue::push_ui_pitched(
+                sounds,
+                spec.sound,
+                if class == InfantryClass::Infiltrator {
+                    1.32
+                } else {
+                    1.0
+                },
+            );
         }
 
         if fire_secondary {
@@ -1123,21 +1228,29 @@ impl Simulation {
                     0.45,
                 );
                 AudioCue::push_ui(sounds, SoundEvent::CaptureTick);
-            } else {
+            } else if class == InfantryClass::Infiltrator {
+                self.world.player_mut().cloak_timer = crate::world::MAX_CLOAK_DURATION;
+                self.world.spawn_explosion(
+                    pos + Vec3::new(0.0, 1.1, 0.0),
+                    2.2,
+                    [0.35, 0.85, 1.0, 0.7],
+                    0.28,
+                );
+                AudioCue::push_ui_pitched(sounds, SoundEvent::ShieldHit, 1.38);
+            } else if let Some(spec) = player_secondary_weapon(class) {
                 if class == InfantryClass::Marksman {
                     let pm = self.world.player_mut();
                     pm.shield = pm.max_shield;
                     pm.weapon_heat = 0.0;
                     pm.overheated = false;
                 }
-                let spec = &PLAYER_WEAPONS[4 + class as usize];
                 let vel = aim * spec.speed
                     + if class == InfantryClass::Trooper {
                         Vec3::UP * 9.5
                     } else {
                         Vec3::ZERO
                     };
-                spawn_weapon_proj(&mut self.world, muzzle, vel, faction, spec);
+                spawn_weapon_proj(&mut self.world, muzzle, vel, faction, spec, 1.0);
                 AudioCue::push_ui(sounds, spec.sound);
             }
         }
@@ -1150,6 +1263,7 @@ impl Simulation {
         chassis_faction: Faction,
         is_tank: bool,
     ) {
+        self.player_score = self.player_score.saturating_add(75);
         self.score_popups.push(ScorePopup {
             text: if is_tank {
                 "TANK HIJACKED"
@@ -2581,6 +2695,9 @@ impl Simulation {
         hud.player_kills = self.player_kills;
         hud.player_captures = self.player_captures;
         hud.player_subsystems_destroyed = self.player_subsystems_destroyed;
+        hud.player_score = self.player_score;
+        hud.unlocked_jet = self.unlocked_jet;
+        hud.unlocked_infiltrator = self.unlocked_infiltrator;
         hud.interact_prompt = self.interact_prompt.clone();
         hud.show_telemetry = self.show_telemetry;
         hud.telemetry_snapshot = *telemetry;
@@ -2625,7 +2742,11 @@ impl Simulation {
                 });
             }
             for t in &self.world.troopers {
-                if t.alive && !t.in_vehicle() && t.position.y < 1200.0 {
+                if t.alive
+                    && !t.in_vehicle()
+                    && t.position.y < 1200.0
+                    && (t.faction == Faction::Vanguard || !t.is_cloaked())
+                {
                     hud.respawn_dots.push(RespawnMapDot {
                         map_pos: Self::project_world_to_map(t.position.x, t.position.z, ext),
                         faction: t.faction,
@@ -2695,6 +2816,12 @@ impl Simulation {
         let player = self.world.player();
         hud.player_class = self.selected_class;
         hud.respawn_timer = player.respawn_timer;
+        hud.jet_fuel = player.jet_fuel;
+        hud.cloak_frac = clamp(
+            player.cloak_timer / crate::world::MAX_CLOAK_DURATION,
+            0.0,
+            1.0,
+        );
         let mut nearest_pad_world: Option<(Vec3, f32)> = None;
         let mut piloted_ship = None;
         let mut piloted_tank = None;
@@ -3096,7 +3223,12 @@ impl Simulation {
                 );
             }
             for t in &self.world.troopers {
-                if t.alive && !t.is_player && !t.in_vehicle() {
+                if t.alive
+                    && !t.is_player
+                    && !t.in_vehicle()
+                    && (t.faction == player.faction
+                        || !t.is_hidden_from_at(t.position.distance(ref_pos)))
+                {
                     push_radar_blip(
                         &mut hud.radar_blips,
                         &radar_ctx,
@@ -3169,6 +3301,32 @@ fn build_capital_ship_hud(ship: &crate::world::CapitalShip, view_proj: &Mat4) ->
     }
 }
 
+#[inline(never)]
+fn class_fire_params(class: InfantryClass) -> (f32, f32, f32) {
+    const TABLE: [(f32, f32, f32); 6] = [
+        (0.14, 0.072, 4.5),
+        (0.095, 0.042, 5.5),
+        (0.44, 0.20, 5.0),
+        (0.36, 0.13, 3.5),
+        (0.115, 0.055, 4.0),
+        (0.082, 0.036, 8.0),
+    ];
+    TABLE[class as usize]
+}
+
+#[inline(never)]
+fn class_recoil_kicks(class: InfantryClass) -> (f32, f32) {
+    const TABLE: [(f32, f32); 6] = [
+        (0.26, 0.016),
+        (0.22, 0.014),
+        (0.48, 0.036),
+        (0.34, 0.022),
+        (0.18, 0.012),
+        (0.14, 0.010),
+    ];
+    TABLE[class as usize]
+}
+
 struct WeaponSpec {
     kind: ProjectileKind,
     speed: f32,
@@ -3180,7 +3338,7 @@ struct WeaponSpec {
     sound: SoundEvent,
 }
 
-const PLAYER_WEAPONS: [WeaponSpec; 7] = [
+const PRIMARY_WEAPONS: [WeaponSpec; 6] = [
     WeaponSpec {
         kind: ProjectileKind::InfantryBlaster,
         speed: 265.0,
@@ -3222,6 +3380,29 @@ const PLAYER_WEAPONS: [WeaponSpec; 7] = [
         sound: SoundEvent::BlasterFire,
     },
     WeaponSpec {
+        kind: ProjectileKind::InfantryBlaster,
+        speed: 300.0,
+        dmg: 25.0,
+        splash: 0.0,
+        ttl: 1.8,
+        scale: [0.68, 0.68, 1.50],
+        color: [0.36, 0.96, 1.0, 1.0],
+        sound: SoundEvent::BlasterFire,
+    },
+    WeaponSpec {
+        kind: ProjectileKind::SuppressedBolt,
+        speed: 290.0,
+        dmg: 21.0,
+        splash: 0.0,
+        ttl: 1.6,
+        scale: [0.52, 0.52, 1.25],
+        color: [0.54, 0.74, 1.0, 1.0],
+        sound: SoundEvent::BlasterFire,
+    },
+];
+
+const SECONDARY_WEAPONS: [WeaponSpec; 4] = [
+    WeaponSpec {
         kind: ProjectileKind::Grenade,
         speed: 36.0,
         dmg: 120.0,
@@ -3251,7 +3432,31 @@ const PLAYER_WEAPONS: [WeaponSpec; 7] = [
         color: [0.45, 1.0, 0.92, 1.0],
         sound: SoundEvent::SniperFire,
     },
+    WeaponSpec {
+        kind: ProjectileKind::EmpRocket,
+        speed: 235.0,
+        dmg: 125.0,
+        splash: 8.5,
+        ttl: 3.0,
+        scale: [0.88, 0.88, 2.0],
+        color: [0.24, 0.92, 1.0, 1.0],
+        sound: SoundEvent::MissileLaunch,
+    },
 ];
+
+const fn player_primary_weapon(class: InfantryClass) -> &'static WeaponSpec {
+    &PRIMARY_WEAPONS[class as usize]
+}
+
+const fn player_secondary_weapon(class: InfantryClass) -> Option<&'static WeaponSpec> {
+    match class {
+        InfantryClass::Trooper => Some(&SECONDARY_WEAPONS[0]),
+        InfantryClass::Heavy => Some(&SECONDARY_WEAPONS[1]),
+        InfantryClass::Marksman => Some(&SECONDARY_WEAPONS[2]),
+        InfantryClass::Jet => Some(&SECONDARY_WEAPONS[3]),
+        InfantryClass::Engineer | InfantryClass::Infiltrator => None,
+    }
+}
 
 #[inline(never)]
 fn spawn_weapon_proj(
@@ -3260,6 +3465,7 @@ fn spawn_weapon_proj(
     velocity: Vec3,
     faction: Faction,
     s: &WeaponSpec,
+    dmg_mul: f32,
 ) {
     world.spawn_projectile(Projectile {
         position,
@@ -3268,7 +3474,7 @@ fn spawn_weapon_proj(
         faction,
         kind: s.kind,
         owner_is_player: true,
-        damage: s.dmg,
+        damage: s.dmg * dmg_mul,
         splash_radius: s.splash,
         ttl: s.ttl,
         max_ttl: s.ttl,
@@ -3594,9 +3800,33 @@ fn emit_hover_tank_instances(
     }
 }
 
+#[inline(never)]
+fn trooper_armor_color(faction: Faction, class: InfantryClass) -> [f32; 4] {
+    const COLORS: [[f32; 4]; 12] = [
+        [0.84, 0.92, 1.0, 1.0],
+        [0.68, 0.84, 1.0, 1.0],
+        [0.78, 0.90, 0.96, 1.0],
+        [0.88, 0.86, 0.72, 1.0],
+        [0.36, 0.88, 1.0, 1.0],
+        [0.24, 0.30, 0.42, 1.0],
+        [0.70, 0.42, 0.44, 1.0],
+        [0.62, 0.34, 0.36, 1.0],
+        [0.54, 0.44, 0.48, 1.0],
+        [0.64, 0.52, 0.42, 1.0],
+        [0.94, 0.44, 0.24, 1.0],
+        [0.28, 0.20, 0.26, 1.0],
+    ];
+    match faction {
+        Faction::Vanguard => COLORS[class as usize],
+        Faction::Dominion => COLORS[6 + class as usize],
+        Faction::Neutral => [0.82, 0.80, 0.74, 1.0],
+    }
+}
+
 /// Emits a hierarchically anchored procedural trooper rig (upper/lower yaw split, breathing,
 /// stride bounce, sprint lean, strafe tilt, landing squash, hit flinch, 360-deg combat roll,
-/// airborne tuck + glowing cyan jetpack plumes, rifle recoil kick + additive muzzle flash).
+/// airborne tuck + glowing cyan jetpack plumes, rifle recoil kick + additive muzzle flash,
+/// plus zero-shader shimmering holographic additive cloak rendering for Infiltrators).
 #[inline(never)]
 fn emit_trooper_instances(
     t: &Trooper,
@@ -3607,6 +3837,7 @@ fn emit_trooper_instances(
     const MAT_ARMOR: [f32; 4] = [0.28, 0.48, 0.0, 0.0];
     const MAT_RIFLE: [f32; 4] = [0.55, 0.36, 0.0, 2.0];
     const RIFLE_COL: [f32; 4] = [0.42, 0.45, 0.50, 1.0];
+    const PACK_COL: [f32; 4] = [0.78, 0.84, 0.92, 1.0];
     const JET_COL: [f32; 4] = [0.22, 0.92, 1.0, 0.90];
     const JET_CORE_COL: [f32; 4] = [0.80, 0.98, 1.0, 0.96];
     const JET_MAT: [f32; 4] = [0.0, 1.0, 4.2, 3.0];
@@ -3614,41 +3845,52 @@ fn emit_trooper_instances(
     const ONE3: [f32; 3] = [1.0, 1.0, 1.0];
     const LEG_SC: [f32; 3] = [1.0, 2.05, 1.0];
     const ARM_SC: [f32; 3] = [0.84, 1.42, 0.84];
-    const COLORS: [[f32; 4]; 8] = [
-        [0.84, 0.92, 1.0, 1.0],
-        [0.68, 0.84, 1.0, 1.0],
-        [0.78, 0.90, 0.96, 1.0],
-        [0.88, 0.86, 0.72, 1.0],
-        [0.70, 0.42, 0.44, 1.0],
-        [0.62, 0.34, 0.36, 1.0],
-        [0.54, 0.44, 0.48, 1.0],
-        [0.64, 0.52, 0.42, 1.0],
-    ];
-    let base_color = match t.faction {
-        Faction::Vanguard => COLORS[t.class as usize],
-        Faction::Dominion => COLORS[4 + t.class as usize],
-        Faction::Neutral => [0.82, 0.80, 0.74, 1.0],
-    };
-    let armor_color = apply_hit_flash(base_color, t.hit_flash);
-    let limb_color = apply_hit_flash(
-        [
-            base_color[0] * 0.86,
-            base_color[1] * 0.86,
-            base_color[2] * 0.88,
-            1.0,
-        ],
-        t.hit_flash,
-    );
-    let scale_w = if t.class == InfantryClass::Heavy {
-        1.12
+
+    let cloaked = t.is_cloaked();
+    let shimmer = 0.5 + 0.5 * (time * 14.0 + t.id as f32).sin();
+    let cloak_alpha = lerp(0.14, 0.22, shimmer);
+    let cloak_col = if t.faction == Faction::Dominion {
+        [0.95, 0.42, 0.52, cloak_alpha]
     } else {
-        1.0
+        [0.38, 0.84, 1.0, cloak_alpha]
+    };
+    let cloak_mat = [0.0, 0.2, 1.15 + 0.35 * shimmer, 3.0];
+
+    let base_color = trooper_armor_color(t.faction, t.class);
+    let armor_color = if cloaked {
+        cloak_col
+    } else {
+        apply_hit_flash(base_color, t.hit_flash)
+    };
+    let limb_color = if cloaked {
+        cloak_col
+    } else {
+        apply_hit_flash(
+            [
+                base_color[0] * 0.86,
+                base_color[1] * 0.86,
+                base_color[2] * 0.88,
+                1.0,
+            ],
+            t.hit_flash,
+        )
+    };
+    let rifle_color = if cloaked { cloak_col } else { RIFLE_COL };
+    let body_mat = if cloaked { cloak_mat } else { MAT_ARMOR };
+    let rifle_mat = if cloaked { cloak_mat } else { MAT_RIFLE };
+    let cast_shadow = !cloaked;
+    let is_jet = t.class == InfantryClass::Jet;
+    let scale_w = match t.class {
+        InfantryClass::Heavy => 1.12,
+        InfantryClass::Infiltrator => 0.93,
+        _ => 1.0,
     };
 
     let horiz_speed = Vec2::new(t.velocity.x, t.velocity.z).length();
     let speed_frac = clamp(horiz_speed / 12.0, 0.0, 1.35);
     let is_moving = horiz_speed > 0.35;
-    let rolling = t.dodge_timer > 0.0;
+    let air_dashing = t.dodge_timer > 0.0 && !t.grounded && is_jet;
+    let rolling = t.dodge_timer > 0.0 && !air_dashing;
 
     let stride_bob = if t.grounded && is_moving && !rolling {
         t.walk_phase.sin().abs() * 0.062 * speed_frac.min(1.0)
@@ -3664,7 +3906,9 @@ fn emit_trooper_instances(
 
     let fwd_vel = t.velocity.dot(t.forward_horizontal());
     let strafe_vel = t.velocity.dot(t.right_horizontal());
-    let sprint_lean = if t.jet_active && !rolling {
+    let sprint_lean = if air_dashing {
+        -0.36
+    } else if t.jet_active && !rolling {
         lerp(-0.10, -0.28, clamp(fwd_vel / 12.0, 0.0, 1.0))
     } else if t.sprinting {
         -0.24
@@ -3706,28 +3950,48 @@ fn emit_trooper_instances(
         legs_rot = rq * legs_rot;
     }
 
+    let body_dst: &mut Vec<RenderInstance> = if cloaked { additive } else { opaque };
+
     // 1. Torso & 2. Helmet (anchored to torso collar)
     push_inst(
-        opaque,
+        body_dst,
         MeshId::TrooperBody,
         &torso_pos,
         &torso_rot,
         &[scale_w, 1.0, scale_w],
         &armor_color,
-        &MAT_ARMOR,
-        true,
+        &body_mat,
+        cast_shadow,
     );
     let head_pos = torso_pos + torso_rot.mul_vec3(Vec3::new(0.0, 0.66, 0.0));
     push_inst(
-        opaque,
+        body_dst,
         MeshId::TrooperHead,
         &head_pos,
         &aim_rot,
         &ONE3,
         &armor_color,
-        &MAT_ARMOR,
-        true,
+        &body_mat,
+        cast_shadow,
     );
+
+    // 2b. Jet Specialist twin boosted dorsal thruster pack pods
+    if is_jet && !cloaked {
+        for side in [-0.15f32, 0.15] {
+            let pod_pos = torso_pos + torso_rot.mul_vec3(Vec3::new(side, 0.30, 0.31));
+            let pod_rot = torso_rot * Quat::from_rotation_z(side.signum() * 0.12);
+            push_inst(
+                body_dst,
+                MeshId::Cylinder,
+                &pod_pos,
+                &pod_rot,
+                &[0.14, 0.44, 0.14],
+                &PACK_COL,
+                &MAT_RIFLE,
+                true,
+            );
+        }
+    }
 
     // 3. Legs & 4. Arms (4 articulated limbs through one unified loop)
     let (left_leg, right_leg) = if rolling {
@@ -3778,35 +4042,39 @@ fn emit_trooper_instances(
         let pos = base_p + base_r.mul_vec3(Vec3::new(sx, sy, 0.0));
         let rot = base_r * Quat::from_euler_yxz(lyaw, lpitch, lroll);
         push_inst(
-            opaque,
+            body_dst,
             MeshId::TrooperLimb,
             &pos,
             &rot,
             sc,
             &limb_color,
-            &MAT_ARMOR,
-            true,
+            &body_mat,
+            cast_shadow,
         );
     }
 
     // 5. Blaster Rifle (anchored to torso with recoil kickback & muzzle pitch rise)
-    let rifle_scale = match t.class {
-        InfantryClass::Marksman => [0.95, 0.95, 1.38],
-        InfantryClass::Heavy => [1.22, 1.18, 1.15],
-        _ => ONE3,
-    };
+    const RIFLE_SCALES: [[f32; 3]; 6] = [
+        ONE3,
+        [1.22, 1.18, 1.15],
+        [0.95, 0.95, 1.38],
+        ONE3,
+        [0.96, 0.96, 0.94],
+        [0.88, 0.88, 0.86],
+    ];
+    let rifle_scale = RIFLE_SCALES[t.class as usize];
     let rifle_pos = torso_pos
         + torso_rot.mul_vec3(Vec3::new(0.24 * scale_w, 0.28, -0.34 + recoil_frac * 0.085));
     let rifle_rot = aim_rot * Quat::from_rotation_x(recoil_frac * 0.095);
     push_inst(
-        opaque,
+        body_dst,
         MeshId::TrooperRifle,
         &rifle_pos,
         &rifle_rot,
         &rifle_scale,
-        &RIFLE_COL,
-        &MAT_RIFLE,
-        true,
+        &rifle_color,
+        &rifle_mat,
+        cast_shadow,
     );
 
     // 6. Crisp Additive Muzzle Flash Flare at barrel tip (`z = -0.76 * rifle_scale[2]`)
@@ -3838,11 +4106,13 @@ fn emit_trooper_instances(
     }
 
     // 7. Twin Inverted-Cone Cyan Jetpack Exhaust Plumes + Nozzle Core Glows
-    // `MeshId::Cone` has wide base (r=0.5) at local y=-0.5 and sharp apex at y=+0.5;
-    // rotating +Y along the down-aft exhaust vector and offsetting center by +0.5*len
-    // places the wide base cleanly at the nozzle exit and tapers strictly down-aft.
     if t.jet_active && !rolling {
-        let plume_len = 0.73 + 0.10 * (time * 42.0 + t.id as f32).sin();
+        let (plume_r, base_len, amp, core_r) = if is_jet {
+            (0.24f32, 0.96f32, 0.14f32, 0.11f32)
+        } else {
+            (0.18, 0.73, 0.10, 0.08)
+        };
+        let plume_len = base_len + amp * (time * 42.0 + t.id as f32).sin();
         for side in [-0.125f32, 0.125] {
             let splay = side.signum() * 0.10;
             let local_rot = Quat::from_rotation_z(splay) * Quat::from_rotation_x(2.74);
@@ -3856,7 +4126,7 @@ fn emit_trooper_instances(
                 MeshId::Cone,
                 &center_world,
                 &plume_rot,
-                &[0.18, plume_len, 0.18],
+                &[plume_r, plume_len, plume_r],
                 &JET_COL,
                 &JET_MAT,
                 false,
@@ -3867,7 +4137,7 @@ fn emit_trooper_instances(
                 MeshId::ExplosionSphere,
                 &core_world,
                 &torso_rot,
-                &[0.08, 0.08, 0.08],
+                &[core_r, core_r, core_r],
                 &JET_CORE_COL,
                 &JET_CORE_MAT,
                 false,
@@ -3932,6 +4202,10 @@ fn read_class_hotkey(input: &InputState) -> Option<InfantryClass> {
         Some(InfantryClass::Marksman)
     } else if input.just_pressed(Key::Num4) {
         Some(InfantryClass::Engineer)
+    } else if input.just_pressed(Key::Num5) {
+        Some(InfantryClass::Jet)
+    } else if input.just_pressed(Key::Num6) {
+        Some(InfantryClass::Infiltrator)
     } else {
         None
     }
@@ -4044,18 +4318,29 @@ const fn cp_short_label(cp_id: usize) -> &'static str {
     }
 }
 
-const fn trooper_target_name(faction: Faction, class: InfantryClass) -> &'static str {
-    match (faction, class) {
-        (Faction::Dominion, InfantryClass::Trooper) => "DOMINION TROOPER",
-        (Faction::Dominion, InfantryClass::Heavy) => "DOMINION HEAVY",
-        (Faction::Dominion, InfantryClass::Marksman) => "DOMINION MARKSMAN",
-        (Faction::Dominion, InfantryClass::Engineer) => "DOMINION ENGINEER",
-        (Faction::Vanguard, InfantryClass::Trooper) => "VANGUARD TROOPER",
-        (Faction::Vanguard, InfantryClass::Heavy) => "VANGUARD HEAVY",
-        (Faction::Vanguard, InfantryClass::Marksman) => "VANGUARD MARKSMAN",
-        (Faction::Vanguard, InfantryClass::Engineer) => "VANGUARD ENGINEER",
-        (Faction::Neutral, _) => class.name(),
-    }
+fn trooper_target_name(faction: Faction, class: InfantryClass) -> &'static str {
+    const PACKED: &str = "DOMINION TROOPERDOMINION HEAVYDOMINION MARKSMANDOMINION ENGINEERDOMINION JETDOMINION INFILTRATORVANGUARD TROOPERVANGUARD HEAVYVANGUARD MARKSMANVANGUARD ENGINEERVANGUARD JETVANGUARD INFILTRATOR";
+    const SPAN: [(u8, u8); 12] = [
+        (0, 16),
+        (16, 30),
+        (30, 47),
+        (47, 64),
+        (64, 76),
+        (76, 96),
+        (96, 112),
+        (112, 126),
+        (126, 143),
+        (143, 160),
+        (160, 172),
+        (172, 192),
+    ];
+    let idx = match faction {
+        Faction::Dominion => class as usize,
+        Faction::Vanguard => 6 + class as usize,
+        Faction::Neutral => return class.name(),
+    };
+    let (a, b) = SPAN[idx];
+    &PACKED[a as usize..b as usize]
 }
 
 fn compute_active_capture(world: &World, player: &Trooper) -> Option<ActiveCaptureHud> {
@@ -4174,7 +4459,13 @@ fn compute_infantry_target_info(
     };
 
     for t in &world.troopers {
-        if t.alive && !t.is_player && !t.in_vehicle() && t.faction != Faction::Neutral {
+        if t.alive
+            && !t.is_player
+            && !t.in_vehicle()
+            && t.faction != Faction::Neutral
+            && (t.faction == player.faction
+                || !t.is_hidden_from_at(t.position.distance(player.position)))
+        {
             consider(
                 t.position + Vec3::new(0.0, 1.1, 0.0),
                 &t.velocity,
@@ -4302,6 +4593,9 @@ fn populate_iff_markers(
 
     for t in &world.troopers {
         if !t.alive || t.is_player || t.in_vehicle() || t.faction == Faction::Neutral {
+            continue;
+        }
+        if t.faction != player.faction && t.is_hidden_from_at(t.position.distance(ref_pos)) {
             continue;
         }
         let (close_d, max_d) = if t.faction != player.faction {
@@ -6311,19 +6605,21 @@ mod tests {
             tank.respawn_timer = 999.0;
         }
 
-        // 1. Class agility hierarchy: Engineer fastest, Heavy slows 0.84x while actively firing
-        let mut speeds = [0.0f32; 4];
+        // 1. Class agility hierarchy: Infiltrator > Engineer > Jet > Marksman > Trooper > Heavy
+        let mut speeds = [0.0f32; 6];
         for (i, cls) in InfantryClass::ALL.into_iter().enumerate() {
             sim.world.player_mut().apply_class(cls);
             sim.world.player_mut().recoil_timer = 0.0;
             speeds[i] = sim.world.player().move_speed();
         }
         assert!(
-            speeds[InfantryClass::Engineer as usize] > speeds[InfantryClass::Marksman as usize]
+            speeds[InfantryClass::Infiltrator as usize] > speeds[InfantryClass::Engineer as usize]
+                && speeds[InfantryClass::Engineer as usize] > speeds[InfantryClass::Jet as usize]
+                && speeds[InfantryClass::Jet as usize] > speeds[InfantryClass::Marksman as usize]
                 && speeds[InfantryClass::Marksman as usize]
                     > speeds[InfantryClass::Trooper as usize]
                 && speeds[InfantryClass::Trooper as usize] > speeds[InfantryClass::Heavy as usize],
-            "expected Engineer > Marksman > Trooper > Heavy agility, got {speeds:?}"
+            "expected Infiltrator > Engineer > Jet > Marksman > Trooper > Heavy agility, got {speeds:?}"
         );
         sim.world.player_mut().apply_class(InfantryClass::Heavy);
         let heavy_walk = sim.world.player().move_speed();
