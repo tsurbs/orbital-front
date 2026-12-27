@@ -1,6 +1,7 @@
-//! Native zero-dependency Xbox controller support via macOS `GameController.framework`
-//! (`GCController` / `GCExtendedGamepad`) plus pure-Rust radial deadzone, precision aim
-//! response curve, trigger hysteresis, and high-refresh edge tracking (PRD 034).
+//! Native Xbox controller support via macOS `GameController.framework`
+//! (`objc2-game-controller`: `GCController` / `GCExtendedGamepad`) plus pure-Rust radial
+//! deadzone, precision aim response curve, trigger hysteresis, and high-refresh edge
+//! tracking (PRD 034 / PRD 036).
 
 use crate::math::{Vec2, clamp, lerp};
 use crate::types::InputState;
@@ -259,167 +260,42 @@ impl GamepadState {
 
 #[cfg(target_os = "macos")]
 mod macos_gc {
-    use core::ffi::c_char;
-    use core::mem::transmute;
-
-    use crate::platform::objc::{
-        AutoreleasePool, Class, Id, Sel, cls, msg_id, msg_id_usize, msg_u8, msg_usize, objc_msgSend,
-    };
+    use objc2::rc::autoreleasepool;
+    use objc2_game_controller::{GCController, GCControllerButtonInput, GCControllerDirectionPad};
 
     use super::{GamepadSnapshot, InputState};
 
-    #[link(name = "GameController", kind = "framework")]
-    unsafe extern "C" {}
-
-    #[link(name = "objc")]
-    unsafe extern "C" {
-        fn sel_registerName(name: *const c_char) -> Sel;
+    #[inline]
+    unsafe fn read_stick(stick: &GCControllerDirectionPad) -> (f32, f32) {
+        unsafe { (stick.xAxis().value(), stick.yAxis().value()) }
     }
 
-    #[inline(never)]
-    unsafe fn msg_f32(obj: Id, s: Sel) -> f32 {
-        let f: unsafe extern "C" fn(Id, Sel) -> f32 =
-            unsafe { transmute(objc_msgSend as *const ()) };
-        unsafe { f(obj, s) }
+    #[inline]
+    unsafe fn is_pressed(btn: &GCControllerButtonInput) -> bool {
+        unsafe { btn.isPressed() }
     }
 
-    #[inline(never)]
-    unsafe fn responds_to(obj: Id, sel_responds: Sel, target: Sel) -> bool {
-        if obj.is_null() {
-            return false;
-        }
-        let f: unsafe extern "C" fn(Id, Sel, Sel) -> u8 =
-            unsafe { transmute(objc_msgSend as *const ()) };
-        unsafe { f(obj, sel_responds, target) != 0 }
-    }
-
-    // Single contiguous NUL-separated selector blob (zero fat-pointer table overhead).
-    const SEL_BLOB: &[u8] = concat!(
-        "controllers\0",           // 0
-        "count\0",                 // 1
-        "objectAtIndex:\0",        // 2
-        "extendedGamepad\0",       // 3
-        "respondsToSelector:\0",   // 4
-        "leftThumbstick\0",        // 5
-        "rightThumbstick\0",       // 6
-        "dpad\0",                  // 7
-        "xAxis\0",                 // 8
-        "yAxis\0",                 // 9
-        "value\0",                 // 10
-        "isPressed\0",             // 11
-        "leftTrigger\0",           // 12
-        "rightTrigger\0",          // 13
-        "buttonA\0",               // 14
-        "buttonB\0",               // 15
-        "buttonX\0",               // 16
-        "buttonY\0",               // 17
-        "leftShoulder\0",          // 18
-        "rightShoulder\0",         // 19
-        "leftThumbstickButton\0",  // 20 (optional)
-        "rightThumbstickButton\0", // 21 (optional)
-        "up\0",                    // 22 (dpad)
-        "down\0",                  // 23 (dpad)
-        "left\0",                  // 24 (dpad)
-        "right\0",                 // 25 (dpad)
-        "buttonMenu\0",            // 26 (optional)
-        "buttonOptions\0",         // 27 (optional)
-    )
-    .as_bytes();
-
-    /// Zero-allocation native macOS `GameController.framework` poller with cached ObjC selectors.
-    pub struct GamepadPoller {
-        cls_gc_controller: Class,
-        s: [Sel; 28],
-    }
+    /// Native macOS `GameController.framework` poller backed by typed `objc2-game-controller`.
+    #[derive(Default)]
+    pub struct GamepadPoller;
 
     impl GamepadPoller {
-        #[inline(never)]
         pub fn new() -> Self {
-            let mut s = [core::ptr::null_mut(); 28];
-            let mut off = 0usize;
-            for slot in &mut s {
-                *slot = unsafe { sel_registerName(SEL_BLOB.as_ptr().add(off) as *const c_char) };
-                while off < SEL_BLOB.len() && SEL_BLOB[off] != 0 {
-                    off += 1;
-                }
-                off += 1;
-            }
-            Self {
-                cls_gc_controller: cls(c"GCController"),
-                s,
-            }
+            Self
         }
 
-        #[inline(never)]
-        unsafe fn read_btn(&self, parent: Id, getter: Sel, check_opt: bool) -> bool {
-            if parent.is_null() {
-                return false;
-            }
-            if check_opt && !unsafe { responds_to(parent, self.s[4], getter) } {
-                return false;
-            }
-            let btn = unsafe { msg_id(parent, getter) };
-            !btn.is_null() && unsafe { msg_u8(btn, self.s[11]) != 0 }
-        }
-
-        #[inline(never)]
-        unsafe fn read_val(&self, parent: Id, getter: Sel) -> f32 {
-            if parent.is_null() {
-                return 0.0;
-            }
-            let elem = unsafe { msg_id(parent, getter) };
-            if elem.is_null() {
-                0.0
-            } else {
-                unsafe { msg_f32(elem, self.s[10]) }
-            }
-        }
-
-        #[inline(never)]
-        unsafe fn read_stick(&self, eg: Id, getter: Sel) -> (f32, f32) {
-            let stick = unsafe { msg_id(eg, getter) };
-            (unsafe { self.read_val(stick, self.s[8]) }, unsafe {
-                self.read_val(stick, self.s[9])
-            })
-        }
-
-        /// Queries `[GCController controllers]` and reads the first connected `extendedGamepad`.
+        /// Queries `GCController::controllers()` and reads the first connected `extendedGamepad`.
         #[inline(never)]
         pub fn poll_snapshot(&self) -> GamepadSnapshot {
-            if self.cls_gc_controller.is_null() {
-                return GamepadSnapshot::default();
-            }
-            let _pool = AutoreleasePool::new();
-            unsafe {
-                let list = msg_id(self.cls_gc_controller, self.s[0]);
-                if list.is_null() {
+            autoreleasepool(|_| unsafe {
+                let controllers = GCController::controllers();
+                let Some(eg) = controllers.iter().find_map(|ctrl| ctrl.extendedGamepad()) else {
                     return GamepadSnapshot::default();
-                }
-                let count = msg_usize(list, self.s[1]);
-                let mut eg = crate::platform::objc::NIL;
-                for i in 0..count {
-                    let ctrl = msg_id_usize(list, self.s[2], i);
-                    if !ctrl.is_null() {
-                        let cand = msg_id(ctrl, self.s[3]);
-                        if !cand.is_null() {
-                            eg = cand;
-                            break;
-                        }
-                    }
-                }
-                if eg.is_null() {
-                    return GamepadSnapshot::default();
-                }
+                };
 
-                let (lx, ly) = self.read_stick(eg, self.s[5]);
-                let (rx, ry) = self.read_stick(eg, self.s[6]);
-                let dpad = msg_id(eg, self.s[7]);
-                let mut b = [false; 14];
-                for (i, slot) in b.iter_mut().enumerate() {
-                    let parent = if (8..12).contains(&i) { dpad } else { eg };
-                    let opt = i == 6 || i == 7 || i >= 12;
-                    *slot = self.read_btn(parent, self.s[14 + i], opt);
-                }
+                let (lx, ly) = read_stick(&eg.leftThumbstick());
+                let (rx, ry) = read_stick(&eg.rightThumbstick());
+                let dpad = eg.dpad();
 
                 GamepadSnapshot {
                     connected: true,
@@ -427,36 +303,34 @@ mod macos_gc {
                     ly,
                     rx,
                     ry,
-                    lt: self.read_val(eg, self.s[12]),
-                    rt: self.read_val(eg, self.s[13]),
-                    a: b[0],
-                    b: b[1],
-                    x: b[2],
-                    y: b[3],
-                    lb: b[4],
-                    rb: b[5],
-                    l3: b[6],
-                    r3: b[7],
-                    dpad_up: b[8],
-                    dpad_down: b[9],
-                    dpad_left: b[10],
-                    dpad_right: b[11],
-                    menu: b[12],
-                    view: b[13],
+                    lt: eg.leftTrigger().value(),
+                    rt: eg.rightTrigger().value(),
+                    a: is_pressed(&eg.buttonA()),
+                    b: is_pressed(&eg.buttonB()),
+                    x: is_pressed(&eg.buttonX()),
+                    y: is_pressed(&eg.buttonY()),
+                    lb: is_pressed(&eg.leftShoulder()),
+                    rb: is_pressed(&eg.rightShoulder()),
+                    l3: eg
+                        .leftThumbstickButton()
+                        .is_some_and(|btn| is_pressed(&btn)),
+                    r3: eg
+                        .rightThumbstickButton()
+                        .is_some_and(|btn| is_pressed(&btn)),
+                    dpad_up: is_pressed(&dpad.up()),
+                    dpad_down: is_pressed(&dpad.down()),
+                    dpad_left: is_pressed(&dpad.left()),
+                    dpad_right: is_pressed(&dpad.right()),
+                    menu: is_pressed(&eg.buttonMenu()),
+                    view: eg.buttonOptions().is_some_and(|btn| is_pressed(&btn)),
                 }
-            }
+            })
         }
 
         #[inline]
         pub fn poll(&self, input: &mut InputState) {
             let snap = self.poll_snapshot();
             input.apply_gamepad_snapshot(&snap);
-        }
-    }
-
-    impl Default for GamepadPoller {
-        fn default() -> Self {
-            Self::new()
         }
     }
 }

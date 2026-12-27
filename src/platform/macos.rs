@@ -1,30 +1,22 @@
-//! Native macOS AppKit window, `CAMetalLayer` host, and keyboard/mouse input capture.
+//! Native macOS AppKit window, `CAMetalLayer` host, and keyboard/mouse input capture
+//! via typed `objc2-app-kit`, `objc2-quartz-core`, `objc2-metal`, and `objc2-foundation` bindings.
 
 #![cfg(target_os = "macos")]
 
-use core::ffi::c_void;
-use core::mem::transmute;
+use objc2::MainThreadMarker;
+use objc2::rc::{Retained, autoreleasepool};
+use objc2_app_kit::{
+    NSApplication, NSApplicationActivationPolicy, NSBackingStoreType, NSEvent, NSEventMask,
+    NSEventModifierFlags, NSEventType, NSWindow, NSWindowStyleMask,
+};
+use objc2_core_foundation::{CGPoint, CGRect, CGSize};
+use objc2_foundation::{NSDefaultRunLoopMode, NSString};
+use objc2_metal::{MTLCreateSystemDefaultDevice, MTLDevice, MTLPixelFormat};
+use objc2_quartz_core::CAMetalLayer;
 
 use crate::math::Vec2;
 use crate::platform::gamepad::GamepadPoller;
-use crate::platform::objc::{
-    AutoreleasePool, CGPoint, CGRect, CGSize, Id, NIL, NSDefaultRunLoopMode, Sel, cls, msg_f64,
-    msg_id, msg_point, msg_rect, msg_u8, msg_u8_isize, msg_u16, msg_usize, msg_void, msg_void_f64,
-    msg_void_id, msg_void_size, msg_void_u8, msg_void_usize, nsstring, nsstring_to_string,
-    objc_msgSend, release, retain, sel,
-};
 use crate::types::{InputState, Key};
-
-#[link(name = "Metal", kind = "framework")]
-unsafe extern "C" {
-    fn MTLCreateSystemDefaultDevice() -> Id;
-}
-
-#[link(name = "AppKit", kind = "framework")]
-unsafe extern "C" {}
-
-#[link(name = "QuartzCore", kind = "framework")]
-unsafe extern "C" {}
 
 #[link(name = "CoreGraphics", kind = "framework")]
 unsafe extern "C" {
@@ -34,51 +26,24 @@ unsafe extern "C" {
     fn CGDisplayShowCursor(display: u32) -> i32;
 }
 
-const NS_WINDOW_STYLE_MASK: usize = (1 << 0) | (1 << 1) | (1 << 2) | (1 << 3); // Titled | Closable | Miniaturizable | Resizable
-const NS_BACKING_STORE_BUFFERED: usize = 2;
-const MTL_PIXEL_FORMAT_BGRA8_UNORM: usize = 80;
-
-const NS_EVENT_LEFT_MOUSE_DOWN: usize = 1;
-const NS_EVENT_LEFT_MOUSE_UP: usize = 2;
-const NS_EVENT_RIGHT_MOUSE_DOWN: usize = 3;
-const NS_EVENT_RIGHT_MOUSE_UP: usize = 4;
-const NS_EVENT_MOUSE_MOVED: usize = 5;
-const NS_EVENT_LEFT_MOUSE_DRAGGED: usize = 6;
-const NS_EVENT_RIGHT_MOUSE_DRAGGED: usize = 7;
-const NS_EVENT_KEY_DOWN: usize = 10;
-const NS_EVENT_KEY_UP: usize = 11;
-const NS_EVENT_FLAGS_CHANGED: usize = 12;
-const NS_EVENT_SCROLL_WHEEL: usize = 22;
-const NS_EVENT_OTHER_MOUSE_DRAGGED: usize = 27;
-
-const NS_EVENT_MODIFIER_SHIFT: usize = 1 << 17;
-const NS_EVENT_MODIFIER_CONTROL: usize = 1 << 18;
-const NS_EVENT_MODIFIER_OPTION: usize = 1 << 19;
-const NS_EVENT_MODIFIER_COMMAND: usize = 1 << 20;
-
 const PRECISE_SCROLL_SCALE: f32 = 0.08;
 const WHEEL_SCROLL_SCALE: f32 = 1.0;
 const MAX_SCROLL_EVENT_DELTA: f32 = 8.0;
 const MAX_MOUSE_EVENT_DELTA: f32 = 120.0;
 const CURSOR_LOCK_SETTLE_EVENTS: u8 = 2;
 
-/// Probes the default system Metal GPU device with zero external crate dependencies.
+/// Probes the default system Metal GPU device via typed `objc2-metal`.
 pub fn probe_device() -> Result<String, String> {
-    let _pool = AutoreleasePool::new();
-    unsafe {
-        let device = MTLCreateSystemDefaultDevice();
-        if device.is_null() {
-            return Err("MTLCreateSystemDefaultDevice returned null".to_string());
-        }
-        let ns_name = msg_id(device, sel(c"name"));
-        let name = nsstring_to_string(ns_name);
-        release(device);
+    autoreleasepool(|_| {
+        let device = MTLCreateSystemDefaultDevice()
+            .ok_or_else(|| "MTLCreateSystemDefaultDevice returned null".to_string())?;
+        let name = device.name().to_string();
         if name.is_empty() {
             Ok("Unknown Metal Device".to_string())
         } else {
             Ok(name)
         }
-    }
+    })
 }
 
 /// Maps macOS virtual key codes (`Carbon/HIToolbox/Events.h`) to `crate::types::Key`.
@@ -180,9 +145,9 @@ fn filter_mouse_delta(
 
 /// Native macOS `NSWindow` hosting a Retina-aware `CAMetalLayer`.
 pub struct PlatformWindow {
-    app: Id,
-    window: Id,
-    metal_layer: Id,
+    app: Retained<NSApplication>,
+    window: Retained<NSWindow>,
+    metal_layer: Retained<CAMetalLayer>,
     drawable_w: u32,
     drawable_h: u32,
     backing_scale: f64,
@@ -194,74 +159,55 @@ pub struct PlatformWindow {
 
 impl PlatformWindow {
     pub fn new(title: &str, width: u32, height: u32) -> Result<Self, String> {
-        let _pool = AutoreleasePool::new();
-        unsafe {
-            let app = msg_id(cls(c"NSApplication"), sel(c"sharedApplication"));
-            if app.is_null() {
-                return Err("NSApplication.sharedApplication returned null".to_string());
-            }
-            // NSApplicationActivationPolicyRegular = 0
-            let _ = msg_u8_isize(app, sel(c"setActivationPolicy:"), 0);
-            msg_void(app, sel(c"finishLaunching"));
+        let mtm = MainThreadMarker::new()
+            .ok_or_else(|| "PlatformWindow must be created on the main thread".to_string())?;
+        autoreleasepool(|_| {
+            let app = NSApplication::sharedApplication(mtm);
+            let _ = app.setActivationPolicy(NSApplicationActivationPolicy::Regular);
+            app.finishLaunching();
 
-            let rect = CGRect {
-                origin: CGPoint { x: 0.0, y: 0.0 },
-                size: CGSize {
-                    width: width.max(64) as f64,
-                    height: height.max(64) as f64,
-                },
+            let rect = CGRect::new(
+                CGPoint::new(0.0, 0.0),
+                CGSize::new(width.max(64) as f64, height.max(64) as f64),
+            );
+            let style_mask = NSWindowStyleMask::Titled
+                | NSWindowStyleMask::Closable
+                | NSWindowStyleMask::Miniaturizable
+                | NSWindowStyleMask::Resizable;
+
+            let window = unsafe {
+                NSWindow::initWithContentRect_styleMask_backing_defer(
+                    mtm.alloc::<NSWindow>(),
+                    rect,
+                    style_mask,
+                    NSBackingStoreType::Buffered,
+                    false,
+                )
             };
 
-            let win_alloc = msg_id(cls(c"NSWindow"), sel(c"alloc"));
-            if win_alloc.is_null() {
-                return Err("NSWindow alloc failed".to_string());
+            unsafe {
+                window.setReleasedWhenClosed(false);
             }
-            let init_win: unsafe extern "C" fn(Id, Sel, CGRect, usize, usize, u8) -> Id =
-                transmute(objc_msgSend as *const ());
-            let window = init_win(
-                win_alloc,
-                sel(c"initWithContentRect:styleMask:backing:defer:"),
-                rect,
-                NS_WINDOW_STYLE_MASK,
-                NS_BACKING_STORE_BUFFERED,
-                0,
-            );
-            if window.is_null() {
-                return Err("NSWindow initWithContentRect failed".to_string());
-            }
+            window.setAcceptsMouseMovedEvents(true);
+            let ns_title = NSString::from_str(title);
+            window.setTitle(&ns_title);
+            window.center();
 
-            msg_void_u8(window, sel(c"setReleasedWhenClosed:"), 0);
-            msg_void_u8(window, sel(c"setAcceptsMouseMovedEvents:"), 1);
-            let ns_title = nsstring(title);
-            msg_void_id(window, sel(c"setTitle:"), ns_title);
-            msg_void(window, sel(c"center"));
+            let content_view = window
+                .contentView()
+                .ok_or_else(|| "NSWindow contentView was null".to_string())?;
 
-            let content_view = msg_id(window, sel(c"contentView"));
-            if content_view.is_null() {
-                release(window);
-                return Err("NSWindow contentView was null".to_string());
-            }
+            let metal_layer = CAMetalLayer::layer();
+            metal_layer.setPixelFormat(MTLPixelFormat::BGRA8Unorm);
+            metal_layer.setFramebufferOnly(true);
+            metal_layer.setMaximumDrawableCount(3);
 
-            let layer_autoreleased = msg_id(cls(c"CAMetalLayer"), sel(c"layer"));
-            if layer_autoreleased.is_null() {
-                release(window);
-                return Err("CAMetalLayer.layer returned null".to_string());
-            }
-            let metal_layer = retain(layer_autoreleased);
+            content_view.setWantsLayer(true);
+            content_view.setLayer(Some(&metal_layer));
 
-            msg_void_usize(
-                metal_layer,
-                sel(c"setPixelFormat:"),
-                MTL_PIXEL_FORMAT_BGRA8_UNORM,
-            );
-            msg_void_u8(metal_layer, sel(c"setFramebufferOnly:"), 1);
-            msg_void_usize(metal_layer, sel(c"setMaximumDrawableCount:"), 3);
-
-            msg_void_u8(content_view, sel(c"setWantsLayer:"), 1);
-            msg_void_id(content_view, sel(c"setLayer:"), metal_layer);
-
-            msg_void_id(window, sel(c"makeKeyAndOrderFront:"), NIL);
-            msg_void_u8(app, sel(c"activateIgnoringOtherApps:"), 1);
+            window.makeKeyAndOrderFront(None);
+            #[allow(deprecated)]
+            app.activateIgnoringOtherApps(true);
 
             let mut win = Self {
                 app,
@@ -277,26 +223,24 @@ impl PlatformWindow {
             };
             win.sync_drawable_size();
             Ok(win)
-        }
+        })
     }
 
-    unsafe fn sync_drawable_size(&mut self) {
-        let mut scale = unsafe { msg_f64(self.window, sel(c"backingScaleFactor")) };
+    fn sync_drawable_size(&mut self) {
+        let mut scale = self.window.backingScaleFactor();
         if !scale.is_finite() || scale <= 0.0 {
             scale = 1.0;
         }
-        let content_view = unsafe { msg_id(self.window, sel(c"contentView")) };
-        let bounds = if !content_view.is_null() {
-            unsafe { msg_rect(content_view, sel(c"bounds")) }
-        } else {
-            CGRect {
-                origin: CGPoint { x: 0.0, y: 0.0 },
-                size: CGSize {
-                    width: self.drawable_w as f64,
-                    height: self.drawable_h as f64,
-                },
-            }
-        };
+        let bounds = self
+            .window
+            .contentView()
+            .map(|view| view.bounds())
+            .unwrap_or_else(|| {
+                CGRect::new(
+                    CGPoint::new(0.0, 0.0),
+                    CGSize::new(self.drawable_w as f64, self.drawable_h as f64),
+                )
+            });
 
         let dw = (bounds.size.width * scale).round().max(1.0);
         let dh = (bounds.size.height * scale).round().max(1.0);
@@ -310,17 +254,8 @@ impl PlatformWindow {
             self.drawable_w = new_w;
             self.drawable_h = new_h;
             self.backing_scale = scale;
-            unsafe {
-                msg_void_f64(self.metal_layer, sel(c"setContentsScale:"), scale);
-                msg_void_size(
-                    self.metal_layer,
-                    sel(c"setDrawableSize:"),
-                    CGSize {
-                        width: dw,
-                        height: dh,
-                    },
-                );
-            }
+            self.metal_layer.setContentsScale(scale);
+            self.metal_layer.setDrawableSize(CGSize::new(dw, dh));
         }
     }
 
@@ -328,43 +263,27 @@ impl PlatformWindow {
         if self.closed {
             return false;
         }
-        let _pool = AutoreleasePool::new();
-        unsafe {
-            if msg_u8(self.window, sel(c"isVisible")) == 0 {
+        autoreleasepool(|_| {
+            if !self.window.isVisible() {
                 self.closed = true;
                 self.set_cursor_locked(false);
                 return false;
             }
 
-            let next_event_fn: unsafe extern "C" fn(Id, Sel, usize, Id, Id, u8) -> Id =
-                transmute(objc_msgSend as *const ());
-            let sel_next = sel(c"nextEventMatchingMask:untilDate:inMode:dequeue:");
-            let sel_send = sel(c"sendEvent:");
-            let sel_type = sel(c"type");
-            let sel_keycode = sel(c"keyCode");
-            let sel_mod = sel(c"modifierFlags");
-            let sel_dx = sel(c"deltaX");
-            let sel_dy = sel(c"deltaY");
-            let sel_scroll_x = sel(c"scrollingDeltaX");
-            let sel_scroll_y = sel(c"scrollingDeltaY");
-            let sel_precise = sel(c"hasPreciseScrollingDeltas");
-            let sel_loc = sel(c"locationInWindow");
-
-            loop {
-                let event =
-                    next_event_fn(self.app, sel_next, usize::MAX, NIL, NSDefaultRunLoopMode, 1);
-                if event.is_null() {
-                    break;
-                }
-
-                let ev_type = msg_usize(event, sel_type);
+            let run_loop_mode = unsafe { NSDefaultRunLoopMode };
+            while let Some(event) = self.app.nextEventMatchingMask_untilDate_inMode_dequeue(
+                NSEventMask::Any,
+                None,
+                run_loop_mode,
+                true,
+            ) {
                 let mut forward_to_app = true;
 
-                match ev_type {
-                    NS_EVENT_KEY_DOWN => {
-                        let code = msg_u16(event, sel_keycode);
-                        let flags = msg_usize(event, sel_mod);
-                        if (flags & NS_EVENT_MODIFIER_COMMAND) != 0 {
+                match event.r#type() {
+                    NSEventType::KeyDown => {
+                        let code = event.keyCode();
+                        let flags = event.modifierFlags();
+                        if flags.contains(NSEventModifierFlags::Command) {
                             if code == 12 || code == 13 {
                                 // Cmd+Q or Cmd+W closes cleanly
                                 self.closed = true;
@@ -379,41 +298,41 @@ impl PlatformWindow {
                             forward_to_app = false;
                         }
                     }
-                    NS_EVENT_KEY_UP => {
-                        let code = msg_u16(event, sel_keycode);
+                    NSEventType::KeyUp => {
+                        let code = event.keyCode();
                         if let Some(key) = map_macos_keycode(code) {
                             input.set_key(key, false);
                         }
                         forward_to_app = false;
                     }
-                    NS_EVENT_FLAGS_CHANGED => {
-                        let flags = msg_usize(event, sel_mod);
-                        input.set_key(Key::Shift, (flags & NS_EVENT_MODIFIER_SHIFT) != 0);
-                        input.set_key(Key::Ctrl, (flags & NS_EVENT_MODIFIER_CONTROL) != 0);
-                        input.set_key(Key::Alt, (flags & NS_EVENT_MODIFIER_OPTION) != 0);
+                    NSEventType::FlagsChanged => {
+                        let flags = event.modifierFlags();
+                        input.set_key(Key::Shift, flags.contains(NSEventModifierFlags::Shift));
+                        input.set_key(Key::Ctrl, flags.contains(NSEventModifierFlags::Control));
+                        input.set_key(Key::Alt, flags.contains(NSEventModifierFlags::Option));
                     }
-                    NS_EVENT_LEFT_MOUSE_DOWN => {
+                    NSEventType::LeftMouseDown => {
                         input.set_mouse_left(true);
-                        self.update_mouse_pos(event, sel_loc, input);
+                        self.update_mouse_pos(&event, input);
                     }
-                    NS_EVENT_LEFT_MOUSE_UP => {
+                    NSEventType::LeftMouseUp => {
                         input.set_mouse_left(false);
-                        self.update_mouse_pos(event, sel_loc, input);
+                        self.update_mouse_pos(&event, input);
                     }
-                    NS_EVENT_RIGHT_MOUSE_DOWN => {
+                    NSEventType::RightMouseDown => {
                         input.set_mouse_right(true);
-                        self.update_mouse_pos(event, sel_loc, input);
+                        self.update_mouse_pos(&event, input);
                     }
-                    NS_EVENT_RIGHT_MOUSE_UP => {
+                    NSEventType::RightMouseUp => {
                         input.set_mouse_right(false);
-                        self.update_mouse_pos(event, sel_loc, input);
+                        self.update_mouse_pos(&event, input);
                     }
-                    NS_EVENT_MOUSE_MOVED
-                    | NS_EVENT_LEFT_MOUSE_DRAGGED
-                    | NS_EVENT_RIGHT_MOUSE_DRAGGED
-                    | NS_EVENT_OTHER_MOUSE_DRAGGED => {
-                        let dx = msg_f64(event, sel_dx);
-                        let dy = msg_f64(event, sel_dy);
+                    NSEventType::MouseMoved
+                    | NSEventType::LeftMouseDragged
+                    | NSEventType::RightMouseDragged
+                    | NSEventType::OtherMouseDragged => {
+                        let dx = event.deltaX();
+                        let dy = event.deltaY();
                         let dragging = input.mouse_left_down || input.mouse_right_down;
                         let delta = filter_mouse_delta(
                             dx,
@@ -427,15 +346,15 @@ impl PlatformWindow {
                         if delta.length_squared() > 4.0 {
                             input.using_gamepad = false;
                         }
-                        self.update_mouse_pos(event, sel_loc, input);
+                        self.update_mouse_pos(&event, input);
                     }
-                    NS_EVENT_SCROLL_WHEEL => {
-                        let precise = msg_u8(event, sel_precise) != 0;
+                    NSEventType::ScrollWheel => {
+                        let precise = event.hasPreciseScrollingDeltas();
                         if precise {
                             input.has_precise_scroll = true;
                         }
-                        let sx = normalize_scroll_delta(msg_f64(event, sel_scroll_x), precise);
-                        let sy = normalize_scroll_delta(msg_f64(event, sel_scroll_y), precise);
+                        let sx = normalize_scroll_delta(event.scrollingDeltaX(), precise);
+                        let sy = normalize_scroll_delta(event.scrollingDeltaY(), precise);
                         input.scroll_delta_x += sx;
                         input.scroll_delta += sy;
                         if sx.abs() > 0.05 || sy.abs() > 0.05 {
@@ -446,21 +365,21 @@ impl PlatformWindow {
                 }
 
                 if forward_to_app {
-                    msg_void_id(self.app, sel_send, event);
+                    self.app.sendEvent(&event);
                 }
             }
 
-            msg_void(self.app, sel(c"updateWindows"));
+            self.app.updateWindows();
             self.sync_drawable_size();
 
-            if msg_u8(self.window, sel(c"isVisible")) == 0 {
+            if !self.window.isVisible() {
                 self.closed = true;
                 self.set_cursor_locked(false);
                 return false;
             }
 
             // Release pointer lock and clear held keys/buttons if window loses key focus.
-            if msg_u8(self.window, sel(c"isKeyWindow")) == 0 {
+            if !self.window.isKeyWindow() {
                 if self.cursor_locked {
                     self.set_cursor_locked(false);
                 }
@@ -473,11 +392,11 @@ impl PlatformWindow {
             input.window_height = self.drawable_h;
             input.cursor_locked = self.cursor_locked;
             true
-        }
+        })
     }
 
-    unsafe fn update_mouse_pos(&self, event: Id, sel_loc: Sel, input: &mut InputState) {
-        let loc = unsafe { msg_point(event, sel_loc) };
+    fn update_mouse_pos(&self, event: &NSEvent, input: &mut InputState) {
+        let loc = event.locationInWindow();
         let scale = self.backing_scale as f32;
         let px = (loc.x as f32) * scale;
         let py = (self.drawable_h as f32) - (loc.y as f32) * scale;
@@ -487,8 +406,8 @@ impl PlatformWindow {
         );
     }
 
-    pub fn metal_layer(&self) -> *mut c_void {
-        self.metal_layer
+    pub fn metal_layer(&self) -> Retained<CAMetalLayer> {
+        self.metal_layer.clone()
     }
 
     pub fn drawable_size(&self) -> (u32, u32) {
@@ -497,11 +416,7 @@ impl PlatformWindow {
 
     pub fn set_cursor_locked(&mut self, locked: bool) {
         // Only engage cursor lock while our window actually holds key focus.
-        let want_locked = if locked {
-            unsafe { msg_u8(self.window, sel(c"isKeyWindow")) != 0 }
-        } else {
-            false
-        };
+        let want_locked = locked && self.window.isKeyWindow();
 
         if want_locked == self.cursor_locked {
             return;
@@ -527,26 +442,17 @@ impl PlatformWindow {
 
 impl Drop for PlatformWindow {
     fn drop(&mut self) {
-        let _pool = AutoreleasePool::new();
-        if self.cursor_locked {
-            self.cursor_locked = false;
-            unsafe {
-                let display = CGMainDisplayID();
-                let _ = CGAssociateMouseAndMouseCursorPosition(1);
-                let _ = CGDisplayShowCursor(display);
+        autoreleasepool(|_| {
+            if self.cursor_locked {
+                self.cursor_locked = false;
+                unsafe {
+                    let display = CGMainDisplayID();
+                    let _ = CGAssociateMouseAndMouseCursorPosition(1);
+                    let _ = CGDisplayShowCursor(display);
+                }
             }
-        }
-        unsafe {
-            if !self.window.is_null() {
-                msg_void(self.window, sel(c"close"));
-                release(self.window);
-                self.window = NIL;
-            }
-            if !self.metal_layer.is_null() {
-                release(self.metal_layer);
-                self.metal_layer = NIL;
-            }
-        }
+            self.window.close();
+        });
     }
 }
 
