@@ -27,7 +27,7 @@ cargo run --release
 
 - The game opens a centered, Retina-aware native Metal window and activates foreground focus automatically.
 - On the **Title** screen, press `Enter`, `Space`, or **Left-Click** to deploy and engage mouse-look cursor lock.
-- Press **`Escape`** at any time during gameplay to unlock the mouse cursor (move/resize the window or switch apps); click back inside the window or press `Escape` again to resume aiming.
+- Press **`Escape`** or **`P`** at any time during gameplay to pause the match (freezes the world, mutes continuous audio, and unlocks the mouse cursor); press **`Escape`**, **`P`**, **`Enter`**, or **Left-Click** to resume, or press **`R`** to restart.
 - Press **`Cmd+Q`** or **`Cmd+W`** (or close the window) to exit cleanly.
 - Optional double-clickable macOS `.app` bundle: place `target/release/orbital-front` at `Orbital Front.app/Contents/MacOS/orbital-front` with a minimal `Info.plist` (`CFBundleExecutable = orbital-front`, `NSHighResolutionCapable = true`).
 
@@ -60,8 +60,8 @@ cargo run --release
 | `T` | Toggle Invert Flight Pitch |
 | `V` | Toggle 3rd-Person / 1st-Person camera |
 | `F3` | Toggle live performance & telemetry HUD overlay |
-| `Escape` | Unlock / re-lock cursor |
-| `R` | Instant rematch on Victory / Defeat screen |
+| `Escape` / `P` | Pause / Resume match (unlocks cursor) |
+| `R` | Instant rematch on Pause / Victory / Defeat screen |
 | `Cmd+Q` / `Cmd+W` | Quit cleanly |
 
 ### Ground Infantry
@@ -120,6 +120,7 @@ Design specifications live in [`agent_prds/`](agent_prds/):
 - `006-size-and-performance-optimization.md` — Cargo release profiles, zero-alloc hot loops, size & frame-time gates
 - `007-hud-design-and-polish.md` — Starfighter avionics, compass tape, active capture widget, damage & off-screen cues
 - `008-movement-animations-and-trackpad-controls.md` — Trackpad/no-mouse controls, movement feel, spring camera & procedural animations
+- `010-pause-menu.md` — Pause/resume simulation freeze, audio mute, cursor unlock, and holographic pause overlay
 
 ## License
 
