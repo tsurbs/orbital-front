@@ -786,6 +786,7 @@ pub struct HudState {
     pub respawn_dots: Vec<RespawnMapDot>,
     pub hovered_spawn_id: Option<usize>,
     pub orbital_spawn_available: bool,
+    pub weather_label: &'static str,
 }
 
 impl Default for HudState {
@@ -873,6 +874,7 @@ impl Default for HudState {
             respawn_dots: Vec::new(),
             hovered_spawn_id: None,
             orbital_spawn_available: false,
+            weather_label: "CLEAR SKIES",
         }
     }
 }
@@ -887,6 +889,8 @@ pub struct SceneSnapshot {
     pub sun_dir: Vec3,
     pub sun_color: [f32; 3],
     pub biome_uniforms: [[f32; 4]; 4],
+    /// `[weather_kind, weather_intensity, lightning_flash, wetness]` (altitude-faded).
+    pub weather_params: [f32; 4],
     pub opaque: Vec<RenderInstance>,
     pub additive: Vec<RenderInstance>,
     pub lights: Vec<PointLight>,
@@ -913,6 +917,7 @@ impl Default for SceneSnapshot {
                 [0.72, 0.52, 0.36, 0.00],
                 [0.005, 0.028, 0.125, 0.43],
             ],
+            weather_params: [0.0; 4],
             opaque: Vec::new(),
             additive: Vec::new(),
             lights: Vec::new(),
@@ -1148,6 +1153,7 @@ pub enum SoundEvent {
     ReentryWhoosh,
     Victory,
     Defeat,
+    Thunder,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -1181,6 +1187,9 @@ pub struct EngineAudioState {
     pub boosting: bool,
     pub altitude: f32,
     pub reentry_intensity: f32,
+    pub weather_wind: f32,
+    pub rain_level: f32,
+    pub sheltered: bool,
     pub muted: bool,
 }
 

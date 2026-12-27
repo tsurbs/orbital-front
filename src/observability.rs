@@ -3,7 +3,9 @@ use std::io::Write;
 use std::path::PathBuf;
 
 use crate::math::Vec3;
-use crate::terrain_math::{BiomeId, MapArchetype, MapOverrides, SymmetryMode, parse_seed_str};
+use crate::terrain_math::{
+    BiomeId, MapArchetype, MapOverrides, SymmetryMode, WeatherKind, parse_seed_str,
+};
 use crate::types::{AltitudeRegime, TelemetrySnapshot};
 
 /// Parsed CLI configuration for ORBITAL FRONT.
@@ -48,6 +50,7 @@ impl Config {
            --seed <u64|text>       Deterministic map/AI seed (default: 42; accepts text e.g. HOTH-7)\n\
            --biome <name>          Override biome: canyon|cryo|volcanic|highland|dusk\n\
            --archetype <name>      Override terrain: canyon|caldera|ridges|archipelago|pass\n\
+           --weather <name>        Override weather: clear|rain|snow|sand|ash\n\
            --symmetry <mode>       Override symmetry: rotational|mirror|asymmetric\n\
            --width <u32>           Viewport / capture width in pixels (default: 1280)\n\
            --height <u32>          Viewport / capture height in pixels (default: 720)\n\
@@ -145,6 +148,13 @@ fn parse_args_slice(args: &[String]) -> Result<Config, String> {
                 cfg.map_overrides.archetype = Some(
                     MapArchetype::from_cli(val)
                         .ok_or_else(|| err_msg("invalid --archetype value: ", val))?,
+                );
+            }
+            "--weather" => {
+                let val = next_val(&mut i, arg)?;
+                cfg.map_overrides.weather = Some(
+                    WeatherKind::from_cli(val)
+                        .ok_or_else(|| err_msg("invalid --weather value: ", val))?,
                 );
             }
             "--symmetry" => {

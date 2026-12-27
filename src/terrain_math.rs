@@ -17,6 +17,7 @@ const SALT_META: u64 = 0x4D41_505F_4D45_5441;
 const SALT_TERRAIN: u64 = 0x4D41_505F_5445_5252;
 const SALT_OBJECTIVES: u64 = 0x4D41_505F_4F42_4A53;
 const SALT_ORBIT: u64 = 0x4D41_505F_4F52_4254;
+const SALT_WEATHER: u64 = 0x4D41_505F_5754_4852;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 #[repr(u8)]
@@ -183,11 +184,121 @@ impl SymmetryMode {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+#[repr(u8)]
+pub enum WeatherKind {
+    #[default]
+    Clear = 0,
+    Rainstorm = 1,
+    Blizzard = 2,
+    Sandstorm = 3,
+    Ashfall = 4,
+}
+
+impl WeatherKind {
+    pub const ALL: [Self; 5] = [
+        Self::Clear,
+        Self::Rainstorm,
+        Self::Blizzard,
+        Self::Sandstorm,
+        Self::Ashfall,
+    ];
+
+    #[inline]
+    pub const fn label(self) -> &'static str {
+        const LABELS: [&str; 5] = [
+            "CLEAR SKIES",
+            "MONSOON STORM",
+            "CRYO BLIZZARD",
+            "DUST STORM",
+            "VOLCANIC ASHFALL",
+        ];
+        LABELS[self as usize]
+    }
+
+    #[inline]
+    pub const fn cli_key(self) -> &'static str {
+        const KEYS: [&str; 5] = ["clear", "rain", "snow", "sand", "ash"];
+        KEYS[self as usize]
+    }
+
+    #[inline]
+    pub const fn next(self) -> Self {
+        Self::ALL[((self as usize) + 1) % Self::ALL.len()]
+    }
+
+    pub fn from_cli(s: &str) -> Option<Self> {
+        const PAIRS: [(&str, u8); 12] = [
+            ("clear", 0),
+            ("calm", 0),
+            ("rain", 1),
+            ("storm", 1),
+            ("monsoon", 1),
+            ("snow", 2),
+            ("blizzard", 2),
+            ("sand", 3),
+            ("dust", 3),
+            ("sandstorm", 3),
+            ("ash", 4),
+            ("ashfall", 4),
+        ];
+        match_cli_table(s, &PAIRS).map(|i| Self::ALL[i as usize])
+    }
+
+    /// Deterministically picks a biome-authentic weather regime from `rng`.
+    pub fn roll_for_biome(biome: BiomeId, rng: &mut Rng) -> Self {
+        const POOLS: [[WeatherKind; 5]; 5] = [
+            // RedCanyon
+            [
+                WeatherKind::Sandstorm,
+                WeatherKind::Sandstorm,
+                WeatherKind::Clear,
+                WeatherKind::Rainstorm,
+                WeatherKind::Clear,
+            ],
+            // CryoTundra
+            [
+                WeatherKind::Blizzard,
+                WeatherKind::Blizzard,
+                WeatherKind::Blizzard,
+                WeatherKind::Clear,
+                WeatherKind::Clear,
+            ],
+            // VolcanicAsh
+            [
+                WeatherKind::Ashfall,
+                WeatherKind::Ashfall,
+                WeatherKind::Ashfall,
+                WeatherKind::Sandstorm,
+                WeatherKind::Clear,
+            ],
+            // VerdantHigh
+            [
+                WeatherKind::Rainstorm,
+                WeatherKind::Rainstorm,
+                WeatherKind::Rainstorm,
+                WeatherKind::Clear,
+                WeatherKind::Clear,
+            ],
+            // DuskSaltFlat
+            [
+                WeatherKind::Sandstorm,
+                WeatherKind::Rainstorm,
+                WeatherKind::Clear,
+                WeatherKind::Blizzard,
+                WeatherKind::Sandstorm,
+            ],
+        ];
+        POOLS[biome as usize][rng.range_usize(0, 5)]
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct MapOverrides {
     pub biome: Option<BiomeId>,
     pub archetype: Option<MapArchetype>,
     pub symmetry: Option<SymmetryMode>,
+    pub weather: Option<WeatherKind>,
 }
 
 /// Compact data-driven visual palette & atmospheric recipe for one planetary biome.
@@ -432,6 +543,7 @@ pub struct MapSpec {
     pub sector_num: u8,
     pub archetype: MapArchetype,
     pub biome: BiomeId,
+    pub weather: WeatherKind,
     pub symmetry: SymmetryMode,
     pub axis_yaw: f32,
     cos_axis: f32,
@@ -475,6 +587,7 @@ impl MapSpec {
         let mut rng_terr = Rng::from_seed(seed ^ SALT_TERRAIN);
         let mut rng_obj = Rng::from_seed(seed ^ SALT_OBJECTIVES);
         let mut rng_orb = Rng::from_seed(seed ^ SALT_ORBIT);
+        let mut rng_wth = Rng::from_seed(seed ^ SALT_WEATHER);
 
         let biome = overrides
             .biome
@@ -482,6 +595,9 @@ impl MapSpec {
         let archetype = overrides
             .archetype
             .unwrap_or(MapArchetype::ALL[rng_meta.range_usize(0, MapArchetype::ALL.len())]);
+        let weather = overrides
+            .weather
+            .unwrap_or_else(|| WeatherKind::roll_for_biome(biome, &mut rng_wth));
         // Random seeds strictly default to 180-degree rotational symmetry for fair Conquest.
         let symmetry = overrides.symmetry.unwrap_or(SymmetryMode::Rotational180);
 
@@ -745,6 +861,7 @@ impl MapSpec {
             sector_num,
             archetype,
             biome,
+            weather,
             symmetry,
             axis_yaw,
             cos_axis,
@@ -1201,7 +1318,7 @@ mod tests {
                         MapOverrides {
                             archetype: Some(arch),
                             symmetry: Some(sym),
-                            biome: None,
+                            ..MapOverrides::default()
                         },
                     );
                     let c0 = Vec2::new(map.command_posts[0].x, map.command_posts[0].z);
