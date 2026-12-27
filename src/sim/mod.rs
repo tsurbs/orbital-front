@@ -4457,4 +4457,187 @@ mod tests {
             "firing starfighter should emit additive wingtip muzzle flashes"
         );
     }
+
+    #[test]
+    fn pause_freezes_simulation_mutes_audio_and_allows_utility_hotkeys() {
+        let mut sim = Simulation::new(210);
+        // Esc / P on Title screen must not enter Paused
+        let mut title_pause = InputState::default();
+        title_pause.set_key(Key::Escape, true);
+        title_pause.set_key(Key::P, true);
+        sim.step(1.0 / 60.0, &title_pause);
+        assert_eq!(sim.game_phase, GamePhase::Title);
+
+        sim.game_phase = GamePhase::Playing;
+        let idle = InputState::default();
+        for _ in 0..30 {
+            sim.step(1.0 / 60.0, &idle);
+        }
+        sim.interact_prompt = Some("[E] BOARD STARFIGHTER".to_string());
+
+        // Press P during Playing -> immediate Paused, cleared interact_prompt, muted audio
+        let mut pause_in = InputState::default();
+        pause_in.set_key(Key::P, true);
+        let (ev, eng) = sim.step(1.0 / 60.0, &pause_in);
+        assert_eq!(sim.game_phase, GamePhase::Paused);
+        assert!(sim.interact_prompt.is_none());
+        assert!(ev.is_empty());
+        assert!(eng.muted, "continuous audio must be muted while paused");
+
+        // Snapshot full simulation state
+        let frozen_time = sim.time;
+        let frozen_player_pos = sim.world.player().position;
+        let frozen_cloud_pos = sim.world.clouds[0].position;
+        let frozen_asteroid_rot = sim.world.asteroids[0].rotation;
+        let frozen_ai_positions: Vec<Vec3> =
+            sim.world.troopers.iter().map(|t| t.position).collect();
+        let frozen_proj_count = sim.world.projectiles.len();
+        let frozen_tickets = (sim.vanguard_tickets, sim.dominion_tickets);
+
+        // Step 60 frames while paused with movement/look inputs -> everything stays completely frozen
+        let mut busy = InputState::default();
+        busy.set_key(Key::W, true);
+        busy.set_key(Key::Space, true);
+        busy.set_key(Key::F, true);
+        busy.mouse_delta = Vec2::new(24.0, -12.0);
+        for _ in 0..60 {
+            let (ev, eng) = sim.step(1.0 / 60.0, &busy);
+            assert!(ev.is_empty());
+            assert!(eng.muted);
+            busy.begin_frame();
+        }
+        assert_eq!(sim.time, frozen_time);
+        assert_eq!(sim.world.player().position, frozen_player_pos);
+        assert_eq!(sim.world.clouds[0].position, frozen_cloud_pos);
+        assert_eq!(sim.world.asteroids[0].rotation, frozen_asteroid_rot);
+        let after_ai_positions: Vec<Vec3> = sim.world.troopers.iter().map(|t| t.position).collect();
+        assert_eq!(after_ai_positions, frozen_ai_positions);
+        assert_eq!(sim.world.projectiles.len(), frozen_proj_count);
+        assert_eq!((sim.vanguard_tickets, sim.dominion_tickets), frozen_tickets);
+
+        // Utility hotkeys (F3, [/], T) still work cleanly while paused without advancing time
+        let base_sens = sim.look_sensitivity;
+        let mut util = InputState::default();
+        util.set_key(Key::F3, true);
+        util.set_key(Key::BracketRight, true);
+        util.set_key(Key::T, true);
+        sim.step(1.0 / 60.0, &util);
+        assert_eq!(sim.game_phase, GamePhase::Paused);
+        assert_eq!(sim.time, frozen_time);
+        assert!(sim.show_telemetry);
+        assert!(sim.look_sensitivity > base_sens);
+        assert!(sim.invert_flight_pitch);
+    }
+
+    #[test]
+    fn pause_resume_variants_prevent_stray_fire_and_r_restarts_match() {
+        let mut sim = Simulation::new(211);
+        sim.game_phase = GamePhase::Playing;
+
+        // Verify Esc pauses and Esc / P / Enter each resume cleanly without firing
+        for resume_key in [Key::Escape, Key::P, Key::Enter] {
+            let mut esc = InputState::default();
+            esc.set_key(Key::Escape, true);
+            sim.step(1.0 / 60.0, &esc);
+            assert_eq!(sim.game_phase, GamePhase::Paused);
+
+            let proj_before = sim.world.projectiles.len();
+            let mut res = InputState::default();
+            res.set_key(resume_key, true);
+            let (ev, eng) = sim.step(1.0 / 60.0, &res);
+            assert_eq!(sim.game_phase, GamePhase::Playing);
+            assert!(!eng.muted);
+            assert!(ev.is_empty());
+            assert_eq!(sim.world.projectiles.len(), proj_before);
+        }
+
+        // Click-to-resume (held across multiple frames) must NEVER fire a stray infantry shot
+        let mut pause_in = InputState::default();
+        pause_in.set_key(Key::P, true);
+        sim.step(1.0 / 60.0, &pause_in);
+        assert_eq!(sim.game_phase, GamePhase::Paused);
+        sim.world.player_mut().fire_cooldown = 0.0;
+        let heat_before = sim.world.player().weapon_heat;
+
+        let mut click = InputState::default();
+        click.set_mouse_left(true);
+        let (ev0, eng0) = sim.step(1.0 / 60.0, &click);
+        assert_eq!(sim.game_phase, GamePhase::Playing);
+        assert!(!eng0.muted);
+        assert!(ev0.is_empty());
+        assert_eq!(sim.world.player().weapon_heat, heat_before);
+
+        // Keep LMB held for 12 more frames -> still zero stray shots
+        click.begin_frame();
+        for _ in 0..12 {
+            sim.step(1.0 / 60.0, &click);
+            assert_eq!(
+                sim.world.player().weapon_heat,
+                heat_before,
+                "holding resume click must not fire a stray infantry bolt"
+            );
+        }
+
+        // Release LMB, let guard finish, then intentional click fires normally
+        click.set_mouse_left(false);
+        for _ in 0..10 {
+            sim.step(1.0 / 60.0, &click);
+        }
+        click.set_mouse_left(true);
+        sim.step(1.0 / 60.0, &click);
+        assert!(
+            sim.world.player().weapon_heat > heat_before,
+            "intentional click after releasing resume click must fire"
+        );
+
+        // Also verify click-to-resume guard while piloting a starfighter
+        let pad_idx = sim
+            .world
+            .starfighters
+            .iter()
+            .position(|s| s.faction == Faction::Vanguard && s.pilot == PilotKind::Parked)
+            .unwrap();
+        let ship_id = sim.world.starfighters[pad_idx].id;
+        sim.world.starfighters[pad_idx].pilot = PilotKind::Player;
+        sim.world.starfighters[pad_idx].fire_cooldown = 0.0;
+        sim.world.starfighters[pad_idx].weapon_heat = 0.0;
+        sim.world.player_mut().in_ship_id = Some(ship_id);
+
+        let mut p_ship = InputState::default();
+        p_ship.set_key(Key::Escape, true);
+        let (_, eng_ship_paused) = sim.step(1.0 / 60.0, &p_ship);
+        assert_eq!(sim.game_phase, GamePhase::Paused);
+        assert!(eng_ship_paused.muted);
+
+        let mut ship_click = InputState::default();
+        ship_click.set_mouse_left(true);
+        sim.step(1.0 / 60.0, &ship_click);
+        assert_eq!(sim.game_phase, GamePhase::Playing);
+        ship_click.begin_frame();
+        for _ in 0..6 {
+            sim.step(1.0 / 60.0, &ship_click);
+            assert_eq!(
+                sim.world.fighter_by_id(ship_id).unwrap().weapon_heat,
+                0.0,
+                "holding resume click in starfighter must not fire stray lasers"
+            );
+        }
+
+        // Press R while Paused -> clean reset_match() preserving user preferences
+        sim.show_telemetry = true;
+        sim.invert_flight_pitch = true;
+        sim.vanguard_tickets = 77;
+        sim.dominion_tickets = 42;
+        sim.game_phase = GamePhase::Paused;
+        let mut restart = InputState::default();
+        restart.set_key(Key::R, true);
+        let (_, eng_restart) = sim.step(1.0 / 60.0, &restart);
+        assert_eq!(sim.game_phase, GamePhase::Playing);
+        assert!(!eng_restart.muted);
+        assert_eq!(sim.vanguard_tickets, INITIAL_TICKETS);
+        assert_eq!(sim.dominion_tickets, INITIAL_TICKETS);
+        assert_eq!(sim.time, 0.0);
+        assert!(sim.show_telemetry);
+        assert!(sim.invert_flight_pitch);
+    }
 }

@@ -2650,6 +2650,7 @@ mod tests {
         for phase in [
             GamePhase::Title,
             GamePhase::Playing,
+            GamePhase::Paused,
             GamePhase::Respawn,
             GamePhase::Victory,
             GamePhase::Defeat,
@@ -2851,6 +2852,64 @@ mod tests {
             }
         }
         assert!(inside_glyphs >= 20, "expected CTA button glyphs");
+    }
+
+    #[test]
+    fn pause_overlay_emits_valid_centered_card_without_overflow() {
+        for &(w, h) in &[(1280.0f32, 720.0f32), (1920.0f32, 1080.0f32)] {
+            let s = clamp(h / 720.0, 0.75, 2.5);
+            let hud = HudState {
+                game_phase: GamePhase::Paused,
+                show_telemetry: false,
+                ..HudState::default()
+            };
+            let mut quads = Vec::new();
+            build_hud_quads(&hud, Vec3::ZERO, w, h, 3.0, &mut quads);
+            assert!(
+                quads.len() > 80 && quads.len() < 800,
+                "unexpected pause HUD quad count {} at {w}x{h}",
+                quads.len()
+            );
+            for q in &quads {
+                assert!(q.rect.iter().all(|v| v.is_finite()));
+                assert!(q.color.iter().all(|v| v.is_finite()));
+                assert!(q.params.iter().all(|v| v.is_finite()));
+            }
+
+            // Locate the centered 620x218 pause card and verify all card glyphs sit cleanly inside
+            let card_x = (w * 0.5) - 310.0 * s;
+            let card_y = (h * 0.5) - 109.0 * s;
+            let card_w = 620.0 * s;
+            let card_h = 218.0 * s;
+            let mut card_glyphs = 0usize;
+            for q in &quads {
+                if q.params[0] == HUD_MODE_GLYPH && q.rect[1] >= card_y - 1.0 {
+                    card_glyphs += 1;
+                    assert!(
+                        q.rect[0] >= card_x + 8.0 * s,
+                        "pause glyph x={} overflowed left edge {} at {w}x{h}",
+                        q.rect[0],
+                        card_x
+                    );
+                    assert!(
+                        q.rect[0] + q.rect[2] <= card_x + card_w - 8.0 * s,
+                        "pause glyph right={} overflowed right edge {} at {w}x{h}",
+                        q.rect[0] + q.rect[2],
+                        card_x + card_w
+                    );
+                    assert!(
+                        q.rect[1] + q.rect[3] <= card_y + card_h - 8.0 * s,
+                        "pause glyph bottom={} overflowed card bottom {} at {w}x{h}",
+                        q.rect[1] + q.rect[3],
+                        card_y + card_h
+                    );
+                }
+            }
+            assert!(
+                card_glyphs >= 90,
+                "expected PAUSED title + buttons + controls glyphs, got {card_glyphs}"
+            );
+        }
     }
 
     #[test]
