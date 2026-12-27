@@ -51,6 +51,18 @@ impl TerrainCollider {
         Self { heights }
     }
 
+    /// Test-only helper to sculpt deterministic synthetic pits, craters, ramps, or ravines.
+    #[cfg(test)]
+    pub fn set_height_fn(&mut self, mut f: impl FnMut(f32, f32) -> f32) {
+        for iz in 0..=TERRAIN_INNER_CELLS {
+            let z = -TERRAIN_INNER_HALF + (iz as f32) * TERRAIN_CELL_STEP;
+            for ix in 0..=TERRAIN_INNER_CELLS {
+                let x = -TERRAIN_INNER_HALF + (ix as f32) * TERRAIN_CELL_STEP;
+                self.heights[iz * TERRAIN_GRID_STRIDE + ix] = f(x, z);
+            }
+        }
+    }
+
     #[inline]
     fn grid_h(&self, ix: usize, iz: usize) -> f32 {
         self.heights

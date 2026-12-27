@@ -272,17 +272,14 @@ pub fn step_projectiles_and_explosions(dt: f32, world: &mut World, state: &mut M
             proj.velocity.y -= grav * dt;
         }
 
-        // Homing guidance for locked concussion missiles
-        if proj.kind == ProjectileKind::Missile
-            && let Some(t_pos) = locked_target_pos(world, proj.homing_target)
+        // Calibrated angularly-clamped homing guidance for locked missiles & rockets (PRD 032)
+        if proj.homing_target.is_some()
+            && matches!(
+                proj.kind,
+                ProjectileKind::Missile | ProjectileKind::Rocket | ProjectileKind::EmpRocket
+            )
         {
-            let speed = proj.velocity.length().max(260.0);
-            let desired_dir = (t_pos - proj.position).normalize_or_zero();
-            let cur_dir = proj.velocity.normalize_or_zero();
-            let new_dir = cur_dir
-                .lerp(desired_dir, clamp(dt * 5.8, 0.0, 1.0))
-                .normalize_or_zero();
-            proj.velocity = new_dir * speed;
+            steer_homing_projectile(&mut proj, dt, world);
         }
 
         let prev_pos = proj.position;
@@ -876,6 +873,57 @@ fn try_bounce_weapon_shot(
     }
     push_exp(explosions, &hit_point, 0.9, &proj.color, 0.14);
     true
+}
+
+/// Calibrated angularly-clamped homing guidance (exact unit-sphere slerp) with seeker FOV
+/// break and ground cover/hill LOS break so missiles track realistically and remain dodgeable.
+#[inline(never)]
+fn steer_homing_projectile(proj: &mut crate::world::Projectile, dt: f32, world: &World) {
+    let max_turn_rate = match proj.kind {
+        ProjectileKind::Missile => 1.45, // ~83 deg/s: realistic curve, dodgeable by barrel roll
+        ProjectileKind::Rocket => 1.25,  // ~72 deg/s: Heavy AV Rocket calibrated tracking
+        ProjectileKind::EmpRocket => 1.65, // ~95 deg/s: Jet EMP Micro-Rocket agile tracking
+        _ => return,
+    };
+    let Some(t_pos) = locked_target_pos(world, proj.homing_target) else {
+        proj.homing_target = None;
+        return;
+    };
+    let to_target = t_pos - proj.position;
+    let dist = to_target.length();
+    if dist < 1e-3 {
+        return;
+    }
+    let desired_dir = to_target / dist;
+    let speed = proj.velocity.length().max(120.0);
+    let cur_dir = proj.velocity / speed;
+    let cos_ang = clamp(cur_dir.dot(desired_dir), -1.0, 1.0);
+    // Seeker gimbal break (~78 deg FOV): hard break / barrel roll shakes lock!
+    if cos_ang < 0.20 {
+        proj.homing_target = None;
+        return;
+    }
+    // Terrain / building cover break for ground & low-altitude engagements
+    if proj.position.y < 1400.0
+        && t_pos.y < 1400.0
+        && dist > 8.0
+        && !world.has_line_of_sight(proj.position, t_pos)
+    {
+        proj.homing_target = None;
+        return;
+    }
+    let angle = cos_ang.acos();
+    let max_step = max_turn_rate * dt;
+    let new_dir = if angle <= max_step || angle < 1e-4 {
+        desired_dir
+    } else {
+        let frac = max_step / angle;
+        let sin_a = angle.sin().max(1e-5);
+        let w0 = ((1.0 - frac) * angle).sin() / sin_a;
+        let w1 = (frac * angle).sin() / sin_a;
+        (cur_dir * w0 + desired_dir * w1).normalize_or_zero()
+    };
+    proj.velocity = new_dir * speed;
 }
 
 #[inline(never)]

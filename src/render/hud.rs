@@ -10,7 +10,7 @@ use crate::render::font::{GLYPH_ADVANCE, GLYPH_H, GLYPH_W, glyph_uv};
 use crate::types::{
     ActiveCaptureHud, AlertSeverity, AltitudeRegime, AwardTier, Faction, GamePhase, HudState,
     InfantryClass, ORBITAL_SPAWN_ID, OffscreenMarkerKind, RadarBlipKind, SubsystemKind,
-    TargetInfoHud, WeaponVariant, respawn_layout,
+    TargetInfoHud, WeaponVariant, menu_layout, respawn_layout,
 };
 
 pub const HUD_MODE_RECT: f32 = 0.0;
@@ -29,7 +29,6 @@ const S11: u8 = 9 << 2; // 1.125
 const S12: u8 = 10 << 2; // 1.250
 const S13: u8 = 11 << 2; // 1.375
 const S15: u8 = 12 << 2; // 1.500
-const S16: u8 = 13 << 2; // 1.625
 const S17: u8 = 14 << 2; // 1.750
 const S18: u8 = 15 << 2; // 1.875
 const S20: u8 = 16 << 2; // 2.000
@@ -955,7 +954,7 @@ pub fn build_hud_quads(
                 draw_expanded_map(&mut b, hud, accent);
             }
         }
-        GamePhase::Paused => draw_pause_overlay(&mut b),
+        GamePhase::Paused => draw_pause_overlay(&mut b, hud),
         GamePhase::Respawn => draw_respawn_overlay(&mut b, hud),
         GamePhase::Victory | GamePhase::Defeat => draw_endgame_overlay(&mut b, hud),
     }
@@ -1348,12 +1347,14 @@ fn draw_world_markers(b: &mut HudBuilder<'_>, hud: &HudState, camera_eye: Vec3) 
     }
 
     // In-world overhead Friend-or-Foe IFF chevrons + mini enemy HP bars
-    let lock_px = if hud.in_ship {
+    let manual_lock_active =
+        hud.has_manual_lock || (hud.in_ship && hud.target_screen_pos.is_some());
+    let lock_px = if manual_lock_active {
         hud.target_screen_pos.map(|tp| (tp.x * vw, tp.y * vh))
     } else {
         None
     };
-    let card_active = !hud.in_ship && hud.target_info.is_some();
+    let card_active = !hud.in_ship && !manual_lock_active && hud.target_info.is_some();
     for m in &hud.iff_markers {
         let Some((px, py)) = b.on_screen(m.screen_pos.x, m.screen_pos.y, 0.03, 0.14) else {
             continue;
@@ -1581,32 +1582,82 @@ fn draw_center_avionics(b: &mut HudBuilder<'_>, hud: &HudState, accent: u32) {
     let target_px = hud
         .target_screen_pos
         .and_then(|tp| b.on_screen(tp.x, tp.y, 0.02, 0.04));
+    let manual_active = hud.has_manual_lock || (hud.in_ship && target_px.is_some());
+    let lf = saturate(hud.missile_lock);
+    let is_locked = lf >= 0.98;
 
-    if let Some((tx, ty)) = target_px {
-        let lf = saturate(hud.missile_lock);
-        let half = lerp(20.0, 14.5, lf);
-        b.box_ui(
-            tx - half,
-            ty - half,
-            half * 2.0,
-            half * 2.0,
-            0,
-            if lf >= 0.95 { RED_ACCENT } else { AMBER_ACCENT },
-            BOX_BRACKETS,
-        );
-        if lf > 0.02 {
-            let ring_col = if lf >= 0.95 {
+    if manual_active {
+        if let Some((tx, ty)) = target_px {
+            let half = lerp(21.0, 15.0, lf);
+            let diam_r = if is_locked {
+                15.5 + b.pulse * 2.0
+            } else {
+                lerp(24.0, 15.5, lf)
+            };
+            let primary_col = if is_locked {
                 b.pulse_col(RED_ACCENT, true)
             } else {
                 AMBER_ACCENT
             };
-            b.arc_at(tx, ty, lerp(27.0, 20.5, lf), ring_col, 0.85, 0.0, lf);
-            if lf >= 0.95 {
-                b.tc1(tx, ty + half + 6.0, RED_ACCENT, "LOCK");
+            b.diamond(tx, ty, diam_r, primary_col, 0.78, false);
+            b.box_ui(
+                tx - half,
+                ty - half,
+                half * 2.0,
+                half * 2.0,
+                0,
+                if is_locked { RED_ACCENT } else { AMBER_ACCENT },
+                BOX_BRACKETS,
+            );
+            let clear_of_reticle = (tx - cx).abs() > 96.0 || (ty - cy).abs() > 86.0;
+            if is_locked {
+                b.diamond(tx, ty, 11.0, AMBER_ACCENT, 0.78, false);
+                b.arc_at(tx, ty, 20.5, primary_col, 0.85, 0.0, 1.0);
+                if clear_of_reticle {
+                    b.set_str("LOCKED [Q]");
+                    b.pill(tx, ty + half + 9.0, RED_ACCENT, -1.0);
+                }
+            } else {
+                b.arc_at(
+                    tx,
+                    ty,
+                    lerp(27.5, 20.5, lf),
+                    AMBER_ACCENT,
+                    0.85,
+                    0.0,
+                    lf.max(0.04),
+                );
+                if clear_of_reticle {
+                    b.set_str("ACQUIRING");
+                    b.pill(tx, ty + half + 9.0, AMBER_ACCENT, -1.0);
+                }
+            }
+            if let Some(ti) = &hud.target_info {
+                draw_target_card(b, ti, tx, ty, lead_px.map_or(-1.0, |(lx, _)| lx));
             }
         }
-        if let Some(ti) = &hud.target_info {
-            draw_target_card(b, ti, tx, ty, lead_px.map_or(-1.0, |(lx, _)| lx));
+
+        // Compact reticle lock progression chip (strictly clear of pitch ladder, flank arcs & interact prompt)
+        let chip_y = cy + 88.0;
+        let chip_col = if is_locked {
+            b.pulse_col(RED_ACCENT, true)
+        } else {
+            AMBER_ACCENT
+        };
+        b.box_ui(
+            cx - 46.0,
+            chip_y,
+            92.0,
+            if is_locked { 16.0 } else { 19.0 },
+            GLASS_DARK,
+            chip_col,
+            BOX_CHIP,
+        );
+        if is_locked {
+            b.tc1(cx, chip_y + 3.5, RED_ACCENT, "LOCKED [Q]");
+        } else {
+            b.tc1(cx, chip_y + 2.5, AMBER_ACCENT, "ACQUIRING");
+            b.bar(cx - 40.0, chip_y + 13.0, 80.0, 3.0, lf, AMBER_ACCENT, 0);
         }
     } else if !hud.in_ship
         && let Some(ti) = &hud.target_info
@@ -1990,7 +2041,7 @@ fn draw_target_card(b: &mut HudBuilder<'_>, ti: &TargetInfoHud, tx: f32, ty: f32
     // [w, h, pad, name_y, hp_y, hp_h, sh_y, sh_h, dist_x, dist_y] for infantry (0) vs ship (1).
     const CFG: [[f32; 10]; 2] = [
         [236.0, 29.0, 8.0, 4.5, 16.0, 4.5, 22.0, 2.5, 228.0, 4.5],
-        [196.0, 42.0, 7.0, 5.0, 16.0, 4.5, 21.5, 3.0, 7.0, 29.0],
+        [222.0, 42.0, 7.0, 5.0, 16.0, 4.5, 21.5, 3.0, 7.0, 29.0],
     ];
     let (vw, vh) = (b.vw, b.vh);
     let (fcol, lcol, pat) = match ti.faction {
@@ -2014,19 +2065,19 @@ fn draw_target_card(b: &mut HudBuilder<'_>, ti: &TargetInfoHud, tx: f32, ty: f32
     let cfg = &CFG[usize::from(is_ship)];
 
     let (x, y, style, bd) = if is_ship {
-        let place_left = tx > vw - 332.0 || (lx > tx + 6.0 && tx > 280.0);
+        let place_left = tx > vw - 358.0 || (lx > tx + 6.0 && tx > 306.0);
         let cx0 = clamp(
-            if place_left { tx - 226.0 } else { tx + 30.0 },
+            if place_left { tx - 252.0 } else { tx + 30.0 },
             120.0,
-            vw - 334.0,
+            vw - 360.0,
         );
         let mut cy0 = clamp(ty - 21.0, 114.0, vh - 196.0);
         let (scx, scy) = (vw * 0.5, vh * 0.5);
-        if (cx0 + 98.0 - scx).abs() < 230.0 && (cy0 + 19.0 - scy).abs() < 45.0 {
+        if (cx0 + 111.0 - scx).abs() < 230.0 && (cy0 + 19.0 - scy).abs() < 45.0 {
             cy0 = (scy - 68.0).max(114.0);
         }
         let (ex, tex) = if place_left {
-            (cx0 + 196.0, tx - 21.0)
+            (cx0 + 222.0, tx - 21.0)
         } else {
             (cx0, tx + 21.0)
         };
@@ -3067,13 +3118,13 @@ fn draw_status_cluster(b: &mut HudBuilder<'_>, hud: &HudState, accent: u32) {
             foot_y,
             TEXT_MUTED,
             if hud.in_ship {
-                "[F] FIRE  [Q] MSL  [T] INV"
+                "[F] FIRE [X] LOCK [Q] MSL"
             } else if hud.in_tank {
-                "[F] CANNON  [Q] COAX  [E] EXIT"
+                "[F] CAN [X] LOCK [Q] MSL"
             } else if hud.player_class == InfantryClass::Jet {
-                "[F] FIRE  [Z] ADS  [C] DASH"
+                "[F] FIRE [X] TGT [C] DASH"
             } else {
-                "[F] FIRE  [Z] ADS  [C] ROLL"
+                "[F] FIRE [X] TGT [Z] ADS"
             },
         );
         b.num1(
@@ -3180,7 +3231,7 @@ fn draw_title_overlay(b: &mut HudBuilder<'_>, hud: &HudState) {
             -46.0,
             S12,
             TEXT_MUTED,
-            "WASD MOVE/FLY   TRACKPAD/IJKL AIM   F/LMB FIRE   Z/ALT ADS   Q/RMB MSL   C ROLL   E BOARD   [/] SENS   T INV",
+            "WASD MOVE/FLY  IJKL/MOUSE AIM  F/LMB FIRE  X LOCK  Q/RMB MSL  Z/ALT ADS  C ROLL  E BOARD  [/] SENS  T INV",
         ),
         (
             -24.0,
@@ -3268,45 +3319,103 @@ fn draw_title_overlay(b: &mut HudBuilder<'_>, hud: &HudState) {
     b.rbox(cx - cta_w * 0.5, cta_y, cta_w, 40.0, cta_col, 5.0, 1.75);
 }
 
-fn draw_pause_overlay(b: &mut HudBuilder<'_>) {
+/// Draws a crisp clickable holographic menu button with distinct hover highlight.
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn draw_menu_button(
+    b: &mut HudBuilder<'_>,
+    r: menu_layout::UiRect,
+    label: &str,
+    fill: u32,
+    hover_fill: u32,
+    border: u32,
+    text_col: u32,
+    sa: u8,
+    hovered: bool,
+) {
+    let bg = if hovered { hover_fill } else { fill };
+    let bd = if hovered {
+        b.pulse_col(border, false)
+    } else {
+        border
+    };
+    b.box_ui(r.x, r.y, r.w, r.h, bg, bd, BOX_PANEL);
+    if hovered {
+        b.rbox(r.x, r.y, r.w, r.h, bd, 3.0, 1.75);
+    }
+    let scale = (sa >> 2) as f32 * 0.125;
+    let ty = r.y + (r.h - GLYPH_H * scale) * 0.5;
+    b.txt(
+        r.x + r.w * 0.5,
+        ty,
+        if hovered { TEXT_WHITE } else { text_col },
+        label,
+        sa | ALIGN_CENTER,
+    );
+}
+
+fn draw_pause_overlay(b: &mut HudBuilder<'_>, hud: &HudState) {
+    let layout = menu_layout::PauseMenuLayout::from_logical(b.vw, b.vh, b.s);
+    let (cx, py) = (b.vw * 0.5, layout.card.y);
     const OPS: [Op; 4] = [
         op_rect(F_VW | F_VH, 0.0, 0.0, 0.0, 0.0, DARK_PILL, 138, 0.0),
         op_panel(
             -310.0,
             0.0,
             620.0,
-            218.0,
+            274.0,
             GLASS_DARK,
             CYAN_ACCENT,
             0,
             BOX_PANEL,
         ),
-        op_rect(0, -180.0, 64.0, 360.0, 2.0, CYAN_ACCENT, 180, 1.0),
-        op_rect(0, -280.0, 172.0, 560.0, 1.0, GLASS_BORDER, 110, 0.0),
+        op_rect(0, -180.0, 60.0, 360.0, 2.0, CYAN_ACCENT, 180, 1.0),
+        op_rect(0, -280.0, 228.0, 560.0, 1.0, GLASS_BORDER, 110, 0.0),
     ];
-    const ROWS: [(f32, u8, u32, &str); 3] = [
-        (22.0, S45, TEXT_WHITE, "PAUSED"),
-        (140.0, S15, AMBER_ACCENT, "[R] RESTART MATCH"),
-        (
-            188.0,
-            S10,
-            TEXT_MUTED,
-            "WASD MOVE/FLY  F/LMB FIRE  Z/ALT ADS  Q/RMB MSL  E BOARD  [/] SENS  T INV",
-        ),
-    ];
-    let (cx, py) = (b.vw * 0.5, b.vh * 0.5 - 109.0);
     b.run_ops(cx, py, 0, &OPS);
-    b.draw_centered_rows(py, &ROWS);
-    b.set_str("[ESC / P / CLICK] RESUME");
-    b.text_box(
-        cx,
-        py + 84.0,
-        38.0,
-        44.0,
+    b.txt(cx, py + 20.0, TEXT_WHITE, "PAUSED", S45 | ALIGN_CENTER);
+
+    let hov = hud.hovered_menu_btn;
+    draw_menu_button(
+        b,
+        layout.resume_btn,
+        "[ESC / P] RESUME",
         0x143D_6BE6,
+        0x1D58_96F2,
         CYAN_ACCENT,
         TEXT_WHITE,
-        tb_meta(BOX_PANEL, ALIGN_CENTER, 12),
+        S13,
+        hov == Some(menu_layout::PauseButton::Resume as u8),
+    );
+    draw_menu_button(
+        b,
+        layout.restart_btn,
+        "[R] RESTART MATCH",
+        0x2B21_0DE0,
+        0x4433_12F0,
+        AMBER_ACCENT,
+        AMBER_ACCENT,
+        S13,
+        hov == Some(menu_layout::PauseButton::Restart as u8),
+    );
+    draw_menu_button(
+        b,
+        layout.main_menu_btn,
+        "[M] MAIN MENU",
+        0x0C1C_30E0,
+        0x1735_57F0,
+        GLASS_BORDER,
+        VANGUARD_LABEL,
+        S13,
+        hov == Some(menu_layout::PauseButton::MainMenu as u8),
+    );
+
+    b.txt(
+        cx,
+        py + 244.0,
+        TEXT_MUTED,
+        "WASD MOVE/FLY  F/LMB FIRE  Z/ALT ADS  Q/RMB MSL  E BOARD  [/] SENS  T INV",
+        S10 | ALIGN_CENTER,
     );
 }
 
@@ -3940,11 +4049,12 @@ fn draw_respawn_overlay(b: &mut HudBuilder<'_>, hud: &HudState) {
 }
 
 fn draw_endgame_overlay(b: &mut HudBuilder<'_>, hud: &HudState) {
+    let layout = menu_layout::EndgameLayout::from_logical(b.vw, b.vh, b.s);
     const OPS: [Op; 4] = [
         op_rect(F_VW | F_VH, 0.0, 0.0, 0.0, 0.0, DARK_PILL, 140, 0.0),
-        op_rect(F_VW, 0.0, 0.0, 0.0, 210.0, GLASS_DARK, 0, 0.0),
+        op_rect(F_VW, 0.0, 0.0, 0.0, 240.0, GLASS_DARK, 0, 0.0),
         op_rect(F_VW, 0.0, 0.0, 0.0, 3.0, 0, 0, 0.0),
-        op_rect(F_VW, 0.0, 207.0, 0.0, 3.0, 0, 0, 0.0),
+        op_rect(F_VW, 0.0, 237.0, 0.0, 3.0, 0, 0, 0.0),
     ];
     const END_CFG: [(u32, &str, &str); 2] = [
         (DOMINION_RED, "DEFEAT", "IRON DOMINION OVERRAN THE SECTOR"),
@@ -3954,23 +4064,22 @@ fn draw_endgame_overlay(b: &mut HudBuilder<'_>, hud: &HudState) {
             "VANGUARD COALITION SECURED THE ORBITAL FRONT",
         ),
     ];
-    const END_ROWS: [(f32, u8, u32, &str, usize); 3] = [
-        (96.0, S17, TEXT_WHITE, "VANGUARD ~00  -  ~00 DOMINION", 0),
+    const END_ROWS: [(f32, u8, u32, &str, usize); 2] = [
+        (94.0, S17, TEXT_WHITE, "VANGUARD ~00  -  ~00 DOMINION", 0),
         (
-            130.0,
+            126.0,
             S13,
             CYAN_ACCENT,
             "KILLS: ~00    CAPTURES: ~00    SUBSYSTEMS: ~00",
             2,
         ),
-        (168.0, S16, AMBER_ACCENT, "[R / ENTER] PLAY AGAIN", 0),
     ];
-    let (cx, by) = (b.vw * 0.5, b.vh * 0.5 - 105.0);
+    let (cx, by) = (b.vw * 0.5, layout.banner.y);
     let (accent, title, sub) = END_CFG[usize::from(hud.game_phase == GamePhase::Victory)];
     b.run_ops(0.0, by, accent, &OPS);
 
-    b.txt(cx, by + 22.0, accent, title, S45 | ALIGN_CENTER);
-    b.txt(cx, by + 64.0, TEXT_WHITE, sub, S15 | ALIGN_CENTER);
+    b.txt(cx, by + 20.0, accent, title, S45 | ALIGN_CENTER);
+    b.txt(cx, by + 62.0, TEXT_WHITE, sub, S15 | ALIGN_CENTER);
     let vals = [
         hud.vanguard_tickets.max(0) as f32,
         hud.dominion_tickets.max(0) as f32,
@@ -3989,6 +4098,30 @@ fn draw_endgame_overlay(b: &mut HudBuilder<'_>, hud: &HudState) {
             "",
         );
     }
+
+    let hov = hud.hovered_menu_btn;
+    draw_menu_button(
+        b,
+        layout.rematch_btn,
+        "[ENTER / R] REMATCH",
+        0x143D_6BE6,
+        0x1E5A_96F4,
+        AMBER_ACCENT,
+        AMBER_ACCENT,
+        S13,
+        hov == Some(menu_layout::EndgameButton::Rematch as u8),
+    );
+    draw_menu_button(
+        b,
+        layout.main_menu_btn,
+        "[M / ESC] MAIN MENU",
+        0x0C1C_30E4,
+        0x1735_57F4,
+        CYAN_ACCENT,
+        TEXT_WHITE,
+        S13,
+        hov == Some(menu_layout::EndgameButton::MainMenu as u8),
+    );
 }
 
 #[cfg(test)]
@@ -4327,11 +4460,12 @@ mod tests {
                 assert!(q.params.iter().all(|v| v.is_finite()));
             }
 
-            // Locate the centered 620x218 pause card and verify all card glyphs sit cleanly inside
-            let card_x = (w * 0.5) - 310.0 * s;
-            let card_y = (h * 0.5) - 109.0 * s;
-            let card_w = 620.0 * s;
-            let card_h = 218.0 * s;
+            // Locate the centered 620x274 pause card via shared layout and verify all card glyphs sit cleanly inside
+            let layout = menu_layout::PauseMenuLayout::from_screen(w, h);
+            let card_x = layout.card.x * s;
+            let card_y = layout.card.y * s;
+            let card_w = layout.card.w * s;
+            let card_h = layout.card.h * s;
             let mut card_glyphs = 0usize;
             for q in &quads {
                 if q.params[0] == HUD_MODE_GLYPH && q.rect[1] >= card_y - 1.0 {
@@ -4358,8 +4492,67 @@ mod tests {
             }
             assert!(
                 card_glyphs >= 90,
-                "expected PAUSED title + buttons + controls glyphs, got {card_glyphs}"
+                "expected PAUSED title + 3 buttons + controls glyphs, got {card_glyphs}"
             );
+        }
+    }
+
+    #[test]
+    fn endgame_overlay_renders_side_by_side_buttons_and_hover_cleanly() {
+        for phase in [GamePhase::Victory, GamePhase::Defeat] {
+            for hovered in [None, Some(0), Some(1)] {
+                for &(w, h) in &[(1280.0f32, 720.0f32), (2560.0f32, 1440.0f32)] {
+                    let s = clamp(h / 720.0, 0.75, 2.5);
+                    let hud = HudState {
+                        game_phase: phase,
+                        vanguard_tickets: if phase == GamePhase::Victory { 84 } else { 0 },
+                        dominion_tickets: if phase == GamePhase::Victory { 0 } else { 61 },
+                        player_kills: 14,
+                        player_captures: 3,
+                        player_subsystems_destroyed: 2,
+                        hovered_menu_btn: hovered,
+                        ..HudState::default()
+                    };
+                    let mut quads = Vec::new();
+                    build_hud_quads(&hud, Vec3::ZERO, w, h, 4.0, &mut quads);
+                    assert!(quads.len() > 80 && quads.len() < 1000);
+                    let layout = menu_layout::EndgameLayout::from_screen(w, h);
+                    let by = layout.banner.y * s;
+                    let bh = layout.banner.h * s;
+                    let mut rematch_glyphs = 0usize;
+                    let mut menu_glyphs = 0usize;
+                    let rb = layout.rematch_btn;
+                    let mb = layout.main_menu_btn;
+                    for q in &quads {
+                        assert!(q.rect.iter().all(|v| v.is_finite()));
+                        if q.params[0] == HUD_MODE_GLYPH && q.rect[1] >= by - 1.0 {
+                            assert!(q.rect[1] + q.rect[3] <= by + bh - 4.0 * s);
+                            if q.rect[0] >= rb.x * s
+                                && q.rect[0] + q.rect[2] <= (rb.x + rb.w) * s
+                                && q.rect[1] >= rb.y * s
+                                && q.rect[1] + q.rect[3] <= (rb.y + rb.h) * s
+                            {
+                                rematch_glyphs += 1;
+                            }
+                            if q.rect[0] >= mb.x * s
+                                && q.rect[0] + q.rect[2] <= (mb.x + mb.w) * s
+                                && q.rect[1] >= mb.y * s
+                                && q.rect[1] + q.rect[3] <= (mb.y + mb.h) * s
+                            {
+                                menu_glyphs += 1;
+                            }
+                        }
+                    }
+                    assert!(
+                        rematch_glyphs >= 14,
+                        "expected REMATCH button glyphs inside rect, got {rematch_glyphs}"
+                    );
+                    assert!(
+                        menu_glyphs >= 14,
+                        "expected MAIN MENU button glyphs inside rect, got {menu_glyphs}"
+                    );
+                }
+            }
         }
     }
 
@@ -5393,6 +5586,69 @@ mod tests {
                     strip_glyphs >= 20,
                     "Redeploy weapon strip must render PRIMARY [R] and both weapon names for {cls:?} (got {strip_glyphs})"
                 );
+            }
+        }
+    }
+
+    #[test]
+    fn manual_target_lock_hud_distinguishes_none_acquiring_and_locked_states_across_modes() {
+        let tgt_info = TargetInfoHud {
+            name: "DOMINION HOVER TANK",
+            faction: Faction::Dominion,
+            health_frac: 0.72,
+            shield_frac: 0.45,
+            distance_m: 118.0,
+            closing_speed: 14.0,
+            is_subsystem: false,
+        };
+        for (in_ship, in_tank) in [(true, false), (false, true), (false, false)] {
+            let base = HudState {
+                game_phase: GamePhase::Playing,
+                in_ship,
+                in_tank,
+                player_class: InfantryClass::Heavy,
+                has_manual_lock: false,
+                missile_lock: 0.0,
+                target_screen_pos: None,
+                lead_pip_screen_pos: None,
+                target_info: None,
+                ..HudState::default()
+            };
+            let mut acq = base.clone();
+            acq.has_manual_lock = true;
+            acq.missile_lock = 0.48;
+            acq.target_screen_pos = Some(Vec2::new(0.54, 0.46));
+            acq.lead_pip_screen_pos = Some(Vec2::new(0.57, 0.45));
+            acq.target_info = Some(tgt_info);
+
+            let mut locked = acq.clone();
+            locked.missile_lock = 1.0;
+
+            for &(w, h) in &[(1280.0f32, 720.0f32), (1920.0, 1080.0)] {
+                let mut q_base = Vec::new();
+                let mut q_acq = Vec::new();
+                let mut q_locked = Vec::new();
+                build_hud_quads(&base, Vec3::ZERO, w, h, 1.0, &mut q_base);
+                build_hud_quads(&acq, Vec3::ZERO, w, h, 1.0, &mut q_acq);
+                build_hud_quads(&locked, Vec3::ZERO, w, h, 1.0, &mut q_locked);
+
+                assert!(
+                    q_acq.len() > q_base.len() + 30,
+                    "Acquiring manual lock must emit diamond, chip, lead pip & card ({} vs {})",
+                    q_acq.len(),
+                    q_base.len()
+                );
+                assert!(
+                    q_locked.len() > q_base.len() + 30,
+                    "Full manual lock must emit locked diamond, LOCKED [Q] badge & card ({} vs {})",
+                    q_locked.len(),
+                    q_base.len()
+                );
+                for q in q_base.iter().chain(q_acq.iter()).chain(q_locked.iter()) {
+                    assert!(q.rect.iter().all(|v| v.is_finite()));
+                    assert!(q.color.iter().all(|v| v.is_finite()));
+                    assert!(q.params.iter().all(|v| v.is_finite()));
+                }
             }
         }
     }

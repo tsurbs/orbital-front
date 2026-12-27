@@ -15,6 +15,11 @@ use crate::world::World;
 /// Walkable slope cosine limits: `46°` for infantry, `38°` for Hover Tanks.
 pub const INFANTRY_MAX_SLOPE_COS: f32 = 0.694_658_4; // cos(46 deg)
 pub const TANK_MAX_SLOPE_COS: f32 = 0.788_010_8; // cos(38 deg)
+/// Downhill cliff-lip / slide-in hazard slope limits: `38°` for infantry, `32°` for Hover Tanks.
+pub const INFANTRY_DROP_SLOPE_COS: f32 = 0.788_010_8; // cos(38 deg)
+pub const TANK_DROP_SLOPE_COS: f32 = 0.848_048_1; // cos(32 deg)
+const LAVA_RIM_SLOPE_COS: f32 = 0.829_037_6; // cos(34 deg)
+const BASIN_CHECK_SLOPE_COS: f32 = 0.866_025_4; // cos(30 deg)
 pub const INFANTRY_STEP_HEIGHT: f32 = 0.62;
 pub const TANK_STEP_HEIGHT: f32 = 0.95;
 
@@ -226,7 +231,11 @@ pub fn move_and_slide_infantry(
             };
 
             // Check steep hill intrusion: block uphill motion into cliffs > 46 deg & slide along contour!
+            // Ignore steep drop-offs strictly BELOW flat rim ground so units can always step away from a cliff edge.
+            let uphill_steep_wall =
+                fp.center_normal.y < slope_cos_lim || fp.steepest_y >= fp.center_y - 0.02;
             if !on_artificial_deck
+                && uphill_steep_wall
                 && fp.steepest_normal.y < slope_cos_lim
                 && (pos.y <= fp.max_y + 0.15 || pos.y <= fp.center_y + 0.15)
             {
@@ -503,7 +512,10 @@ pub fn move_and_slide_tank(
         let on_pad = pad_y.is_some_and(|py| py >= fp.center_y - 0.15);
         let over_liquid = fp.max_y <= liq_floor + 0.15;
 
-        if !on_pad && !over_liquid && fp.steepest_normal.y < TANK_MAX_SLOPE_COS {
+        let tank_uphill_steep =
+            fp.center_normal.y < TANK_MAX_SLOPE_COS || fp.steepest_y >= fp.center_y - 0.05;
+        if !on_pad && !over_liquid && tank_uphill_steep && fp.steepest_normal.y < TANK_MAX_SLOPE_COS
+        {
             let slide_n =
                 Vec3::new(fp.steepest_normal.x, 0.0, fp.steepest_normal.z).normalize_or_zero();
             let step_h = Vec3::new(pos.x - prev_pos.x, 0.0, pos.z - prev_pos.z);
@@ -1367,84 +1379,238 @@ pub fn probe_ground_obstacle(
         }
     }
 
-    // 5. Steep unwalkable terrain faces ahead (starting at capsule/hull edge, with lateral flanks)
-    if min_slope_cos > 0.0 && origin.y < 1400.0 && best_t > 0.4 {
-        let first_t = if is_vehicle { 2.0f32 } else { 0.65f32 };
-        let step = if is_vehicle { 2.8f32 } else { 1.45f32 };
-        let span = (best_t - first_t).max(0.0);
-        let steps = ((span / step).ceil() as usize).clamp(0, 7) + 1;
-        let dt_s = if steps > 1 {
-            span / ((steps - 1) as f32)
-        } else {
-            0.0
-        };
-        let right = Vec3::new(-dir.z, 0.0, dir.x);
-        let flank_off = if is_vehicle {
-            inflate_r * 0.85
-        } else {
-            inflate_r * 0.95
+    // 5. Steep unwalkable uphill cliffs, downhill pit/cliff drop-offs, and lava rim margins
+    if min_slope_cos > 0.0
+        && origin.y < 1400.0
+        && best_t > 0.4
+        && let Some((t, normal)) =
+            probe_terrain_surface_hazard(world, origin, dir, best_t, inflate_r, min_slope_cos, true)
+    {
+        record_hit(dir, t, normal, &mut best_t, &mut best_n, &mut hit);
+    }
+
+    hit.then_some((best_t, best_n))
+}
+
+/// Evaluates whether a single terrain sample `(sx, sz)` along horizontal ray `dir` represents a
+/// steep downhill cliff-lip / slide-in pit drop-off, an unclimbable steep-walled depression, or a
+/// lava crater rim margin. Returns an outward horizontal rim normal pointing away from the hazard.
+#[allow(clippy::too_many_arguments)]
+#[inline]
+fn eval_drop_or_lava_hazard(
+    world: &World,
+    orig_ty: f32,
+    dir: Vec3,
+    sx: f32,
+    sz: f32,
+    sy: f32,
+    sn: Vec3,
+    is_vehicle: bool,
+    min_slope_cos: f32,
+    submerged_water: bool,
+    lava_level: Option<f32>,
+) -> Option<Vec3> {
+    let eff_sy = if is_vehicle {
+        sy.max(world.map.liquid_level.unwrap_or(f32::NEG_INFINITY))
+    } else {
+        sy
+    };
+    let drop = orig_ty - eff_sy;
+    let down_dot = dir.x * sn.x + dir.z * sn.z;
+
+    let drop_thresh = if is_vehicle { 4.0 } else { 2.8 };
+    let drop_slope_cos = if is_vehicle {
+        TANK_DROP_SLOPE_COS
+    } else {
+        INFANTRY_DROP_SLOPE_COS
+    };
+
+    // 1. Touching ANY unwalkable cliff face (>46 deg inf / >38 deg tank) overlooking a real drop:
+    //    triggers the moment the sample steps lower onto the unwalkable face (drop > 0.05m, even
+    //    grazing a corner onto an adjacent pit wall!), or contour-skirting level with orig_ty.
+    let unwalkable_lip = !submerged_water
+        && sn.y < min_slope_cos
+        && (drop > 0.05 || (down_dot >= -0.25 && eff_sy <= orig_ty + 0.25))
+        && {
+            let beyond = if is_vehicle { 6.5 } else { 3.5 };
+            let sn_h = Vec3::new(sn.x, 0.0, sn.z).normalize_or_zero();
+            let probe_dir = if sn_h.length_sq() > 0.25 { sn_h } else { dir };
+            let (by, _) = world.terrain.sample(
+                &world.map,
+                sx + probe_dir.x * beyond,
+                sz + probe_dir.z * beyond,
+            );
+            let eff_by = if is_vehicle {
+                by.max(world.map.liquid_level.unwrap_or(f32::NEG_INFINITY))
+            } else {
+                by
+            };
+            orig_ty - eff_by >= drop_thresh || eff_sy - eff_by >= drop_thresh
         };
 
-        'terrain_steps: for i in 0..steps {
-            let t = (first_t + (i as f32) * dt_s).min(best_t);
-            if t >= best_t && i > 0 {
-                break;
-            }
-            let cx = origin.x + dir.x * t;
-            let cz = origin.z + dir.z * t;
-            let samples: [(f32, f32); 3] = [
-                (cx, cz),
-                (cx + right.x * flank_off, cz + right.z * flank_off),
-                (cx - right.x * flank_off, cz - right.z * flank_off),
-            ];
-            let water_bed_limit = if !is_vehicle
-                && matches!(
-                    world.map.liquid_kind,
-                    crate::terrain_math::LiquidKind::Water
-                        | crate::terrain_math::LiquidKind::IceWater
-                ) {
-                world.map.liquid_level.map(|ly| ly + 0.25)
-            } else {
+    // 2. Sharp steep downhill cliff lip / slide-in pit rim (>38 deg inf / >32 deg tank)
+    let steep_drop = !unwalkable_lip
+        && !submerged_water
+        && drop >= drop_thresh
+        && sn.y < drop_slope_cos
+        && down_dot >= -0.25;
+
+    // 3. Descending into a steep-walled depression whose continuation hits an unclimbable face
+    let basin_drop = !unwalkable_lip
+        && !steep_drop
+        && !submerged_water
+        && drop >= (if is_vehicle { 3.0 } else { 2.0 })
+        && down_dot >= -0.15
+        && sn.y < BASIN_CHECK_SLOPE_COS
+        && {
+            let beyond = if is_vehicle { 8.0 } else { 4.5 };
+            let (by, bn) =
+                world
+                    .terrain
+                    .sample(&world.map, sx + dir.x * beyond, sz + dir.z * beyond);
+            bn.y < min_slope_cos && by < orig_ty - drop_thresh * 0.75
+        };
+
+    // 4. Molten lava & steep volcanic crater rim margin (never blocks climbing UPHILL out of lava!)
+    let lava_rim = lava_level.is_some_and(|ly| {
+        let moving_up_out = orig_ty < ly + 0.65 && sy > orig_ty + 0.15;
+        !moving_up_out
+            && (sy < ly + 0.85 || (sy < ly + 2.5 && sn.y < LAVA_RIM_SLOPE_COS && down_dot >= -0.15))
+    });
+
+    if !unwalkable_lip && !steep_drop && !basin_drop && !lava_rim {
+        return None;
+    }
+
+    // Outward rim normal points BACK away from the pit/cliff/lava onto safe high ground.
+    let horiz_sq = sn.x * sn.x + sn.z * sn.z;
+    if horiz_sq > 0.02 {
+        let away = Vec3::new(-sn.x, 0.0, -sn.z).normalize_or_zero();
+        if away.dot(dir) < -0.05 {
+            Some(away)
+        } else {
+            Some(-dir)
+        }
+    } else {
+        Some(-dir)
+    }
+}
+
+/// Shared zero-allocation terrain ray sampler for uphill cliffs (`include_uphill = true`),
+/// downhill pit/cliff drop-offs, steep-walled depressions, and lava rim margins.
+#[allow(clippy::too_many_arguments)]
+#[inline(never)]
+fn probe_terrain_surface_hazard(
+    world: &World,
+    origin: Vec3,
+    dir: Vec3,
+    max_t: f32,
+    inflate_r: f32,
+    min_slope_cos: f32,
+    include_uphill: bool,
+) -> Option<(f32, Vec3)> {
+    if origin.y >= 1400.0 || max_t <= 0.4 || world.arch.is_indoor_base {
+        return None;
+    }
+    let is_vehicle = inflate_r > 1.8;
+    let first_t = if is_vehicle { 1.8f32 } else { 0.35f32 };
+    let step = if is_vehicle { 2.6f32 } else { 1.15f32 };
+    let span = (max_t - first_t).max(0.0);
+    let steps = ((span / step).ceil() as usize).clamp(0, 7) + 1;
+    let dt_s = if steps > 1 {
+        span / ((steps - 1) as f32)
+    } else {
+        0.0
+    };
+    let right = Vec3::new(-dir.z, 0.0, dir.x);
+    let flank_off = if is_vehicle {
+        inflate_r * 0.85
+    } else {
+        inflate_r * 0.95
+    };
+    let (orig_ty, _) = world.terrain.sample(&world.map, origin.x, origin.z);
+
+    let water_bed_limit = if !is_vehicle
+        && matches!(
+            world.map.liquid_kind,
+            crate::terrain_math::LiquidKind::Water | crate::terrain_math::LiquidKind::IceWater
+        ) {
+        world.map.liquid_level.map(|ly| ly + 0.25)
+    } else {
+        None
+    };
+    let lava_level =
+        if !is_vehicle && world.map.liquid_kind == crate::terrain_math::LiquidKind::Lava {
+            world.map.liquid_level
+        } else {
+            None
+        };
+
+    for i in 0..steps {
+        let t = (first_t + (i as f32) * dt_s).min(max_t);
+        let cx = origin.x + dir.x * t;
+        let cz = origin.z + dir.z * t;
+        let samples: [(f32, f32); 3] = [
+            (cx, cz),
+            (cx + right.x * flank_off, cz + right.z * flank_off),
+            (cx - right.x * flank_off, cz - right.z * flank_off),
+        ];
+        for &(sx, sz) in &samples {
+            let (sy, sn) = world.terrain.sample(&world.map, sx, sz);
+            let submerged_water = water_bed_limit.is_some_and(|wl| sy < wl);
+            let uphill_steep = include_uphill
+                && !submerged_water
+                && sn.y < min_slope_cos
+                && (dir.x * sn.x + dir.z * sn.z) < -0.05;
+            let drop_n = if uphill_steep {
                 None
+            } else {
+                eval_drop_or_lava_hazard(
+                    world,
+                    orig_ty,
+                    dir,
+                    sx,
+                    sz,
+                    sy,
+                    sn,
+                    is_vehicle,
+                    min_slope_cos,
+                    submerged_water,
+                    lava_level,
+                )
             };
-            let lava_limit =
-                if !is_vehicle && world.map.liquid_kind == crate::terrain_math::LiquidKind::Lava {
-                    world.map.liquid_level.map(|ly| ly - 0.30)
-                } else {
-                    None
-                };
-            let feet_y = origin.y - 0.72;
-            for &(sx, sz) in &samples {
-                let (sy, sn) = world.terrain.sample(&world.map, sx, sz);
-                let submerged_water = water_bed_limit.is_some_and(|wl| sy < wl);
-                let steep_hit = !submerged_water
-                    && sn.y < min_slope_cos
-                    && (dir.x * sn.x + dir.z * sn.z) < -0.05;
-                let lava_hit = lava_limit.is_some_and(|ll| sy < ll && sy < feet_y - 0.10);
-                if steep_hit || lava_hit {
-                    let on_deck = landing_pad_support_y(world, sx, sz)
-                        .is_some_and(|py| py >= sy - 0.15)
-                        || world
-                            .arch
-                            .ground_floor_y(sx, sz)
-                            .is_some_and(|ay| ay >= sy - 0.15);
-                    if !on_deck {
-                        let normal = if lava_hit && !steep_hit {
-                            if sn.x * sn.x + sn.z * sn.z > 0.02 {
-                                sn
-                            } else {
-                                -dir
-                            }
-                        } else {
-                            sn
-                        };
-                        record_hit(dir, t, normal, &mut best_t, &mut best_n, &mut hit);
-                        break 'terrain_steps;
-                    }
+            if uphill_steep || drop_n.is_some() {
+                let on_deck = landing_pad_support_y(world, sx, sz)
+                    .is_some_and(|py| py >= sy - 0.15)
+                    || world
+                        .arch
+                        .ground_floor_y(sx, sz)
+                        .is_some_and(|ay| ay >= sy - 0.15);
+                if !on_deck {
+                    let normal = drop_n.unwrap_or(sn);
+                    return Some((t, normal));
                 }
             }
         }
     }
+    None
+}
 
-    hit.then_some((best_t, best_n))
+/// Zero-allocation downhill cliff-lip, pit-rim, steep-basin, and lava-rim hazard probe.
+/// Never triggers on gentle walkable downhill slopes, artificial decks, or shallow water.
+/// Returns earliest `(hit_dist, outward_rim_normal)`.
+#[inline(never)]
+pub fn probe_terrain_drop_hazard(
+    world: &World,
+    origin: Vec3,
+    dir_xz: Vec3,
+    max_t: f32,
+    inflate_r: f32,
+    min_slope_cos: f32,
+) -> Option<(f32, Vec3)> {
+    let dir = Vec3::new(dir_xz.x, 0.0, dir_xz.z).normalize_or_zero();
+    if dir.length_sq() < 0.5 || max_t <= 0.4 {
+        return None;
+    }
+    probe_terrain_surface_hazard(world, origin, dir, max_t, inflate_r, min_slope_cos, false)
 }
