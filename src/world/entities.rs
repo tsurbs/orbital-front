@@ -5,6 +5,8 @@ use crate::types::{Faction, InfantryClass, MeshId, SubsystemKind};
 pub const CAPITAL_SHIELD_MAX: f32 = 800.0;
 pub const CAPITAL_HULL_MAX: f32 = 2000.0;
 pub const MAX_SECONDARY_AMMO: i32 = 4;
+pub const MAX_CLOAK_DURATION: f32 = 6.0;
+pub const CLOAK_DETECT_DIST: f32 = 8.0;
 
 #[derive(Debug, Clone)]
 pub struct CommandPostState {
@@ -274,6 +276,7 @@ pub struct Trooper {
     pub sprinting: bool,
     pub aiming: bool,
     pub jet_fuel: f32,
+    pub cloak_timer: f32,
     pub walk_phase: f32,
     pub hit_flash: f32,
     pub spawn_invuln_timer: f32,
@@ -341,6 +344,7 @@ impl Trooper {
             sprinting: false,
             aiming: false,
             jet_fuel: 1.0,
+            cloak_timer: 0.0,
             walk_phase: 0.0,
             hit_flash: 0.0,
             spawn_invuln_timer: 0.0,
@@ -378,6 +382,17 @@ impl Trooper {
         self.fire_cooldown = 0.0;
         self.ammo = MAX_SECONDARY_AMMO;
         self.resupply_timer = 0.0;
+        self.cloak_timer = 0.0;
+    }
+
+    #[inline]
+    pub fn is_cloaked(&self) -> bool {
+        self.cloak_timer > 0.0
+    }
+
+    #[inline]
+    pub fn is_hidden_from_at(&self, dist: f32) -> bool {
+        self.cloak_timer > 0.0 && dist > CLOAK_DETECT_DIST
     }
 
     #[inline]
@@ -415,6 +430,8 @@ impl Trooper {
             InfantryClass::Heavy => 10.0,
             InfantryClass::Marksman => 12.6,
             InfantryClass::Engineer => 13.2,
+            InfantryClass::Jet => 12.8,
+            InfantryClass::Infiltrator => 13.8,
         };
         let firing_mul = if self.class == InfantryClass::Heavy && self.recoil_timer > 0.0 {
             0.84
@@ -433,12 +450,19 @@ impl Trooper {
 
     /// Applies damage to shields first, then health. Returns `(shield_hit, killed)`.
     pub fn take_damage(&mut self, amount: f32) -> (bool, bool) {
+        self.take_damage_with_shield_mul(amount, 1.0)
+    }
+
+    /// Applies damage with an optional shield multiplier (e.g. `1.5x` for EMP ordnance).
+    pub fn take_damage_with_shield_mul(&mut self, amount: f32, shield_mul: f32) -> (bool, bool) {
         if !self.alive || self.spawn_invuln_timer > 0.0 {
             return (false, false);
         }
+        self.cloak_timer = 0.0;
         self.shield_regen_delay = 3.2;
         self.hit_flash = 0.22;
-        let (shield_hit, killed) = absorb_shield_health(&mut self.health, &mut self.shield, amount);
+        let (shield_hit, killed) =
+            absorb_shield_health_mul(&mut self.health, &mut self.shield, amount, shield_mul);
         if killed {
             self.alive = false;
             self.respawn_timer = if self.is_player { 3.5 } else { 4.5 };
@@ -784,12 +808,24 @@ impl HoverTank {
 
 #[inline(never)]
 fn absorb_shield_health(health: &mut f32, shield: &mut f32, amount: f32) -> (bool, bool) {
+    absorb_shield_health_mul(health, shield, amount, 1.0)
+}
+
+#[inline(never)]
+fn absorb_shield_health_mul(
+    health: &mut f32,
+    shield: &mut f32,
+    amount: f32,
+    shield_mul: f32,
+) -> (bool, bool) {
     let mut rem = amount;
     let shield_hit = *shield > 0.0;
     if shield_hit {
-        let abs = (*shield).min(rem);
+        let mul = shield_mul.max(0.01);
+        let eff_shield_dmg = rem * mul;
+        let abs = (*shield).min(eff_shield_dmg);
         *shield -= abs;
-        rem -= abs;
+        rem = (rem - abs / mul).max(0.0);
     }
     if rem > 0.0 {
         *health = (*health - rem).max(0.0);
@@ -803,8 +839,10 @@ pub enum ProjectileKind {
     HeavyBolt,
     SniperBolt,
     ScatterPellet,
+    SuppressedBolt,
     Grenade,
     Rocket,
+    EmpRocket,
     FighterLaser,
     Missile,
     TankShell,
@@ -851,44 +889,55 @@ impl Projectile {
                     | ProjectileKind::HeavyBolt
                     | ProjectileKind::SniperBolt
                     | ProjectileKind::ScatterPellet
+                    | ProjectileKind::SuppressedBolt
             )
     }
 
-    /// Precision headshot multiplier (`1.6x` Marksman sniper bolt, `1.4x` other infantry bolts).
+    /// Precision headshot multiplier (`1.6x` Marksman, `1.5x` Infiltrator, `1.4x` other infantry).
     #[inline]
     pub const fn headshot_multiplier(&self) -> f32 {
-        if matches!(self.kind, ProjectileKind::SniperBolt) {
-            1.6
-        } else {
-            1.4
+        match self.kind {
+            ProjectileKind::SniperBolt => 1.6,
+            ProjectileKind::SuppressedBolt => 1.5,
+            _ => 1.4,
         }
     }
 
-    /// Anti-armor multiplier vs Hover Tanks (`Rocket: 2.0x`, `TankShell: 1.5x`, `Missile: 1.35x`).
+    /// Bonus damage multiplier vs shields (`EmpRocket: 1.5x`).
+    #[inline]
+    pub const fn shield_multiplier(&self) -> f32 {
+        match self.kind {
+            ProjectileKind::EmpRocket => 1.5,
+            _ => 1.0,
+        }
+    }
+
+    /// Anti-armor multiplier vs Hover Tanks (`Rocket: 2.0x`, `EmpRocket/TankShell: 1.5x`, `Missile/SuppressedBolt: 1.35x`).
     #[inline]
     pub const fn armor_multiplier_tank(&self) -> f32 {
         match self.kind {
             ProjectileKind::Rocket => 2.0,
-            ProjectileKind::TankShell => 1.5,
-            ProjectileKind::Missile => 1.35,
+            ProjectileKind::TankShell | ProjectileKind::EmpRocket => 1.5,
+            ProjectileKind::Missile | ProjectileKind::SuppressedBolt => 1.35,
             _ => 1.0,
         }
     }
 
-    /// Anti-armor multiplier vs Starfighters (`Rocket: 2.0x`).
+    /// Anti-armor multiplier vs Starfighters (`Rocket: 2.0x`, `EmpRocket: 1.5x`).
     #[inline]
     pub const fn armor_multiplier_ship(&self) -> f32 {
         match self.kind {
             ProjectileKind::Rocket => 2.0,
+            ProjectileKind::EmpRocket => 1.5,
             _ => 1.0,
         }
     }
 
-    /// Bonus damage multiplier vs Capital Cruiser Subsystems (`Missile: 1.35x`).
+    /// Bonus damage multiplier vs Capital Cruiser Subsystems (`Missile/SuppressedBolt: 1.35x`).
     #[inline]
     pub const fn subsystem_multiplier(&self) -> f32 {
         match self.kind {
-            ProjectileKind::Missile => 1.35,
+            ProjectileKind::Missile | ProjectileKind::SuppressedBolt => 1.35,
             _ => 1.0,
         }
     }

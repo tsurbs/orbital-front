@@ -686,18 +686,29 @@ impl World {
         aim_dir: Vec3,
         faction: Faction,
     ) -> Option<BoardingCandidate> {
-        // Priority 1: Nearest empty (parked) ship within 22 m (friendly, neutral, or enemy!)
+        // Priority 1: Nearest empty (parked) ship within 22 m (33 m hijack for Infiltrator!)
+        let hijack_mul = if self
+            .troopers
+            .first()
+            .is_some_and(|p| p.class == InfantryClass::Infiltrator)
+        {
+            1.5
+        } else {
+            1.0
+        };
         let mut best_parked: Option<(usize, f32, BoardingKind)> = None;
         for (idx, ship) in self.starfighters.iter().enumerate() {
             if !ship.alive || ship.pilot != PilotKind::Parked {
                 continue;
             }
+            let is_enemy = ship.faction != faction && ship.faction != Faction::Neutral;
+            let max_d = if is_enemy { 22.0 * hijack_mul } else { 22.0 };
             let d = ship.position.distance(pos);
-            if d <= 22.0 && best_parked.is_none_or(|(_, bd, _)| d < bd) {
-                let kind = if ship.faction == faction || ship.faction == Faction::Neutral {
-                    BoardingKind::BoardParked
-                } else {
+            if d <= max_d && best_parked.is_none_or(|(_, bd, _)| d < bd) {
+                let kind = if is_enemy {
                     BoardingKind::HijackEnemy
+                } else {
+                    BoardingKind::BoardParked
                 };
                 best_parked = Some((idx, d, kind));
             }
@@ -798,6 +809,15 @@ impl World {
         pos: Vec3,
         faction: Faction,
     ) -> Option<TankBoardingCandidate> {
+        let hijack_mul = if self
+            .troopers
+            .first()
+            .is_some_and(|p| p.class == InfantryClass::Infiltrator)
+        {
+            1.5
+        } else {
+            1.0
+        };
         let mut best_parked: Option<(usize, f32, BoardingKind)> = None;
         let mut best_allied: Option<(usize, f32)> = None;
         for (idx, tank) in self.hover_tanks.iter().enumerate() {
@@ -806,13 +826,17 @@ impl World {
             }
             let d = tank.position.distance(pos);
             match tank.pilot {
-                PilotKind::Parked if d <= 14.0 && best_parked.is_none_or(|(_, bd, _)| d < bd) => {
-                    let kind = if tank.faction == faction || tank.faction == Faction::Neutral {
-                        BoardingKind::BoardParked
-                    } else {
-                        BoardingKind::HijackEnemy
-                    };
-                    best_parked = Some((idx, d, kind));
+                PilotKind::Parked => {
+                    let is_enemy = tank.faction != faction && tank.faction != Faction::Neutral;
+                    let max_d = if is_enemy { 14.0 * hijack_mul } else { 14.0 };
+                    if d <= max_d && best_parked.is_none_or(|(_, bd, _)| d < bd) {
+                        let kind = if is_enemy {
+                            BoardingKind::HijackEnemy
+                        } else {
+                            BoardingKind::BoardParked
+                        };
+                        best_parked = Some((idx, d, kind));
+                    }
                 }
                 PilotKind::Ai
                     if tank.faction == faction
