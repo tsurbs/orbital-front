@@ -437,6 +437,16 @@ pub struct TargetInfoHud {
     pub is_subsystem: bool,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct IffMarker {
+    pub screen_pos: Vec2,
+    pub faction: Faction,
+    pub health_frac: f32,
+    pub distance_m: f32,
+    pub is_vehicle: bool,
+    pub is_aimed: bool,
+}
+
 impl Default for TargetInfoHud {
     fn default() -> Self {
         Self {
@@ -580,6 +590,7 @@ pub struct HudState {
     pub active_capture: Option<ActiveCaptureHud>,
     pub damage_indicators: Vec<DamageIndicator>,
     pub target_info: Option<TargetInfoHud>,
+    pub iff_markers: Vec<IffMarker>,
     pub offscreen_markers: Vec<OffscreenMarker>,
     pub combat_alerts: Vec<CombatAlert>,
     pub score_popups: Vec<ScorePopup>,
@@ -661,6 +672,7 @@ impl Default for HudState {
             active_capture: None,
             damage_indicators: Vec::new(),
             target_info: None,
+            iff_markers: Vec::new(),
             offscreen_markers: Vec::new(),
             combat_alerts: Vec::new(),
             score_popups: Vec::new(),

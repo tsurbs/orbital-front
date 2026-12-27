@@ -31,6 +31,7 @@ const S15: u8 = 12 << 2; // 1.500
 const S16: u8 = 13 << 2; // 1.625
 const S17: u8 = 14 << 2; // 1.750
 const S18: u8 = 15 << 2; // 1.875
+const S20: u8 = 16 << 2; // 2.000
 const S25: u8 = 20 << 2; // 2.500
 const S45: u8 = 36 << 2; // 4.500
 const S52: u8 = 42 << 2; // 5.250
@@ -104,6 +105,9 @@ const VANGUARD_LABEL: u32 = 12;
 const DOMINION_LABEL: u32 = 13;
 const DARK_PILL: u32 = 14;
 const TRACK_BG: u32 = 15;
+const HOSTILE_RED: u32 = 0xFF38_38FA; // [1.0, 0.22, 0.22, 0.98]
+const ALLY_TEAL: u32 = 0x3DF5_ADF5; // [0.24, 0.96, 0.68, 0.96]
+const ALLY_CHEVRON: u32 = 0x42D8_FFB8; // subtle cyan-blue upward chevron (~0.72 alpha)
 
 const PALETTE: [u32; 16] = [
     0x0000_0000,
@@ -423,6 +427,17 @@ impl<'a> HudBuilder<'a> {
     }
 
     #[inline(never)]
+    fn hp_col(&self, hp_frac: f32) -> u32 {
+        if hp_frac > 0.60 {
+            GREEN_ACCENT
+        } else if hp_frac > 0.30 {
+            AMBER_ACCENT
+        } else {
+            self.pulse_col(HOSTILE_RED, true)
+        }
+    }
+
+    #[inline(never)]
     fn measure_n(&self, len: usize, scale: f32) -> f32 {
         if len == 0 {
             0.0
@@ -562,9 +577,10 @@ impl<'a> HudBuilder<'a> {
     }
 
     /// Curved reticle-flanking gauge centered at 9 o'clock (`!right`) or 3 o'clock (`right`).
-    /// `alpha == 0` uses full starfighter `TRACK_BG` + `fill`; `> 0` scales both for infantry.
+    /// `alpha == 0` uses full `TRACK_BG` + `fill`; `> 0` scales both for dimmed/secondary arcs.
     #[inline(never)]
-    fn flank_arc(&mut self, r: f32, right: bool, frac: f32, fill: u32, alpha: u8) {
+    #[allow(clippy::too_many_arguments)]
+    fn flank_arc(&mut self, r: f32, inner: f32, right: bool, frac: f32, fill: u32, alpha: u8) {
         let (cx, cy) = (self.vw * 0.5, self.vh * 0.5);
         let span = if r > 55.0 { 0.25 } else { 70.0 / 360.0 };
         let start = if right { PI * 0.5 } else { PI * 1.5 } - span * PI;
@@ -573,14 +589,14 @@ impl<'a> HudBuilder<'a> {
         } else {
             (ca(TRACK_BG, alpha >> 1), ca(fill, alpha))
         };
-        self.arc_at(cx, cy, r, bg, 0.91, start, span);
+        self.arc_at(cx, cy, r, bg, inner, start, span);
         let sw = span * saturate(frac);
         self.arc_at(
             cx,
             cy,
             r,
             fg,
-            0.91,
+            inner,
             if right {
                 start + (span - sw) * TAU
             } else {
@@ -588,6 +604,27 @@ impl<'a> HudBuilder<'a> {
             },
             sw,
         );
+    }
+
+    #[inline(never)]
+    fn low_hp_badge(&mut self, ax: f32, y: f32, hp: f32, hp_frac: f32) {
+        if hp_frac < 0.35 {
+            let crit = hp_frac <= 0.30;
+            let bd = self.pulse_col(if crit { HOSTILE_RED } else { AMBER_ACCENT }, true);
+            let bg = if crit { 0x3D08_0AD6 } else { 0x331C_05CC };
+            let tc = if crit { 0xFFDB_D6FA } else { 0xFFEB_B3FA };
+            self.fmt_buf("HP ~00", &[hp.max(0.0)], "");
+            self.text_box(
+                ax,
+                y,
+                17.0,
+                12.0,
+                bg,
+                bd,
+                tc,
+                tb_meta(BOX_CHIP, ALIGN_RIGHT, 10),
+            );
+        }
     }
 
     #[inline(never)]
@@ -1255,6 +1292,8 @@ fn draw_altitude_ribbon(b: &mut HudBuilder<'_>, hud: &HudState, accent: u32) {
 fn draw_world_markers(b: &mut HudBuilder<'_>, hud: &HudState, camera_eye: Vec3) {
     let (vw, vh) = (b.vw, b.vh);
 
+    let mut cp_pts = [(0.0f32, 0.0f32); 5];
+    let mut cp_n = 0usize;
     for cp in &hud.command_posts {
         let Some((px, py)) = cp
             .screen_pos
@@ -1262,6 +1301,10 @@ fn draw_world_markers(b: &mut HudBuilder<'_>, hud: &HudState, camera_eye: Vec3) 
         else {
             continue;
         };
+        if cp_n < 5 {
+            cp_pts[cp_n] = (px, py);
+            cp_n += 1;
+        }
         let col = faction_col(cp.owner);
         b.diamond(px, py, 8.5, col, 0.625, true);
         if cp.contested {
@@ -1269,6 +1312,62 @@ fn draw_world_markers(b: &mut HudBuilder<'_>, hud: &HudState, camera_eye: Vec3) 
         }
         b.tc1(px, py - 3.5, TEXT_WHITE, CP_LABELS[cp.id.min(4)]);
         b.pill(px, py + 11.5, col, (cp.world_pos - camera_eye).length());
+    }
+
+    // In-world overhead Friend-or-Foe IFF chevrons + mini enemy HP bars
+    let lock_px = if hud.in_ship {
+        hud.target_screen_pos.map(|tp| (tp.x * vw, tp.y * vh))
+    } else {
+        None
+    };
+    let card_active = !hud.in_ship && hud.target_info.is_some();
+    for m in &hud.iff_markers {
+        let Some((px, py)) = b.on_screen(m.screen_pos.x, m.screen_pos.y, 0.03, 0.14) else {
+            continue;
+        };
+        let near_cp = cp_pts[..cp_n]
+            .iter()
+            .any(|&(cx, cy)| (px - cx).abs() < 26.0 && (py - cy).abs() < 26.0);
+        let near_lock =
+            lock_px.is_some_and(|(lx, ly)| (px - lx).abs() < 24.0 && (py - ly).abs() < 24.0);
+        let in_card = card_active
+            && (px - vw * 0.5).abs() < 124.0
+            && py > vh * 0.5 + 38.0
+            && py < vh * 0.5 + 84.0;
+        if near_cp || near_lock || in_card {
+            continue;
+        }
+        if m.faction == Faction::Dominion {
+            let sz = if m.is_vehicle { 6.5 } else { 5.25 };
+            b.chevron(px, py + 0.5, 0.0, 1.0, sz + 1.25, 3.25, DARK_PILL);
+            b.chevron(px, py, 0.0, 1.0, sz, 1.85, HOSTILE_RED);
+            if m.is_vehicle {
+                b.diamond(px, py - sz - 1.5, 2.25, HOSTILE_RED, 0.0, true);
+            }
+            if m.health_frac < 0.98 || m.distance_m <= 75.0 || m.is_aimed {
+                let (bw, bh) = if m.is_vehicle {
+                    (32.0, 3.5)
+                } else {
+                    (24.0, 3.0)
+                };
+                let by = py - sz - if m.is_vehicle { 8.5 } else { 5.5 };
+                b.rect(
+                    px - bw * 0.5 - 1.0,
+                    by - 1.0,
+                    bw + 2.0,
+                    bh + 2.0,
+                    DARK_PILL,
+                    1.0,
+                );
+                b.bar(px - bw * 0.5, by, bw, bh, m.health_frac, HOSTILE_RED, 0);
+            }
+        } else if m.faction == Faction::Vanguard {
+            b.chevron(px, py - 4.5, 0.0, -1.0, 5.75, 2.8, ca(DARK_PILL, 150));
+            b.chevron(px, py - 5.0, 0.0, -1.0, 5.0, 1.6, ALLY_CHEVRON);
+            if m.health_frac < 0.75 {
+                b.bar(px - 10.0, py - 11.0, 20.0, 2.5, m.health_frac, ALLY_TEAL, 0);
+            }
+        }
     }
 
     let focus_px = hud
@@ -1363,16 +1462,30 @@ fn draw_center_avionics(b: &mut HudBuilder<'_>, hud: &HudState, accent: u32) {
     ];
 
     let (cx, cy) = (b.vw * 0.5, b.vh * 0.5);
+    let aim_faction = if !hud.in_ship {
+        hud.target_info.map(|ti| ti.faction)
+    } else if let (Some(ti), Some(tp)) = (hud.target_info, hud.target_screen_pos)
+        && (tp.x - 0.5).abs() < 0.055
+        && (tp.y - 0.5).abs() < 0.075
+    {
+        Some(ti.faction)
+    } else {
+        None
+    };
     let ret_col = if hud.weapon_overheated {
         RED_ACCENT
     } else {
-        accent
+        match aim_faction {
+            Some(Faction::Dominion) => HOSTILE_RED,
+            Some(Faction::Vanguard) => ALLY_TEAL,
+            _ => accent,
+        }
     };
 
     if hud.in_ship {
         draw_starfighter_horizon_and_arcs(b, hud, cx, cy, accent, ret_col);
     } else {
-        draw_infantry_reticle_and_arcs(b, hud, cx, cy, accent, ret_col);
+        draw_infantry_reticle_and_arcs(b, hud, cx, cy, accent, ret_col, aim_faction);
     }
 
     let dmg_r = if hud.in_ship { 96.0 } else { 86.0 };
@@ -1600,17 +1713,24 @@ fn draw_starfighter_horizon_and_arcs(
 
     let boost_col = b.boost_col(hud);
     let heat_col = b.heat_col(hud);
+    let hp_frac = saturate(hud.player_health / hud.player_max_health.max(1.0));
+    let sh_frac = saturate(hud.player_shield / hud.player_max_shield.max(1.0));
 
+    // Left vitality arcs: outer cyan Shield + bold Hull HP + cleanly tucked inner Boost
     b.flank_arc(
-        76.0,
+        76.5,
+        0.955,
         false,
-        hud.player_shield / hud.player_max_shield.max(1.0),
+        sh_frac,
         CYAN_ACCENT,
-        0,
+        if sh_frac > 0.01 { 0 } else { 88 },
     );
-    b.flank_arc(67.0, false, hud.boost, boost_col, 0);
-    b.flank_arc(76.0, true, hud.throttle, accent, 0);
-    b.flank_arc(67.0, true, hud.weapon_heat, heat_col, 0);
+    b.flank_arc(69.5, 0.908, false, hp_frac, b.hp_col(hp_frac), 0);
+    b.flank_arc(59.5, 0.945, false, hud.boost, boost_col, 0);
+    b.low_hp_badge(cx - 82.0, cy - 36.0, hud.player_health, hp_frac);
+
+    b.flank_arc(76.0, 0.92, true, hud.throttle, accent, 0);
+    b.flank_arc(67.0, 0.91, true, hud.weapon_heat, heat_col, 0);
 
     draw_flight_pill(b, false, hud.speed, hud.is_boosting, boost_col);
     draw_flight_pill(
@@ -1629,6 +1749,7 @@ fn draw_infantry_reticle_and_arcs(
     cy: f32,
     accent: u32,
     ret_col: u32,
+    aim_faction: Option<Faction>,
 ) {
     const MARKSMAN_OPS: [Op; 2] = [
         op_line(-24.0, -7.0, -24.0, 7.0, 1.25, 0, 0),
@@ -1636,38 +1757,59 @@ fn draw_infantry_reticle_and_arcs(
     ];
     let ads = saturate(hud.ads_factor);
     let gap = lerp(8.0, 2.75, ads) + saturate(hud.fire_bloom) * 13.0 + hud.weapon_heat * 6.0;
-    let (len, thick) = (lerp(9.0, 6.5, ads), lerp(2.0, 1.5, ads));
+    let is_hostile = aim_faction == Some(Faction::Dominion);
+    let is_ally = aim_faction == Some(Faction::Vanguard);
+    let (len, thick) = (
+        lerp(9.0, 6.5, ads),
+        lerp(2.0, 1.5, ads) + if is_hostile { 0.4 } else { 0.0 },
+    );
 
     for k in 0..2u8 {
         let s = if k == 0 { -1.0 } else { 1.0 };
         b.line(cx + s * gap, cy, cx + s * (gap + len), cy, thick, ret_col);
         b.line(cx, cy + s * gap, cx, cy + s * (gap + len), thick, ret_col);
     }
-    b.circle(cx, cy, lerp(2.0, 1.5, ads), TEXT_WHITE, 0.0);
+    let dot_col = if is_hostile {
+        HOSTILE_RED
+    } else if is_ally {
+        ALLY_TEAL
+    } else {
+        TEXT_WHITE
+    };
+    b.circle(cx, cy, lerp(2.0, 1.5, ads), dot_col, 0.0);
+    if is_ally {
+        b.diamond(cx, cy, 8.5, ALLY_TEAL, 0.76, false);
+    }
 
     if hud.player_class == InfantryClass::Marksman && ads > 0.25 {
         b.run_ops(cx, cy, ca(accent, (ads * 166.0) as u8), &MARKSMAN_OPS);
     }
 
+    let hp_frac = saturate(hud.player_health / hud.player_max_health.max(1.0));
     let sh_frac = saturate(hud.player_shield / hud.player_max_shield.max(1.0));
+    // Left dual vitality arcs: bold Health arc + sleek outer cyan Shield arc
     b.flank_arc(
-        46.0,
+        68.0,
+        0.95,
         false,
         sh_frac,
         CYAN_ACCENT,
-        if sh_frac < 0.95 { 224 } else { 64 },
+        if sh_frac > 0.01 { 235 } else { 80 },
     );
+    b.flank_arc(60.0, 0.89, false, hp_frac, b.hp_col(hp_frac), 0);
+    b.low_hp_badge(cx - 74.0, cy - 8.5, hud.player_health, hp_frac);
 
     let heat = saturate(hud.weapon_heat);
     b.flank_arc(
-        46.0,
+        60.0,
+        0.91,
         true,
         heat,
         b.heat_col(hud),
         if hud.weapon_overheated || heat > 0.08 {
             235
         } else {
-            56
+            64
         },
     );
 }
@@ -1678,28 +1820,44 @@ fn draw_infantry_reticle_and_arcs(
 fn draw_target_card(b: &mut HudBuilder<'_>, ti: &TargetInfoHud, tx: f32, ty: f32, lx: f32) {
     // [w, h, pad, name_y, hp_y, hp_h, sh_y, sh_h, dist_x, dist_y] for infantry (0) vs ship (1).
     const CFG: [[f32; 10]; 2] = [
-        [152.0, 25.0, 6.0, 4.0, 14.5, 3.5, 19.0, 2.25, 146.0, 4.0],
-        [164.0, 42.0, 7.0, 5.0, 16.0, 4.5, 21.5, 3.0, 7.0, 29.0],
+        [236.0, 29.0, 8.0, 4.5, 16.0, 4.5, 22.0, 2.5, 228.0, 4.5],
+        [196.0, 42.0, 7.0, 5.0, 16.0, 4.5, 21.5, 3.0, 7.0, 29.0],
     ];
     let (vw, vh) = (b.vw, b.vh);
-    let fcol = faction_col(ti.faction);
+    let (fcol, lcol, pat) = match ti.faction {
+        Faction::Dominion => (
+            HOSTILE_RED,
+            0xFF6E_6EFF,
+            if tx >= 0.0 {
+                "[FOE] ~s"
+            } else {
+                "HOSTILE // ~s"
+            },
+        ),
+        Faction::Vanguard => (
+            ALLY_TEAL,
+            ALLY_TEAL,
+            if tx >= 0.0 { "[ALLY] ~s" } else { "ALLY // ~s" },
+        ),
+        Faction::Neutral => (faction_col(ti.faction), TEXT_WHITE, "~s"),
+    };
     let is_ship = tx >= 0.0;
     let cfg = &CFG[usize::from(is_ship)];
 
     let (x, y, style, bd) = if is_ship {
-        let place_left = tx > vw - 300.0 || (lx > tx + 6.0 && tx > 260.0);
+        let place_left = tx > vw - 332.0 || (lx > tx + 6.0 && tx > 280.0);
         let cx0 = clamp(
-            if place_left { tx - 194.0 } else { tx + 30.0 },
+            if place_left { tx - 226.0 } else { tx + 30.0 },
             120.0,
-            vw - 302.0,
+            vw - 334.0,
         );
         let mut cy0 = clamp(ty - 21.0, 114.0, vh - 196.0);
         let (scx, scy) = (vw * 0.5, vh * 0.5);
-        if (cx0 + 82.0 - scx).abs() < 214.0 && (cy0 + 19.0 - scy).abs() < 45.0 {
+        if (cx0 + 98.0 - scx).abs() < 230.0 && (cy0 + 19.0 - scy).abs() < 45.0 {
             cy0 = (scy - 68.0).max(114.0);
         }
         let (ex, tex) = if place_left {
-            (cx0 + 164.0, tx - 21.0)
+            (cx0 + 196.0, tx - 21.0)
         } else {
             (cx0, tx + 21.0)
         };
@@ -1708,13 +1866,16 @@ fn draw_target_card(b: &mut HudBuilder<'_>, ti: &TargetInfoHud, tx: f32, ty: f32
         }
         (cx0, cy0, BOX_PANEL, fcol)
     } else {
-        (vw * 0.5 - 76.0, vh * 0.5 + 44.0, BOX_CHIP, fcol)
+        (vw * 0.5 - 118.0, vh * 0.5 + 48.0, BOX_PANEL, fcol)
     };
 
     let (w, h, pad) = (cfg[0], cfg[1], cfg[2]);
     let bw = w - pad * 2.0;
     b.box_ui(x, y, w, h, GLASS_DARK, bd, style);
-    b.t1(x + pad, y + cfg[3], faction_label_col(ti.faction), ti.name);
+    if !is_ship {
+        b.rect(x + 1.0, y + 1.0, 3.0, h - 2.0, fcol, 1.0);
+    }
+    b.fmt_txt(x + pad, y + cfg[3], lcol, S10, pat, &[], ti.name);
     b.bar(x + pad, y + cfg[4], bw, cfg[5], ti.health_frac, fcol, 0);
     if is_ship || ti.shield_frac > 0.01 {
         b.bar(
@@ -2073,20 +2234,20 @@ fn draw_stat_row(
     val: f32,
     pat: &str,
 ) {
-    let seg = dy < 50.0;
-    let (px, y) = (b.vw - 298.0, b.vh - 148.0 + dy);
+    let seg = dy < 35.0;
+    let (px, y) = (b.vw - 302.0, b.vh - 164.0 + dy);
     b.t1(px + 12.0, y, col, lbl);
     b.bar(
-        px + 42.0,
+        px + 44.0,
         y - 0.5,
         186.0,
-        if seg { 8.5 } else { 6.5 },
+        if seg { 7.0 } else { 6.0 },
         frac,
         col,
         if seg { 5 << 1 } else { 0 },
     );
     b.num1(
-        px + 271.0,
+        px + 275.0,
         y,
         if seg { TEXT_WHITE } else { TEXT_MUTED },
         S10 | ALIGN_RIGHT,
@@ -2099,17 +2260,19 @@ fn draw_stat_row(
     );
 }
 
-/// Sleek redesigned bottom-right Status & Loadout Cluster with segmented bars, ordnance, and contextual hints.
+/// Sleek redesigned bottom-right Status & Loadout Cluster with prominent 2.0x HP headline,
+/// separated cyan Shield bar, thick segmented HP gauge, ordnance, and contextual hints.
 fn draw_status_cluster(b: &mut HudBuilder<'_>, hud: &HudState, accent: u32) {
-    const OPS: [Op; 2] = [
-        op_panel(0.0, 0.0, 282.0, 132.0, GLASS_BG, 0, 0, BOX_PANEL),
-        op_rect(0, 10.0, 87.0, 262.0, 19.0, GLASS_DARK, 194, 2.5),
+    const OPS: [Op; 3] = [
+        op_panel(0.0, 0.0, 286.0, 148.0, GLASS_BG, 0, 0, BOX_PANEL),
+        op_rect(0, 10.0, 36.0, 266.0, 30.0, GLASS_DARK, 214, 2.5),
+        op_rect(0, 10.0, 99.0, 266.0, 19.0, GLASS_DARK, 194, 2.5),
     ];
-    let (px, py) = (b.vw - 298.0, b.vh - 148.0);
+    let (px, py) = (b.vw - 302.0, b.vh - 164.0);
     b.run_ops(px, py, accent, &OPS);
     b.txt(
         px + 12.0,
-        py + 9.0,
+        py + 8.0,
         accent,
         if hud.in_ship {
             "STARFIGHTER"
@@ -2122,8 +2285,8 @@ fn draw_status_cluster(b: &mut HudBuilder<'_>, hud: &HudState, accent: u32) {
     let reg_col = ALT_BANDS[regime_idx(hud.regime)].2;
     b.set_str(hud.regime.label());
     b.text_box(
-        px + 272.0,
-        py + 7.0,
+        px + 276.0,
+        py + 6.5,
         14.0,
         12.0,
         GLASS_DARK,
@@ -2132,27 +2295,38 @@ fn draw_status_cluster(b: &mut HudBuilder<'_>, hud: &HudState, accent: u32) {
         tb_meta(BOX_CHIP, ALIGN_RIGHT, 8),
     );
 
+    // Cleanly separated cyan Shield bar directly above prominent HP strip
     draw_stat_row(
         b,
-        28.0,
+        24.5,
         "SHD",
         CYAN_ACCENT,
         hud.player_shield / hud.player_max_shield.max(1.0),
         hud.player_shield,
         "~00",
     );
-    let hp_frac = hud.player_health / hud.player_max_health.max(1.0);
-    let hp_col = if hp_frac > 0.5 {
-        GREEN_ACCENT
-    } else if hp_frac > 0.25 {
-        AMBER_ACCENT
-    } else {
-        RED_ACCENT
-    };
-    draw_stat_row(b, 43.0, "HP", hp_col, hp_frac, hud.player_health, "~00");
+
+    // Prominent 2.0x HP headline + thick high-contrast segmented bar
+    let hp_frac = saturate(hud.player_health / hud.player_max_health.max(1.0));
+    let hp_col = b.hp_col(hp_frac);
+    b.rect(px + 10.0, py + 36.0, 3.0, 30.0, hp_col, 1.0);
+    if hp_frac <= 0.30 {
+        b.rbox(px + 10.0, py + 36.0, 266.0, 30.0, hp_col, 2.5, 1.25);
+    }
+    b.txt(px + 18.0, py + 47.0, hp_col, "HP", S11);
+    b.bar(px + 44.0, py + 44.0, 168.0, 14.0, hp_frac, hp_col, 5 << 1);
+    b.num1(
+        px + 271.0,
+        py + 44.0,
+        hp_col,
+        S20 | ALIGN_RIGHT,
+        "~00",
+        hud.player_health.max(0.0),
+    );
+
     draw_stat_row(
         b,
-        59.0,
+        72.0,
         "WPN",
         b.heat_col(hud),
         hud.weapon_heat,
@@ -2170,9 +2344,9 @@ fn draw_status_cluster(b: &mut HudBuilder<'_>, hud: &HudState, accent: u32) {
     } else {
         ("STM", GREEN_ACCENT, hud.stamina, -1.0, "~00%")
     };
-    draw_stat_row(b, 72.5, lbl, col, frac, val, pat);
+    draw_stat_row(b, 85.0, lbl, col, frac, val, pat);
 
-    let ord_y = py + 87.0;
+    let ord_y = py + 99.0;
     let ready = hud.secondary_cooldown <= 0.05;
     let ord_col = if ready { accent } else { TEXT_MUTED };
     b.fmt_txt(
@@ -2189,7 +2363,7 @@ fn draw_status_cluster(b: &mut HudBuilder<'_>, hud: &HudState, accent: u32) {
         },
     );
     b.num1(
-        px + 268.0,
+        px + 271.0,
         ord_y + 3.5,
         if ready { GREEN_ACCENT } else { AMBER_ACCENT },
         S10 | ALIGN_RIGHT,
@@ -2199,19 +2373,19 @@ fn draw_status_cluster(b: &mut HudBuilder<'_>, hud: &HudState, accent: u32) {
     b.bar(
         px + 15.0,
         ord_y + 13.5,
-        252.0,
+        256.0,
         3.0,
         saturate(1.0 - hud.secondary_cooldown * 0.125),
         ord_col,
         0,
     );
 
-    let foot_y = py + 113.0;
+    let foot_y = py + 125.0;
     if !hud.in_ship && hud.can_switch_class {
         const SHORT: [&str; 4] = ["[1]TRP", "[2]HVY", "[3]MRK", "[4]ENG"];
         for (i, cls) in InfantryClass::ALL.iter().enumerate() {
             b.tc1(
-                px + 44.25 + (i as f32) * 64.5,
+                px + 45.0 + (i as f32) * 65.5,
                 foot_y,
                 if *cls == hud.player_class {
                     CYAN_ACCENT
@@ -2233,7 +2407,7 @@ fn draw_status_cluster(b: &mut HudBuilder<'_>, hud: &HudState, accent: u32) {
             },
         );
         b.num1(
-            px + 271.0,
+            px + 275.0,
             foot_y,
             accent,
             S10 | ALIGN_RIGHT,
@@ -2971,5 +3145,193 @@ mod tests {
         );
         hb.fmt_buf("~z", &[45.0], "");
         assert_eq!(core::str::from_utf8(hb.buf.as_bytes()).unwrap(), "045");
+    }
+
+    #[test]
+    fn iff_crosshair_shifts_hostile_red_and_ally_teal_with_overhead_chevrons() {
+        use crate::types::IffMarker;
+        let is_center_crosshair = |q: &HudQuad| {
+            q.params[0] == HUD_MODE_LINE
+                && ((q.rect[0] - 640.0).abs() < 30.0 && (q.rect[1] - 360.0).abs() < 30.0)
+                && ((q.rect[2] - 640.0).abs() < 30.0 && (q.rect[3] - 360.0).abs() < 30.0)
+        };
+
+        // 1. Hostile target -> bright hostile red center crosshair
+        let mut foe_hud = HudState {
+            game_phase: GamePhase::Playing,
+            in_ship: false,
+            target_info: Some(TargetInfoHud {
+                name: "DOMINION TROOPER",
+                faction: Faction::Dominion,
+                health_frac: 0.65,
+                shield_frac: 0.25,
+                distance_m: 38.0,
+                closing_speed: 2.0,
+                is_subsystem: false,
+            }),
+            ..HudState::default()
+        };
+        foe_hud.iff_markers.push(IffMarker {
+            screen_pos: Vec2::new(0.42, 0.44),
+            faction: Faction::Dominion,
+            health_frac: 0.55,
+            distance_m: 35.0,
+            is_vehicle: false,
+            is_aimed: false,
+        });
+        foe_hud.iff_markers.push(IffMarker {
+            screen_pos: Vec2::new(0.32, 0.48),
+            faction: Faction::Vanguard,
+            health_frac: 0.90,
+            distance_m: 24.0,
+            is_vehicle: false,
+            is_aimed: false,
+        });
+        let mut q_foe = Vec::new();
+        build_hud_quads(&foe_hud, Vec3::ZERO, 1280.0, 720.0, 1.0, &mut q_foe);
+        let hostile_lines = q_foe
+            .iter()
+            .filter(|q| {
+                is_center_crosshair(q)
+                    && q.color[0] > 0.95
+                    && q.color[1] < 0.30
+                    && q.color[2] < 0.30
+            })
+            .count();
+        assert!(
+            hostile_lines >= 4,
+            "expected >= 4 bright hostile red crosshair arms, got {hostile_lines}"
+        );
+
+        // Overhead enemy red chevron + ally cyan chevron emitted near marker positions
+        let has_enemy_chev = q_foe.iter().any(|q| {
+            q.params[0] == HUD_MODE_LINE
+                && (q.rect[2] - 0.42 * 1280.0).abs() < 3.0
+                && (q.rect[3] - 0.44 * 720.0).abs() < 3.0
+                && q.color[0] > 0.95
+                && q.color[1] < 0.30
+        });
+        assert!(
+            has_enemy_chev,
+            "expected red downward overhead enemy chevron"
+        );
+        let has_ally_chev = q_foe.iter().any(|q| {
+            q.params[0] == HUD_MODE_LINE
+                && (q.rect[2] - 0.32 * 1280.0).abs() < 3.0
+                && (q.rect[3] - (0.48 * 720.0 - 5.0)).abs() < 3.0
+                && q.color[2] > 0.90
+        });
+        assert!(has_ally_chev, "expected cyan upward overhead ally chevron");
+
+        // 2. Friendly ally target -> crisp allied blue-green crosshair + friendly diamond ring
+        let ally_hud = HudState {
+            game_phase: GamePhase::Playing,
+            in_ship: false,
+            target_info: Some(TargetInfoHud {
+                name: "VANGUARD TROOPER",
+                faction: Faction::Vanguard,
+                health_frac: 0.90,
+                shield_frac: 1.0,
+                distance_m: 22.0,
+                closing_speed: 0.0,
+                is_subsystem: false,
+            }),
+            ..HudState::default()
+        };
+        let mut q_ally = Vec::new();
+        build_hud_quads(&ally_hud, Vec3::ZERO, 1280.0, 720.0, 1.0, &mut q_ally);
+        let ally_lines = q_ally
+            .iter()
+            .filter(|q| {
+                is_center_crosshair(q)
+                    && q.color[0] < 0.35
+                    && q.color[1] > 0.90
+                    && q.color[2] > 0.60
+            })
+            .count();
+        assert!(
+            ally_lines >= 4,
+            "expected >= 4 allied blue-green crosshair arms, got {ally_lines}"
+        );
+        let has_ally_diamond = q_ally.iter().any(|q| {
+            q.params[0] == HUD_MODE_DIAMOND
+                && (q.rect[0] + q.rect[2] * 0.5 - 640.0).abs() < 1.0
+                && (q.rect[1] + q.rect[3] * 0.5 - 360.0).abs() < 1.0
+                && q.color[1] > 0.90
+        });
+        assert!(
+            has_ally_diamond,
+            "expected friendly blue-green diamond ring around center dot"
+        );
+    }
+
+    #[test]
+    fn vitality_arcs_shift_green_amber_crimson_and_emit_low_hp_badge() {
+        let find_hp_arc = |quads: &[HudQuad], r: f32| {
+            quads
+                .iter()
+                .rfind(|q| {
+                    q.params[0] == HUD_MODE_CIRCLE
+                        && (q.rect[2] - r * 2.0).abs() < 1.0
+                        && q.params[2] > 0.01
+                        && q.params[3] > 3.0 // left side (~1.25*PI = 3.93 rad)
+                        && (q.color[0] > 0.15 || q.color[1] > 0.15) // fill, not dark track
+                })
+                .copied()
+        };
+
+        let mut hud = HudState {
+            game_phase: GamePhase::Playing,
+            in_ship: false,
+            player_health: 85.0,
+            player_max_health: 100.0,
+            player_shield: 0.0,
+            player_max_shield: 40.0,
+            ..HudState::default()
+        };
+        let mut q_green = Vec::new();
+        build_hud_quads(&hud, Vec3::ZERO, 1280.0, 720.0, 0.25, &mut q_green);
+        let arc_g = find_hp_arc(&q_green, 60.0).expect("emerald HP arc at 85%");
+        assert!(arc_g.color[1] > 0.85 && arc_g.color[0] < 0.35);
+
+        // 2.0x bottom-right HP numeric headline (height ~ 14 px at 720p)
+        assert!(
+            q_green.iter().any(|q| {
+                q.params[0] == HUD_MODE_GLYPH
+                    && q.rect[0] > 1100.0
+                    && q.rect[1] > 580.0
+                    && q.rect[3] >= 13.5
+                    && q.color[1] > 0.85
+            }),
+            "expected prominent 2.0x emerald HP headline in bottom-right cluster"
+        );
+
+        // Mid health (45%) -> Bright Amber HP arc
+        hud.player_health = 45.0;
+        let mut q_amber = Vec::new();
+        build_hud_quads(&hud, Vec3::ZERO, 1280.0, 720.0, 0.25, &mut q_amber);
+        let arc_a = find_hp_arc(&q_amber, 60.0).expect("amber HP arc at 45%");
+        assert!(arc_a.color[0] > 0.90 && arc_a.color[1] > 0.65 && arc_a.color[2] < 0.35);
+
+        // Critical health (20%) -> Pulsing Crimson HP arc + extra low-HP label beside left arc
+        hud.player_health = 20.0;
+        let mut q_red = Vec::new();
+        build_hud_quads(&hud, Vec3::ZERO, 1280.0, 720.0, 0.25, &mut q_red);
+        let arc_r = find_hp_arc(&q_red, 60.0).expect("crimson HP arc at 20%");
+        assert!(arc_r.color[0] > 0.95 && arc_r.color[1] < 0.30 && arc_r.color[2] < 0.30);
+        assert!(
+            q_red.len() > q_green.len() + 4,
+            "low health (< 35%) should emit pulsing HP numeric chip beside left vitality arc"
+        );
+
+        // Starfighter at 20% hull & 0 shields -> bold crimson hull HP arc at r = 69.5
+        hud.in_ship = true;
+        hud.player_health = 40.0;
+        hud.player_max_health = 200.0;
+        hud.player_shield = 0.0;
+        let mut q_ship = Vec::new();
+        build_hud_quads(&hud, Vec3::ZERO, 1280.0, 720.0, 0.25, &mut q_ship);
+        let arc_ship = find_hp_arc(&q_ship, 69.5).expect("crimson starfighter hull HP arc");
+        assert!(arc_ship.color[0] > 0.95 && arc_ship.color[1] < 0.30);
     }
 }
