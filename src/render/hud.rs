@@ -699,7 +699,7 @@ impl<'a> HudBuilder<'a> {
     }
 
     /// Formats a compact ASCII template into `self.buf` without pulling in `flt2dec`:
-    /// - `~+` signed int (`+142`, `-265`), `~3` 3-digit zero-padded int (`045`),
+    /// - `~+` signed int (`+142`, `-265`), `~z` 3-digit zero-padded int (`045`),
     /// - `~s` `extra` string, `~<w><d>` fixed-point float with width `w` and decimals `d`.
     #[inline(never)]
     fn fmt_buf(&mut self, pat: &str, nums: &[f32], extra: &str) {
@@ -715,9 +715,9 @@ impl<'a> HudBuilder<'a> {
                     continue;
                 }
                 let v = if ni < nums.len() { nums[ni] } else { 0.0 };
-                let (d, w, plus, zpad) = if c == b'+' || c == b'3' {
+                let (d, w, plus, zpad) = if c == b'+' || c == b'z' {
                     i += 2;
-                    (0, if c == b'3' { 3 } else { 0 }, c == b'+', c == b'3')
+                    (0, if c == b'z' { 3 } else { 0 }, c == b'+', c == b'z')
                 } else if i + 2 < bytes.len() {
                     let w = bytes[i + 1].saturating_sub(b'0') as usize;
                     let d = bytes[i + 2].saturating_sub(b'0');
@@ -992,7 +992,7 @@ fn draw_compass_tape(b: &mut HudBuilder<'_>, hud: &HudState, camera_eye: Vec3, a
     }
 
     let hdg = ((hud.camera_yaw_rad * (180.0 / PI)).round() as i32).rem_euclid(360);
-    b.fmt_buf("~3", &[hdg as f32], "");
+    b.fmt_buf("~z", &[hdg as f32], "");
     b.text_box(
         cx,
         9.5,
@@ -2827,5 +2827,15 @@ mod tests {
         assert_eq!(fmt(142.0, 0, 0, true, false), "+142");
         assert_eq!(fmt(-265.0, 0, 0, true, false), "-265");
         assert_eq!(fmt(0.0, 0, 0, true, false), "0");
+
+        let mut quads = Vec::new();
+        let mut hb = HudBuilder::new(&mut quads, 1280.0, 720.0, 0.0);
+        hb.fmt_buf("DRAWS ~30    INST ~50", &[22.0, 530.0], "");
+        assert_eq!(
+            core::str::from_utf8(hb.buf.as_bytes()).unwrap(),
+            "DRAWS  22    INST   530"
+        );
+        hb.fmt_buf("~z", &[45.0], "");
+        assert_eq!(core::str::from_utf8(hb.buf.as_bytes()).unwrap(), "045");
     }
 }
