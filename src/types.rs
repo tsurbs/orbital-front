@@ -1,4 +1,5 @@
 use crate::math::{Mat4, Vec2, Vec3};
+use crate::platform::gamepad::{GamepadButton, GamepadSnapshot, GamepadState};
 
 use crate::terrain_math::{MAX_CORRIDORS, MAX_CPS};
 
@@ -885,6 +886,9 @@ pub struct HudState {
     pub minimap_boxes: Vec<MinimapBox>,
     pub map_buildings: Vec<FloorplanRect>,
     pub hangar_mouths: [Option<(Vec2, Vec2, Faction)>; 2],
+    // Native Xbox Controller HUD prompts (PRD 034)
+    pub gamepad_connected: bool,
+    pub using_gamepad: bool,
 }
 
 impl Default for HudState {
@@ -994,6 +998,8 @@ impl Default for HudState {
             minimap_boxes: Vec::new(),
             map_buildings: Vec::new(),
             hangar_mouths: [None, None],
+            gamepad_connected: false,
+            using_gamepad: false,
         }
     }
 }
@@ -1123,6 +1129,9 @@ pub struct InputState {
     pub window_width: u32,
     pub window_height: u32,
     pub cursor_locked: bool,
+    pub gamepad: GamepadState,
+    pub gamepad_connected: bool,
+    pub using_gamepad: bool,
 }
 
 impl Default for InputState {
@@ -1142,6 +1151,9 @@ impl Default for InputState {
             window_width: 1280,
             window_height: 720,
             cursor_locked: false,
+            gamepad: GamepadState::default(),
+            gamepad_connected: false,
+            using_gamepad: false,
         }
     }
 }
@@ -1156,6 +1168,7 @@ impl InputState {
         self.mouse_right_pressed = false;
         self.scroll_delta = 0.0;
         self.scroll_delta_x = 0.0;
+        self.gamepad.clear_edges();
     }
 
     /// Clears all held keys, mouse buttons, and per-frame deltas (e.g. when the window loses focus).
@@ -1165,6 +1178,19 @@ impl InputState {
         self.keys_down = [false; Key::COUNT];
         self.mouse_left_down = false;
         self.mouse_right_down = false;
+        self.gamepad.clear_held();
+    }
+
+    /// Applies a polled (or virtual test) Xbox controller snapshot and updates input-mode flags.
+    #[inline]
+    pub fn apply_gamepad_snapshot(&mut self, snap: &GamepadSnapshot) {
+        let active = self.gamepad.update(snap);
+        self.gamepad_connected = self.gamepad.connected;
+        if !self.gamepad_connected {
+            self.using_gamepad = false;
+        } else if active {
+            self.using_gamepad = true;
+        }
     }
 
     #[inline]
@@ -1172,6 +1198,9 @@ impl InputState {
         let idx = key.index();
         if down && !self.keys_down[idx] {
             self.keys_pressed[idx] = true;
+        }
+        if down {
+            self.using_gamepad = false;
         }
         self.keys_down[idx] = down;
     }
@@ -1181,6 +1210,9 @@ impl InputState {
         if down && !self.mouse_left_down {
             self.mouse_left_pressed = true;
         }
+        if down {
+            self.using_gamepad = false;
+        }
         self.mouse_left_down = down;
     }
 
@@ -1188,6 +1220,9 @@ impl InputState {
     pub fn set_mouse_right(&mut self, down: bool) {
         if down && !self.mouse_right_down {
             self.mouse_right_pressed = true;
+        }
+        if down {
+            self.using_gamepad = false;
         }
         self.mouse_right_down = down;
     }
@@ -1205,31 +1240,54 @@ impl InputState {
     #[allow(dead_code)]
     #[inline]
     pub fn primary_fire_down(&self) -> bool {
-        self.mouse_left_down || self.is_down(Key::F)
+        self.mouse_left_down || self.is_down(Key::F) || self.gamepad.down(GamepadButton::Rt)
     }
 
     #[allow(dead_code)]
     #[inline]
     pub fn primary_fire_pressed(&self) -> bool {
-        self.mouse_left_pressed || self.just_pressed(Key::F)
+        self.mouse_left_pressed
+            || self.just_pressed(Key::F)
+            || self.gamepad.pressed(GamepadButton::Rt)
     }
 
     #[allow(dead_code)]
     #[inline]
     pub fn secondary_aim_down(&self) -> bool {
-        self.mouse_right_down || self.is_down(Key::Z) || self.is_down(Key::Alt)
+        self.mouse_right_down
+            || self.is_down(Key::Z)
+            || self.is_down(Key::Alt)
+            || self.gamepad.down(GamepadButton::Lt)
     }
 
     #[allow(dead_code)]
     #[inline]
     pub fn secondary_aim_pressed(&self) -> bool {
-        self.mouse_right_pressed || self.just_pressed(Key::Z) || self.just_pressed(Key::Alt)
+        self.mouse_right_pressed
+            || self.just_pressed(Key::Z)
+            || self.just_pressed(Key::Alt)
+            || self.gamepad.pressed(GamepadButton::Lt)
     }
 
     #[allow(dead_code)]
     #[inline]
     pub fn secondary_missile_pressed(&self) -> bool {
-        self.mouse_right_pressed || self.just_pressed(Key::Q) || self.just_pressed(Key::G)
+        self.mouse_right_pressed
+            || self.just_pressed(Key::Q)
+            || self.just_pressed(Key::G)
+            || self.gamepad.pressed(GamepadButton::Rb)
+    }
+
+    #[allow(dead_code)]
+    #[inline]
+    pub fn interact_pressed(&self) -> bool {
+        self.just_pressed(Key::E) || self.gamepad.pressed(GamepadButton::X)
+    }
+
+    #[allow(dead_code)]
+    #[inline]
+    pub fn target_lock_pressed(&self) -> bool {
+        self.gamepad.pressed(GamepadButton::Y)
     }
 
     /// Returns `(yaw_right, pitch_up)` in `[-1.0, 1.0]` combining Arrow keys and `I/J/K/L`.
