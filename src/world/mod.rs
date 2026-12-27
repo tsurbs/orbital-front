@@ -42,6 +42,7 @@ pub struct World {
     pub hover_tanks: Vec<HoverTank>,
     pub projectiles: Vec<Projectile>,
     pub explosions: Vec<Explosion>,
+    pub dome_shields: Vec<crate::sim::shields::DomeShield>,
     pub next_entity_id: u32,
 }
 
@@ -141,6 +142,7 @@ impl World {
             hover_tanks: Vec::with_capacity(4),
             projectiles: Vec::with_capacity(192),
             explosions: Vec::with_capacity(48),
+            dome_shields: Vec::with_capacity(8),
             next_entity_id: 1,
         };
 
@@ -291,6 +293,7 @@ impl World {
                 let mut m = Trooper::new(self.alloc_id(), false, ship_fac, cls, wpos);
                 m.cruiser_home = Some(ci);
                 m.on_cruiser_hangar = Some(ci);
+                m.init_riot_shield();
                 m.ai_state = InfantryAiState::CapturePost;
                 m.target_cp = slot_i;
                 self.troopers.push(m);
