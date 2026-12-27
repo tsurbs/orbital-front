@@ -4,7 +4,7 @@ use std::path::PathBuf;
 
 use crate::math::Vec3;
 use crate::terrain_math::{
-    BiomeId, MapArchetype, MapOverrides, SymmetryMode, WeatherKind, parse_seed_str,
+    BiomeId, BuildingDensity, MapArchetype, MapOverrides, SymmetryMode, WeatherKind, parse_seed_str,
 };
 use crate::types::{AltitudeRegime, TelemetrySnapshot};
 
@@ -50,8 +50,9 @@ impl Config {
            --seed <u64|text>       Deterministic map/AI seed (default: 42; accepts text e.g. HOTH-7)\n\
            --biome <name>          Override biome: canyon|cryo|volcanic|highland|dusk\n\
            --archetype <name>      Override terrain: canyon|caldera|ridges|archipelago|pass\n\
-           --weather <name>        Override weather: clear|rain|snow|sand|ash\n\
-           --symmetry <mode>       Override symmetry: rotational|mirror|asymmetric\n\
+           --weather <name>          Override weather: clear|rain|snow|sand|ash\n\
+           --building-density <mode> Override building density: sparse|normal|dense|urban\n\
+           --symmetry <mode>         Override symmetry: rotational|mirror|asymmetric\n\
            --width <u32>           Viewport / capture width in pixels (default: 1280)\n\
            --height <u32>          Viewport / capture height in pixels (default: 720)\n\
            -h, --help              Print this help text and exit"
@@ -155,6 +156,13 @@ fn parse_args_slice(args: &[String]) -> Result<Config, String> {
                 cfg.map_overrides.weather = Some(
                     WeatherKind::from_cli(val)
                         .ok_or_else(|| err_msg("invalid --weather value: ", val))?,
+                );
+            }
+            "--building-density" => {
+                let val = next_val(&mut i, arg)?;
+                cfg.map_overrides.building_density = Some(
+                    BuildingDensity::from_cli_str(val)
+                        .ok_or_else(|| err_msg("invalid --building-density value: ", val))?,
                 );
             }
             "--symmetry" => {
@@ -587,6 +595,8 @@ mod tests {
             "caldera",
             "--symmetry",
             "asymmetric",
+            "--building-density",
+            "urban",
         ])
         .expect("valid map flags");
         assert_eq!(cfg.seed, parse_seed_str("hoth-7").unwrap());
@@ -596,9 +606,15 @@ mod tests {
             Some(MapArchetype::CalderaBasin)
         );
         assert_eq!(cfg.map_overrides.symmetry, Some(SymmetryMode::Asymmetric));
+        assert_eq!(
+            cfg.map_overrides.building_density,
+            Some(BuildingDensity::Urban)
+        );
         assert!(Config::from_args(["--biome", "marsh"]).is_err());
         assert!(Config::from_args(["--archetype", "flat"]).is_err());
         assert!(Config::from_args(["--symmetry", "random"]).is_err());
+        assert!(Config::from_args(["--building-density", "megacity"]).is_err());
+        assert!(Config::usage().contains("--building-density"));
     }
 
     #[test]
