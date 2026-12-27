@@ -139,10 +139,48 @@ pub struct Floorplan {
     pub cp_world_xz: [Vec2; 5],
 }
 
+const DIRS: [(isize, isize); 4] = [(-1, 0), (1, 0), (0, -1), (0, 1)];
+
+#[inline(never)]
+fn step_cell(x: usize, z: usize, d: usize) -> Option<(usize, usize)> {
+    let (dx, dz) = DIRS[d & 3];
+    let nx = x as isize + dx;
+    let nz = z as isize + dz;
+    if nx >= 0 && nx < GRID_W as isize && nz >= 0 && nz < GRID_H as isize {
+        Some((nx as usize, nz as usize))
+    } else {
+        None
+    }
+}
+
 impl Floorplan {
     #[inline]
     pub fn rooms(&self) -> &[RoomSpec] {
         &self.rooms[..self.room_count]
+    }
+
+    #[inline(never)]
+    fn cell_at(&self, x: usize, z: usize) -> CellKind {
+        self.cells
+            .get(cell_idx(x, z))
+            .copied()
+            .unwrap_or(CellKind::Void)
+    }
+
+    #[inline(never)]
+    fn rid_at(&self, x: usize, z: usize) -> u8 {
+        self.room_ids.get(cell_idx(x, z)).copied().unwrap_or(0)
+    }
+
+    #[inline(never)]
+    fn set_cell(&mut self, x: usize, z: usize, kind: CellKind, rid: u8) {
+        let idx = cell_idx(x, z);
+        if let Some(c) = self.cells.get_mut(idx) {
+            *c = kind;
+        }
+        if let Some(r) = self.room_ids.get_mut(idx) {
+            *r = rid;
+        }
     }
 }
 
@@ -349,9 +387,7 @@ impl Floorplan {
         self.room_count += 1;
         for z in z0..(z0 + h) {
             for x in x0..(x0 + w) {
-                let idx = cell_idx(x, z);
-                self.cells[idx] = kind;
-                self.room_ids[idx] = id;
+                self.set_cell(x, z, kind, id);
             }
         }
         id
@@ -363,7 +399,7 @@ impl Floorplan {
         }
         for z in z0..(z0 + h) {
             for x in x0..(x0 + w) {
-                if self.cells[cell_idx(x, z)] != CellKind::Void {
+                if self.cell_at(x, z) != CellKind::Void {
                     return false;
                 }
             }
@@ -391,206 +427,137 @@ impl Floorplan {
         if x == 0 || x >= GRID_W - 1 || z == 0 || z >= GRID_H - 1 {
             return;
         }
-        let idx = cell_idx(x, z);
-        if self.cells[idx] == CellKind::Void {
-            self.cells[idx] = CellKind::Corridor;
-            self.room_ids[idx] = 0;
-        }
-        let (mx, mz) = mirror_xy(x, z);
-        let midx = cell_idx(mx, mz);
-        if self.cells[midx] == CellKind::Void {
-            self.cells[midx] = CellKind::Corridor;
-            self.room_ids[midx] = 0;
+        for &(cx, cz) in &[(x, z), mirror_xy(x, z)] {
+            if self.cell_at(cx, cz) == CellKind::Void {
+                self.set_cell(cx, cz, CellKind::Corridor, 0);
+            }
         }
     }
 
     fn carve_mirrored_path(&mut self, a: (usize, usize), b: (usize, usize), x_first: bool) {
         let (mut x, mut z) = a;
         self.carve_cell_corridor(x, z);
-        if x_first {
-            while x != b.0 {
-                if x < b.0 {
-                    x += 1;
-                } else {
-                    x -= 1;
+        for step in 0..2 {
+            let move_x = (step == 0) == x_first;
+            if move_x {
+                while x != b.0 {
+                    x = if x < b.0 { x + 1 } else { x - 1 };
+                    self.carve_cell_corridor(x, z);
                 }
-                self.carve_cell_corridor(x, z);
-            }
-            while z != b.1 {
-                if z < b.1 {
-                    z += 1;
-                } else {
-                    z -= 1;
+            } else {
+                while z != b.1 {
+                    z = if z < b.1 { z + 1 } else { z - 1 };
+                    self.carve_cell_corridor(x, z);
                 }
-                self.carve_cell_corridor(x, z);
-            }
-        } else {
-            while z != b.1 {
-                if z < b.1 {
-                    z += 1;
-                } else {
-                    z -= 1;
-                }
-                self.carve_cell_corridor(x, z);
-            }
-            while x != b.0 {
-                if x < b.0 {
-                    x += 1;
-                } else {
-                    x -= 1;
-                }
-                self.carve_cell_corridor(x, z);
             }
         }
     }
 
-    #[inline]
+    #[inline(never)]
     pub fn edge_between(&self, x0: usize, z0: usize, x1: usize, z1: usize) -> EdgeKind {
         if x0 == x1 {
-            let z = z0.min(z1);
-            self.h_edges[h_edge_idx(x0, z)]
+            self.h_edges
+                .get(h_edge_idx(x0, z0.min(z1)))
+                .copied()
+                .unwrap_or(EdgeKind::Solid)
         } else {
-            let x = x0.min(x1);
-            self.v_edges[v_edge_idx(x, z0)]
+            self.v_edges
+                .get(v_edge_idx(x0.min(x1), z0))
+                .copied()
+                .unwrap_or(EdgeKind::Solid)
+        }
+    }
+
+    #[inline(never)]
+    fn set_edge_raw(&mut self, x0: usize, z0: usize, x1: usize, z1: usize, kind: EdgeKind) {
+        if x0 == x1 {
+            if let Some(e) = self.h_edges.get_mut(h_edge_idx(x0, z0.min(z1))) {
+                *e = kind;
+            }
+        } else if let Some(e) = self.v_edges.get_mut(v_edge_idx(x0.min(x1), z0)) {
+            *e = kind;
         }
     }
 
     fn set_edge_mirrored(&mut self, x0: usize, z0: usize, x1: usize, z1: usize, kind: EdgeKind) {
-        if x0 == x1 {
-            let z = z0.min(z1);
-            self.h_edges[h_edge_idx(x0, z)] = kind;
-            let (mx, mz0) = mirror_xy(x0, z);
-            let (_, mz1) = mirror_xy(x0, z + 1);
-            self.h_edges[h_edge_idx(mx, mz0.min(mz1))] = kind;
-        } else {
-            let x = x0.min(x1);
-            self.v_edges[v_edge_idx(x, z0)] = kind;
-            let (mx0, mz) = mirror_xy(x, z0);
-            let (mx1, _) = mirror_xy(x + 1, z0);
-            self.v_edges[v_edge_idx(mx0.min(mx1), mz)] = kind;
-        }
+        self.set_edge_raw(x0, z0, x1, z1, kind);
+        let (mx0, mz0) = mirror_xy(x0, z0);
+        let (mx1, mz1) = mirror_xy(x1, z1);
+        self.set_edge_raw(mx0, mz0, mx1, mz1, kind);
     }
 
+    #[inline(never)]
     fn assign_portals(&mut self, rng: &mut Rng) {
         // 1. Open all internal edges within the same room OR between adjacent corridor cells
         for z in 0..GRID_H {
             for x in 0..GRID_W {
-                let ka = self.cells[cell_idx(x, z)];
-                if ka == CellKind::Void {
+                if self.cell_at(x, z) == CellKind::Void {
                     continue;
                 }
-                let ra = self.room_ids[cell_idx(x, z)];
-                if x + 1 < GRID_W {
-                    let kb = self.cells[cell_idx(x + 1, z)];
-                    let rb = self.room_ids[cell_idx(x + 1, z)];
-                    if kb != CellKind::Void && ((ra > 0 && ra == rb) || (ra == 0 && rb == 0)) {
-                        self.v_edges[v_edge_idx(x, z)] = EdgeKind::Open;
-                    }
-                }
-                if z + 1 < GRID_H {
-                    let kb = self.cells[cell_idx(x, z + 1)];
-                    let rb = self.room_ids[cell_idx(x, z + 1)];
-                    if kb != CellKind::Void && ((ra > 0 && ra == rb) || (ra == 0 && rb == 0)) {
-                        self.h_edges[h_edge_idx(x, z)] = EdgeKind::Open;
+                let ra = self.rid_at(x, z);
+                for d in [1usize, 3usize] {
+                    if let Some((nx, nz)) = step_cell(x, z, d)
+                        && self.cell_at(nx, nz) != CellKind::Void
+                    {
+                        let rb = self.rid_at(nx, nz);
+                        if (ra > 0 && ra == rb) || (ra == 0 && rb == 0) {
+                            self.set_edge_raw(x, z, nx, nz, EdgeKind::Open);
+                        }
                     }
                 }
             }
         }
 
-        // 2. For every room pair (room_a, neighbor_room_or_corridor_side), open clean doorways!
-        //    Group boundary edges per (room_id, side: 0=N, 1=S, 2=W, 3=E) so each side of a room
-        //    touching another carved area gets a well-centered doorway (not 3 side-by-side doors!)
+        // 2. For every room face touching another carved area, open a centered doorway + optional window
         let n_rooms = self.room_count;
         for ri in 0..n_rooms {
             let room = self.rooms[ri];
-            // Only process Atrium and North-half rooms; mirroring handles South-half symmetrically!
             if room.kind != CellKind::Atrium && room.z0 >= GRID_H / 2 {
                 continue;
             }
             for side in 0..4usize {
+                if room.kind == CellKind::HangarBay
+                    && ((side == 2 && room.cp_id == Some(0))
+                        || (side == 3 && room.cp_id == Some(4)))
+                {
+                    continue;
+                }
                 let mut candidates = [(0usize, 0usize, 0usize, 0usize); 8];
                 let mut cand_n = 0usize;
-                match side {
-                    0 if room.z0 > 0 => {
-                        // North face (skip Launch Bay Mouth on Vanguard Hangar Bay!)
-                        if room.kind == CellKind::HangarBay && room.cp_id == Some(0) {
-                            continue;
-                        }
-                        for x in room.x0..(room.x0 + room.w) {
-                            let nz = room.z0 - 1;
-                            if self.cells[cell_idx(x, nz)] != CellKind::Void
-                                && self.room_ids[cell_idx(x, nz)] != room.id
-                                && cand_n < candidates.len()
-                            {
-                                candidates[cand_n] = (x, room.z0, x, nz);
-                                cand_n += 1;
-                            }
+                for z in room.z0..(room.z0 + room.h) {
+                    for x in room.x0..(room.x0 + room.w) {
+                        if let Some((nx, nz)) = step_cell(x, z, side)
+                            && self.cell_at(nx, nz) != CellKind::Void
+                            && self.rid_at(nx, nz) != room.id
+                            && cand_n < candidates.len()
+                        {
+                            candidates[cand_n] = (x, z, nx, nz);
+                            cand_n += 1;
                         }
                     }
-                    1 if room.z0 + room.h < GRID_H => {
-                        if room.kind == CellKind::HangarBay && room.cp_id == Some(4) {
-                            continue;
-                        }
-                        let z_in = room.z0 + room.h - 1;
-                        let nz = z_in + 1;
-                        for x in room.x0..(room.x0 + room.w) {
-                            if self.cells[cell_idx(x, nz)] != CellKind::Void
-                                && self.room_ids[cell_idx(x, nz)] != room.id
-                                && cand_n < candidates.len()
-                            {
-                                candidates[cand_n] = (x, z_in, x, nz);
-                                cand_n += 1;
-                            }
-                        }
-                    }
-                    2 if room.x0 > 0 => {
-                        let nx = room.x0 - 1;
-                        for z in room.z0..(room.z0 + room.h) {
-                            if self.cells[cell_idx(nx, z)] != CellKind::Void
-                                && self.room_ids[cell_idx(nx, z)] != room.id
-                                && cand_n < candidates.len()
-                            {
-                                candidates[cand_n] = (room.x0, z, nx, z);
-                                cand_n += 1;
-                            }
-                        }
-                    }
-                    3 if room.x0 + room.w < GRID_W => {
-                        let x_in = room.x0 + room.w - 1;
-                        let nx = x_in + 1;
-                        for z in room.z0..(room.z0 + room.h) {
-                            if self.cells[cell_idx(nx, z)] != CellKind::Void
-                                && self.room_ids[cell_idx(nx, z)] != room.id
-                                && cand_n < candidates.len()
-                            {
-                                candidates[cand_n] = (x_in, z, nx, z);
-                                cand_n += 1;
-                            }
-                        }
-                    }
-                    _ => continue,
                 }
                 if cand_n == 0 {
                     continue;
                 }
-                // Pick the centered candidate for the doorway on this face
                 let pick_idx = cand_n / 2;
                 let (ax, az, bx, bz) = candidates[pick_idx];
-                // Decide BlastDoor vs Archway: Atrium N/S + Hangar spine + ~50% of other doors!
                 let is_blast = match room.kind {
-                    CellKind::Atrium => side == 0 || side == 1 || rng.next_bool(0.35),
-                    CellKind::HangarBay => side == 1 || side == 0 || rng.next_bool(0.45),
-                    CellKind::WingCommand => side == 2 || side == 3 || rng.next_bool(0.50),
+                    CellKind::Atrium => side >= 2 || rng.next_bool(0.35),
+                    CellKind::HangarBay => side >= 2 || rng.next_bool(0.45),
+                    CellKind::WingCommand => side < 2 || rng.next_bool(0.50),
                     _ => rng.next_bool(0.45),
                 };
-                let door_kind = if is_blast {
-                    EdgeKind::BlastDoor
-                } else {
-                    EdgeKind::Archway
-                };
-                self.set_edge_mirrored(ax, az, bx, bz, door_kind);
-
-                // Upgrade up to 1 non-doorway shared cell on this face to an interior firing-slit WindowWall!
+                self.set_edge_mirrored(
+                    ax,
+                    az,
+                    bx,
+                    bz,
+                    if is_blast {
+                        EdgeKind::BlastDoor
+                    } else {
+                        EdgeKind::Archway
+                    },
+                );
                 for (ci, &(wx0, wz0, wx1, wz1)) in candidates[..cand_n].iter().enumerate() {
                     if ci != pick_idx
                         && !self.edge_between(wx0, wz0, wx1, wz1).is_door()
@@ -602,21 +569,18 @@ impl Floorplan {
             }
         }
 
-        // 3. Also place 2 symmetric corridor security Blast Doors along long straight corridors
-        //    so players encounter timed security bulkheads in hallways too!
+        // 3. Place 2 symmetric corridor security Blast Doors along straight hallways
         let mut corridor_doors = 0usize;
         for z in 3..7 {
             for x in 1..(GRID_W - 1) {
                 if corridor_doors >= 2 {
                     break;
                 }
-                let a = cell_idx(x, z);
-                let b = cell_idx(x, z + 1);
-                if self.cells[a] == CellKind::Corridor
-                    && self.cells[b] == CellKind::Corridor
-                    && self.h_edges[h_edge_idx(x, z)] == EdgeKind::Open
-                    && self.cells[cell_idx(x - 1, z)] == CellKind::Void
-                    && self.cells[cell_idx(x + 1, z)] == CellKind::Void
+                if self.cell_at(x, z) == CellKind::Corridor
+                    && self.cell_at(x, z + 1) == CellKind::Corridor
+                    && self.edge_between(x, z, x, z + 1) == EdgeKind::Open
+                    && self.cell_at(x - 1, z) == CellKind::Void
+                    && self.cell_at(x + 1, z) == CellKind::Void
                     && rng.next_bool(0.55)
                 {
                     self.set_edge_mirrored(x, z, x, z + 1, EdgeKind::BlastDoor);
@@ -626,57 +590,62 @@ impl Floorplan {
         }
     }
 
+    #[inline(never)]
     fn cell_passable_degree(&self, x: usize, z: usize) -> usize {
-        if self.cells[cell_idx(x, z)] == CellKind::Void {
+        if self.cell_at(x, z) == CellKind::Void {
             return 0;
         }
         let mut deg = 0usize;
-        if x > 0 && self.v_edges[v_edge_idx(x - 1, z)].is_passable() {
-            deg += 1;
-        }
-        if x + 1 < GRID_W && self.v_edges[v_edge_idx(x, z)].is_passable() {
-            deg += 1;
-        }
-        if z > 0 && self.h_edges[h_edge_idx(x, z - 1)].is_passable() {
-            deg += 1;
-        }
-        if z + 1 < GRID_H && self.h_edges[h_edge_idx(x, z)].is_passable() {
-            deg += 1;
+        for d in 0..4 {
+            if let Some((nx, nz)) = step_cell(x, z, d)
+                && self.edge_between(x, z, nx, nz).is_passable()
+            {
+                deg += 1;
+            }
         }
         deg
     }
 
+    #[inline(never)]
     fn prune_dead_ends(&mut self) {
         for _ in 0..32 {
             let mut changed = false;
             for z in 1..(GRID_H - 1) {
                 for x in 1..(GRID_W - 1) {
-                    if self.cells[cell_idx(x, z)] != CellKind::Corridor {
+                    if self.cell_at(x, z) != CellKind::Corridor
+                        || self.cell_passable_degree(x, z) > 1
+                    {
                         continue;
                     }
-                    if self.cell_passable_degree(x, z) <= 1 {
-                        // First try connecting to an adjacent carved room/corridor to close a loop!
-                        let mut linked = false;
-                        for (nx, nz) in [(x - 1, z), (x + 1, z), (x, z - 1), (x, z + 1)] {
-                            if self.cells[cell_idx(nx, nz)] != CellKind::Void
-                                && !self.edge_between(x, z, nx, nz).is_passable()
-                            {
-                                let ek = if self.room_ids[cell_idx(nx, nz)] > 0 {
-                                    EdgeKind::Archway
-                                } else {
-                                    EdgeKind::Open
-                                };
-                                self.set_edge_mirrored(x, z, nx, nz, ek);
-                                linked = true;
-                                changed = true;
-                                break;
+                    let mut linked = false;
+                    for d in 0..4 {
+                        if let Some((nx, nz)) = step_cell(x, z, d)
+                            && self.cell_at(nx, nz) != CellKind::Void
+                            && !self.edge_between(x, z, nx, nz).is_passable()
+                        {
+                            let ek = if self.rid_at(nx, nz) > 0 {
+                                EdgeKind::Archway
+                            } else {
+                                EdgeKind::Open
+                            };
+                            self.set_edge_mirrored(x, z, nx, nz, ek);
+                            linked = true;
+                            changed = true;
+                            break;
+                        }
+                    }
+                    if !linked {
+                        for &(cx, cz) in &[(x, z), mirror_xy(x, z)] {
+                            if self.cell_at(cx, cz) == CellKind::Corridor {
+                                self.set_cell(cx, cz, CellKind::Void, 0);
+                                for d in 0..4 {
+                                    if let Some((nx, nz)) = step_cell(cx, cz, d) {
+                                        self.set_edge_raw(cx, cz, nx, nz, EdgeKind::Solid);
+                                    }
+                                }
                             }
                         }
-                        if !linked {
-                            // Prune dead-end corridor stub & its 180-deg mirror
-                            self.clear_corridor_mirrored(x, z);
-                            changed = true;
-                        }
+                        changed = true;
                     }
                 }
             }
@@ -686,91 +655,55 @@ impl Floorplan {
         }
     }
 
-    fn clear_corridor_mirrored(&mut self, x: usize, z: usize) {
-        for &(cx, cz) in &[(x, z), mirror_xy(x, z)] {
-            if self.cells[cell_idx(cx, cz)] != CellKind::Corridor {
-                continue;
-            }
-            self.cells[cell_idx(cx, cz)] = CellKind::Void;
-            if cx > 0 {
-                self.v_edges[v_edge_idx(cx - 1, cz)] = EdgeKind::Solid;
-            }
-            if cx + 1 < GRID_W {
-                self.v_edges[v_edge_idx(cx, cz)] = EdgeKind::Solid;
-            }
-            if cz > 0 {
-                self.h_edges[h_edge_idx(cx, cz - 1)] = EdgeKind::Solid;
-            }
-            if cz + 1 < GRID_H {
-                self.h_edges[h_edge_idx(cx, cz)] = EdgeKind::Solid;
-            }
-        }
-    }
-
     /// Runs BFS from CP A and opens any blocked boundary edges until 100% of carved cells are
     /// reachable and every CP room has `>= 2` distinct doorway exits.
+    #[inline(never)]
     fn ensure_full_connectivity(&mut self, rng: &mut Rng) {
-        // Ensure every room (especially all 5 CP rooms) has >= 2 distinct exits
         let n_rooms = self.room_count;
         for ri in 0..n_rooms {
             let room = self.rooms[ri];
             if room.z0 >= GRID_H / 2 && room.kind != CellKind::Atrium {
                 continue;
             }
-            let exits = self.count_room_exits(&room);
-            if exits < 2 {
-                // Open any solid/window edge bordering a carved cell outside this room
-                for z in room.z0..(room.z0 + room.h) {
-                    for x in room.x0..(room.x0 + room.w) {
-                        for (nx, nz) in [
-                            (x.wrapping_sub(1), z),
-                            (x + 1, z),
-                            (x, z.wrapping_sub(1)),
-                            (x, z + 1),
-                        ] {
-                            if nx < GRID_W
-                                && nz < GRID_H
-                                && self.cells[cell_idx(nx, nz)] != CellKind::Void
-                                && self.room_ids[cell_idx(nx, nz)] != room.id
-                                && !self.edge_between(x, z, nx, nz).is_passable()
-                            {
-                                let dk = if rng.next_bool(0.5) {
-                                    EdgeKind::BlastDoor
-                                } else {
-                                    EdgeKind::Archway
-                                };
-                                self.set_edge_mirrored(x, z, nx, nz, dk);
-                                if self.count_room_exits(&room) >= 2 {
-                                    break;
-                                }
+            'fill: for z in room.z0..(room.z0 + room.h) {
+                for x in room.x0..(room.x0 + room.w) {
+                    if self.count_room_exits(&room) >= 2 {
+                        break 'fill;
+                    }
+                    for d in 0..4 {
+                        if let Some((nx, nz)) = step_cell(x, z, d)
+                            && self.cell_at(nx, nz) != CellKind::Void
+                            && self.rid_at(nx, nz) != room.id
+                            && !self.edge_between(x, z, nx, nz).is_passable()
+                        {
+                            let dk = if rng.next_bool(0.5) {
+                                EdgeKind::BlastDoor
+                            } else {
+                                EdgeKind::Archway
+                            };
+                            self.set_edge_mirrored(x, z, nx, nz, dk);
+                            if self.count_room_exits(&room) >= 2 {
+                                break 'fill;
                             }
                         }
-                        if self.count_room_exits(&room) >= 2 {
-                            break;
-                        }
-                    }
-                    if self.count_room_exits(&room) >= 2 {
-                        break;
                     }
                 }
             }
         }
 
-        // BFS from CP A anchor `(7, 2)`: connect any unvisited carved component via doorway
         for _ in 0..16 {
             let visited = self.bfs_from(7, 2);
             let mut bridged = false;
             'outer: for z in 1..(GRID_H - 1) {
                 for x in 1..(GRID_W - 1) {
-                    let idx = cell_idx(x, z);
-                    if self.cells[idx] == CellKind::Void || visited[idx] {
+                    if self.cell_at(x, z) == CellKind::Void || visited[cell_idx(x, z)] {
                         continue;
                     }
-                    for (nx, nz) in [(x - 1, z), (x + 1, z), (x, z - 1), (x, z + 1)] {
-                        if visited[cell_idx(nx, nz)] {
-                            let ek = if self.room_ids[idx] == 0
-                                && self.room_ids[cell_idx(nx, nz)] == 0
-                            {
+                    for d in 0..4 {
+                        if let Some((nx, nz)) = step_cell(x, z, d)
+                            && visited[cell_idx(nx, nz)]
+                        {
+                            let ek = if self.rid_at(x, z) == 0 && self.rid_at(nx, nz) == 0 {
                                 EdgeKind::Open
                             } else {
                                 EdgeKind::Archway
@@ -788,72 +721,50 @@ impl Floorplan {
         }
     }
 
+    #[inline(never)]
     pub fn count_room_exits(&self, room: &RoomSpec) -> usize {
         let mut count = 0usize;
         for z in room.z0..(room.z0 + room.h) {
             for x in room.x0..(room.x0 + room.w) {
-                if x > 0
-                    && self.room_ids[cell_idx(x - 1, z)] != room.id
-                    && self.v_edges[v_edge_idx(x - 1, z)].is_passable()
-                {
-                    count += 1;
-                }
-                if x + 1 < GRID_W
-                    && self.room_ids[cell_idx(x + 1, z)] != room.id
-                    && self.v_edges[v_edge_idx(x, z)].is_passable()
-                {
-                    count += 1;
-                }
-                if z > 0
-                    && self.room_ids[cell_idx(x, z - 1)] != room.id
-                    && self.h_edges[h_edge_idx(x, z - 1)].is_passable()
-                {
-                    count += 1;
-                }
-                if z + 1 < GRID_H
-                    && self.room_ids[cell_idx(x, z + 1)] != room.id
-                    && self.h_edges[h_edge_idx(x, z)].is_passable()
-                {
-                    count += 1;
+                for d in 0..4 {
+                    if let Some((nx, nz)) = step_cell(x, z, d)
+                        && self.rid_at(nx, nz) != room.id
+                        && self.edge_between(x, z, nx, nz).is_passable()
+                    {
+                        count += 1;
+                    }
                 }
             }
         }
         count
     }
 
+    #[inline(never)]
     pub fn bfs_from(&self, sx: usize, sz: usize) -> [bool; GRID_CELLS] {
         let mut vis = [false; GRID_CELLS];
         let mut queue = [(0usize, 0usize); GRID_CELLS];
         let mut head = 0usize;
         let mut tail = 0usize;
-        let start = cell_idx(sx, sz);
-        if self.cells[start] == CellKind::Void {
+        if self.cell_at(sx, sz) == CellKind::Void {
             return vis;
         }
-        vis[start] = true;
+        vis[cell_idx(sx, sz)] = true;
         queue[tail] = (sx, sz);
         tail += 1;
         while head < tail {
             let (x, z) = queue[head];
             head += 1;
-            let neighbors = [
-                (x > 0, x.wrapping_sub(1), z),
-                (x + 1 < GRID_W, x + 1, z),
-                (z > 0, x, z.wrapping_sub(1)),
-                (z + 1 < GRID_H, x, z + 1),
-            ];
-            for (ok, nx, nz) in neighbors {
-                if !ok {
-                    continue;
-                }
-                let nidx = cell_idx(nx, nz);
-                if !vis[nidx]
-                    && self.cells[nidx] != CellKind::Void
-                    && self.edge_between(x, z, nx, nz).is_passable()
-                {
-                    vis[nidx] = true;
-                    queue[tail] = (nx, nz);
-                    tail += 1;
+            for d in 0..4 {
+                if let Some((nx, nz)) = step_cell(x, z, d) {
+                    let nidx = cell_idx(nx, nz);
+                    if !vis[nidx]
+                        && self.cell_at(nx, nz) != CellKind::Void
+                        && self.edge_between(x, z, nx, nz).is_passable()
+                    {
+                        vis[nidx] = true;
+                        queue[tail] = (nx, nz);
+                        tail += 1;
+                    }
                 }
             }
         }
@@ -951,6 +862,15 @@ struct ChunkEmitter<'a> {
     is_roofed: bool,
 }
 
+// ChunkEmitter styles: 0=Wall, 1=Trim, 2=Sill, 3=Deck, 4=DecorTrim, 5=DecorGlow, 6=HangarShield
+const S_WALL: u8 = 0;
+const S_TRIM: u8 = 1;
+const S_SILL: u8 = 2;
+const S_DECK: u8 = 3;
+const S_DTRIM: u8 = 4;
+const S_GLOW: u8 = 5;
+const S_SHIELD: u8 = 6;
+
 impl<'a> ChunkEmitter<'a> {
     fn begin(arch: &'a mut ArchitectureWorld) -> Self {
         Self {
@@ -963,23 +883,34 @@ impl<'a> ChunkEmitter<'a> {
     }
 
     #[inline(never)]
-    fn add_part(
-        &mut self,
-        min: &[f32; 3],
-        max: &[f32; 3],
-        kind: Option<ArchBoxKind>,
-        color: &[f32; 4],
-        material: &[f32; 4],
-        cast_shadow: bool,
-    ) {
-        let bmin = Vec3::from_array(*min);
-        let bmax = Vec3::from_array(*max);
+    fn emit(&mut self, style: u8, min: [f32; 3], max: [f32; 3], col: &[f32; 4]) {
+        const KINDS: [Option<ArchBoxKind>; 7] = [
+            Some(ArchBoxKind::SolidWall),
+            Some(ArchBoxKind::SolidWall),
+            Some(ArchBoxKind::WindowSlit),
+            Some(ArchBoxKind::FloorDeck),
+            None,
+            None,
+            Some(ArchBoxKind::HangarShield),
+        ];
+        const MATS: [[f32; 4]; 7] = [
+            [0.36, 0.52, 0.0, 2.0],
+            [0.58, 0.36, 0.0, 2.0],
+            [0.44, 0.46, 0.0, 2.0],
+            [0.42, 0.44, 0.0, 2.0],
+            [0.55, 0.38, 0.0, 2.0],
+            [0.0, 0.9, 2.4, 3.0],
+            [0.0; 4],
+        ];
+        let s = (style as usize).min(6);
+        let bmin = Vec3::from_array(min);
+        let bmax = Vec3::from_array(max);
         let center = (bmin + bmax) * 0.5;
         let scale = bmax - bmin;
         if scale.x <= 1e-4 || scale.y <= 1e-4 || scale.z <= 1e-4 {
             return;
         }
-        if let Some(k) = kind {
+        if let Some(k) = KINDS[s] {
             if k == ArchBoxKind::FloorDeck && bmin.y >= 2.0 {
                 self.is_roofed = true;
             }
@@ -988,76 +919,26 @@ impl<'a> ChunkEmitter<'a> {
                 max: bmax,
                 kind: k,
             });
-            let wmin = bmin + Vec3::new(0.0, BASE_FLOOR_Y, 0.0);
-            let wmax = bmax + Vec3::new(0.0, BASE_FLOOR_Y, 0.0);
-            self.aabb_min = self.aabb_min.min(wmin);
-            self.aabb_max = self.aabb_max.max(wmax);
+            let off = Vec3::new(0.0, BASE_FLOOR_Y, 0.0);
+            self.aabb_min = self.aabb_min.min(bmin + off);
+            self.aabb_max = self.aabb_max.max(bmax + off);
         }
-        if color[3] > 0.01 {
-            let wpos = center + Vec3::new(0.0, BASE_FLOOR_Y, 0.0);
+        if col[3] > 0.01 {
             self.arch.visuals.push(RenderInstance::new(
                 MeshId::Cube,
-                Mat4::from_scale_rotation_translation(scale, Quat::IDENTITY, wpos),
-                *color,
-                *material,
-                cast_shadow,
+                Mat4::from_scale_rotation_translation(
+                    scale,
+                    Quat::IDENTITY,
+                    center + Vec3::new(0.0, BASE_FLOOR_Y, 0.0),
+                ),
+                *col,
+                MATS[s],
+                s < 4,
             ));
         }
     }
 
     #[inline(never)]
-    fn wall(&mut self, min: [f32; 3], max: [f32; 3], col: [f32; 4]) {
-        self.add_part(
-            &min,
-            &max,
-            Some(ArchBoxKind::SolidWall),
-            &col,
-            &[0.36, 0.52, 0.0, 2.0],
-            true,
-        );
-    }
-
-    #[inline(never)]
-    fn trim(&mut self, min: [f32; 3], max: [f32; 3], col: [f32; 4]) {
-        self.add_part(
-            &min,
-            &max,
-            Some(ArchBoxKind::SolidWall),
-            &col,
-            &[0.58, 0.36, 0.0, 2.0],
-            true,
-        );
-    }
-
-    #[inline(never)]
-    fn sill(&mut self, min: [f32; 3], max: [f32; 3], col: [f32; 4]) {
-        self.add_part(
-            &min,
-            &max,
-            Some(ArchBoxKind::WindowSlit),
-            &col,
-            &[0.44, 0.46, 0.0, 2.0],
-            true,
-        );
-    }
-
-    #[inline(never)]
-    fn deck(&mut self, min: [f32; 3], max: [f32; 3], col: [f32; 4]) {
-        self.add_part(
-            &min,
-            &max,
-            Some(ArchBoxKind::FloorDeck),
-            &col,
-            &[0.42, 0.44, 0.0, 2.0],
-            true,
-        );
-    }
-
-    #[inline(never)]
-    fn decor(&mut self, min: [f32; 3], max: [f32; 3], col: [f32; 4], mat: [f32; 4]) {
-        self.add_part(&min, &max, None, &col, &mat, false);
-    }
-
     fn finish(self) {
         let box_len = (self.arch.boxes.len() - self.box_start) as u16;
         if box_len == 0 {
@@ -1076,6 +957,24 @@ impl<'a> ChunkEmitter<'a> {
     }
 }
 
+#[inline(never)]
+fn push_room_light(
+    arch: &mut ArchitectureWorld,
+    x: f32,
+    dy: f32,
+    z: f32,
+    rad: f32,
+    rgb: [f32; 3],
+    inten: f32,
+) {
+    arch.lights.push(PointLight::new(
+        Vec3::new(x, BASE_FLOOR_Y + dy, z),
+        rad,
+        rgb,
+        inten,
+    ));
+}
+
 /// Emits a complete, airtight, lit, NavGraph-routed `ArchitectureWorld` from a `Floorplan`.
 #[inline(never)]
 pub fn build_indoor_base(map: &MapSpec) -> ArchitectureWorld {
@@ -1087,9 +986,9 @@ pub fn build_indoor_base(map: &MapSpec) -> ArchitectureWorld {
         ..ArchitectureWorld::default()
     };
 
-    const GLOW_MAT: [f32; 4] = [0.0, 0.9, 2.4, 3.0];
     const VAN_GLOW: [f32; 4] = [0.22, 0.78, 1.0, 1.0];
     const DOM_GLOW: [f32; 4] = [1.0, 0.30, 0.22, 1.0];
+    const ZERO_COL: [f32; 4] = [0.0; 4];
 
     let zone_glow = |gz: usize| -> [f32; 4] {
         if gz <= 6 {
@@ -1101,9 +1000,7 @@ pub fn build_indoor_base(map: &MapSpec) -> ArchitectureWorld {
         }
     };
 
-    // -------------------------------------------------------------------------
     // 1. Emit Room Chunks (1 BuildingInstance per room: floor, ceiling, ribs, cover, lights)
-    // -------------------------------------------------------------------------
     for room in fp.rooms() {
         let (x0, z0) = cell_min_xz(room.x0, room.z0);
         let x1 = x0 + (room.w as f32) * CELL_SIZE;
@@ -1120,134 +1017,120 @@ pub fn build_indoor_base(map: &MapSpec) -> ArchitectureWorld {
             kind: room.kind as u8,
         });
 
-        let r_glow = match room.faction {
-            Faction::Vanguard => VAN_GLOW,
-            Faction::Dominion => DOM_GLOW,
-            Faction::Neutral => pal.accent,
-        };
-        let r_light_rgb = match room.faction {
-            Faction::Vanguard => [0.52, 0.84, 1.0],
-            Faction::Dominion => [1.0, 0.54, 0.44],
-            Faction::Neutral => pal.light_rgb,
+        let (r_glow, r_light_rgb) = match room.faction {
+            Faction::Vanguard => (VAN_GLOW, [0.52, 0.84, 1.0]),
+            Faction::Dominion => (DOM_GLOW, [1.0, 0.54, 0.44]),
+            Faction::Neutral => (pal.accent, pal.light_rgb),
         };
 
         let mut em = ChunkEmitter::begin(&mut arch);
-        // Solid ground floor slab & airtight overhead roof slab
-        em.deck(
+        em.emit(
+            S_DECK,
             [x0 - 0.2, -1.2, z0 - 0.2],
             [x1 + 0.2, 0.12, z1 + 0.2],
-            pal.floor,
+            &pal.floor,
         );
-        em.deck(
+        em.emit(
+            S_DECK,
             [x0 - 0.4, ceil, z0 - 0.4],
             [x1 + 0.4, ceil + 0.72, z1 + 0.4],
-            pal.ceil,
+            &pal.ceil,
         );
 
-        // Room-specific architectural features & tactical cover
         match room.kind {
             CellKind::Atrium => {
-                // 4 soaring illuminated reactor corner columns framing the outer Atrium corners
-                // at (±15.4, ±15.4) — clear of all 9 cell nav lanes (±12, 0) & Title camera orbit!
                 for &(sx, sz) in &[(-1.0f32, -1.0f32), (1.0, -1.0), (-1.0, 1.0), (1.0, 1.0)] {
-                    let px = cx + sx * 15.4;
-                    let pz = cz + sz * 15.4;
-                    em.trim(
+                    let (px, pz) = (cx + sx * 15.4, cz + sz * 15.4);
+                    em.emit(
+                        S_TRIM,
                         [px - 1.05, 0.0, pz - 1.05],
                         [px + 1.05, ceil, pz + 1.05],
-                        pal.trim,
+                        &pal.trim,
                     );
-                    // Vertical glowing reactor energy strip on inner face of each column
-                    em.decor(
+                    em.emit(
+                        S_GLOW,
                         [px - sx * 1.14, 1.0, pz - 0.22],
                         [px - sx * 1.02, ceil - 1.2, pz + 0.22],
-                        pal.accent,
-                        GLOW_MAT,
+                        &pal.accent,
                     );
                 }
-                // Overhead structural ceiling rib trusses + central glowing skylight bay
                 for &rz in &[-10.5f32, -3.5, 3.5, 10.5] {
-                    em.decor(
+                    em.emit(
+                        S_DTRIM,
                         [x0 + 0.5, ceil - 0.85, cz + rz - 0.45],
                         [x1 - 0.5, ceil, cz + rz + 0.45],
-                        pal.trim,
-                        [0.55, 0.38, 0.0, 2.0],
+                        &pal.trim,
                     );
                 }
                 for &rx in &[-10.5f32, 10.5] {
-                    em.decor(
+                    em.emit(
+                        S_DTRIM,
                         [cx + rx - 0.45, ceil - 0.70, z0 + 0.5],
                         [cx + rx + 0.45, ceil, z1 - 0.5],
-                        pal.trim,
-                        [0.55, 0.38, 0.0, 2.0],
+                        &pal.trim,
                     );
                 }
-                // Recessed glowing skylight light panels in the Atrium ceiling
                 for &(lx, lz) in &[(-6.0f32, 0.0f32), (6.0, 0.0), (0.0, -6.0), (0.0, 6.0)] {
-                    em.decor(
+                    em.emit(
+                        S_GLOW,
                         [cx + lx - 2.6, ceil - 0.16, cz + lz - 2.6],
                         [cx + lx + 2.6, ceil - 0.02, cz + lz + 2.6],
-                        pal.accent,
-                        GLOW_MAT,
+                        &pal.accent,
                     );
                 }
-                // 4 angled-position waist-high tactical cover barricades keeping cardinal lanes clear
                 for &(ox, oz, w, d) in &[
                     (-9.2f32, -5.6f32, 3.6f32, 1.1f32),
                     (9.2, 5.6, 3.6, 1.1),
                     (-5.6, 9.2, 1.1, 3.6),
                     (5.6, -9.2, 1.1, 3.6),
                 ] {
-                    em.sill(
+                    em.emit(
+                        S_SILL,
                         [cx + ox - w * 0.5, 0.0, cz + oz - d * 0.5],
                         [cx + ox + w * 0.5, 1.24, cz + oz + d * 0.5],
-                        pal.trim,
+                        &pal.trim,
                     );
                 }
-                // Floor perimeter guide strips converging toward the central CP C ring
                 for &s in &[-1.0f32, 1.0] {
-                    em.decor(
+                    let g = if s < 0.0 { &VAN_GLOW } else { &DOM_GLOW };
+                    em.emit(
+                        S_GLOW,
                         [cx - 0.18, 0.13, cz + s * 7.5],
                         [cx + 0.18, 0.18, cz + s * 17.5],
-                        if s < 0.0 { VAN_GLOW } else { DOM_GLOW },
-                        GLOW_MAT,
+                        g,
                     );
-                    em.decor(
+                    em.emit(
+                        S_GLOW,
                         [cx + s * 7.5, 0.13, cz - 0.18],
                         [cx + s * 17.5, 0.18, cz + 0.18],
-                        pal.accent,
-                        GLOW_MAT,
+                        &pal.accent,
                     );
                 }
             }
             CellKind::HangarBay => {
-                // Launch Hangar Bay: outward-facing 26m x 12.5m Launch Bay Mouth + Mag-Con Shield!
                 let is_van = room.cp_id == Some(0);
                 let mouth_z = if is_van { z0 } else { z1 };
-                let out_dir = if is_van { Vec3::NEG_Z } else { Vec3::Z };
                 let ship_z = if is_van { z0 + 7.4 } else { z1 - 7.4 };
-
-                // Side armored hangar buttresses flanking the 26m mouth (`|x| in 13..18`)
-                for &sx in &[-1.0f32, 1.0] {
-                    let (bx0, bx1) = if sx < 0.0 {
-                        (x0 - 0.3, cx - HANGAR_MOUTH_HALF_W)
-                    } else {
-                        (cx + HANGAR_MOUTH_HALF_W, x1 + 0.3)
-                    };
-                    em.trim(
-                        [bx0, -1.2, mouth_z - 0.6],
-                        [bx1, ceil + 0.72, mouth_z + 0.6],
-                        pal.trim,
-                    );
-                }
-                // Overhead Launch Bay header (`y = 12.5..15.72`)
-                em.trim(
+                em.emit(
+                    S_TRIM,
+                    [x0 - 0.3, -1.2, mouth_z - 0.6],
+                    [cx - HANGAR_MOUTH_HALF_W, ceil + 0.72, mouth_z + 0.6],
+                    &pal.trim,
+                );
+                em.emit(
+                    S_TRIM,
+                    [cx + HANGAR_MOUTH_HALF_W, -1.2, mouth_z - 0.6],
+                    [x1 + 0.3, ceil + 0.72, mouth_z + 0.6],
+                    &pal.trim,
+                );
+                em.emit(
+                    S_TRIM,
                     [cx - HANGAR_MOUTH_HALF_W, HANGAR_MOUTH_H, mouth_z - 0.6],
                     [cx + HANGAR_MOUTH_HALF_W, ceil + 0.72, mouth_z + 0.6],
-                    pal.trim,
+                    &pal.trim,
                 );
-                // Glowing launch threshold framing strip along top & sides of mouth
-                em.decor(
+                em.emit(
+                    S_GLOW,
                     [
                         cx - HANGAR_MOUTH_HALF_W + 0.2,
                         HANGAR_MOUTH_H - 0.32,
@@ -1258,116 +1141,109 @@ pub fn build_indoor_base(map: &MapSpec) -> ArchitectureWorld {
                         HANGAR_MOUTH_H - 0.04,
                         mouth_z + 0.66,
                     ],
-                    r_glow,
-                    GLOW_MAT,
+                    &r_glow,
                 );
-                // Infantry-only Mag-Con Containment Shield (blocks troopers, permeable to Starfighters!)
-                em.add_part(
-                    &[cx - HANGAR_MOUTH_HALF_W, 0.0, mouth_z - 0.35],
-                    &[cx + HANGAR_MOUTH_HALF_W, HANGAR_MOUTH_H, mouth_z + 0.35],
-                    Some(ArchBoxKind::HangarShield),
-                    &[0.0, 0.0, 0.0, 0.0], // Rendered translucent in build_snapshot!
-                    &[0.0; 4],
-                    false,
+                em.emit(
+                    S_SHIELD,
+                    [cx - HANGAR_MOUTH_HALF_W, 0.0, mouth_z - 0.35],
+                    [cx + HANGAR_MOUTH_HALF_W, HANGAR_MOUTH_H, mouth_z + 0.35],
+                    &ZERO_COL,
                 );
-                // Overhead structural hangar ceiling ribs + glowing deck launch rails
                 for &rx in &[-12.0f32, -4.0, 4.0, 12.0] {
-                    em.decor(
+                    em.emit(
+                        S_DTRIM,
                         [cx + rx - 0.4, ceil - 0.75, z0 + 0.5],
                         [cx + rx + 0.4, ceil, z1 - 0.5],
-                        pal.trim,
-                        [0.55, 0.38, 0.0, 2.0],
+                        &pal.trim,
                     );
                 }
                 for &sx in &[-5.8f32, 5.8] {
-                    em.decor(
+                    em.emit(
+                        S_GLOW,
                         [cx + sx - 0.16, 0.13, z0 + 1.0],
                         [cx + sx + 0.16, 0.18, z1 - 1.0],
-                        r_glow,
-                        GLOW_MAT,
+                        &r_glow,
                     );
                 }
-                // Flanking low cover crates safely outside the 18m central flight lane (`|x| >= 11.5m`)
                 for &sx in &[-13.2f32, 13.2] {
-                    em.sill(
+                    em.emit(
+                        S_SILL,
                         [cx + sx - 1.6, 0.0, cz - 2.2],
                         [cx + sx + 1.6, 1.22, cz + 2.2],
-                        pal.trim,
+                        &pal.trim,
                     );
                 }
-
-                // Register hangar bay metadata for Starfighter placement, landing & shield FX
-                let bay_idx = if is_van { 0 } else { 1 };
-                em.arch.hangar_bays[bay_idx] = Some(HangarBaySpec {
+                em.arch.hangar_bays[usize::from(!is_van)] = Some(HangarBaySpec {
                     faction: room.faction,
                     min: Vec3::new(x0, BASE_FLOOR_Y, z0),
                     max: Vec3::new(x1, BASE_FLOOR_Y + ceil, z1),
                     mouth_center: Vec3::new(cx, BASE_FLOOR_Y + HANGAR_MOUTH_H * 0.5, mouth_z),
                     mouth_half_w: HANGAR_MOUTH_HALF_W,
                     mouth_half_h: HANGAR_MOUTH_H * 0.5,
-                    launch_dir: out_dir,
+                    launch_dir: if is_van { Vec3::NEG_Z } else { Vec3::Z },
                     ship_spawn: Vec3::new(cx, BASE_FLOOR_Y + 2.4, ship_z),
                 });
             }
             CellKind::WingCommand => {
-                // Ceiling ribs + glowing light bar + twin offset waist-high console cover
-                em.decor(
+                em.emit(
+                    S_DTRIM,
                     [x0 + 0.5, ceil - 0.65, cz - 0.35],
                     [x1 - 0.5, ceil, cz + 0.35],
-                    pal.trim,
-                    [0.55, 0.38, 0.0, 2.0],
+                    &pal.trim,
                 );
-                em.decor(
+                em.emit(
+                    S_GLOW,
                     [cx - 4.2, ceil - 0.16, cz - 0.28],
                     [cx + 4.2, ceil - 0.02, cz + 0.28],
-                    r_glow,
-                    GLOW_MAT,
+                    &r_glow,
                 );
-                // Twin waist-high tactical cover crates cleanly between CP center & cell lanes
                 for &oz in &[-3.4f32, 3.4] {
-                    em.sill(
+                    em.emit(
+                        S_SILL,
                         [cx - 1.7, 0.0, cz + oz - 0.55],
                         [cx + 1.7, 1.22, cz + oz + 0.55],
-                        pal.trim,
+                        &pal.trim,
                     );
                 }
             }
             CellKind::AuxRoom => {
-                // Overhead light strip + seeded interior cover crate or pillar clear of all cell lanes
-                em.decor(
+                em.emit(
+                    S_GLOW,
                     [cx - 2.6, ceil - 0.16, cz - 0.24],
                     [cx + 2.6, ceil - 0.02, cz + 0.24],
-                    r_glow,
-                    GLOW_MAT,
+                    &r_glow,
                 );
                 if room.w == 2 && room.h == 2 {
                     if rng.next_bool(0.5) {
-                        em.trim(
+                        em.emit(
+                            S_TRIM,
                             [cx - 1.5, 0.0, cz - 1.5],
                             [cx + 1.5, ceil, cz + 1.5],
-                            pal.trim,
+                            &pal.trim,
                         );
                     } else {
-                        em.sill(
+                        em.emit(
+                            S_SILL,
                             [cx - 2.4, 0.0, cz - 0.75],
                             [cx + 2.4, 1.24, cz + 0.75],
-                            pal.trim,
+                            &pal.trim,
                         );
                     }
                 } else if room.w >= 3 && room.h >= 2 {
                     for &ox in &[-4.2f32, 4.2] {
-                        em.sill(
+                        em.emit(
+                            S_SILL,
                             [cx + ox - 1.2, 0.0, cz - 0.65],
                             [cx + ox + 1.2, 1.22, cz + 0.65],
-                            pal.trim,
+                            &pal.trim,
                         );
                     }
                 } else {
-                    // Offset cover crate beside the wall so the central 1x2 walk lane stays open
-                    em.sill(
+                    em.emit(
+                        S_SILL,
                         [x0 + 0.6, 0.0, cz - 1.2],
                         [x0 + 2.2, 1.20, cz + 1.2],
-                        pal.trim,
+                        &pal.trim,
                     );
                 }
             }
@@ -1375,74 +1251,45 @@ pub fn build_indoor_base(map: &MapSpec) -> ArchitectureWorld {
         }
         em.finish();
 
-        // Emit room interior point lights
         match room.kind {
             CellKind::Atrium => {
-                arch.lights.push(PointLight::new(
-                    Vec3::new(cx, BASE_FLOOR_Y + ceil - 2.2, cz),
-                    42.0,
-                    pal.light_rgb,
-                    5.2,
-                ));
+                push_room_light(&mut arch, cx, ceil - 2.2, cz, 42.0, pal.light_rgb, 5.2);
                 for &(ox, oz) in &[(-11.0f32, -11.0f32), (11.0, 11.0)] {
-                    arch.lights.push(PointLight::new(
-                        Vec3::new(cx + ox, BASE_FLOOR_Y + 6.5, cz + oz),
-                        28.0,
-                        pal.light_rgb,
-                        3.4,
-                    ));
+                    push_room_light(&mut arch, cx + ox, 6.5, cz + oz, 28.0, pal.light_rgb, 3.4);
                 }
             }
             CellKind::HangarBay => {
                 for &ox in &[-8.5f32, 8.5] {
-                    arch.lights.push(PointLight::new(
-                        Vec3::new(cx + ox, BASE_FLOOR_Y + 9.2, cz),
-                        34.0,
-                        r_light_rgb,
-                        4.2,
-                    ));
+                    push_room_light(&mut arch, cx + ox, 9.2, cz, 34.0, r_light_rgb, 4.2);
                 }
             }
             CellKind::WingCommand => {
-                arch.lights.push(PointLight::new(
-                    Vec3::new(cx, BASE_FLOOR_Y + ceil - 1.8, cz),
-                    30.0,
-                    r_light_rgb,
-                    4.0,
-                ));
+                push_room_light(&mut arch, cx, ceil - 1.8, cz, 30.0, r_light_rgb, 4.0)
             }
             CellKind::AuxRoom => {
-                arch.lights.push(PointLight::new(
-                    Vec3::new(cx, BASE_FLOOR_Y + ceil - 1.6, cz),
-                    24.0,
-                    r_light_rgb,
-                    3.2,
-                ));
+                push_room_light(&mut arch, cx, ceil - 1.6, cz, 24.0, r_light_rgb, 3.2)
             }
             _ => {}
         }
     }
 
-    // -------------------------------------------------------------------------
-    // 2. Merge Corridor Cells into Horizontal Runs (compact floors, ceilings, light bars, cover)
-    // -------------------------------------------------------------------------
+    // 2. Merge Corridor Cells into Horizontal Runs
     for z in 1..(GRID_H - 1) {
         let mut x = 1usize;
         while x < GRID_W - 1 {
-            if fp.cells[cell_idx(x, z)] != CellKind::Corridor {
+            if fp.cell_at(x, z) != CellKind::Corridor {
                 x += 1;
                 continue;
             }
             let x_start = x;
-            while x + 1 < GRID_W - 1 && fp.cells[cell_idx(x + 1, z)] == CellKind::Corridor {
+            while x + 1 < GRID_W - 1 && fp.cell_at(x + 1, z) == CellKind::Corridor {
                 x += 1;
             }
             let x_end = x;
             let (rx0, rz0) = cell_min_xz(x_start, z);
             let rx1 = rx0 + ((x_end - x_start + 1) as f32) * CELL_SIZE;
             let rz1 = rz0 + CELL_SIZE;
-            let rcx = (rx0 + rx1) * 0.5;
-            let rcz = (rz0 + rz1) * 0.5;
+            let (rcx, rcz) = ((rx0 + rx1) * 0.5, (rz0 + rz1) * 0.5);
             let gcol = zone_glow(z);
 
             arch.floorplan_rects.push(FloorplanRect {
@@ -1454,45 +1301,47 @@ pub fn build_indoor_base(map: &MapSpec) -> ArchitectureWorld {
             });
 
             let mut em = ChunkEmitter::begin(&mut arch);
-            em.deck(
+            em.emit(
+                S_DECK,
                 [rx0 - 0.15, -1.2, rz0 - 0.15],
                 [rx1 + 0.15, 0.12, rz1 + 0.15],
-                pal.floor,
+                &pal.floor,
             );
-            em.deck(
+            em.emit(
+                S_DECK,
                 [rx0 - 0.25, CEIL_CORRIDOR, rz0 - 0.25],
                 [rx1 + 0.25, CEIL_CORRIDOR + 0.65, rz1 + 0.25],
-                pal.ceil,
+                &pal.ceil,
             );
-            // Glowing corridor ceiling strip & floor guide strip
-            em.decor(
+            em.emit(
+                S_GLOW,
                 [rx0 + 1.2, CEIL_CORRIDOR - 0.14, rcz - 0.20],
                 [rx1 - 1.2, CEIL_CORRIDOR - 0.02, rcz + 0.20],
-                gcol,
-                GLOW_MAT,
+                &gcol,
             );
-            em.decor(
+            em.emit(
+                S_GLOW,
                 [rx0 + 1.2, 0.13, rcz - 0.14],
                 [rx1 - 1.2, 0.17, rcz + 0.14],
-                gcol,
-                GLOW_MAT,
+                &gcol,
             );
-            // Structural ceiling cross-ribs every cell
             for gx in x_start..=x_end {
                 let cc = cell_center_xz(gx, z);
-                em.decor(
+                em.emit(
+                    S_DTRIM,
                     [cc.x - 0.28, CEIL_CORRIDOR - 0.52, rz0 + 0.3],
                     [cc.x + 0.28, CEIL_CORRIDOR, rz1 - 0.3],
-                    pal.trim,
-                    [0.52, 0.40, 0.0, 2.0],
+                    &pal.trim,
                 );
             }
             em.finish();
 
-            // Place corridor junction point light on longer runs or junctions (staying within ~30 total)
             if arch.lights.len() < 30 && (x_end > x_start || z % 3 == 0) {
-                arch.lights.push(PointLight::new(
-                    Vec3::new(rcx, BASE_FLOOR_Y + CEIL_CORRIDOR - 1.2, rcz),
+                push_room_light(
+                    &mut arch,
+                    rcx,
+                    CEIL_CORRIDOR - 1.2,
+                    rcz,
                     24.0,
                     [
                         clamp(gcol[0] * 0.55 + 0.45, 0.0, 1.0),
@@ -1500,7 +1349,7 @@ pub fn build_indoor_base(map: &MapSpec) -> ArchitectureWorld {
                         clamp(gcol[2] * 0.55 + 0.45, 0.0, 1.0),
                     ],
                     3.0,
-                ));
+                );
             }
             x += 1;
         }
@@ -1635,36 +1484,55 @@ fn emit_wall_edge(
     pal: &IndoorPalette,
     glow: [f32; 4],
 ) {
-    const GLOW_MAT: [f32; 4] = [0.0, 0.9, 2.4, 3.0];
     let mid = (span0 + span1) * 0.5;
     let top = ceil + 0.72;
-    let make_box = |s0: f32, s1: f32, y0: f32, y1: f32, half_t: f32| -> ([f32; 3], [f32; 3]) {
-        if axis_x {
+    let mut put = |style: u8, s0: f32, s1: f32, y0: f32, y1: f32, half_t: f32, col: &[f32; 4]| {
+        let (mn, mx) = if axis_x {
             ([s0, y0, pos - half_t], [s1, y1, pos + half_t])
         } else {
             ([pos - half_t, y0, s0], [pos + half_t, y1, s1])
-        }
+        };
+        em.emit(style, mn, mx, col);
     };
     match edge {
-        EdgeKind::Solid => {
-            let (mn, mx) = make_box(span0 - 0.15, span1 + 0.15, -1.2, top, WALL_HALF_T);
-            em.wall(mn, mx, pal.wall);
-        }
+        EdgeKind::Solid => put(
+            S_WALL,
+            span0 - 0.15,
+            span1 + 0.15,
+            -1.2,
+            top,
+            WALL_HALF_T,
+            &pal.wall,
+        ),
         EdgeKind::Archway | EdgeKind::BlastDoor => {
             let hw = DOOR_CLEAR_W * 0.5;
-            let (l0, l1) = make_box(span0 - 0.15, mid - hw, -1.2, top, WALL_HALF_T);
-            let (r0, r1) = make_box(mid + hw, span1 + 0.15, -1.2, top, WALL_HALF_T);
-            let (h0, h1) = make_box(
+            put(
+                S_WALL,
+                span0 - 0.15,
+                mid - hw,
+                -1.2,
+                top,
+                WALL_HALF_T,
+                &pal.wall,
+            );
+            put(
+                S_WALL,
+                mid + hw,
+                span1 + 0.15,
+                -1.2,
+                top,
+                WALL_HALF_T,
+                &pal.wall,
+            );
+            put(
+                S_TRIM,
                 mid - hw - 0.1,
                 mid + hw + 0.1,
                 DOOR_CLEAR_H,
                 top,
                 WALL_HALF_T + 0.06,
+                &pal.trim,
             );
-            em.wall(l0, l1, pal.wall);
-            em.wall(r0, r1, pal.wall);
-            em.trim(h0, h1, pal.trim);
-
             if edge == EdgeKind::BlastDoor {
                 let world_center = if axis_x {
                     Vec3::new(mid, BASE_FLOOR_Y, pos)
@@ -1679,26 +1547,55 @@ fn emit_wall_edge(
                     WALL_HALF_T * 1.45,
                 ));
             } else {
-                let (g0, g1) = make_box(
+                put(
+                    S_GLOW,
                     mid - hw + 0.25,
                     mid + hw - 0.25,
                     DOOR_CLEAR_H - 0.18,
                     DOOR_CLEAR_H + 0.02,
                     WALL_HALF_T + 0.14,
+                    &glow,
                 );
-                em.decor(g0, g1, glow, GLOW_MAT);
             }
         }
         EdgeKind::WindowWall => {
             let hw = 3.4;
-            let (l0, l1) = make_box(span0 - 0.15, mid - hw, -1.2, top, WALL_HALF_T);
-            let (r0, r1) = make_box(mid + hw, span1 + 0.15, -1.2, top, WALL_HALF_T);
-            let (s0, s1) = make_box(mid - hw, mid + hw, 0.0, 1.18, WALL_HALF_T);
-            let (h0, h1) = make_box(mid - hw - 0.1, mid + hw + 0.1, 3.15, top, WALL_HALF_T);
-            em.wall(l0, l1, pal.wall);
-            em.wall(r0, r1, pal.wall);
-            em.sill(s0, s1, pal.trim);
-            em.trim(h0, h1, pal.trim);
+            put(
+                S_WALL,
+                span0 - 0.15,
+                mid - hw,
+                -1.2,
+                top,
+                WALL_HALF_T,
+                &pal.wall,
+            );
+            put(
+                S_WALL,
+                mid + hw,
+                span1 + 0.15,
+                -1.2,
+                top,
+                WALL_HALF_T,
+                &pal.wall,
+            );
+            put(
+                S_SILL,
+                mid - hw,
+                mid + hw,
+                0.0,
+                1.18,
+                WALL_HALF_T,
+                &pal.trim,
+            );
+            put(
+                S_TRIM,
+                mid - hw - 0.1,
+                mid + hw + 0.1,
+                3.15,
+                top,
+                WALL_HALF_T,
+                &pal.trim,
+            );
         }
         EdgeKind::Open => {}
     }

@@ -12046,6 +12046,7 @@ mod tests {
         for t in sim.world.troopers.iter_mut() {
             t.position = far_pos;
             t.alive = false;
+            t.respawn_timer = 999.0;
         }
         sim.world.arch.blast_doors[0].open_frac = 0.0;
         sim.world.arch.blast_doors[0].state = BlastDoorState::Closed;
