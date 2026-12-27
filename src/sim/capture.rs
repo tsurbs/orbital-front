@@ -61,10 +61,16 @@ pub fn build_capture_tour(sim: &mut Simulation, aspect: f32) -> Vec<CaptureShot>
     {
         sim.game_phase = GamePhase::Title;
         sim.show_telemetry = false;
-        let eye_xz = cp2_off(&sim.world.map, -205.0, -315.0);
-        let eye_y = (cp2.y + 72.0).max(sim.world.map.terrain_height(eye_xz.x, eye_xz.y) + 54.0);
+        let eye_xz = cp2_off(&sim.world.map, -125.0, -210.0);
+        let mid_xz = eye_xz.lerp(Vec2::new(cp2.x, cp2.z), 0.5);
+        let clear_y = sim
+            .world
+            .map
+            .terrain_height(eye_xz.x, eye_xz.y)
+            .max(sim.world.map.terrain_height(mid_xz.x, mid_xz.y));
+        let eye_y = (cp2.y + 102.0).max(clear_y + 62.0);
         let eye = Vec3::new(eye_xz.x, eye_y, eye_xz.y);
-        let tgt_xz = cp2_off(&sim.world.map, 18.0, 35.0);
+        let tgt_xz = cp2_off(&sim.world.map, 15.0, 40.0);
         push_shot(
             &mut shots,
             sim,
@@ -74,7 +80,7 @@ pub fn build_capture_tour(sim: &mut Simulation, aspect: f32) -> Vec<CaptureShot>
             aspect,
             Some(&CameraOverride {
                 eye,
-                target: Vec3::new(tgt_xz.x, cp2.y + 38.0, tgt_xz.y),
+                target: Vec3::new(tgt_xz.x, cp2.y + 20.0, tgt_xz.y),
                 up: Vec3::UP,
                 fov_deg: 68.0,
                 reentry_intensity: 0.0,
@@ -115,10 +121,14 @@ pub fn build_capture_tour(sim: &mut Simulation, aspect: f32) -> Vec<CaptureShot>
         }
 
         // Place player trooper inside Central CP's 28m capture zone aiming across open plaza
-        let p_xz = cp2_off(&sim.world.map, -17.5, -19.5);
+        let p_xz = cp2_off(&sim.world.map, -14.5, -16.5);
         let (px, pz) = (p_xz.x, p_xz.y);
         let py = sim.world.ground_support_y(px, pz);
-        let ppos = Vec3::new(px, py, pz);
+        let mut ppos = sim
+            .world
+            .resolve_structure_collision(Vec3::new(px, py, pz), 1.0, 1.85);
+        ppos.y = sim.world.ground_support_y(ppos.x, ppos.z);
+        let (px, py, pz) = (ppos.x, ppos.y, ppos.z);
         let aim_xz = cp2_off(&sim.world.map, 16.0, 2.0);
         let aim_point = Vec3::new(aim_xz.x, py + 1.4, aim_xz.y);
         let look_dir = (aim_point - Vec3::new(px, py + 1.5, pz)).normalize_or_zero();
@@ -412,7 +422,7 @@ pub fn build_capture_tour(sim: &mut Simulation, aspect: f32) -> Vec<CaptureShot>
         let res_to_sov = (sov_pos - res_pos).normalize_or_zero();
         let lateral = res_to_sov.cross(Vec3::UP).normalize_or_zero();
         let half_span = res_pos.distance(sov_pos) * 0.5;
-        let vantage_dist = (half_span * 1.55).max(940.0);
+        let vantage_dist = (half_span * 1.55).max(780.0);
 
         let ship_pos = orb_mid - lateral * vantage_dist + Vec3::UP * 315.0;
         let battle_focus = orb_mid - Vec3::UP * 165.0;
@@ -737,16 +747,30 @@ fn stage_troopers(
     face_pos: Option<Vec3>,
     default_yaw: f32,
 ) {
+    let mut resolved = [Vec3::ZERO; 4];
+    for (dst, &(x, z)) in resolved.iter_mut().zip(spots.iter()) {
+        let gy = sim.world.map.terrain_height(x, z);
+        let mut pos = sim
+            .world
+            .resolve_structure_collision(Vec3::new(x, gy, z), 0.9, 1.85);
+        pos.y = sim.world.ground_support_y(pos.x, pos.z);
+        *dst = pos;
+    }
     let mut placed = 0usize;
+    let limit = spots.len().min(resolved.len());
     for t in &mut sim.world.troopers {
-        if t.is_player || t.faction != faction || placed >= spots.len() {
+        if t.is_player || t.faction != faction {
             continue;
         }
-        let (x, z) = spots[placed];
-        let gy = sim.world.map.terrain_height(x, z);
+        let Some(&pos) = resolved.get(placed) else {
+            break;
+        };
+        if placed >= limit {
+            break;
+        }
         t.alive = true;
         t.in_ship_id = None;
-        t.position = Vec3::new(x, gy, z);
+        t.position = pos;
         t.pitch = 0.0;
         if let Some(fp) = face_pos {
             let to_p = (fp - t.position).normalize_or_zero();

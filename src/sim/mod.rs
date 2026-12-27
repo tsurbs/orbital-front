@@ -15,8 +15,8 @@ use crate::types::{
     TargetInfoHud, TelemetrySnapshot,
 };
 use crate::world::{
-    PLANET_CENTER, PLANET_RADIUS, PilotKind, Projectile, ProjectileKind, Trooper, World,
-    push_explosion,
+    MAX_SECONDARY_AMMO, PLANET_CENTER, PLANET_RADIUS, PilotKind, Projectile, ProjectileKind,
+    Trooper, World, push_explosion,
 };
 
 use combat::{MatchState, step_conquest, step_projectiles_and_explosions};
@@ -454,12 +454,12 @@ impl Simulation {
                 }
                 self.prev_altitude_regime = cur_regime;
 
-                // Transition to Respawn if player died this tick
+                // Transition to Respawn if player died this tick (default cursor to frontline CP!)
                 if !self.world.player().alive {
                     self.vanguard_tickets = (self.vanguard_tickets - 1).max(0);
                     self.game_phase = GamePhase::Respawn;
                     self.interact_prompt = None;
-                    self.ensure_valid_spawn_cp();
+                    self.selected_spawn_cp = self.closest_friendly_cp_to_center();
                 }
             }
         }
@@ -658,6 +658,7 @@ impl Simulation {
             p.fire_cooldown = (p.fire_cooldown - dt).max(0.0);
             p.secondary_cooldown = (p.secondary_cooldown - dt).max(0.0);
             p.hit_flash = (p.hit_flash - dt).max(0.0);
+            p.spawn_invuln_timer = (p.spawn_invuln_timer - dt).max(0.0);
             p.recoil_timer = (p.recoil_timer - dt).max(0.0);
             p.muzzle_flash_timer = (p.muzzle_flash_timer - dt).max(0.0);
             p.landing_squash = (p.landing_squash - dt * 4.5).max(0.0);
@@ -775,6 +776,7 @@ impl Simulation {
             // Primary weapon fire (LMB or clickless F)
             if wants_fire && !p.overheated && p.fire_cooldown <= 0.0 {
                 fire_primary = true;
+                p.spawn_invuln_timer = 0.0;
                 p.fire_cooldown = cd;
                 p.recoil_timer = 0.12;
                 p.muzzle_flash_timer = 0.055;
@@ -790,6 +792,7 @@ impl Simulation {
                 && p.ammo > 0
             {
                 fire_secondary = true;
+                p.spawn_invuln_timer = 0.0;
                 p.secondary_cooldown = sec_cd;
                 p.ammo = (p.ammo - 1).max(0);
             }
@@ -839,6 +842,23 @@ impl Simulation {
 
         if landing_impact > 0.0 {
             self.cam_rig.landing_dip = self.cam_rig.landing_dip.max(landing_impact * 0.18);
+        }
+
+        // Friendly Command Post / Cruiser Hangar field-heal (+10 HP/s) & ordnance resupply (+1 / 6s)
+        if self.player_in_friendly_supply_zone() {
+            let p = self.world.player_mut();
+            p.health = (p.health + 10.0 * dt).min(p.max_health);
+            if p.ammo < MAX_SECONDARY_AMMO {
+                p.resupply_timer += dt;
+                if p.resupply_timer >= 6.0 {
+                    p.resupply_timer -= 6.0;
+                    p.ammo = (p.ammo + 1).min(MAX_SECONDARY_AMMO);
+                }
+            } else {
+                p.resupply_timer = 0.0;
+            }
+        } else {
+            self.world.player_mut().resupply_timer = 0.0;
         }
 
         // Update infantry stamina and ADS transition smoothly outside mutable player borrow
@@ -935,7 +955,8 @@ impl Simulation {
         }
     }
 
-    fn player_can_switch_class(&self) -> bool {
+    #[inline(never)]
+    fn player_in_friendly_zone(&self, cp_radius: f32) -> bool {
         let player = self.world.player();
         if !player.alive {
             return false;
@@ -944,7 +965,8 @@ impl Simulation {
             cp.owner == player.faction && {
                 let dx = player.position.x - cp.position.x;
                 let dz = player.position.z - cp.position.z;
-                dx * dx + dz * dz <= 34.0 * 34.0
+                let dy = (player.position.y - cp.position.y).abs();
+                dx * dx + dz * dz <= cp_radius * cp_radius && dy < 14.0
             }
         });
         let in_hangar = player
@@ -952,6 +974,14 @@ impl Simulation {
             .and_then(|ci| self.world.capital_ships.get(ci))
             .is_some_and(|c| c.faction == player.faction);
         near_cp || in_hangar
+    }
+
+    fn player_can_switch_class(&self) -> bool {
+        self.player_in_friendly_zone(34.0)
+    }
+
+    fn player_in_friendly_supply_zone(&self) -> bool {
+        self.player_in_friendly_zone(CAPTURE_ZONE_RADIUS)
     }
 
     fn sync_ai_animations(&mut self, dt: f32) {
@@ -1030,6 +1060,26 @@ impl Simulation {
         }
     }
 
+    #[inline(never)]
+    fn closest_friendly_cp_to_center(&self) -> usize {
+        let center = self
+            .world
+            .command_posts
+            .get(2)
+            .map_or(Vec3::ZERO, |c| c.position);
+        let mut best: Option<(usize, f32)> = None;
+        for (i, cp) in self.world.command_posts.iter().enumerate() {
+            if cp.owner != Faction::Vanguard {
+                continue;
+            }
+            let d = cp.position.distance_sq(center);
+            if best.is_none_or(|(_, bd)| d < bd) {
+                best = Some((i, d));
+            }
+        }
+        best.map_or(0, |(i, _)| i)
+    }
+
     fn ensure_valid_spawn_cp(&mut self) {
         if self
             .world
@@ -1039,12 +1089,7 @@ impl Simulation {
         {
             return;
         }
-        self.selected_spawn_cp = self
-            .world
-            .command_posts
-            .iter()
-            .position(|cp| cp.owner == Faction::Vanguard)
-            .unwrap_or(0);
+        self.selected_spawn_cp = self.closest_friendly_cp_to_center();
     }
 
     fn cycle_spawn_cp(&mut self, dir: i32) {
@@ -1070,11 +1115,9 @@ impl Simulation {
 
     fn respawn_player(&mut self) {
         self.ensure_valid_spawn_cp();
-        let spawn = self
-            .world
-            .spawn_point_for_cp(self.selected_spawn_cp, Vec3::new(-16.0, 0.0, -24.0));
-        let cp2 = self.world.command_posts[2].position;
-        let to_c = Vec3::new(cp2.x - spawn.x, 0.0, cp2.z - spawn.z).normalize_or_zero();
+        let (spawn, to_c) =
+            self.world
+                .frontline_spawn_for_cp(self.selected_spawn_cp, Faction::Vanguard, self.time);
         let spawn_yaw = if to_c.length_sq() > 1e-4 {
             (-to_c.x).atan2(-to_c.z)
         } else {
@@ -1101,6 +1144,8 @@ impl Simulation {
         p.weapon_heat = 0.0;
         p.overheated = false;
         p.apply_class(class);
+        p.spawn_invuln_timer = 1.5;
+        p.resupply_timer = 0.0;
         self.stamina = 1.0;
         self.ads_factor = 0.0;
         self.fire_bloom = 0.0;
@@ -3821,7 +3866,8 @@ mod tests {
             "Neutral CP should not allow switch hint"
         );
 
-        // Sprint + dodge roll drains stamina, then idle regens it
+        // Sprint + dodge roll drains stamina, then idle regens it (keep player alive from nearby AI fire)
+        sim.world.player_mut().spawn_invuln_timer = 4.0;
         let mut sprint = InputState::default();
         sprint.set_key(Key::W, true);
         sprint.set_key(Key::Shift, true);
@@ -4806,5 +4852,209 @@ mod tests {
                 .expect("CP2 visible in dive");
             assert!((0.20..=0.80).contains(&cp_sp.x) && (0.20..=0.80).contains(&cp_sp.y));
         }
+    }
+
+    #[test]
+    fn initial_units_and_safe_spawns_never_overlap_structures_across_ten_seeds() {
+        for s in 0..10u64 {
+            let world = World::new(300 + s * 37);
+            // 1. ZERO initial troopers intersect any blocking StructureProp AABB
+            for (ti, t) in world.troopers.iter().enumerate() {
+                assert!(
+                    !world.overlaps_any_structure(t.position, 0.35, 1.85),
+                    "seed {}: initial trooper {ti} overlaps structure at {:?}",
+                    world.seed,
+                    t.position
+                );
+            }
+            // 2. ZERO initial hover tanks intersect any blocking StructureProp AABB
+            for (hi, tank) in world.hover_tanks.iter().enumerate() {
+                assert!(
+                    !world.overlaps_any_structure(tank.position, 1.5, 2.2),
+                    "seed {}: initial tank {hi} overlaps structure at {:?}",
+                    world.seed,
+                    tank.position
+                );
+            }
+            // 3. safe_spawn_point_for_cp NEVER intersects any StructureProp AABB for any CP/faction
+            for cp_idx in 0..world.command_posts.len() {
+                let cp_pos = world.command_posts[cp_idx].position;
+                let pref = (world.command_posts[2].position - cp_pos).normalize_or_zero();
+                for fac in [Faction::Vanguard, Faction::Dominion] {
+                    let pt = world.safe_spawn_point_for_cp(cp_idx, pref, fac, (s as f32) * 0.7);
+                    assert!(
+                        !world.overlaps_any_structure(pt, 0.35, 1.85),
+                        "seed {}: safe_spawn_point_for_cp({cp_idx}, {fac:?}) overlaps structure",
+                        world.seed
+                    );
+                }
+            }
+        }
+
+        // Verify enemy-aware selection picks a candidate away from a close enemy camping the CP
+        let mut world = World::new(42);
+        for t in &mut world.troopers {
+            t.alive = false;
+        }
+        for tank in &mut world.hover_tanks {
+            tank.alive = false;
+        }
+        let cp0 = world.command_posts[0].position;
+        let camper_pos = cp0 + Vec3::new(22.0, 0.0, 0.0);
+        world.troopers[15].alive = true;
+        world.troopers[15].faction = Faction::Dominion;
+        world.troopers[15].position = camper_pos;
+        let chosen = world.safe_spawn_point_for_cp(0, Vec3::X, Faction::Vanguard, 0.0);
+        assert!(
+            chosen.distance(camper_pos) > 28.0,
+            "safe spawn must steer away from nearby enemy camper, got dist={}",
+            chosen.distance(camper_pos)
+        );
+    }
+
+    #[test]
+    fn line_of_sight_detects_bunkers_and_open_space_and_barricade_aabb_matches_rotation() {
+        let world = World::new(42);
+        let bunker = world
+            .structures
+            .iter()
+            .find(|p| p.mesh == MeshId::Bunker)
+            .expect("map must contain bunkers");
+        let c = bunker.aabb.center();
+        let half = bunker.aabb.half_extents();
+        let a = Vec3::new(c.x - half.x - 6.0, c.y, c.z);
+        let b = Vec3::new(c.x + half.x + 6.0, c.y, c.z);
+        assert!(
+            !world.has_line_of_sight(a, b),
+            "ray straight through bunker must be blocked"
+        );
+        let a_high = Vec3::new(a.x, bunker.aabb.max.y + 8.0, a.z);
+        let b_high = Vec3::new(b.x, bunker.aabb.max.y + 8.0, b.z);
+        assert!(
+            world.has_line_of_sight(a_high, b_high),
+            "open air ray above bunker must have clear LOS"
+        );
+
+        // Verify chest-high barricades use tight orientation-matched AABBs (not fat 2.2x2.2 boxes)
+        let barricade = world
+            .structures
+            .iter()
+            .find(|p| p.mesh == MeshId::Cube)
+            .expect("map must contain tactical barricades");
+        let bhalf = barricade.aabb.half_extents();
+        assert!(
+            bhalf.x.min(bhalf.z) < 2.2 || (bhalf.x - bhalf.z).abs() < 0.5,
+            "barricade AABB must reflect rotated 5.6x1.25 geometry, got {bhalf:?}"
+        );
+        assert!((bhalf.y - 0.7).abs() < 0.05);
+    }
+
+    #[test]
+    fn spawn_protection_blocks_damage_until_expiry_or_firing_and_defaults_to_frontline_cp() {
+        let mut sim = Simulation::new(404);
+        sim.game_phase = GamePhase::Playing;
+        for t in sim.world.troopers.iter_mut().skip(1) {
+            t.alive = false;
+        }
+        // Vanguard holds CP0, CP1, and CP2 -> death should default spawn cursor to CP2 (frontline!)
+        sim.world.command_posts[0].owner = Faction::Vanguard;
+        sim.world.command_posts[1].owner = Faction::Vanguard;
+        sim.world.command_posts[2].owner = Faction::Vanguard;
+        sim.selected_spawn_cp = 0;
+
+        sim.world.player_mut().alive = false;
+        sim.world.player_mut().respawn_timer = 0.0;
+        let idle = InputState::default();
+        sim.step(1.0 / 60.0, &idle);
+        assert_eq!(sim.game_phase, GamePhase::Respawn);
+        assert_eq!(
+            sim.selected_spawn_cp, 2,
+            "Respawn cursor should default to friendly CP closest to center (CP2)"
+        );
+
+        // Deploy via Enter -> grants 1.5s spawn_invuln_timer
+        let mut deploy = InputState::default();
+        deploy.set_key(Key::Enter, true);
+        sim.step(1.0 / 60.0, &deploy);
+        assert_eq!(sim.game_phase, GamePhase::Playing);
+        assert!((sim.world.player().spawn_invuln_timer - 1.5).abs() < 0.05);
+
+        // Damage is blocked while spawn-protected
+        let hp0 = sim.world.player().health;
+        let sh0 = sim.world.player().shield;
+        let (sh_hit, killed) = sim.world.player_mut().take_damage(80.0);
+        assert!(!sh_hit && !killed);
+        assert_eq!(sim.world.player().health, hp0);
+        assert_eq!(sim.world.player().shield, sh0);
+
+        // Firing primary immediately cancels spawn protection!
+        let mut fire = InputState::default();
+        fire.set_key(Key::F, true);
+        sim.step(1.0 / 60.0, &fire);
+        assert_eq!(sim.world.player().spawn_invuln_timer, 0.0);
+        sim.world.player_mut().take_damage(25.0);
+        assert!(
+            sim.world.player().shield < sh0 || sim.world.player().health < hp0,
+            "player must take damage immediately after cancelling spawn protection by firing"
+        );
+
+        // Natural expiry after > 1.5s also restores vulnerability
+        sim.world.player_mut().spawn_invuln_timer = 1.5;
+        for _ in 0..96 {
+            sim.step(1.0 / 60.0, &idle);
+        }
+        assert_eq!(sim.world.player().spawn_invuln_timer, 0.0);
+        let sh_before = sim.world.player().shield;
+        sim.world.player_mut().take_damage(20.0);
+        assert!(sim.world.player().shield < sh_before);
+    }
+
+    #[test]
+    fn friendly_cp_resupply_aura_heals_health_and_restores_ammo() {
+        let mut sim = Simulation::new(405);
+        sim.game_phase = GamePhase::Playing;
+        for t in sim.world.troopers.iter_mut().skip(1) {
+            t.alive = false;
+        }
+        // Stand inside friendly Vanguard CP0 with damaged HP and expended ordnance
+        let cp0 = sim.world.command_posts[0].position;
+        {
+            let p = sim.world.player_mut();
+            p.position = cp0 + Vec3::new(4.0, 0.0, 4.0);
+            p.health = 50.0;
+            p.ammo = 2;
+            p.resupply_timer = 0.0;
+        }
+        let idle = InputState::default();
+        for _ in 0..372 {
+            // 6.2 seconds at 60 Hz -> +62 HP (capped at 100) and +1 ammo
+            sim.step(1.0 / 60.0, &idle);
+        }
+        assert!(
+            (sim.world.player().health - sim.world.player().max_health).abs() < 0.05,
+            "friendly CP aura should heal +10 HP/s up to max_health, got {}",
+            sim.world.player().health
+        );
+        assert_eq!(
+            sim.world.player().ammo,
+            3,
+            "friendly CP aura should restore +1 secondary ammo every 6s"
+        );
+
+        // Outside friendly CP (Neutral CP2) -> no heal & no resupply
+        let cp2 = sim.world.command_posts[2].position;
+        sim.world.command_posts[2].owner = Faction::Neutral;
+        {
+            let p = sim.world.player_mut();
+            p.position = cp2 + Vec3::new(4.0, 0.0, 4.0);
+            p.health = 60.0;
+            p.ammo = 2;
+            p.resupply_timer = 0.0;
+        }
+        for _ in 0..60 {
+            sim.step(1.0 / 60.0, &idle);
+        }
+        assert!((sim.world.player().health - 60.0).abs() < 0.01);
+        assert_eq!(sim.world.player().ammo, 2);
     }
 }
