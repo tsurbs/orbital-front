@@ -867,3 +867,573 @@ fn mixed_large_and_outdoor_live_match_stress_test_has_zero_prolonged_wall_pinnin
         }
     }
 }
+
+/// Clears static architecture, props, landing pads, and natural obstacles so synthetic terrain
+/// pit/cliff/ravine tests isolate pure terrain-hazard & pit-escape physics cleanly.
+fn clear_world_obstacles(world: &mut World) {
+    world.arch.buildings.clear();
+    world.arch.boxes.clear();
+    world.arch.nav.nodes.clear();
+    world.arch.nav.next_hop.clear();
+    world.arch.is_indoor_base = false;
+    world.structures.clear();
+    world.natural_obstacles.clear();
+    world.landing_pads.clear();
+}
+
+#[test]
+fn pit_rim_risk_awareness_infantry_and_hover_tank() {
+    use crate::physics::probe_terrain_drop_hazard;
+    use crate::terrain_math::LiquidKind;
+
+    // 1. False-positive check: gentle 20 deg downhill ramp must NEVER trigger drop hazard!
+    let mut gentle_world = World::new(42);
+    clear_world_obstacles(&mut gentle_world);
+    gentle_world.map.liquid_kind = LiquidKind::None;
+    gentle_world.map.liquid_level = None;
+    let slope_20 = 20.0f32.to_radians().tan();
+    gentle_world
+        .terrain
+        .set_height_fn(|x, _z| 30.0 - x.max(0.0) * slope_20);
+    let g_origin_inf = Vec3::new(-1.0, 30.72, 0.0);
+    let g_origin_tank = Vec3::new(-2.0, 31.45, 0.0);
+    assert!(
+        probe_terrain_drop_hazard(
+            &gentle_world,
+            g_origin_inf,
+            Vec3::X,
+            8.0,
+            0.55,
+            INFANTRY_MAX_SLOPE_COS
+        )
+        .is_none(),
+        "Gentle 20 deg downhill ramp must NOT trigger infantry drop hazard"
+    );
+    assert!(
+        probe_terrain_drop_hazard(
+            &gentle_world,
+            g_origin_tank,
+            Vec3::X,
+            18.0,
+            3.35,
+            TANK_MAX_SLOPE_COS
+        )
+        .is_none(),
+        "Gentle 20 deg downhill ramp must NOT trigger Hover Tank drop hazard"
+    );
+
+    // 2. Infantry Pit-Rim Risk Awareness: steep circular pit directly between trooper & CP
+    let mut world = World::new(42);
+    clear_world_obstacles(&mut world);
+    world.map.liquid_kind = LiquidKind::None;
+    world.map.liquid_level = None;
+    // Flat plateau y=24.0 with a deep steep-walled pit at (0,0): r<=18 -> y=-6.0, wall >55 deg
+    world.terrain.set_height_fn(|x, z| {
+        let r = (x * x + z * z).sqrt();
+        if r <= 18.0 { -6.0 } else { 24.0 }
+    });
+
+    // Verify drop hazard probe fires approaching the rim from West (-33, 0) moving East (+X)
+    let rim_probe = probe_terrain_drop_hazard(
+        &world,
+        Vec3::new(-33.0, 24.72, 0.0),
+        Vec3::X,
+        8.5,
+        0.55,
+        INFANTRY_MAX_SLOPE_COS,
+    );
+    assert!(
+        rim_probe.is_some(),
+        "Infantry drop-hazard probe must detect steep pit lip ahead"
+    );
+
+    isolate_world(&mut world, Some(1), None);
+    let start = Vec3::new(-52.0, 24.0, 0.0);
+    let goal = Vec3::new(52.0, 24.0, 0.0);
+    world.command_posts[2].position = goal;
+    {
+        let t = &mut world.troopers[1];
+        t.position = start;
+        t.stuck_anchor = start;
+        t.target_cp = 2;
+    }
+
+    let mut ai = AiController::new(42);
+    let dt = 1.0 / 60.0;
+    let mut min_y = f32::INFINITY;
+    let mut min_dist_to_goal = xz_dist(start, goal);
+    for _ in 0..900 {
+        ai.tick(dt, &mut world, 150, 150, false);
+        let p = world.troopers[1].position;
+        assert!(p.x.is_finite() && p.y.is_finite() && p.z.is_finite());
+        min_y = min_y.min(p.y);
+        min_dist_to_goal = min_dist_to_goal.min(xz_dist(p, goal));
+        if min_dist_to_goal < 10.5 {
+            break;
+        }
+    }
+    assert!(
+        min_y >= 18.5,
+        "AI trooper must skirt around steep pit rim without sliding in (min_y={min_y:.2}m vs rim=24.0m)"
+    );
+    assert!(
+        min_dist_to_goal < 14.0,
+        "AI trooper must navigate around pit rim to reach goal CP (min_dist={min_dist_to_goal:.2}m)"
+    );
+
+    // 3. Hover Tank Pit-Rim Risk Awareness: same steep pit directly on patrol corridor
+    let mut tank_world = World::new(42);
+    clear_world_obstacles(&mut tank_world);
+    tank_world.map.liquid_kind = LiquidKind::None;
+    tank_world.map.liquid_level = None;
+    tank_world.terrain.set_height_fn(|x, z| {
+        let r = (x * x + z * z).sqrt();
+        if r <= 18.0 { -6.0 } else { 24.0 }
+    });
+    isolate_world(&mut tank_world, None, Some(0));
+    let g2 = Vec2::new(76.0, 0.0);
+    tank_world.map.tank_lanes[0] = [g2, g2, g2, g2];
+    let t_start = Vec3::new(-72.0, 25.45, 0.0);
+    {
+        let tank = &mut tank_world.hover_tanks[0];
+        tank.pilot = PilotKind::Ai;
+        tank.faction = Faction::Vanguard;
+        tank.position = t_start;
+        tank.stuck_anchor = t_start;
+        tank.yaw = (-1.0f32).atan2(0.0);
+        tank.patrol_phase = 0.0;
+    }
+
+    let mut tank_ai = AiController::new(42);
+    let mut tank_min_ground_y = f32::INFINITY;
+    let mut tank_max_x = t_start.x;
+    for _ in 0..1080 {
+        tank_ai.tick(dt, &mut tank_world, 150, 150, false);
+        let p = tank_world.hover_tanks[0].position;
+        assert!(p.x.is_finite() && p.y.is_finite() && p.z.is_finite());
+        let gy = tank_world.terrain.height(&tank_world.map, p.x, p.z);
+        tank_min_ground_y = tank_min_ground_y.min(gy);
+        tank_max_x = tank_max_x.max(p.x);
+        if (p.xz() - g2).length() < 16.0 {
+            break;
+        }
+    }
+    assert!(
+        tank_min_ground_y >= 17.5,
+        "AI Hover Tank must skirt around steep pit rim without sliding in (min_ground_y={tank_min_ground_y:.2}m)"
+    );
+    assert!(
+        tank_max_x > 20.0,
+        "AI Hover Tank must detour cleanly past the steep pit toward its goal (max_x={tank_max_x:.2}m)"
+    );
+}
+
+#[test]
+fn combat_strafe_rim_guard_prevents_pit_and_lava_slide_in() {
+    use crate::terrain_math::LiquidKind;
+
+    let dt = 1.0 / 60.0;
+
+    // A. Combat strafing right beside a steep pit lip (+X drops sharply from y=24 -> y=-8)
+    let mut world = World::new(42);
+    clear_world_obstacles(&mut world);
+    world.map.liquid_kind = LiquidKind::None;
+    world.map.liquid_level = None;
+    // Grid vertex x=0 is plateau y=24.0; x>=16.25 drops to y=-8.0 (~63 deg cliff starting at x=0)
+    world
+        .terrain
+        .set_height_fn(|x, _z| if x <= 0.1 { 24.0 } else { -8.0 });
+
+    let t_pos = Vec3::new(-2.2, 24.0, 0.0);
+    let e_pos = Vec3::new(-2.2, 24.0, -34.0);
+    isolate_world(&mut world, Some(1), None);
+    {
+        let t = &mut world.troopers[1];
+        t.faction = Faction::Vanguard;
+        t.class = InfantryClass::Trooper;
+        t.position = t_pos;
+        t.stuck_anchor = t_pos;
+        t.strafe_sign = 1.0; // to_enemy=(0,0,-1) => strafe_right=(+1,0,0) => straight over +X pit lip!
+        t.decision_timer = 99.0;
+        t.fire_cooldown = 99.0;
+    }
+    {
+        let e = &mut world.troopers[15];
+        e.alive = true;
+        e.faction = Faction::Dominion;
+        e.position = e_pos;
+        e.stuck_anchor = e_pos;
+        e.decision_timer = 99.0;
+        e.fire_cooldown = 99.0;
+    }
+
+    let mut ai = AiController::new(42);
+    let mut min_y = f32::INFINITY;
+    let mut max_x = f32::NEG_INFINITY;
+    for _ in 0..120 {
+        ai.tick(dt, &mut world, 150, 150, false);
+        world.troopers[15].position = e_pos;
+        world.troopers[15].fire_cooldown = 99.0;
+        world.troopers[1].fire_cooldown = 99.0;
+        let p = world.troopers[1].position;
+        min_y = min_y.min(p.y);
+        max_x = max_x.max(p.x);
+    }
+    assert!(
+        min_y >= 21.5 && max_x < 1.5,
+        "Combat-strafing trooper beside steep pit lip must reverse/stop instead of sliding in (min_y={min_y:.2}m, max_x={max_x:.2}m)"
+    );
+
+    // B. Combat strafing right beside a molten lava rim (+X descends into lava at y=16.0)
+    let mut lava_world = World::new(42);
+    clear_world_obstacles(&mut lava_world);
+    lava_world.map.liquid_kind = LiquidKind::Lava;
+    lava_world.map.liquid_level = Some(16.0);
+    lava_world
+        .terrain
+        .set_height_fn(|x, _z| if x <= 0.1 { 22.0 } else { 10.0 });
+
+    let lt_pos = Vec3::new(-3.0, 22.0, 0.0);
+    let le_pos = Vec3::new(-3.0, 22.0, -34.0);
+    isolate_world(&mut lava_world, Some(1), None);
+    let init_hp = lava_world.troopers[1].health + lava_world.troopers[1].shield;
+    {
+        let t = &mut lava_world.troopers[1];
+        t.faction = Faction::Vanguard;
+        t.class = InfantryClass::Trooper;
+        t.position = lt_pos;
+        t.stuck_anchor = lt_pos;
+        t.strafe_sign = 1.0; // straight into lava rim (+X)!
+        t.decision_timer = 99.0;
+        t.fire_cooldown = 99.0;
+    }
+    {
+        let e = &mut lava_world.troopers[15];
+        e.alive = true;
+        e.faction = Faction::Dominion;
+        e.position = le_pos;
+        e.stuck_anchor = le_pos;
+        e.decision_timer = 99.0;
+        e.fire_cooldown = 99.0;
+    }
+
+    let mut lava_ai = AiController::new(42);
+    let mut lava_min_y = f32::INFINITY;
+    for _ in 0..120 {
+        lava_ai.tick(dt, &mut lava_world, 150, 150, false);
+        lava_world.troopers[15].position = le_pos;
+        lava_world.troopers[15].fire_cooldown = 99.0;
+        lava_world.troopers[1].fire_cooldown = 99.0;
+        lava_min_y = lava_min_y.min(lava_world.troopers[1].position.y);
+    }
+    let end_hp = lava_world.troopers[1].health + lava_world.troopers[1].shield;
+    assert!(
+        lava_min_y >= 19.0 && (end_hp - init_hp).abs() < 1e-3,
+        "Combat-strafing trooper beside molten lava rim must avoid lava cleanly (min_y={lava_min_y:.2}m, hp={end_hp:.1}/{init_hp:.1})"
+    );
+}
+
+#[test]
+fn infantry_active_pit_escape_switchback_and_jet_hop() {
+    use crate::terrain_math::LiquidKind;
+
+    let dt = 1.0 / 60.0;
+
+    // A. Enclosed 51-60 deg crater bowl on ALL 360 deg sides -> physics-legal Jet-Hop pit escape!
+    let mut world = World::new(42);
+    clear_world_obstacles(&mut world);
+    world.map.liquid_kind = LiquidKind::None;
+    world.map.liquid_level = None;
+    // Grid center (0,0) is y=0.0; all surrounding vertices r>=16.0 are y=20.0 (51-60 deg walls ALL around!)
+    world.terrain.set_height_fn(|x, z| {
+        if x.abs() < 1.0 && z.abs() < 1.0 {
+            0.0
+        } else {
+            20.0
+        }
+    });
+
+    isolate_world(&mut world, Some(1), None);
+    let pit_start = Vec3::new(0.0, 0.0, 0.0);
+    let goal = Vec3::new(55.0, 20.0, 0.0);
+    world.command_posts[2].position = goal;
+    {
+        let t = &mut world.troopers[1];
+        t.class = InfantryClass::Trooper;
+        t.position = pit_start;
+        t.stuck_anchor = pit_start;
+        t.target_cp = 2;
+        t.jet_fuel = 1.0;
+    }
+
+    let mut ai = AiController::new(42);
+    let mut saw_jet_active = false;
+    let mut min_fuel = 1.0f32;
+    let mut max_step_dist = 0.0f32;
+    let mut escaped_y = 0.0f32;
+    let mut min_dist_to_goal = xz_dist(pit_start, goal);
+    let mut prev_pos = pit_start;
+
+    for _ in 0..720 {
+        ai.tick(dt, &mut world, 150, 150, false);
+        let t = &world.troopers[1];
+        let p = t.position;
+        assert!(p.x.is_finite() && p.y.is_finite() && p.z.is_finite());
+        max_step_dist = max_step_dist.max(p.distance(prev_pos));
+        prev_pos = p;
+        if t.jet_active {
+            saw_jet_active = true;
+        }
+        min_fuel = min_fuel.min(t.jet_fuel);
+        escaped_y = escaped_y.max(p.y);
+        min_dist_to_goal = min_dist_to_goal.min(xz_dist(p, goal));
+        if min_dist_to_goal < 11.0 && p.y >= 19.0 {
+            break;
+        }
+    }
+
+    assert!(
+        saw_jet_active && min_fuel < 0.85,
+        "Trapped AI trooper must engage physics-legal Jet-Hop (jet_active={saw_jet_active}, min_fuel={min_fuel:.2})"
+    );
+    assert!(
+        max_step_dist < 1.5,
+        "Pit escape must be 100% physics-legal with zero teleporting (max_step={max_step_dist:.2}m)"
+    );
+    assert!(
+        escaped_y >= 19.5 && world.troopers[1].position.y >= 19.0 && min_dist_to_goal < 14.0,
+        "AI trooper must physically climb out of 51+ deg pit to rim height and reach CP (escaped_y={escaped_y:.2}m, end_y={:.2}m, min_goal_dist={min_dist_to_goal:.2}m)",
+        world.troopers[1].position.y
+    );
+
+    // B. Steep pit with ONE gentler walk-out ramp to the West (-X) while goal is East (+X)
+    let mut ramp_world = World::new(42);
+    clear_world_obstacles(&mut ramp_world);
+    ramp_world.map.liquid_kind = LiquidKind::None;
+    ramp_world.map.liquid_level = None;
+    ramp_world.terrain.set_height_fn(|x, z| {
+        if z.abs() < 12.0 && x < 1.0 && x > -55.0 {
+            // Gentle ~20 deg exit ramp heading West (-X)
+            clamp((-x / 48.75) * 18.0, 0.0, 18.0)
+        } else {
+            18.0
+        }
+    });
+    let plan = find_pit_escape_dir(
+        &ramp_world,
+        Vec3::ZERO,
+        Vec3::X,
+        0.55,
+        INFANTRY_MAX_SLOPE_COS,
+        None,
+        0.72,
+    );
+    assert!(
+        plan.has_walkable_ramp && plan.dir.x < -0.5,
+        "12-dir scanner must select the gentler West exit ramp over steep East wall (plan={plan:?})"
+    );
+}
+
+#[test]
+fn hover_tank_active_ravine_escape() {
+    use crate::terrain_math::LiquidKind;
+
+    let mut world = World::new(42);
+    clear_world_obstacles(&mut world);
+    world.map.liquid_kind = LiquidKind::None;
+    world.map.liquid_level = None;
+    // Flat ravine floor around (0,0) wide enough for a 10m x 6.5m Hover Tank (|x|<=17, |z|<=17),
+    // >52 deg steep walls on North, East, South, and one gentle ~19 deg ramp heading West (-X)!
+    world.terrain.set_height_fn(|x, z| {
+        if z.abs() <= 17.0 && x <= 17.0 && x > -90.0 {
+            if x >= -17.0 {
+                0.0
+            } else {
+                clamp(((-x - 17.0) / 65.0) * 22.0, 0.0, 22.0)
+            }
+        } else {
+            22.0
+        }
+    });
+
+    isolate_world(&mut world, None, Some(0));
+    let g2 = Vec2::new(95.0, 0.0); // Goal is East straight behind the 53 deg dead-end wall!
+    world.map.tank_lanes[0] = [g2, g2, g2, g2];
+    let start = Vec3::new(0.0, 1.45, 0.0);
+    {
+        let tank = &mut world.hover_tanks[0];
+        tank.pilot = PilotKind::Ai;
+        tank.faction = Faction::Vanguard;
+        tank.position = start;
+        tank.stuck_anchor = start;
+        tank.yaw = (-1.0f32).atan2(0.0); // Facing East (+X) directly into steep ravine wall!
+        tank.patrol_phase = 0.0;
+    }
+
+    let mut ai = AiController::new(42);
+    let dt = 1.0 / 60.0;
+    let mut max_ground_y = 0.0f32;
+    let mut min_x = 0.0f32;
+    let mut max_step = 0.0f32;
+    let mut prev_pos = start;
+
+    for _ in 0..960 {
+        ai.tick(dt, &mut world, 150, 150, false);
+        let p = world.hover_tanks[0].position;
+        assert!(p.x.is_finite() && p.y.is_finite() && p.z.is_finite());
+        max_step = max_step.max(p.distance(prev_pos));
+        prev_pos = p;
+        let gy = world.terrain.height(&world.map, p.x, p.z);
+        max_ground_y = max_ground_y.max(gy);
+        min_x = min_x.min(p.x);
+        if max_ground_y >= 20.5 {
+            break;
+        }
+    }
+
+    assert!(
+        max_step < 1.5,
+        "Hover Tank ravine escape must be strictly physics-legal (max_step={max_step:.2}m)"
+    );
+    assert!(
+        max_ground_y >= 19.5 && min_x <= -60.0,
+        "AI Hover Tank must scan, pivot, and drive cleanly out of steep ravine via gentle ramp (max_ground_y={max_ground_y:.2}m, min_x={min_x:.2}m)"
+    );
+}
+
+#[test]
+fn multi_biome_rough_terrain_volcanic_and_mountain_pass_stress_test() {
+    use crate::terrain_math::{BiomeId, BuildingDensity, MapArchetype, MapOverrides};
+    use std::time::Instant;
+
+    let dt = 1.0 / 60.0;
+    let idle = InputState::default();
+
+    let configs: [(&str, u64, MapOverrides); 2] = [
+        (
+            "VolcanicAsh Caldera",
+            42,
+            MapOverrides {
+                biome: Some(BiomeId::VolcanicAsh),
+                archetype: Some(MapArchetype::CalderaBasin),
+                building_density: Some(BuildingDensity::Outdoor),
+                ..MapOverrides::default()
+            },
+        ),
+        (
+            "MountainPass",
+            1337,
+            MapOverrides {
+                archetype: Some(MapArchetype::MountainPass),
+                building_density: Some(BuildingDensity::Mixed),
+                ..MapOverrides::default()
+            },
+        ),
+    ];
+
+    for (label, seed, overrides) in configs {
+        let mut sim = Simulation::new_with_overrides(seed, overrides);
+        sim.game_phase = GamePhase::Playing;
+
+        let n_troopers = sim.world.troopers.len();
+        let n_tanks = sim.world.hover_tanks.len();
+        let mut trooper_anchor = vec![Vec3::ZERO; n_troopers];
+        let mut trooper_stall = vec![0.0f32; n_troopers];
+        let mut trooper_was_alive = vec![false; n_troopers];
+        let mut tank_anchor = vec![Vec3::ZERO; n_tanks];
+        let mut tank_stall = vec![0.0f32; n_tanks];
+        let mut tank_was_alive = vec![false; n_tanks];
+
+        let t0 = Instant::now();
+        // 25 seconds (1500 ticks) of full live 32-trooper combined-arms simulation
+        for tick in 0..1500 {
+            sim.step(dt, &idle);
+
+            for i in 1..n_troopers {
+                let t = &sim.world.troopers[i];
+                if !t.alive || t.in_vehicle() {
+                    trooper_was_alive[i] = false;
+                    trooper_stall[i] = 0.0;
+                    continue;
+                }
+                assert!(
+                    t.position.x.is_finite()
+                        && t.position.y.is_finite()
+                        && t.position.z.is_finite(),
+                    "{label}: trooper {i} became non-finite"
+                );
+                if t.ai_state != InfantryAiState::AdvanceToObjective {
+                    trooper_anchor[i] = t.position;
+                    trooper_stall[i] = 0.0;
+                    trooper_was_alive[i] = true;
+                    continue;
+                }
+                if !trooper_was_alive[i] {
+                    trooper_anchor[i] = t.position;
+                    trooper_stall[i] = 0.0;
+                    trooper_was_alive[i] = true;
+                } else if xz_dist(t.position, trooper_anchor[i]) >= 2.2 {
+                    trooper_anchor[i] = t.position;
+                    trooper_stall[i] = 0.0;
+                } else {
+                    trooper_stall[i] += dt;
+                    assert!(
+                        trooper_stall[i] < 3.5,
+                        "{label} tick={tick}: AI trooper {i} trapped/pinned for {:.2}s at {:?} (cp={}, esc={:.2}, jet={:.2}, fuel={:.2})",
+                        trooper_stall[i],
+                        t.position,
+                        t.target_cp,
+                        t.escape_timer,
+                        t.jet_hop_timer,
+                        t.jet_fuel
+                    );
+                }
+            }
+
+            for i in 0..n_tanks {
+                let tank = &sim.world.hover_tanks[i];
+                if !tank.alive || tank.pilot != PilotKind::Ai {
+                    tank_was_alive[i] = false;
+                    tank_stall[i] = 0.0;
+                    continue;
+                }
+                assert!(
+                    tank.position.x.is_finite()
+                        && tank.position.y.is_finite()
+                        && tank.position.z.is_finite(),
+                    "{label}: Hover Tank {i} became non-finite"
+                );
+                if !tank_was_alive[i] {
+                    tank_anchor[i] = tank.position;
+                    tank_stall[i] = 0.0;
+                    tank_was_alive[i] = true;
+                } else if xz_dist(tank.position, tank_anchor[i]) >= 2.5 {
+                    tank_anchor[i] = tank.position;
+                    tank_stall[i] = 0.0;
+                } else {
+                    tank_stall[i] += dt;
+                    assert!(
+                        tank_stall[i] < 3.5,
+                        "{label} tick={tick}: AI Hover Tank {i} trapped/pinned for {:.2}s at {:?} (esc={:.2}, rev={:.2})",
+                        tank_stall[i],
+                        tank.position,
+                        tank.escape_timer,
+                        tank.reverse_timer
+                    );
+                }
+            }
+        }
+
+        let avg_sim_ms = (t0.elapsed().as_secs_f64() * 1000.0) / 1500.0;
+        #[cfg(not(debug_assertions))]
+        assert!(
+            avg_sim_ms < 1.0,
+            "{label}: release average sim_ms={avg_sim_ms:.3}ms exceeded 1.0ms budget"
+        );
+        #[cfg(debug_assertions)]
+        assert!(
+            avg_sim_ms < 25.0,
+            "{label}: debug average sim_ms={avg_sim_ms:.3}ms unexpectedly slow"
+        );
+    }
+}
