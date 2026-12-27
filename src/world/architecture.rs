@@ -635,12 +635,16 @@ impl ArchitectureWorld {
         let cur_nd = *self.nav.nodes.get(best_idx)?;
         let hop_nd = *self.nav.nodes.get(hop as usize)?;
         // Square up on doorway threshold nodes before crossing indoor <-> outdoor portals
+        // (only while still on the approach side of `cur_nd`, never once past it toward `hop_nd`!)
         let crossing_door = cur_nd.indoor != hop_nd.indoor;
-        let d_cur = (cur_nd.pos.xz() - pos.xz()).length();
+        let cur_to_hop = hop_nd.pos.xz() - cur_nd.pos.xz();
+        let cur_to_pos = pos.xz() - cur_nd.pos.xz();
+        let before_cur = cur_to_hop.dot(cur_to_pos) < 0.0;
+        let d_cur = cur_to_pos.length();
         let hop_dist = (hop_nd.pos.xz() - pos.xz()).length();
         if !clear_to(hop_nd.pos)
-            || (crossing_door && d_cur > 1.8 && d_cur < hop_dist)
-            || (d_cur > 3.5 && d_cur + 3.0 < hop_dist)
+            || (crossing_door && before_cur && d_cur > 1.8)
+            || (before_cur && d_cur > 3.5 && d_cur + 3.0 < hop_dist)
         {
             Some(cur_nd.pos)
         } else {
