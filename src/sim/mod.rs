@@ -12890,25 +12890,25 @@ mod tests {
 
     #[test]
     fn expanded_map_m_tab_esc_p_controls_and_live_gameplay() {
-        use crate::terrain_math::{IndoorLayoutKind, MapArchetype};
+        use crate::terrain_math::{BuildingDensity, IndoorLayoutKind};
 
         let mut sim = Simulation::new_with_overrides(
             77,
             MapOverrides {
-                archetype: Some(MapArchetype::IndoorBase),
+                building_density: Some(BuildingDensity::Indoor),
                 indoor_layout: Some(IndoorLayoutKind::RingComplex),
                 ..MapOverrides::default()
             },
         );
         assert!(!sim.map_expanded);
 
-        // On Title screen, [M] cycles archetype and never opens expanded map
+        // On Title screen, [M] cycles outdoor terrain & exits Indoor, never opens expanded map
         let mut inp = InputState::default();
         inp.set_key(Key::M, true);
         sim.step(1.0 / 60.0, &inp);
         assert_eq!(sim.game_phase, GamePhase::Title);
         assert!(!sim.map_expanded);
-        assert_ne!(sim.world.map.archetype, MapArchetype::IndoorBase);
+        assert!(!sim.world.map.is_indoor());
 
         // Switch into Playing
         sim.game_phase = GamePhase::Playing;
@@ -13018,7 +13018,7 @@ mod tests {
             let mut sim = Simulation::new_with_overrides(
                 42,
                 MapOverrides {
-                    archetype: Some(MapArchetype::IndoorBase),
+                    building_density: Some(BuildingDensity::Indoor),
                     indoor_layout: Some(layout),
                     cp_count: Some(expected_cps),
                     ..MapOverrides::default()
@@ -13129,12 +13129,12 @@ mod tests {
             assert!(((mb.ux * mb.ux + mb.uy * mb.uy) - 1.0).abs() < 1e-3);
         }
 
-        // 3. Outdoor/Mixed Dense emits building footprints & landing pads on minimap + expanded map
+        // 3. Outdoor/Mixed emits building footprints & landing pads on minimap + expanded map
         let mut out_sim = Simulation::new_with_overrides(
             42,
             MapOverrides {
                 archetype: Some(MapArchetype::CanyonCitadel),
-                building_density: Some(BuildingDensity::Dense),
+                building_density: Some(BuildingDensity::Mixed),
                 ..MapOverrides::default()
             },
         );
@@ -13175,7 +13175,7 @@ mod tests {
         let mut sim1 = Simulation::new_with_overrides(
             42,
             MapOverrides {
-                archetype: Some(MapArchetype::IndoorBase),
+                building_density: Some(BuildingDensity::Indoor),
                 indoor_layout: Some(IndoorLayoutKind::RingComplex),
                 ..MapOverrides::default()
             },
@@ -13218,7 +13218,7 @@ mod tests {
         let mut sim2 = Simulation::new_with_overrides(
             42,
             MapOverrides {
-                archetype: Some(MapArchetype::IndoorBase),
+                building_density: Some(BuildingDensity::Indoor),
                 indoor_layout: Some(IndoorLayoutKind::ResearchLabyrinth),
                 cp_count: Some(9),
                 ..MapOverrides::default()
@@ -13253,12 +13253,12 @@ mod tests {
         assert!(snap2.hud.map_expanded);
         assert_eq!(snap2.hud.respawn_cp_count, 9);
 
-        // Scene 3: Outdoor/Mixed (CanyonCitadel Dense) with expanded full-field Tactical Map open
+        // Scene 3: Outdoor/Mixed (CanyonCitadel Mixed) with expanded full-field Tactical Map open
         let mut sim3 = Simulation::new_with_overrides(
             42,
             MapOverrides {
                 archetype: Some(MapArchetype::CanyonCitadel),
-                building_density: Some(BuildingDensity::Dense),
+                building_density: Some(BuildingDensity::Mixed),
                 ..MapOverrides::default()
             },
         );
