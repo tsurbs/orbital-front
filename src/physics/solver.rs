@@ -187,6 +187,7 @@ pub fn move_and_slide_infantry(
 
     for _ in 0..substeps {
         let prev_pos = pos;
+        let mut solid_grounded = false;
         pos += vel * sub_dt;
 
         let in_orbit = pos.y > 2800.0;
@@ -254,6 +255,7 @@ pub fn move_and_slide_infantry(
             pos += c.normal * c.depth;
             if c.normal.y >= INFANTRY_MAX_SLOPE_COS {
                 grounded = true;
+                solid_grounded = true;
                 if vel.y < 0.0 {
                     vel.y = 0.0;
                 }
@@ -278,14 +280,8 @@ pub fn move_and_slide_infantry(
                 .terrain
                 .sample_circle(&world.map, pos.x, pos.z, radius * 0.92);
             let walkable = fp.center_normal.y >= INFANTRY_MAX_SLOPE_COS;
-            // Ensure capsule perimeter stays above rendered hillside triangles without floating on gentle slopes
-            let min_clear_y = if walkable {
-                support_y
-            } else {
-                support_y.max(fp.max_y - 0.15)
-            };
-            if pos.y <= min_clear_y {
-                pos.y = min_clear_y;
+            if pos.y <= support_y {
+                pos.y = support_y;
                 if vel.y < 0.0 {
                     vel.y = 0.0;
                 }
@@ -298,7 +294,12 @@ pub fn move_and_slide_infantry(
                     vel.x += dn.x * (14.0 * sub_dt);
                     vel.z += dn.z * (14.0 * sub_dt);
                 }
-            } else if was_grounded && walkable && vel.y <= 0.5 && (pos.y - support_y) <= 0.85 {
+            } else if !solid_grounded
+                && (was_grounded || grounded)
+                && walkable
+                && vel.y <= 0.5
+                && (pos.y - support_y) <= 0.85
+            {
                 // Smooth downhill slope sticking on walkable ramps
                 pos.y = support_y;
                 if vel.y < 0.0 {

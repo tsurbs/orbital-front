@@ -1289,7 +1289,8 @@ impl Simulation {
                     s.rotation = Quat::looking_to(to_center, Vec3::UP);
                 } else if let Some(ci) = home_cruiser {
                     let pos = self.world.capital_ships[ci].hangar_center_world();
-                    let rot = self.world.capital_ships[ci].rotation;
+                    let exit_dir = self.world.capital_ships[ci].rotation.right();
+                    let rot = Quat::looking_to(exit_dir, Vec3::UP);
                     let cfac = self.world.capital_ships[ci].faction;
                     let s = &mut self.world.starfighters[idx];
                     s.alive = true;
@@ -1299,6 +1300,10 @@ impl Simulation {
                     s.shield = s.max_shield;
                     s.position = pos;
                     s.rotation = rot;
+                    let fwd = rot.forward();
+                    s.yaw = (-fwd.x).atan2(-fwd.z);
+                    s.pitch = 0.0;
+                    s.roll = 0.0;
                 } else {
                     // Former AI starfighter destroyed after disembarking -> return to AI orbital pool
                     self.world.starfighters[idx].pilot = PilotKind::Ai;

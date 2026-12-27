@@ -322,7 +322,7 @@ impl AiController {
             let new_yaw = cur_yaw + yaw_diff * clamp(dt * 8.5, 0.0, 1.0);
             let new_pitch = lerp(cur_pitch, target_pitch, clamp(dt * 8.5, 0.0, 1.0));
 
-            // Integrate movement via unified CCD + steep-slope + solid world/vehicle solver
+            // Integrate movement via unified CCD + steep-slope + solid world/vehicle solver (with gravity!)
             let speed = base_move_speed
                 * if desired_aim_target.is_some() && has_los {
                     0.78
@@ -330,8 +330,20 @@ impl AiController {
                     0.95
                 };
             let move_vec = desired_move.normalize_or_zero() * speed;
+            let (prev_vy, prev_grounded) = {
+                let t = &world.troopers[idx];
+                (t.velocity.y, t.grounded)
+            };
+            let ai_vel = Vec3::new(move_vec.x, (prev_vy - 24.0 * dt).max(-30.0), move_vec.z);
             let mv = crate::physics::move_and_slide_infantry(
-                world, pos, move_vec, dt, 0.65, 1.85, true, 1080.0,
+                world,
+                pos,
+                ai_vel,
+                dt,
+                0.65,
+                1.85,
+                prev_grounded,
+                1080.0,
             );
             let next_pos = mv.position;
 
@@ -343,9 +355,9 @@ impl AiController {
                 t.ai_state = ai_state;
                 t.yaw = new_yaw;
                 t.pitch = new_pitch;
-                t.velocity = move_vec;
+                t.velocity = mv.velocity;
                 t.position = next_pos;
-                t.grounded = true;
+                t.grounded = mv.grounded;
                 t.walk_phase = walk_phase;
                 // Flip flanking direction cleanly if wedged against a bunker wall corner
                 if !has_los && next_pos.distance_sq(pos) < (speed * dt * 0.25).powi(2) {

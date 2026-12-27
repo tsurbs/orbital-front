@@ -250,11 +250,13 @@ impl World {
             ));
         }
 
-        // Also place 1 parked flyable starfighter inside each Capital Cruiser's open hangar bay!
+        // Also place 1 parked flyable starfighter inside each Capital Cruiser's open hangar bay,
+        // facing straight out the wide-open Starboard (`+X`) hangar exit!
         for ship_idx in 0..self.capital_ships.len() {
             let faction = self.capital_ships[ship_idx].faction;
             let pos = self.capital_ships[ship_idx].hangar_center_world();
-            let rot = self.capital_ships[ship_idx].rotation;
+            let exit_dir = self.capital_ships[ship_idx].rotation.right();
+            let rot = Quat::looking_to(exit_dir, Vec3::UP);
             let id = self.alloc_id();
             self.starfighters.push(Starfighter::new_parked(
                 id,

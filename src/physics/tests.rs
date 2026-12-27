@@ -1149,6 +1149,137 @@ fn starfighter_vs_starfighter_380ms_and_ai_hover_tank_solid_collisions() {
 }
 
 #[test]
+fn ai_infantry_gravity_prevents_floating_off_steep_hills_and_elevated_ledges() {
+    let mut sim = Simulation::new_with_overrides(
+        42,
+        MapOverrides {
+            archetype: Some(MapArchetype::MountainPass),
+            ..MapOverrides::default()
+        },
+    );
+    sim.game_phase = GamePhase::Playing;
+
+    // 1. Place an AI trooper 4.5m above walkable ground (e.g. stepping off an elevated collider/ledge)
+    let cp2 = sim.world.command_posts[2].position;
+    let gy = sim.world.ground_support_y(cp2.x + 8.0, cp2.z);
+    {
+        let ai_t = &mut sim.world.troopers[1];
+        ai_t.alive = true;
+        ai_t.position = Vec3::new(cp2.x + 8.0, gy + 4.5, cp2.z);
+        ai_t.velocity = Vec3::ZERO;
+        ai_t.grounded = false;
+    }
+    for _ in 0..60 {
+        sim.step(1.0 / 60.0, &InputState::default());
+    }
+    let landed = &sim.world.troopers[1];
+    let final_gy = sim
+        .world
+        .ground_support_y(landed.position.x, landed.position.z);
+    assert!(
+        landed.grounded && (landed.position.y - final_gy).abs() < 0.25,
+        "AI trooper must fall under gravity and land cleanly on ground (y={}, ground={final_gy}, grounded={})",
+        landed.position.y,
+        landed.grounded
+    );
+
+    // 2. Place AI trooper on a steep (>46 deg) slope crest and step -> never floats in mid-air!
+    let (_, _, steep_xz) = find_steep_hill(&sim.world, INFANTRY_MAX_SLOPE_COS);
+    let sy = sim
+        .world
+        .terrain
+        .height(&sim.world.map, steep_xz.x, steep_xz.y);
+    {
+        let ai_t = &mut sim.world.troopers[2];
+        ai_t.alive = true;
+        ai_t.position = Vec3::new(steep_xz.x, sy + 2.5, steep_xz.y);
+        ai_t.velocity = Vec3::ZERO;
+        ai_t.grounded = true;
+    }
+    for _ in 0..90 {
+        sim.step(1.0 / 60.0, &InputState::default());
+    }
+    let after = &sim.world.troopers[2];
+    let after_gy = sim
+        .world
+        .ground_support_y(after.position.x, after.position.z);
+    assert!(
+        after.position.y <= after_gy + 0.45,
+        "AI trooper descending steep hill must never float in mid-air (y={}, ground={after_gy})",
+        after.position.y
+    );
+}
+
+#[test]
+fn cruiser_hangar_parked_starfighter_launches_straight_out_open_bay_with_zero_hits() {
+    let mut sim = Simulation::new(42);
+    sim.game_phase = GamePhase::Playing;
+    // Disable enemy AI fighters/cruiser fire so only hangar collision geometry is tested
+    for s in &mut sim.world.starfighters {
+        if s.pilot == PilotKind::Ai {
+            s.alive = false;
+        }
+    }
+
+    let cruiser = sim.world.capital_ships[0].clone();
+    let ship_idx = sim
+        .world
+        .starfighters
+        .iter()
+        .position(|s| s.home_cruiser == Some(0) && s.pilot == PilotKind::Parked)
+        .expect("parked VCS RESOLUTE hangar starfighter");
+
+    // Verify the parked hangar fighter faces straight out the open Starboard (+X) hangar bay!
+    let ship_fwd_local = cruiser
+        .rotation
+        .conjugate()
+        .mul_vec3(sim.world.starfighters[ship_idx].rotation.forward());
+    assert!(
+        ship_fwd_local.x > 0.98 && ship_fwd_local.z.abs() < 0.1,
+        "parked hangar fighter must face straight out open Starboard (+X) exit, got local fwd={ship_fwd_local:?}"
+    );
+
+    // Spawn player beside the hangar fighter, board with [E], and launch straight ahead (W + Shift)!
+    {
+        let p = sim.world.player_mut();
+        p.position = cruiser.local_to_world(Vec3::new(-10.5, cruiser.hangar_deck_local_y, 26.0));
+        p.velocity = Vec3::ZERO;
+        p.grounded = true;
+        p.on_cruiser_hangar = Some(0);
+    }
+    let mut board_in = InputState::default();
+    board_in.keys_pressed[Key::E as usize] = true;
+    sim.step(1.0 / 60.0, &board_in);
+    let ship_id = sim.world.starfighters[ship_idx].id;
+    assert_eq!(
+        sim.world.player().in_ship_id,
+        Some(ship_id),
+        "player must board VCS RESOLUTE parked hangar Starfighter via [E]"
+    );
+
+    let init_hp = sim.world.starfighters[ship_idx].health;
+    let init_sh = sim.world.starfighters[ship_idx].shield;
+    let mut launch_in = InputState::default();
+    launch_in.set_key(Key::W, true);
+    launch_in.set_key(Key::Shift, true);
+    for _ in 0..90 {
+        sim.step(1.0 / 60.0, &launch_in);
+    }
+
+    let s = &sim.world.starfighters[ship_idx];
+    let loc = cruiser.world_to_local(s.position);
+    assert!(
+        loc.x > 60.0,
+        "launching straight ahead from VCS RESOLUTE hangar must exit cleanly past Starboard mouth (local={loc:?})"
+    );
+    assert_eq!(
+        (s.health, s.shield),
+        (init_hp, init_sh),
+        "clean hangar takeoff must suffer zero collision scrape damage"
+    );
+}
+
+#[test]
 fn sustained_combined_arms_physics_stress_zero_nan_inf() {
     for &seed in &[42u64, 77, 1337] {
         let mut sim = Simulation::new(seed);
