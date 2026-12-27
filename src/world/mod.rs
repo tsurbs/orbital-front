@@ -580,27 +580,80 @@ impl World {
         out
     }
 
-    /// Finds the nearest boardable parked friendly/neutral starfighter within `max_dist`.
-    pub fn find_nearest_boardable_ship(
+    /// Finds the highest-priority boardable starfighter for a player on foot:
+    /// 1. Any empty (`Parked`) ship within 22 m (friendly/neutral board or enemy hijack).
+    /// 2. Any nearby allied AI ship within 35 m, or aimed within 75 m (`dot >= 0.94`).
+    /// 3. Remote transfer to nearest allied AI ship while on a friendly pad or in a friendly hangar.
+    ///
+    /// Strictly NEVER matches an occupied (`Ai`) enemy starfighter.
+    #[inline(never)]
+    pub fn find_boarding_candidate(
         &self,
         pos: Vec3,
+        aim_dir: Vec3,
         faction: Faction,
-        max_dist: f32,
-    ) -> Option<usize> {
-        let mut best: Option<(usize, f32)> = None;
+    ) -> Option<BoardingCandidate> {
+        // Priority 1: Nearest empty (parked) ship within 22 m (friendly, neutral, or enemy!)
+        let mut best_parked: Option<(usize, f32, BoardingKind)> = None;
         for (idx, ship) in self.starfighters.iter().enumerate() {
             if !ship.alive || ship.pilot != PilotKind::Parked {
                 continue;
             }
-            if ship.faction != faction && ship.faction != Faction::Neutral {
+            let d = ship.position.distance(pos);
+            if d <= 22.0 && best_parked.is_none_or(|(_, bd, _)| d < bd) {
+                let kind = if ship.faction == faction || ship.faction == Faction::Neutral {
+                    BoardingKind::BoardParked
+                } else {
+                    BoardingKind::HijackEnemy
+                };
+                best_parked = Some((idx, d, kind));
+            }
+        }
+        if let Some((ship_idx, _, kind)) = best_parked {
+            return Some(BoardingCandidate { ship_idx, kind });
+        }
+
+        // Priority 2: Nearby allied AI-piloted ship (<= 35 m or aimed <= 75 m with dot >= 0.94)
+        let eye = pos + Vec3::new(0.0, 1.62, 0.0);
+        let mut best_allied: Option<(usize, f32)> = None;
+        let mut nearest_allied_any: Option<(usize, f32)> = None;
+        for (idx, ship) in self.starfighters.iter().enumerate() {
+            if !ship.alive || ship.pilot != PilotKind::Ai || ship.faction != faction {
                 continue;
             }
             let d = ship.position.distance(pos);
-            if d <= max_dist && best.is_none_or(|(_, bd)| d < bd) {
-                best = Some((idx, d));
+            if nearest_allied_any.is_none_or(|(_, bd)| d < bd) {
+                nearest_allied_any = Some((idx, d));
+            }
+            let aimed_in_range = d <= 75.0
+                && d > 1e-3
+                && aim_dir.dot((ship.position - eye).normalize_or_zero()) >= 0.94;
+            if (d <= 35.0 || aimed_in_range) && best_allied.is_none_or(|(_, bd)| d < bd) {
+                best_allied = Some((idx, d));
             }
         }
-        best.map(|(i, _)| i)
+        if let Some((ship_idx, _)) = best_allied {
+            return Some(BoardingCandidate {
+                ship_idx,
+                kind: BoardingKind::CommandAlliedAi,
+            });
+        }
+
+        // Priority 3: Empty friendly Landing Pad or friendly Capital Cruiser hangar -> transfer to allied AI ship
+        let on_friendly_pad = self.landing_pads.iter().any(|pad| {
+            self.command_posts[pad.spec.owner_cp].owner == faction
+                && pos.distance(pad.position) <= pad.spec.radius + 4.0
+        });
+        let in_friendly_hangar = self
+            .cruiser_hangar_containing(pos)
+            .is_some_and(|ci| self.capital_ships[ci].faction == faction);
+        if on_friendly_pad || in_friendly_hangar {
+            return nearest_allied_any.map(|(ship_idx, _)| BoardingCandidate {
+                ship_idx,
+                kind: BoardingKind::TransferAlliedAi,
+            });
+        }
+        None
     }
 
     /// Returns `Some(cruiser_idx)` if `world_pos` is inside any cruiser's open hangar bay.

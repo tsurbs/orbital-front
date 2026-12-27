@@ -15,8 +15,8 @@ use crate::types::{
     TargetInfoHud, TelemetrySnapshot,
 };
 use crate::world::{
-    MAX_SECONDARY_AMMO, PLANET_CENTER, PLANET_RADIUS, PilotKind, Projectile, ProjectileKind,
-    Trooper, World, push_explosion,
+    BoardingKind, MAX_SECONDARY_AMMO, PLANET_CENTER, PLANET_RADIUS, PilotKind, Projectile,
+    ProjectileKind, Trooper, World, push_explosion,
 };
 
 use combat::{MatchState, step_conquest, step_projectiles_and_explosions};
@@ -554,17 +554,22 @@ impl Simulation {
         kb_axis: Vec2,
         sounds: &mut Vec<SoundEvent>,
     ) {
-        // Check seamless starfighter boarding within 18m
-        let boardable = self.world.find_nearest_boardable_ship(
-            self.world.player().position,
-            self.world.player().faction,
-            18.0,
-        );
-        self.interact_prompt = boardable.map(|_| "[E] BOARD STARFIGHTER".to_string());
-        if boardable.is_some()
+        // Check 3-tier seamless starfighter boarding (parked, empty enemy hijack, allied AI, pad/hangar transfer)
+        let boardable = {
+            let p = self.world.player();
+            self.world
+                .find_boarding_candidate(p.position, p.aim_dir(), p.faction)
+        };
+        self.interact_prompt = boardable.map(|c| c.kind.prompt().to_string());
+        if let Some(cand) = boardable
             && input.just_pressed(Key::E)
-            && try_board_starfighter(&mut self.world, sounds)
+            && try_board_starfighter(&mut self.world, cand, sounds)
         {
+            if cand.kind == BoardingKind::HijackEnemy {
+                let p_fac = self.world.player().faction;
+                let chassis_fac = self.world.starfighters[cand.ship_idx].chassis_faction;
+                self.record_ship_hijack(p_fac, chassis_fac);
+            }
             self.interact_prompt = None;
             return;
         }
@@ -986,6 +991,31 @@ impl Simulation {
     }
 
     #[inline(never)]
+    fn record_ship_hijack(&mut self, player_faction: Faction, chassis_faction: Faction) {
+        self.score_popups.push(ScorePopup {
+            text: "SHIP HIJACKED",
+            points: 75,
+            age_sec: 0.0,
+            faction: player_faction,
+        });
+        while self.score_popups.len() > 5 {
+            self.score_popups.remove(0);
+        }
+        let mut text = String::with_capacity(42);
+        text.push_str("PLAYER HIJACKED ");
+        text.push_str(chassis_faction.name());
+        text.push_str(" STARFIGHTER");
+        self.kill_feed.push(KillFeedEntry {
+            text,
+            faction: player_faction,
+            age_sec: 0.0,
+        });
+        while self.kill_feed.len() > 4 {
+            self.kill_feed.remove(0);
+        }
+    }
+
+    #[inline(never)]
     fn player_in_friendly_zone(&self, cp_radius: f32) -> bool {
         let player = self.world.player();
         if !player.alive {
@@ -1072,6 +1102,7 @@ impl Simulation {
                     let s = &mut self.world.starfighters[idx];
                     s.alive = true;
                     s.faction = owner;
+                    s.chassis_faction = owner;
                     s.health = s.max_health;
                     s.shield = s.max_shield;
                     s.position = pad.position + Vec3::new(0.0, 2.4, 0.0);
@@ -1079,8 +1110,11 @@ impl Simulation {
                 } else if let Some(ci) = home_cruiser {
                     let pos = self.world.capital_ships[ci].hangar_center_world();
                     let rot = self.world.capital_ships[ci].rotation;
+                    let cfac = self.world.capital_ships[ci].faction;
                     let s = &mut self.world.starfighters[idx];
                     s.alive = true;
+                    s.faction = cfac;
+                    s.chassis_faction = cfac;
                     s.health = s.max_health;
                     s.shield = s.max_shield;
                     s.position = pos;
@@ -1538,7 +1572,7 @@ impl Simulation {
                 0.0
             };
             let render_pos = ship.position + Vec3::new(0.0, hover_bob, 0.0);
-            let col = apply_hit_flash(SHIP_TINTS[ship.faction as usize], ship.hit_flash);
+            let col = apply_hit_flash(SHIP_TINTS[ship.chassis_faction as usize], ship.hit_flash);
             push_inst(
                 &mut snap.opaque,
                 ship.mesh_id(),
@@ -1592,7 +1626,7 @@ impl Simulation {
                     let fs = 0.65 + 0.35 * ff;
                     let fscale = [0.34 * fs, 0.34 * fs, 0.92 * fs];
                     let fmat = [0.0, 1.0, 4.4 * ff, 3.0];
-                    let (wx, wy, wz) = if ship.faction == Faction::Vanguard {
+                    let (wx, wy, wz) = if ship.chassis_faction == Faction::Vanguard {
                         (5.46f32, 1.48f32, 2.42f32)
                     } else {
                         (3.72, 2.24, 6.10)
