@@ -234,6 +234,7 @@ impl Simulation {
         let seed = self.world.seed.wrapping_add(1);
         let ovr = MapOverrides {
             symmetry: self.map_overrides.symmetry,
+            building_density: self.map_overrides.building_density,
             ..MapOverrides::default()
         };
         self.rebuild_map(seed, ovr, GamePhase::Playing);
@@ -469,6 +470,7 @@ impl Simulation {
                         + 1;
                     let ovr = MapOverrides {
                         symmetry: self.map_overrides.symmetry,
+                        building_density: self.map_overrides.building_density,
                         ..MapOverrides::default()
                     };
                     self.rebuild_map(next_seed, ovr, GamePhase::Title);
@@ -486,6 +488,11 @@ impl Simulation {
                 } else if input.just_pressed(Key::W) {
                     let mut ovr = self.map_overrides;
                     ovr.weather = Some(self.world.map.weather.next());
+                    self.rebuild_map(self.world.seed, ovr, GamePhase::Title);
+                    return (sounds, self.build_engine_audio_state());
+                } else if input.just_pressed(Key::D) {
+                    let mut ovr = self.map_overrides;
+                    ovr.building_density = Some(self.world.map.building_density.next());
                     self.rebuild_map(self.world.seed, ovr, GamePhase::Title);
                     return (sounds, self.build_engine_audio_state());
                 } else if input.just_pressed(Key::Enter)
@@ -1719,7 +1726,7 @@ impl Simulation {
             sun_color: self.world.map.sun_color,
             biome_uniforms: self.world.map.biome_uniforms(),
             weather_params: self.world.weather.shader_params(cam.eye.y),
-            opaque: Vec::with_capacity(440),
+            opaque: Vec::with_capacity(440 + self.world.arch.visuals.len()),
             additive: Vec::with_capacity(240),
             lights: Vec::with_capacity(32),
             time: self.time,
@@ -2711,6 +2718,7 @@ impl Simulation {
         hud.biome_label = self.world.map.biome.label();
         hud.archetype_label = self.world.map.archetype.label();
         hud.weather_label = self.world.weather.kind.label();
+        hud.density_label = self.world.map.building_density.label();
 
         // Interactive Tactical Respawn Map state (populated strictly during GamePhase::Respawn)
         hud.respawn_dots.clear();
@@ -10395,5 +10403,89 @@ mod tests {
             (1..=2).contains(&van_bonus) && (1..=2).contains(&dom_bonus),
             "escalated AI must field 1..=2 bonus classes per side, got van={van_bonus} dom={dom_bonus}"
         );
+    }
+
+    #[test]
+    fn building_density_title_key_d_cycles_tiers_updates_hud_spawns_and_render_caps() {
+        use crate::terrain_math::BuildingDensity;
+
+        let mut sim = Simulation::new(42);
+        assert_eq!(sim.game_phase, GamePhase::Title);
+        assert_eq!(sim.world.map.building_density, BuildingDensity::Normal);
+
+        let tel = TelemetrySnapshot::default();
+        let snap0 = sim.build_snapshot(&tel, 16.0 / 9.0);
+        assert_eq!(snap0.hud.density_label, "NORMAL");
+
+        // Pressing [D] on Title screen cycles Normal -> Dense -> Urban -> Sparse -> Normal live
+        let expected_cycle = [
+            BuildingDensity::Dense,
+            BuildingDensity::Urban,
+            BuildingDensity::Sparse,
+            BuildingDensity::Normal,
+        ];
+        let mut prev_rev = sim.map_generation_rev;
+        for expected in expected_cycle {
+            let mut input = InputState::default();
+            input.set_key(Key::D, true);
+            sim.step(1.0 / 60.0, &input);
+
+            assert_eq!(sim.game_phase, GamePhase::Title);
+            assert_eq!(sim.world.map.building_density, expected);
+            assert!(
+                sim.map_generation_rev > prev_rev,
+                "Title [D] must bump map_generation_rev for {expected:?}"
+            );
+            prev_rev = sim.map_generation_rev;
+
+            let snap = sim.build_snapshot(&tel, 16.0 / 9.0);
+            assert_eq!(snap.hud.density_label, expected.label());
+
+            // Render snapshot stays cleanly within Metal instance caps and has zero NaN
+            assert!(
+                snap.opaque.len() <= 3500,
+                "{expected:?} opaque instance count {} too high",
+                snap.opaque.len()
+            );
+            assert!(
+                snap.opaque
+                    .iter()
+                    .all(|inst| inst.model.cols[0].iter().all(|v| v.is_finite())),
+                "{expected:?} snapshot emitted non-finite matrix"
+            );
+
+            // HUD builds cleanly on Title screen across all 4 density tiers
+            let mut quads = Vec::new();
+            crate::render::hud::build_hud_quads(
+                &snap.hud,
+                snap.camera_eye,
+                1280.0,
+                720.0,
+                snap.time,
+                &mut quads,
+            );
+            assert!(!quads.is_empty());
+
+            // Player, all AI troopers, and all Hover Tanks spawn clear of architectural walls!
+            for (idx, t) in sim.world.troopers.iter().enumerate() {
+                assert!(
+                    !sim.world.arch.overlaps_solid(t.position, 0.55, 1.8),
+                    "{expected:?} trooper {idx} spawned inside architectural wall at {:?}",
+                    t.position
+                );
+            }
+            for (idx, tank) in sim.world.hover_tanks.iter().enumerate() {
+                let ground = Vec3::new(
+                    tank.position.x,
+                    sim.world.ground_support_y(tank.position.x, tank.position.z),
+                    tank.position.z,
+                );
+                assert!(
+                    !sim.world.arch.overlaps_solid(ground, 3.6, 3.2),
+                    "{expected:?} hover tank {idx} spawned inside architectural wall at {:?}",
+                    tank.position
+                );
+            }
+        }
     }
 }
