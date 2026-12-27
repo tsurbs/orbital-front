@@ -53,10 +53,16 @@ impl Renderer {
         let _ = meshes;
     }
 
-    pub fn attach_metal_layer(&mut self, layer: *mut core::ffi::c_void) {
-        #[cfg(target_os = "macos")]
+    #[cfg(target_os = "macos")]
+    pub fn attach_metal_layer(
+        &mut self,
+        layer: objc2::rc::Retained<objc2_quartz_core::CAMetalLayer>,
+    ) {
         self.inner.attach_metal_layer(layer);
-        #[cfg(not(target_os = "macos"))]
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    pub fn attach_metal_layer(&mut self, layer: *mut core::ffi::c_void) {
         let _ = layer;
     }
 

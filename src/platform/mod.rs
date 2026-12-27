@@ -1,9 +1,6 @@
 pub mod gamepad;
 
 #[cfg(target_os = "macos")]
-pub(crate) mod objc;
-
-#[cfg(target_os = "macos")]
 mod macos;
 
 #[cfg(target_os = "macos")]
