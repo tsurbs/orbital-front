@@ -1,4 +1,5 @@
 use crate::math::{PI, Quat, TAU, Vec2, Vec3, clamp};
+use crate::platform::gamepad::GamepadButton;
 use crate::types::{AudioCue, Faction, InputState, Key, SoundEvent};
 use crate::world::{PilotKind, Projectile, ProjectileKind, TankBoardingCandidate, World};
 
@@ -187,7 +188,7 @@ pub fn step_player_hover_tank(
         return;
     };
 
-    if input.just_pressed(Key::E) {
+    if input.interact_pressed() {
         disembark_hover_tank(world, tank_id, sounds);
         return;
     }
@@ -211,9 +212,18 @@ pub fn step_player_hover_tank(
     };
 
     let wants_cannon = input.primary_fire_down();
-    let wants_coax = input.mouse_right_down || input.is_down(Key::Q) || input.is_down(Key::G);
+    let wants_coax = input.mouse_right_down
+        || input.is_down(Key::Q)
+        || input.is_down(Key::G)
+        || input.gamepad.down(GamepadButton::Rb)
+        || input.gamepad.down(GamepadButton::Lt);
 
-    let boost_k = if ctrl.has_precise_scroll { 1.15 } else { 1.0 };
+    let gp_look = input.gamepad.look_stick;
+    let boost_k = if ctrl.has_precise_scroll || input.using_gamepad {
+        1.15
+    } else {
+        1.0
+    };
     let (friction, assist_yaw, assist_pitch, assist_target) = evaluate_aim_assist(
         world,
         &AimAssistQuery {
@@ -224,7 +234,7 @@ pub fn step_player_hover_tank(
             ship_idx: None,
             preferred: None,
             mouse_delta: ctrl.mouse_delta,
-            kb_axis: ctrl.kb_axis,
+            kb_axis: ctrl.kb_axis + gp_look,
             firing: wants_cannon || wants_coax,
             invert_pitch: false,
             boost_k,
@@ -242,15 +252,29 @@ pub fn step_player_hover_tank(
         ctrl.mouse_delta.y
     };
     let sens = ctrl.look_sensitivity;
-    let yaw_delta =
-        -mdx * 0.0024 * sens * friction - ctrl.kb_axis.x * 1.85 * sens * dt + assist_yaw * dt;
-    let pitch_delta =
-        -mdy * 0.0022 * sens * friction + ctrl.kb_axis.y * 1.35 * sens * dt + assist_pitch * dt;
+    let yaw_delta = -mdx * 0.0024 * sens * friction
+        - ctrl.kb_axis.x * 1.85 * sens * dt
+        - gp_look.x * 2.15 * sens * friction * dt
+        + assist_yaw * dt;
+    let pitch_delta = -mdy * 0.0022 * sens * friction
+        + ctrl.kb_axis.y * 1.35 * sens * dt
+        + gp_look.y * 1.45 * sens * friction * dt
+        + assist_pitch * dt;
 
-    let fwd_in: f32 = (if input.is_down(Key::W) { 1.0 } else { 0.0 })
-        - (if input.is_down(Key::S) { 1.0 } else { 0.0 });
-    let right_in: f32 = (if input.is_down(Key::D) { 1.0 } else { 0.0 })
-        - (if input.is_down(Key::A) { 1.0 } else { 0.0 });
+    let fwd_in: f32 = clamp(
+        (if input.is_down(Key::W) { 1.0 } else { 0.0 })
+            - (if input.is_down(Key::S) { 1.0 } else { 0.0 })
+            + input.gamepad.move_stick.y,
+        -1.0,
+        1.0,
+    );
+    let right_in: f32 = clamp(
+        (if input.is_down(Key::D) { 1.0 } else { 0.0 })
+            - (if input.is_down(Key::A) { 1.0 } else { 0.0 })
+            + input.gamepad.move_stick.x,
+        -1.0,
+        1.0,
+    );
 
     let mut fire_cannon = false;
     let mut fire_coax = false;
@@ -278,7 +302,8 @@ pub fn step_player_hover_tank(
         t.turret_yaw = wrap_angle(t.turret_yaw + yaw_delta);
         t.turret_pitch = clamp(t.turret_pitch + pitch_delta, -0.22, 0.48);
 
-        let wants_boost = input.is_down(Key::Shift) && t.boost > 0.04;
+        let wants_boost =
+            (input.is_down(Key::Shift) || input.gamepad.down(GamepadButton::L3)) && t.boost > 0.04;
         if wants_boost {
             t.boosting = true;
             t.boost = (t.boost - 0.28 * dt).max(0.0);

@@ -1,4 +1,5 @@
 use crate::math::{Mat4, PI, Quat, TAU, Vec2, Vec3, clamp, lerp, smoothstep, world_to_screen};
+use crate::platform::gamepad::GamepadButton;
 use crate::terrain_math::ORBIT_CEILING_Y;
 use crate::types::{AudioCue, Faction, InputState, Key, SoundEvent, SubsystemKind, TargetInfoHud};
 use crate::world::{
@@ -244,7 +245,7 @@ pub fn step_player_starfighter(
         }
     });
 
-    if can_land && input.just_pressed(Key::E) {
+    if can_land && input.interact_pressed() {
         disembark_starfighter(world, ship_id, hangar_opt, sounds);
         return None;
     }
@@ -282,7 +283,12 @@ pub fn step_player_starfighter(
     let near_surface = agl < 35.0 || hangar_opt.is_some();
 
     // Skill-respecting starfighter aim-assist (friction + gentle magnetism + soft convergence)
-    let boost_k = if ctrl.has_precise_scroll { 1.15 } else { 1.0 };
+    let gp_look = input.gamepad.look_stick;
+    let boost_k = if ctrl.has_precise_scroll || input.using_gamepad {
+        1.15
+    } else {
+        1.0
+    };
     let pref = locked_target_pos(world, ship_lock_pre);
     let (friction, assist_yaw_rate, assist_pitch_rate, best_target) = evaluate_aim_assist(
         world,
@@ -294,7 +300,7 @@ pub fn step_player_starfighter(
             ship_idx: Some(ship_idx),
             preferred: pref,
             mouse_delta: ctrl.mouse_delta,
-            kb_axis: ctrl.kb_axis,
+            kb_axis: ctrl.kb_axis + gp_look,
             firing: input.primary_fire_down(),
             invert_pitch: ctrl.invert_pitch,
             boost_k,
@@ -304,7 +310,7 @@ pub fn step_player_starfighter(
         .filter(|&(tp, align)| align > 0.9969 && ship_pos_pre.distance(tp) <= 950.0)
         .map(|(tp, _)| tp);
 
-    // Critically damped mouse/trackpad + keyboard steering rates (`Arrows` / `I/J/K/L`)
+    // Critically damped mouse/trackpad + keyboard + Xbox right-stick steering rates
     let mdx = if ctrl.has_precise_scroll && ctrl.mouse_delta.x.abs() < 0.15 {
         0.0
     } else {
@@ -318,12 +324,17 @@ pub fn step_player_starfighter(
     let sens = ctrl.look_sensitivity;
     let pitch_sign = if ctrl.invert_pitch { -1.0 } else { 1.0 };
     let desired_yaw_rate = clamp(
-        (-mdx * 0.0024 * sens * friction) / dt - ctrl.kb_axis.x * 1.75 * sens,
+        (-mdx * 0.0024 * sens * friction) / dt
+            - ctrl.kb_axis.x * 1.75 * sens
+            - gp_look.x * 2.15 * sens * friction,
         -4.8,
         4.8,
     );
     let desired_pitch_rate = clamp(
-        ((-mdy * 0.0024 * sens * friction) / dt + ctrl.kb_axis.y * 1.55 * sens) * pitch_sign,
+        ((-mdy * 0.0024 * sens * friction) / dt
+            + ctrl.kb_axis.y * 1.55 * sens
+            + gp_look.y * 1.85 * sens * friction)
+            * pitch_sign,
         -4.2,
         4.2,
     );
@@ -331,7 +342,11 @@ pub fn step_player_starfighter(
     let key_strafe = (if input.is_down(Key::D) { 1.0 } else { 0.0 })
         - (if input.is_down(Key::A) { 1.0 } else { 0.0 });
     let scroll_strafe = clamp(input.scroll_delta_x * 0.35, -1.0, 1.0);
-    let strafe_input = clamp(key_strafe + scroll_strafe, -1.0, 1.0);
+    let strafe_input = clamp(
+        key_strafe + scroll_strafe + input.gamepad.move_stick.x,
+        -1.0,
+        1.0,
+    );
 
     let mut fire_lasers = false;
     let mut fire_missile = false;
@@ -387,22 +402,40 @@ pub fn step_player_starfighter(
             ship.pitch_rate = damp(ship.pitch_rate, 0.0, 6.0, dt);
         }
 
-        // Barrel-roll dodge on Space at cruising speed, or vertical VTOL lift near ground/hangar
+        // Barrel-roll dodge on Space/LB/B at cruising speed, or vertical VTOL lift near ground/hangar
+        let gp_vtol_up = input.gamepad.down(GamepadButton::A);
+        let gp_vtol_down = input.gamepad.down(GamepadButton::B);
+        let gp_roll_l = input.gamepad.pressed(GamepadButton::Lb);
+        let gp_roll_r = input.gamepad.pressed(GamepadButton::B);
         let vtol_vertical = if near_surface && ship.speed < 55.0 {
-            let up = if input.is_down(Key::Space) { 1.0 } else { 0.0 };
-            let down = if input.is_down(Key::Ctrl) || input.is_down(Key::C) {
+            let up = if input.is_down(Key::Space) || gp_vtol_up {
+                1.0
+            } else {
+                0.0
+            };
+            let down = if input.is_down(Key::Ctrl) || input.is_down(Key::C) || gp_vtol_down {
                 1.0
             } else {
                 0.0
             };
             up - down
         } else {
-            if input.just_pressed(Key::Space) && ship.dodge_roll_timer <= 0.0 && ship.speed >= 55.0
+            if (input.just_pressed(Key::Space) || gp_roll_l || gp_roll_r)
+                && ship.dodge_roll_timer <= 0.0
+                && ship.speed >= 55.0
             {
                 ship.dodge_roll_timer = 0.65;
-                ship.dodge_roll_dir = if strafe_input < -0.1 { -1.0 } else { 1.0 };
+                ship.dodge_roll_dir = if gp_roll_l {
+                    -1.0
+                } else if gp_roll_r {
+                    1.0
+                } else if strafe_input < -0.1 {
+                    -1.0
+                } else {
+                    1.0
+                };
             }
-            let up = if input.is_down(Key::Space) && ship.position.y > 2600.0 {
+            let up = if (input.is_down(Key::Space) || gp_vtol_up) && ship.position.y > 2600.0 {
                 0.65
             } else {
                 0.0
@@ -415,20 +448,28 @@ pub fn step_player_starfighter(
             up - down
         };
 
-        // Throttle (`W`/`S` + precision two-finger trackpad scroll!) & Boost auto-spool (`Shift`)
+        // Throttle (`W`/`S` + two-finger trackpad scroll + Xbox Left Stick Y) & Boost (`Shift`/`LT`/`L3`)
         if input.scroll_delta.abs() > 1e-4 {
             ship.throttle = clamp(ship.throttle + input.scroll_delta * 0.08, 0.0, 1.0);
         }
+        let gp_ly = input.gamepad.move_stick.y;
         if input.is_down(Key::W) {
             ship.throttle = clamp(ship.throttle + 0.95 * dt, 0.0, 1.0);
         } else if input.is_down(Key::S) {
             ship.throttle = clamp(ship.throttle - 1.15 * dt, 0.0, 1.0);
+        } else if gp_ly > 0.01 {
+            ship.throttle = clamp(ship.throttle + gp_ly * 0.95 * dt, 0.0, 1.0);
+        } else if gp_ly < -0.01 {
+            ship.throttle = clamp(ship.throttle + gp_ly * 1.15 * dt, 0.0, 1.0);
         } else if !near_surface && ship.throttle < 0.35 && input.scroll_delta.abs() <= 1e-4 {
             // Gentle flight sustain in open air
             ship.throttle = damp(ship.throttle, 0.35, 0.6, dt);
         }
 
-        let wants_boost = input.is_down(Key::Shift) && ship.boost > 0.04;
+        let wants_boost = (input.is_down(Key::Shift)
+            || input.gamepad.down(GamepadButton::Lt)
+            || input.gamepad.down(GamepadButton::L3))
+            && ship.boost > 0.04;
         if wants_boost {
             // Auto-spool throttle immediately even from hover/parked!
             ship.throttle = clamp(ship.throttle.max(0.75) + 0.85 * dt, 0.75, 1.0);
@@ -587,8 +628,8 @@ pub fn step_player_starfighter(
         p.velocity = ship_vel;
     }
 
-    // Update closest forward enemy target lock
-    update_target_lock(dt, world, ship_idx);
+    // Update closest forward enemy target lock (or cycle/snap lock on Xbox `Y` button!)
+    update_target_lock(dt, world, ship_idx, input.target_lock_pressed());
 
     let updated_lock = world.starfighters[ship_idx].locked_target;
     if fire_lasers {
@@ -869,12 +910,13 @@ pub(crate) fn evaluate_aim_assist(
     (friction, pull_yaw, pull_pitch, best)
 }
 
-fn update_target_lock(dt: f32, world: &mut World, ship_idx: usize) {
+fn update_target_lock(dt: f32, world: &mut World, ship_idx: usize, snap_lock: bool) {
     let (pos, fwd, fac) = {
         let s = &world.starfighters[ship_idx];
         (s.position, s.rotation.forward(), s.faction)
     };
-    let found = scan_hostile_target(world, pos, fwd, fac, Some(ship_idx), 0.78, true)
+    let min_align = if snap_lock { 0.55 } else { 0.78 };
+    let found = scan_hostile_target(world, pos, fwd, fac, Some(ship_idx), min_align, true)
         .and_then(|(_, _, l)| l);
     let ship = &mut world.starfighters[ship_idx];
     if let Some(target) = found {
@@ -886,9 +928,13 @@ fn update_target_lock(dt: f32, world: &mut World, ship_idx: usize) {
             ship.missile_lock = (ship.missile_lock + dt / lock_duration).min(1.0);
         } else {
             ship.locked_target = Some(target);
-            ship.missile_lock = (dt / lock_duration).min(1.0);
+            ship.missile_lock = if snap_lock {
+                0.55
+            } else {
+                (dt / lock_duration).min(1.0)
+            };
         }
-    } else {
+    } else if !snap_lock {
         ship.locked_target = None;
         ship.missile_lock = (ship.missile_lock - dt * 1.8).max(0.0);
     }
