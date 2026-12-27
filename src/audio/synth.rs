@@ -5,7 +5,7 @@ pub const SAMPLE_RATE: f32 = 44_100.0;
 pub const INV_SAMPLE_RATE: f32 = 1.0 / SAMPLE_RATE;
 pub const MAX_VOICES: usize = 24;
 
-const EVENT_COUNT: usize = 15;
+const EVENT_COUNT: usize = 17;
 const REVERB_LEN: usize = 1024;
 const REVERB_MASK: usize = REVERB_LEN - 1;
 const FADE_OUT_SEC: f32 = 0.003;
@@ -549,6 +549,68 @@ const PATCHES: [VoicePatch; EVENT_COUNT] = [
         svf_dec: 5,
         env_dec: 5,
     },
+    // 15: ScatterFire (210 ms punchy CQC shotgun boom + crisp pellet crack, 40 ms cd, max 4, prio 2)
+    VoicePatch {
+        dur_10ms: 21,
+        cd_5ms: 8,
+        gain_u8: 205,
+        jitter_u8: 45,
+        pan_u8: 56,
+        mix_flags: mfl(4, 2, false),
+        notes: 0,
+        modes: OA_SIN_DRY | FC_EXP | ENV_AD,
+        a_f0: 32,
+        a_f1: 6,
+        a_rate: 22,
+        a_gain: 215,
+        b_f0: 110,
+        b_f1: 18,
+        b_rate: 30,
+        b_gain: 96,
+        snap_rate: 120,
+        snap_gain: 200,
+        pink_gain: 195,
+        pink_rate: 14,
+        fc0_20: 138,
+        fc1_20: 16,
+        svf_rate: 16,
+        svf_q_x10: 16,
+        lp_w: 92,
+        bp_w: 58,
+        svf_dec: 10,
+        env_dec: 11,
+    },
+    // 16: WeaponSpool (140 ms rising rotary servo whirr, 65 ms cd, max 2, prio 1)
+    VoicePatch {
+        dur_10ms: 14,
+        cd_5ms: 13,
+        gain_u8: 138,
+        jitter_u8: 15,
+        pan_u8: 24,
+        mix_flags: mfl(2, 1, false),
+        notes: 0,
+        modes: OA_SAW_SVF | FC_LERP | ENV_AD,
+        a_f0: 30,
+        a_f1: 78,
+        a_rate: 14,
+        a_gain: 210,
+        b_f0: 60,
+        b_f1: 156,
+        b_rate: 14,
+        b_gain: 120,
+        snap_rate: 0,
+        snap_gain: 0,
+        pink_gain: 68,
+        pink_rate: 12,
+        fc0_20: 52,
+        fc1_20: 118,
+        svf_rate: 0,
+        svf_q_x10: 22,
+        lp_w: 58,
+        bp_w: 84,
+        svf_dec: 0,
+        env_dec: 7,
+    },
 ];
 
 /// Unified 8-byte tonal note specification (warm bell chimes & detuned PolyBLEP brass).
@@ -656,6 +718,8 @@ const fn event_index(event: SoundEvent) -> usize {
         SoundEvent::Defeat => 12,
         SoundEvent::Thunder => 13,
         SoundEvent::BlastDoor => 14,
+        SoundEvent::ScatterFire => 15,
+        SoundEvent::WeaponSpool => 16,
     }
 }
 

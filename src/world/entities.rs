@@ -1,6 +1,6 @@
 use crate::math::{Aabb, Quat, Vec3, clamp};
 use crate::terrain_math::{CommandPostSpec, LandingPadSpec};
-use crate::types::{Faction, InfantryClass, MeshId, SubsystemKind};
+use crate::types::{AwardTier, Faction, InfantryClass, MeshId, SubsystemKind, WeaponVariant};
 
 pub const CAPITAL_SHIELD_MAX: f32 = 800.0;
 pub const CAPITAL_HULL_MAX: f32 = 2000.0;
@@ -344,6 +344,13 @@ pub struct Trooper {
     pub is_player: bool,
     pub faction: Faction,
     pub class: InfantryClass,
+    pub weapon_variant: WeaponVariant,
+    pub spool_frac: f32,
+    pub charge_frac: f32,
+    pub burst_shots_left: u8,
+    pub burst_shot_timer: f32,
+    pub gun_side: f32,
+    pub last_loud_fire_timer: f32,
     pub alive: bool,
     pub respawn_timer: f32,
     pub position: Vec3,
@@ -418,6 +425,17 @@ impl Trooper {
             is_player,
             faction,
             class,
+            weapon_variant: if is_player {
+                WeaponVariant::PrimaryA
+            } else {
+                crate::sim::weapons::ai_variant_for_trooper(id, class)
+            },
+            spool_frac: 0.0,
+            charge_frac: 0.0,
+            burst_shots_left: 0,
+            burst_shot_timer: 0.0,
+            gun_side: 1.0,
+            last_loud_fire_timer: 0.0,
             alive: true,
             respawn_timer: 0.0,
             position: pos,
@@ -474,6 +492,9 @@ impl Trooper {
 
     pub fn apply_class(&mut self, class: InfantryClass) {
         self.class = class;
+        if !self.is_player {
+            self.weapon_variant = crate::sim::weapons::ai_variant_for_trooper(self.id, class);
+        }
         self.max_health = class.max_health();
         self.max_shield = class.max_shield();
         self.health = self.max_health;
@@ -481,6 +502,10 @@ impl Trooper {
         self.weapon_heat = 0.0;
         self.overheated = false;
         self.fire_cooldown = 0.0;
+        self.spool_frac = 0.0;
+        self.charge_frac = 0.0;
+        self.burst_shots_left = 0;
+        self.burst_shot_timer = 0.0;
         self.ammo = MAX_SECONDARY_AMMO;
         self.resupply_timer = 0.0;
         self.cloak_timer = 0.0;
@@ -534,11 +559,13 @@ impl Trooper {
             InfantryClass::Jet => 12.8,
             InfantryClass::Infiltrator => 13.8,
         };
-        let firing_mul = if self.class == InfantryClass::Heavy && self.recoil_timer > 0.0 {
-            0.84
-        } else {
-            1.0
-        };
+        let spec = crate::sim::weapons::weapon_spec(self.class, self.weapon_variant);
+        let firing_mul =
+            if spec.move_speed_mul < 0.99 && (self.spool_frac > 0.15 || self.recoil_timer > 0.0) {
+                spec.move_speed_mul
+            } else {
+                1.0
+            };
         let speed = base * firing_mul;
         if self.aiming {
             speed * 0.62
@@ -556,14 +583,31 @@ impl Trooper {
 
     /// Applies damage with an optional shield multiplier (e.g. `1.5x` for EMP ordnance).
     pub fn take_damage_with_shield_mul(&mut self, amount: f32, shield_mul: f32) -> (bool, bool) {
+        self.take_damage_with_effects(amount, shield_mul, false, 0.0)
+    }
+
+    /// Applies damage with shield multiplier, optional shield bypass (MK III Disruptor ambush HS),
+    /// and optional EMP shield-regen stall extension.
+    #[inline(never)]
+    pub fn take_damage_with_effects(
+        &mut self,
+        amount: f32,
+        shield_mul: f32,
+        bypass_shield: bool,
+        emp_stall_sec: f32,
+    ) -> (bool, bool) {
         if !self.alive || self.spawn_invuln_timer > 0.0 {
             return (false, false);
         }
         self.cloak_timer = 0.0;
-        self.shield_regen_delay = 3.2;
+        self.shield_regen_delay = self.shield_regen_delay.max(3.2 + emp_stall_sec.max(0.0));
         self.hit_flash = 0.22;
-        let (shield_hit, killed) =
-            absorb_shield_health_mul(&mut self.health, &mut self.shield, amount, shield_mul);
+        let (shield_hit, killed) = if bypass_shield {
+            self.health = (self.health - amount).max(0.0);
+            (false, self.health <= 0.0)
+        } else {
+            absorb_shield_health_mul(&mut self.health, &mut self.shield, amount, shield_mul)
+        };
         if killed {
             self.alive = false;
             self.respawn_timer = if self.is_player { 3.5 } else { 4.5 };
@@ -960,6 +1004,15 @@ pub enum ProjectileKind {
     Missile,
     TankShell,
     Turbolaser,
+    /// Multi-dimensional PRD 033 infantry primary shot with runtime bounce/pierce/flag state.
+    WeaponShot {
+        weapon_id: u8,
+        tier: u8,
+        bounces_left: u8,
+        pierce_left: u8,
+        flags: u8,
+        last_hit_id: u8,
+    },
 }
 
 #[derive(Debug, Clone)]
@@ -980,55 +1033,85 @@ pub struct Projectile {
 }
 
 impl Projectile {
-    /// Effective damage after range falloff (Scatter Blaster CQB falloff: 1.0x <=28m -> 0.35x >=65m).
+    /// Effective damage after range falloff.
     #[inline(never)]
     pub fn effective_damage(&self, hit_pos: Vec3) -> f32 {
-        if self.kind == ProjectileKind::ScatterPellet {
-            let dist = self.origin.distance(hit_pos);
-            let t = clamp((dist - 28.0) / 37.0, 0.0, 1.0);
-            self.damage * (1.0 - 0.65 * t)
-        } else {
-            self.damage
+        match self.kind {
+            ProjectileKind::WeaponShot { weapon_id, .. } => {
+                let spec = crate::sim::weapons::spec_by_id(weapon_id);
+                crate::sim::weapons::effective_damage_at_dist(
+                    spec,
+                    self.damage,
+                    self.origin.distance(hit_pos),
+                )
+            }
+            ProjectileKind::ScatterPellet => {
+                let dist = self.origin.distance(hit_pos);
+                let t = clamp((dist - 28.0) / 37.0, 0.0, 1.0);
+                self.damage * (1.0 - 0.65 * t)
+            }
+            _ => self.damage,
         }
     }
 
-    /// True for direct non-splash infantry bolts eligible for precision headshots.
+    /// True for direct infantry bolts eligible for precision headshots.
     #[inline]
     pub fn can_headshot(&self) -> bool {
-        self.splash_radius <= 0.0
-            && matches!(
-                self.kind,
-                ProjectileKind::InfantryBlaster
-                    | ProjectileKind::HeavyBolt
-                    | ProjectileKind::SniperBolt
-                    | ProjectileKind::ScatterPellet
-                    | ProjectileKind::SuppressedBolt
-            )
+        match self.kind {
+            ProjectileKind::WeaponShot { weapon_id, .. } => {
+                let spec = crate::sim::weapons::spec_by_id(weapon_id);
+                spec.headshot_mul > 1.0
+                    && spec.behavior != crate::sim::weapons::FireBehavior::ArcMortar
+            }
+            _ => {
+                self.splash_radius <= 0.0
+                    && matches!(
+                        self.kind,
+                        ProjectileKind::InfantryBlaster
+                            | ProjectileKind::HeavyBolt
+                            | ProjectileKind::SniperBolt
+                            | ProjectileKind::ScatterPellet
+                            | ProjectileKind::SuppressedBolt
+                    )
+            }
+        }
     }
 
-    /// Precision headshot multiplier (`1.6x` Marksman, `1.5x` Infiltrator, `1.4x` other infantry).
+    /// Precision headshot multiplier.
     #[inline]
-    pub const fn headshot_multiplier(&self) -> f32 {
+    pub fn headshot_multiplier(&self) -> f32 {
         match self.kind {
+            ProjectileKind::WeaponShot { weapon_id, .. } => {
+                crate::sim::weapons::spec_by_id(weapon_id).headshot_mul
+            }
             ProjectileKind::SniperBolt => 1.6,
             ProjectileKind::SuppressedBolt => 1.5,
             _ => 1.4,
         }
     }
 
-    /// Bonus damage multiplier vs shields (`EmpRocket: 1.5x`).
+    /// Bonus damage multiplier vs shields.
     #[inline]
-    pub const fn shield_multiplier(&self) -> f32 {
+    pub fn shield_multiplier(&self) -> f32 {
         match self.kind {
+            ProjectileKind::WeaponShot { weapon_id, .. } => {
+                crate::sim::weapons::spec_by_id(weapon_id).shield_mul
+            }
             ProjectileKind::EmpRocket => 1.5,
             _ => 1.0,
         }
     }
 
-    /// Anti-armor multiplier vs Hover Tanks (`Rocket: 2.0x`, `EmpRocket/TankShell: 1.5x`, `Missile/SuppressedBolt: 1.35x`).
+    /// Anti-armor multiplier vs Hover Tanks.
     #[inline]
-    pub const fn armor_multiplier_tank(&self) -> f32 {
+    pub fn armor_multiplier_tank(&self) -> f32 {
         match self.kind {
+            ProjectileKind::WeaponShot {
+                weapon_id, tier, ..
+            } => crate::sim::weapons::effective_armor_mul(
+                crate::sim::weapons::spec_by_id(weapon_id),
+                AwardTier::from_u8(tier),
+            ),
             ProjectileKind::Rocket => 2.0,
             ProjectileKind::TankShell | ProjectileKind::EmpRocket => 1.5,
             ProjectileKind::Missile | ProjectileKind::SuppressedBolt => 1.35,
@@ -1036,24 +1119,100 @@ impl Projectile {
         }
     }
 
-    /// Anti-armor multiplier vs Starfighters (`Rocket: 2.0x`, `EmpRocket: 1.5x`).
+    /// Anti-armor multiplier vs Starfighters.
     #[inline]
-    pub const fn armor_multiplier_ship(&self) -> f32 {
+    pub fn armor_multiplier_ship(&self) -> f32 {
         match self.kind {
+            ProjectileKind::WeaponShot {
+                weapon_id, tier, ..
+            } => crate::sim::weapons::effective_armor_mul(
+                crate::sim::weapons::spec_by_id(weapon_id),
+                AwardTier::from_u8(tier),
+            ),
             ProjectileKind::Rocket => 2.0,
             ProjectileKind::EmpRocket => 1.5,
             _ => 1.0,
         }
     }
 
-    /// Bonus damage multiplier vs Capital Cruiser Subsystems (`EmpRocket: 1.5x`, `Missile/SuppressedBolt: 1.35x`).
+    /// Bonus damage multiplier vs Capital Cruiser Subsystems.
     #[inline]
-    pub const fn subsystem_multiplier(&self) -> f32 {
+    pub fn subsystem_multiplier(&self) -> f32 {
         match self.kind {
+            ProjectileKind::WeaponShot {
+                weapon_id, tier, ..
+            } => crate::sim::weapons::effective_armor_mul(
+                crate::sim::weapons::spec_by_id(weapon_id),
+                AwardTier::from_u8(tier),
+            ),
             ProjectileKind::EmpRocket => 1.5,
             ProjectileKind::Missile | ProjectileKind::SuppressedBolt => 1.35,
             _ => 1.0,
         }
+    }
+
+    /// Downward ballistic gravity (`m/s^2`) for grenades and Plasma Mortar shells.
+    #[inline]
+    pub fn gravity(&self) -> f32 {
+        match self.kind {
+            ProjectileKind::Grenade => 24.0,
+            ProjectileKind::WeaponShot { weapon_id, .. } => {
+                crate::sim::weapons::spec_by_id(weapon_id).gravity
+            }
+            _ => 0.0,
+        }
+    }
+
+    /// Extra shield-regen stall duration (seconds) applied on hit.
+    #[inline]
+    pub fn emp_stall_sec(&self) -> f32 {
+        match self.kind {
+            ProjectileKind::WeaponShot {
+                weapon_id, tier, ..
+            } => crate::sim::weapons::effective_emp_stall(
+                crate::sim::weapons::spec_by_id(weapon_id),
+                AwardTier::from_u8(tier),
+            ),
+            _ => 0.0,
+        }
+    }
+
+    /// True if this projectile belongs to a suppressed stealth weapon.
+    #[inline]
+    pub fn is_suppressed(&self) -> bool {
+        match self.kind {
+            ProjectileKind::SuppressedBolt => true,
+            ProjectileKind::WeaponShot { weapon_id, .. } => {
+                crate::sim::weapons::spec_by_id(weapon_id).suppressed
+            }
+            _ => false,
+        }
+    }
+
+    /// True if this projectile is a Heavy Plasma Mortar shell.
+    #[inline]
+    pub fn is_arc_mortar(&self) -> bool {
+        matches!(
+            self.kind,
+            ProjectileKind::WeaponShot { weapon_id, .. }
+                if crate::sim::weapons::spec_by_id(weapon_id).behavior
+                    == crate::sim::weapons::FireBehavior::ArcMortar
+        )
+    }
+
+    /// Returns `WeaponShot::flags` bitmask (`0` for non-WeaponShot projectiles).
+    #[inline]
+    pub const fn weapon_flags(&self) -> u8 {
+        match self.kind {
+            ProjectileKind::WeaponShot { flags, .. } => flags,
+            _ => 0,
+        }
+    }
+
+    /// True when fired from an `MK III` elite award weapon.
+    #[inline]
+    pub const fn is_mk3(&self) -> bool {
+        matches!(self.kind, ProjectileKind::WeaponShot { tier: 2.., .. })
     }
 }
 

@@ -117,7 +117,7 @@ mod tests {
     use super::*;
     use crate::audio::synth::{MAX_VOICES, SAMPLE_RATE, SynthState};
 
-    const ALL_EVENTS: [SoundEvent; 14] = [
+    const ALL_EVENTS: [SoundEvent; 16] = [
         SoundEvent::BlasterFire,
         SoundEvent::HeavyFire,
         SoundEvent::SniperFire,
@@ -132,6 +132,8 @@ mod tests {
         SoundEvent::Victory,
         SoundEvent::Defeat,
         SoundEvent::Thunder,
+        SoundEvent::ScatterFire,
+        SoundEvent::WeaponSpool,
     ];
 
     fn peak_and_rms(samples: &[f32]) -> (f32, f32) {
