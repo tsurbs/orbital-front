@@ -1,20 +1,15 @@
-//! GPU-instanced 2D Battlefront HUD layout generator.
+//! GPU-instanced 2D Dynamic Tactical HUD layout generator (PRD 007).
 //!
 //! Emits a flat list of `HudQuad` instances rendered in a single Metal instanced
-//! draw call over the tonemapped scene. Covers all Battlefront HUD elements from
-//! PRD 005: Conquest ticket header, 5 Command Post diamonds, Capital Cruiser bars,
-//! 3D world-projected objective markers, infantry/starfighter reticles, target box,
-//! lead pip, missile lock ring, circular Tactical Radar, bottom-right status card,
-//! top-right kill feed, top-left `F3` observability telemetry card, and Title /
-//! Respawn / Victory / Defeat overlays.
+//! draw call over the tonemapped scene. All layout coordinates operate in a clean
+//! 720p logical coordinate space scaled uniformly by `s = clamp(height / 720, 0.75, 2.5)`
+//! with zero per-frame heap allocations.
 
-use core::fmt::Write as _;
-
-use crate::math::{Vec3, clamp, saturate};
-use crate::render::font::{GLYPH_ADVANCE, GLYPH_H, GLYPH_W, glyph_uv, measure_text};
+use crate::math::{PI, TAU, Vec3, clamp, lerp, saturate};
+use crate::render::font::{GLYPH_ADVANCE, GLYPH_H, GLYPH_W, glyph_uv};
 use crate::types::{
-    AltitudeRegime, CapitalShipHud, Faction, GamePhase, HudState, InfantryClass, RadarBlipKind,
-    SubsystemKind,
+    ActiveCaptureHud, AlertSeverity, AltitudeRegime, Faction, GamePhase, HudState, InfantryClass,
+    OffscreenMarkerKind, RadarBlipKind, SubsystemKind, TargetInfoHud,
 };
 
 pub const HUD_MODE_RECT: f32 = 0.0;
@@ -22,6 +17,54 @@ pub const HUD_MODE_GLYPH: f32 = 1.0;
 pub const HUD_MODE_CIRCLE: f32 = 2.0;
 pub const HUD_MODE_DIAMOND: f32 = 3.0;
 pub const HUD_MODE_LINE: f32 = 4.0;
+
+const ALIGN_LEFT: u8 = 0;
+const ALIGN_CENTER: u8 = 1;
+const ALIGN_RIGHT: u8 = 2;
+
+// Packed text (scale * 8) << 2 | align; avoids float scale loads at callsites.
+const S10: u8 = 8 << 2; // 1.000
+const S11: u8 = 9 << 2; // 1.125
+const S12: u8 = 10 << 2; // 1.250
+const S13: u8 = 11 << 2; // 1.375
+const S15: u8 = 12 << 2; // 1.500
+const S16: u8 = 13 << 2; // 1.625
+const S17: u8 = 14 << 2; // 1.750
+const S18: u8 = 15 << 2; // 1.875
+const S25: u8 = 20 << 2; // 2.500
+const S45: u8 = 36 << 2; // 4.500
+const S52: u8 = 42 << 2; // 5.250
+
+const BOX_RECT: u8 = 0;
+const BOX_CHIP: u8 = 1;
+const BOX_PANEL: u8 = 2;
+const BOX_BRACKETS: u8 = 3;
+
+// Compact static-shape bytecode flags & opcodes for anchored HUD primitives.
+const OP_RECT: u8 = 0;
+const OP_PANEL: u8 = 1;
+const OP_LINE: u8 = 2;
+const OP_CIRC: u8 = 3;
+const F_VH: u8 = 0x20;
+const F_VW: u8 = 0x40;
+const F_BOT: u8 = 0x80;
+
+const CP_LABELS: [&str; 5] = ["A", "B", "C", "D", "E"];
+const CARDINALS: [&str; 8] = ["N", "NE", "E", "SE", "S", "SW", "W", "NW"];
+const ALT_BANDS: [(f32, f32, u32, &str); 5] = [
+    (160.0, 0.14, 0x47E0_8FF5, "GND"),
+    (900.0, 0.36, 0x52C7_FFF5, "ATMO"),
+    (1700.0, 0.56, 0xFFD6_70F5, "CLD"),
+    (3000.0, 0.78, 0xFF80_33FA, "ENT"),
+    (4200.0, 1.00, 0xA38F_FFFA, "ORB"),
+];
+const REGIME_ACCENT: [u32; 5] = [
+    0x3DD6_FFF5,
+    0x52C7_FFF5,
+    0xFFD1_61F5,
+    0xFF85_33FA,
+    0x999E_FFFA,
+];
 
 /// 64-byte GPU instance matching `HudQuad` in `shaders.rs`.
 #[repr(C)]
@@ -37,27 +80,278 @@ pub struct HudQuad {
     /// `[mode, param1, param2, param3]`:
     /// - `RECT`: `param1` = corner radius px, `param2` = border width px (0 = filled)
     /// - `GLYPH`: `param1` = drop shadow strength (`0..1`)
-    /// - `CIRCLE`: `param1` = inner radius ratio (`0` = filled disc), `param2` = arc fill fraction (`0..1`, `<=0` = full circle)
+    /// - `CIRCLE`: `param1` = inner radius ratio (`0` = filled disc),
+    ///   `param2` = arc sweep fraction (`0..1`, `<=0` = full circle),
+    ///   `param3` = start angle radians clockwise from 12 o'clock (`0.0` = top)
     /// - `DIAMOND`: `param1` = inner ratio (`0` = filled, `0.65` = hollow ring)
     /// - `LINE`: `param1` = line half-width in pixels
     pub params: [f32; 4],
 }
 
-const GLASS_BG: [f32; 4] = [0.03, 0.06, 0.11, 0.72];
-const GLASS_DARK: [f32; 4] = [0.02, 0.04, 0.08, 0.84];
-const GLASS_BORDER: [f32; 4] = [0.36, 0.72, 0.98, 0.48];
-const TEXT_WHITE: [f32; 4] = [0.95, 0.98, 1.0, 0.98];
-const TEXT_MUTED: [f32; 4] = [0.70, 0.80, 0.90, 0.88];
-const CYAN_ACCENT: [f32; 4] = [0.24, 0.82, 1.0, 0.96];
-const AMBER_ACCENT: [f32; 4] = [1.0, 0.76, 0.24, 0.98];
-const RED_ACCENT: [f32; 4] = [1.0, 0.28, 0.28, 0.98];
-const GREEN_ACCENT: [f32; 4] = [0.24, 0.92, 0.56, 0.96];
-const VANGUARD_BLUE: [f32; 4] = [0.22, 0.64, 1.0, 0.96];
-const DOMINION_RED: [f32; 4] = [1.0, 0.26, 0.26, 0.96];
-const VANGUARD_LABEL: [f32; 4] = [0.58, 0.86, 1.0, 1.0];
-const DOMINION_LABEL: [f32; 4] = [1.0, 0.58, 0.56, 1.0];
+// 1-instruction ARM64 palette indices (`1..=15`); values `>= 16` are literal `0xRRGGBBAA`.
+const GLASS_BG: u32 = 1;
+const GLASS_DARK: u32 = 2;
+const GLASS_BORDER: u32 = 3;
+const TEXT_WHITE: u32 = 4;
+const TEXT_MUTED: u32 = 5;
+const CYAN_ACCENT: u32 = 6;
+const AMBER_ACCENT: u32 = 7;
+const RED_ACCENT: u32 = 8;
+const GREEN_ACCENT: u32 = 9;
+const VANGUARD_BLUE: u32 = 10;
+const DOMINION_RED: u32 = 11;
+const VANGUARD_LABEL: u32 = 12;
+const DOMINION_LABEL: u32 = 13;
+const DARK_PILL: u32 = 14;
+const TRACK_BG: u32 = 15;
+
+const PALETTE: [u32; 16] = [
+    0x0000_0000,
+    0x050D_1AB3, // GLASS_BG
+    0x0409_13D6, // GLASS_DARK
+    0x57B3_F570, // GLASS_BORDER
+    0xF2FA_FFFA, // TEXT_WHITE
+    0xADCA_E6E0, // TEXT_MUTED
+    0x3DD6_FFF5, // CYAN_ACCENT
+    0xFFC2_3DFA, // AMBER_ACCENT
+    0xFF47_47FA, // RED_ACCENT
+    0x3DEB_8FF5, // GREEN_ACCENT
+    0x38A3_FFF5, // VANGUARD_BLUE
+    0xFF42_42F5, // DOMINION_RED
+    0x94DB_FFFF, // VANGUARD_LABEL
+    0xFF94_8FFF, // DOMINION_LABEL
+    0x050A_14CC, // DARK_PILL
+    0x0812_2199, // TRACK_BG
+];
+
+#[derive(Clone, Copy)]
+struct Op(u8, u8, u8, u8, i16, i16, i16, i16);
+
+const fn qpx(v: f32) -> i16 {
+    (v * 4.0) as i16
+}
+
+#[allow(clippy::too_many_arguments)]
+const fn op_rect(flags: u8, x: f32, y: f32, w: f32, h: f32, col: u32, a: u8, r: f32) -> Op {
+    Op(
+        OP_RECT | flags,
+        col as u8,
+        qpx(r) as u8,
+        a,
+        qpx(x),
+        qpx(y),
+        qpx(w),
+        qpx(h),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+const fn op_panel(x: f32, y: f32, w: f32, h: f32, bg: u32, bd: u32, a: u8, style: u8) -> Op {
+    Op(
+        OP_PANEL,
+        bd as u8,
+        ((bg as u8) << 2) | style,
+        a,
+        qpx(x),
+        qpx(y),
+        qpx(w),
+        qpx(h),
+    )
+}
+
+const fn op_line(x0: f32, y0: f32, x1: f32, y1: f32, th: f32, col: u32, a: u8) -> Op {
+    Op(
+        OP_LINE,
+        col as u8,
+        qpx(th) as u8,
+        a,
+        qpx(x0),
+        qpx(y0),
+        qpx(x1),
+        qpx(y1),
+    )
+}
+
+const fn op_circ(x: f32, y: f32, r: f32, col: u32, a: u8, inner_pct: u8) -> Op {
+    Op(OP_CIRC, col as u8, inner_pct, a, qpx(x), qpx(y), qpx(r), 0)
+}
+
+const fn tb_meta(style: u8, align: u8, scale8: u8) -> u8 {
+    style | (align << 2) | ((scale8 - 8) << 4)
+}
+
+/// Zero-allocation fixed ASCII scratch buffer (no `Drop` glue, no unwind tables).
+struct StrBuf {
+    data: [u8; 64],
+    len: usize,
+}
+
+impl StrBuf {
+    const fn new() -> Self {
+        Self {
+            data: [0; 64],
+            len: 0,
+        }
+    }
+
+    fn push(&mut self, b: u8) {
+        if self.len < 64 {
+            self.data[self.len] = b;
+            self.len += 1;
+        }
+    }
+
+    fn push_bytes(&mut self, bytes: &[u8]) {
+        for &b in bytes {
+            self.push(b);
+        }
+    }
+
+    #[inline]
+    fn as_bytes(&self) -> &[u8] {
+        &self.data[..self.len.min(64)]
+    }
+}
 
 #[inline]
+const fn resolve_col(c: u32) -> u32 {
+    if c < 16 { PALETTE[c as usize] } else { c }
+}
+
+#[inline(never)]
+fn ca(c: u32, alpha: u8) -> u32 {
+    (resolve_col(c) & 0xFFFF_FF00) | (alpha as u32)
+}
+
+#[inline(never)]
+fn dim_a(c: u32, alpha: u8, full: bool) -> u32 {
+    ca(c, if full { alpha } else { alpha - (alpha >> 2) })
+}
+
+#[inline(never)]
+fn unpack_rgba(c: u32) -> [f32; 4] {
+    const INV: f32 = 1.0 / 255.0;
+    let c = resolve_col(c);
+    [
+        ((c >> 24) & 0xFF) as f32 * INV,
+        ((c >> 16) & 0xFF) as f32 * INV,
+        ((c >> 8) & 0xFF) as f32 * INV,
+        (c & 0xFF) as f32 * INV,
+    ]
+}
+
+fn wrap_pi(mut a: f32) -> f32 {
+    while a > PI {
+        a -= TAU;
+    }
+    while a < -PI {
+        a += TAU;
+    }
+    a
+}
+
+fn faction_col(faction: Faction) -> u32 {
+    match faction {
+        Faction::Vanguard => VANGUARD_BLUE,
+        Faction::Dominion => DOMINION_RED,
+        Faction::Neutral => 0xEBDB_9EFF,
+    }
+}
+
+fn faction_label_col(faction: Faction) -> u32 {
+    match faction {
+        Faction::Vanguard => VANGUARD_LABEL,
+        Faction::Dominion => DOMINION_LABEL,
+        Faction::Neutral => TEXT_WHITE,
+    }
+}
+
+fn regime_idx(regime: AltitudeRegime) -> usize {
+    match regime {
+        AltitudeRegime::Ground => 0,
+        AltitudeRegime::LowAtmosphere => 1,
+        AltitudeRegime::CloudDeck => 2,
+        AltitudeRegime::UpperAtmosphere => 3,
+        AltitudeRegime::LowOrbit => 4,
+    }
+}
+
+#[inline(never)]
+fn rate_col(v: f32) -> u32 {
+    if v > 10.0 {
+        GREEN_ACCENT
+    } else if v < -40.0 {
+        RED_ACCENT
+    } else if v < -10.0 {
+        AMBER_ACCENT
+    } else {
+        TEXT_MUTED
+    }
+}
+
+/// Piecewise altitude-to-ribbon mapping `[0..=4200m]` -> `[0.0..=1.0]` so all 5 regimes read clearly.
+fn altitude_to_ribbon_t(alt_m: f32) -> f32 {
+    let a = clamp(alt_m, 0.0, 4200.0);
+    let (mut m0, mut t0) = (0.0f32, 0.0f32);
+    for &(m1, t1, _, _) in &ALT_BANDS {
+        if a <= m1 {
+            return lerp(t0, t1, (a - m0) / (m1 - m0));
+        }
+        m0 = m1;
+        t0 = t1;
+    }
+    1.0
+}
+
+/// Formats a finite `f32` with 0, 1, or 2 decimal places into ASCII bytes without `core::num::flt2dec`.
+#[inline(never)]
+fn fmt_fixed_bytes(
+    out: &mut StrBuf,
+    val: f32,
+    decimals: u8,
+    min_width: usize,
+    force_plus: bool,
+    zero_pad: bool,
+) {
+    const SCALES: [u32; 3] = [1, 10, 100];
+    let dec = decimals.min(2) as usize;
+    let clean = if val.is_finite() { val } else { 0.0 };
+    let orig = (clean.abs() * (SCALES[dec] as f32)).round() as u32;
+    let mut n = orig;
+    let mut tmp = [b' '; 32];
+    let mut i = 32usize;
+    let mut digits = 0usize;
+    loop {
+        i -= 1;
+        tmp[i & 31] = b'0' + (n % 10) as u8;
+        n /= 10;
+        digits += 1;
+        if dec > 0 && digits == dec {
+            i -= 1;
+            tmp[i & 31] = b'.';
+        }
+        if (n == 0 && digits > dec) || i <= 4 {
+            break;
+        }
+    }
+    let start = 32 - min_width.min(20);
+    if zero_pad {
+        while i > start {
+            i -= 1;
+            tmp[i & 31] = b'0';
+        }
+    }
+    if orig > 0 && (clean < 0.0 || force_plus) {
+        i -= 1;
+        tmp[i & 31] = if clean < 0.0 { b'-' } else { b'+' };
+    }
+    if !zero_pad && i > start {
+        i = start;
+    }
+    out.push_bytes(&tmp[i.min(32)..]);
+}
+
+#[inline(never)]
 fn snap_text_scale(scale: f32) -> f32 {
     if scale < 2.25 {
         scale.round().max(1.0)
@@ -66,131 +360,316 @@ fn snap_text_scale(scale: f32) -> f32 {
     }
 }
 
+/// Logical 720p HUD builder; emits unscaled shape quads and scales them in a single pass at the end.
 struct HudBuilder<'a> {
     out: &'a mut Vec<HudQuad>,
-    buf: String,
+    buf: StrBuf,
+    s: f32,
+    vw: f32,
+    vh: f32,
+    pulse: f32,
+    fast_pulse: f32,
 }
 
 impl<'a> HudBuilder<'a> {
-    fn new(out: &'a mut Vec<HudQuad>) -> Self {
+    fn new(out: &'a mut Vec<HudQuad>, width: f32, height: f32, time: f32) -> Self {
+        let s = clamp(height / 720.0, 0.75, 2.5);
         Self {
             out,
-            buf: String::with_capacity(96),
+            buf: StrBuf::new(),
+            s,
+            vw: width / s,
+            vh: height / s,
+            pulse: 0.5 + 0.5 * (time * 6.5).sin(),
+            fast_pulse: 0.5 + 0.5 * (time * 15.0).sin(),
         }
     }
 
-    #[inline]
-    fn rect(&mut self, x: f32, y: f32, w: f32, h: f32, color: [f32; 4], radius: f32) {
-        if w <= 0.1 || h <= 0.1 || color[3] <= 0.001 {
-            return;
+    #[inline(never)]
+    fn on_screen(&self, x: f32, y: f32, mx: f32, my: f32) -> Option<(f32, f32)> {
+        if x >= mx && x <= 1.0 - mx && y >= my && y <= 1.0 - my {
+            Some((x * self.vw, y * self.vh))
+        } else {
+            None
         }
-        self.out.push(HudQuad {
-            rect: [x, y, w, h],
-            uv_rect: [0.0; 4],
-            color,
-            params: [HUD_MODE_RECT, radius, 0.0, 0.0],
-        });
+    }
+
+    #[inline(never)]
+    fn pulse_col(&self, col: u32, fast: bool) -> u32 {
+        ca(
+            col,
+            (178.0 + 76.0 * if fast { self.fast_pulse } else { self.pulse }) as u8,
+        )
+    }
+
+    #[inline(never)]
+    fn boost_col(&self, hud: &HudState) -> u32 {
+        if hud.is_boosting {
+            self.pulse_col(AMBER_ACCENT, true)
+        } else {
+            ca(AMBER_ACCENT, 224)
+        }
+    }
+
+    #[inline(never)]
+    fn heat_col(&self, hud: &HudState) -> u32 {
+        if hud.weapon_overheated {
+            self.pulse_col(RED_ACCENT, true)
+        } else if hud.weapon_heat > 0.70 {
+            0xFF70_2EFF
+        } else {
+            AMBER_ACCENT
+        }
+    }
+
+    #[inline(never)]
+    fn measure_n(&self, len: usize, scale: f32) -> f32 {
+        if len == 0 {
+            0.0
+        } else {
+            ((len as f32) * GLYPH_ADVANCE - 1.0) * snap_text_scale(scale * self.s) / self.s
+        }
+    }
+
+    #[inline(never)]
+    fn push_quad(&mut self, rect: [f32; 4], col: u32, params: [f32; 4]) {
+        if (col & 0xFF) != 0 {
+            self.out.push(HudQuad {
+                rect,
+                uv_rect: [0.0; 4],
+                color: unpack_rgba(col),
+                params,
+            });
+        }
+    }
+
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    fn rbox(&mut self, x: f32, y: f32, w: f32, h: f32, col: u32, radius: f32, th: f32) {
+        self.push_quad([x, y, w, h], col, [HUD_MODE_RECT, radius, th, 0.0]);
+    }
+
+    #[inline(never)]
+    fn rect(&mut self, x: f32, y: f32, w: f32, h: f32, col: u32, radius: f32) {
+        self.rbox(x, y, w, h, col, radius, 0.0);
+    }
+
+    /// Unified styled box primitive: `BOX_RECT`, `BOX_CHIP`, `BOX_PANEL`, or `BOX_BRACKETS`.
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    fn box_ui(&mut self, x: f32, y: f32, w: f32, h: f32, bg: u32, bd: u32, style: u8) {
+        if style != BOX_BRACKETS {
+            self.rbox(x, y, w, h, bg, 2.5, 0.0);
+        }
+        let a = (resolve_col(bd) & 0xFF) as u8;
+        if style == BOX_CHIP || style == BOX_PANEL {
+            self.rbox(
+                x,
+                y,
+                w,
+                h,
+                if style == BOX_CHIP {
+                    bd
+                } else {
+                    ca(bd, a >> 2)
+                },
+                2.5,
+                1.0,
+            );
+        }
+        if style >= BOX_PANEL {
+            let (arm, th, bcol) = if style == BOX_PANEL {
+                (8.0, 1.5, ca(bd, a - (a >> 3)))
+            } else {
+                (6.5, 2.0, bd)
+            };
+            for i in 0..4u32 {
+                let (cx, dx) = if (i & 1) == 0 {
+                    (x, arm)
+                } else {
+                    (x + w, -arm)
+                };
+                let (cy, dy) = if (i & 2) == 0 {
+                    (y, arm)
+                } else {
+                    (y + h, -arm)
+                };
+                self.line(cx, cy, cx + dx, cy, th, bcol);
+                self.line(cx, cy, cx, cy + dy, th, bcol);
+            }
+        }
+    }
+
+    /// Executes a compact anchored sequence of static shapes (rect, panel, line, circle).
+    #[inline(never)]
+    fn run_ops(&mut self, ox: f32, oy: f32, dyn_col: u32, ops: &[Op]) {
+        for &Op(op, cid, p1, a, qa, qb, qc, qd) in ops {
+            let base = if cid == 0 { dyn_col } else { cid as u32 };
+            let col = if a == 0 { base } else { ca(base, a) };
+            let (mut x, mut y, mut w, mut h) = (
+                ox + qa as f32 * 0.25,
+                oy + qb as f32 * 0.25,
+                qc as f32 * 0.25,
+                qd as f32 * 0.25,
+            );
+            if (op & F_BOT) != 0 {
+                y += self.vh;
+            }
+            if (op & F_VW) != 0 {
+                x = 0.0;
+                w = self.vw;
+            }
+            if (op & F_VH) != 0 {
+                y = 0.0;
+                h = self.vh;
+            }
+            match op & 3 {
+                OP_RECT => self.rect(x, y, w, h, col, p1 as f32 * 0.25),
+                OP_PANEL => self.box_ui(x, y, w, h, (p1 >> 2) as u32, col, p1 & 3),
+                OP_LINE => self.line(x, y, ox + w, oy + h, p1 as f32 * 0.25, col),
+                _ => self.circle(x, y, w, col, p1 as f32 * 0.01),
+            }
+        }
+    }
+
+    /// Emits a circle/arc (`r > 0`) or diamond (`r < 0`, magnitude `|r|`).
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    fn circ(&mut self, cx: f32, cy: f32, r: f32, col: u32, inner: f32, start: f32, sweep: f32) {
+        if !(0.0..=0.002).contains(&sweep) {
+            let (mode, rad) = if r < 0.0 {
+                (HUD_MODE_DIAMOND, -r)
+            } else {
+                (HUD_MODE_CIRCLE, r)
+            };
+            self.push_quad(
+                [cx - rad, cy - rad, rad * 2.0, rad * 2.0],
+                col,
+                [mode, inner, saturate(sweep), start],
+            );
+        }
+    }
+
+    #[inline(never)]
+    fn circle(&mut self, cx: f32, cy: f32, r: f32, col: u32, inner: f32) {
+        self.circ(cx, cy, r, col, inner, 0.0, -1.0);
     }
 
     #[inline]
     #[allow(clippy::too_many_arguments)]
-    fn rect_outline(
-        &mut self,
-        x: f32,
-        y: f32,
-        w: f32,
-        h: f32,
-        color: [f32; 4],
-        radius: f32,
-        thickness: f32,
-    ) {
-        if w <= 0.1 || h <= 0.1 || color[3] <= 0.001 {
+    fn arc_at(&mut self, cx: f32, cy: f32, r: f32, col: u32, inner: f32, start: f32, sweep: f32) {
+        self.circ(cx, cy, r, col, inner, start, sweep);
+    }
+
+    /// Curved reticle-flanking gauge centered at 9 o'clock (`!right`) or 3 o'clock (`right`).
+    /// `alpha == 0` uses full starfighter `TRACK_BG` + `fill`; `> 0` scales both for infantry.
+    #[inline(never)]
+    fn flank_arc(&mut self, r: f32, right: bool, frac: f32, fill: u32, alpha: u8) {
+        let (cx, cy) = (self.vw * 0.5, self.vh * 0.5);
+        let span = if r > 55.0 { 0.25 } else { 70.0 / 360.0 };
+        let start = if right { PI * 0.5 } else { PI * 1.5 } - span * PI;
+        let (bg, fg) = if alpha == 0 {
+            (TRACK_BG, fill)
+        } else {
+            (ca(TRACK_BG, alpha >> 1), ca(fill, alpha))
+        };
+        self.arc_at(cx, cy, r, bg, 0.91, start, span);
+        let sw = span * saturate(frac);
+        self.arc_at(
+            cx,
+            cy,
+            r,
+            fg,
+            0.91,
+            if right {
+                start + (span - sw) * TAU
+            } else {
+                start
+            },
+            sw,
+        );
+    }
+
+    #[inline(never)]
+    fn diamond(&mut self, cx: f32, cy: f32, r: f32, col: u32, inner: f32, backed: bool) {
+        if backed {
+            self.circle(cx, cy, -(r + 1.25), DARK_PILL, 0.0);
+        }
+        self.circle(cx, cy, -r, col, inner);
+    }
+
+    #[inline(never)]
+    fn line(&mut self, x0: f32, y0: f32, x1: f32, y1: f32, th: f32, col: u32) {
+        self.push_quad([x0, y0, x1, y1], col, [HUD_MODE_LINE, th * 0.5, 0.0, 0.0]);
+    }
+
+    /// Draws segment `o + u * r0 .. o + u * r1` clipped cleanly to the center avionics aperture.
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    fn clipped_seg(&mut self, ox: f32, oy: f32, ux: f32, uy: f32, r0: f32, r1: f32, col: u32) {
+        let (x0, y0, x1, y1) = (ox + ux * r0, oy + uy * r0, ox + ux * r1, oy + uy * r1);
+        let (cx, cy) = (self.vw * 0.5, self.vh * 0.5);
+        let (ax, ay, dx, dy) = (x0 - cx, y0 - cy, x1 - x0, y1 - y0);
+        let a = dx * dx + dy * dy;
+        if a < 1e-4 {
             return;
         }
-        self.out.push(HudQuad {
-            rect: [x, y, w, h],
-            uv_rect: [0.0; 4],
-            color,
-            params: [HUD_MODE_RECT, radius, thickness.max(1.0), 0.0],
-        });
-    }
-
-    #[inline]
-    fn glass_panel(&mut self, x: f32, y: f32, w: f32, h: f32, radius: f32, border: [f32; 4]) {
-        self.rect(x, y, w, h, GLASS_BG, radius);
-        self.rect_outline(x, y, w, h, border, radius, 1.25);
-    }
-
-    #[inline]
-    fn circle(&mut self, cx: f32, cy: f32, radius: f32, color: [f32; 4], inner_ratio: f32) {
-        self.arc(cx, cy, radius, color, inner_ratio, 0.0);
-    }
-
-    #[inline]
-    fn arc(
-        &mut self,
-        cx: f32,
-        cy: f32,
-        radius: f32,
-        color: [f32; 4],
-        inner_ratio: f32,
-        fraction: f32,
-    ) {
-        if radius <= 0.5 || color[3] <= 0.001 {
+        let hb = ax * dx + ay * dy;
+        let disc = hb * hb - a * (ax * ax + ay * ay - 8464.0);
+        if disc <= 0.0 {
             return;
         }
-        let d = radius * 2.0;
-        self.out.push(HudQuad {
-            rect: [cx - radius, cy - radius, d, d],
-            uv_rect: [0.0; 4],
-            color,
-            params: [HUD_MODE_CIRCLE, inner_ratio, fraction, 0.0],
-        });
+        let sq = disc.sqrt();
+        let (t0, t1) = (
+            clamp((-hb - sq) / a, 0.0, 1.0),
+            clamp((-hb + sq) / a, 0.0, 1.0),
+        );
+        if t1 - t0 >= 0.02 {
+            self.line(
+                x0 + dx * t0,
+                y0 + dy * t0,
+                x0 + dx * t1,
+                y0 + dy * t1,
+                if r1 > 50.0 { 1.5 } else { 1.25 },
+                col,
+            );
+        }
     }
 
-    #[inline]
-    fn diamond(&mut self, cx: f32, cy: f32, radius: f32, color: [f32; 4], inner_ratio: f32) {
-        if radius <= 0.5 || color[3] <= 0.001 {
-            return;
-        }
-        let d = radius * 2.0;
-        self.out.push(HudQuad {
-            rect: [cx - radius, cy - radius, d, d],
-            uv_rect: [0.0; 4],
-            color,
-            params: [HUD_MODE_DIAMOND, inner_ratio, 0.0, 0.0],
-        });
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    fn chevron(&mut self, tip_x: f32, tip_y: f32, dx: f32, dy: f32, size: f32, th: f32, col: u32) {
+        let (px, py) = (-dy, dx);
+        let (bx, by, w) = (tip_x - dx * size, tip_y - dy * size, size * 0.68);
+        self.line(bx + px * w, by + py * w, tip_x, tip_y, th, col);
+        self.line(bx - px * w, by - py * w, tip_x, tip_y, th, col);
     }
 
-    #[inline]
-    fn line(&mut self, x0: f32, y0: f32, x1: f32, y1: f32, thickness: f32, color: [f32; 4]) {
-        if color[3] <= 0.001 {
+    /// Unified ASCII glyph emitter using `s` when `Some` or `self.buf` when `None`.
+    #[inline(never)]
+    fn emit_text(&mut self, x: f32, y: f32, col: u32, s: Option<&str>, sa: u8) {
+        let bytes = match s {
+            Some(st) => st.as_bytes(),
+            None => self.buf.as_bytes(),
+        };
+        if (col & 0xFF) == 0 || bytes.is_empty() {
             return;
         }
-        self.out.push(HudQuad {
-            rect: [x0, y0, x1, y1],
-            uv_rect: [0.0; 4],
-            color,
-            params: [HUD_MODE_LINE, (thickness * 0.5).max(0.6), 0.0, 0.0],
-        });
-    }
-
-    fn text(&mut self, x: f32, y: f32, scale: f32, color: [f32; 4], s: &str) {
-        if color[3] <= 0.001 || s.is_empty() {
-            return;
-        }
-        // Snap small bitmap font scales to whole pixels so every 5x7 glyph renders razor-sharp.
-        let snapped = snap_text_scale(scale);
-        let gw = GLYPH_W * snapped;
-        let gh = GLYPH_H * snapped;
-        let adv = GLYPH_ADVANCE * snapped;
-        let mut cursor = x.round();
-        let py = y.round();
-        for ch in s.chars() {
-            if ch != ' ' {
+        let color = unpack_rgba(col);
+        let snapped = snap_text_scale(((sa >> 2) as f32) * 0.125 * self.s);
+        let w = ((bytes.len() as f32) * GLYPH_ADVANCE - 1.0) * snapped;
+        let mut cursor = (x * self.s - w * ((sa & 3) as f32) * 0.5).round();
+        let (gw, gh, adv, py) = (
+            GLYPH_W * snapped,
+            GLYPH_H * snapped,
+            GLYPH_ADVANCE * snapped,
+            (y * self.s).round(),
+        );
+        for &b in bytes {
+            if b != b' ' {
                 self.out.push(HudQuad {
                     rect: [cursor, py, gw, gh],
-                    uv_rect: glyph_uv(ch),
+                    uv_rect: glyph_uv(b as char),
                     color,
                     params: [HUD_MODE_GLYPH, 0.85, 0.0, 0.0],
                 });
@@ -199,45 +678,181 @@ impl<'a> HudBuilder<'a> {
         }
     }
 
-    fn text_centered(&mut self, cx: f32, y: f32, scale: f32, color: [f32; 4], s: &str) {
-        let snapped = snap_text_scale(scale);
-        let w = measure_text(s, snapped);
-        self.text(cx - w * 0.5, y, snapped, color, s);
+    #[inline]
+    fn txt(&mut self, x: f32, y: f32, col: u32, s: &str, sa: u8) {
+        self.emit_text(x, y, col, Some(s), sa);
     }
 
-    fn text_right(&mut self, right_x: f32, y: f32, scale: f32, color: [f32; 4], s: &str) {
-        let snapped = snap_text_scale(scale);
-        let w = measure_text(s, snapped);
-        self.text(right_x - w, y, snapped, color, s);
+    #[inline(never)]
+    fn t1(&mut self, x: f32, y: f32, col: u32, s: &str) {
+        self.emit_text(x, y, col, Some(s), S10);
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn progress_bar(
-        &mut self,
-        x: f32,
-        y: f32,
-        w: f32,
-        h: f32,
-        frac: f32,
-        fill_color: [f32; 4],
-        right_to_left: bool,
-    ) {
-        self.rect(x, y, w, h, [0.06, 0.10, 0.16, 0.85], 2.0);
-        let fw = w * saturate(frac);
-        if fw > 0.5 {
-            let fx = if right_to_left { x + (w - fw) } else { x };
-            self.rect(fx, y, fw, h, fill_color, 2.0);
+    #[inline(never)]
+    fn tc1(&mut self, cx: f32, y: f32, col: u32, s: &str) {
+        self.emit_text(cx, y, col, Some(s), S10 | ALIGN_CENTER);
+    }
+
+    #[inline(never)]
+    fn flush(&mut self, x: f32, y: f32, col: u32, sa: u8) {
+        self.emit_text(x, y, col, None, sa);
+    }
+
+    /// Formats a compact ASCII template into `self.buf` without pulling in `flt2dec`:
+    /// - `~+` signed int (`+142`, `-265`), `~z` 3-digit zero-padded int (`045`),
+    /// - `~s` `extra` string, `~<w><d>` fixed-point float with width `w` and decimals `d`.
+    #[inline(never)]
+    fn fmt_buf(&mut self, pat: &str, nums: &[f32], extra: &str) {
+        self.buf.len = 0;
+        let bytes = pat.as_bytes();
+        let (mut i, mut ni) = (0usize, 0usize);
+        while i < bytes.len() {
+            if bytes[i] == b'~' && i + 1 < bytes.len() {
+                let c = bytes[i + 1];
+                if c == b's' {
+                    self.buf.push_bytes(extra.as_bytes());
+                    i += 2;
+                    continue;
+                }
+                let v = if ni < nums.len() { nums[ni] } else { 0.0 };
+                let (d, w, plus, zpad) = if c == b'+' || c == b'z' {
+                    i += 2;
+                    (0, if c == b'z' { 3 } else { 0 }, c == b'+', c == b'z')
+                } else if i + 2 < bytes.len() {
+                    let w = bytes[i + 1].saturating_sub(b'0') as usize;
+                    let d = bytes[i + 2].saturating_sub(b'0');
+                    i += 3;
+                    (d, w, false, false)
+                } else {
+                    i += 1;
+                    continue;
+                };
+                fmt_fixed_bytes(&mut self.buf, v, d, w, plus, zpad);
+                ni += 1;
+            } else {
+                self.buf.push(bytes[i]);
+                i += 1;
+            }
         }
     }
-}
 
-fn regime_badge_color(regime: AltitudeRegime) -> [f32; 4] {
-    match regime {
-        AltitudeRegime::Ground => [0.30, 0.82, 0.55, 0.95],
-        AltitudeRegime::LowAtmosphere => [0.30, 0.72, 1.0, 0.95],
-        AltitudeRegime::CloudDeck => [0.96, 0.88, 0.58, 0.95],
-        AltitudeRegime::UpperAtmosphere => [1.0, 0.52, 0.22, 0.98],
-        AltitudeRegime::LowOrbit => [0.64, 0.54, 1.0, 0.98],
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    fn fmt_txt(&mut self, x: f32, y: f32, col: u32, sa: u8, pat: &str, nums: &[f32], extra: &str) {
+        self.fmt_buf(pat, nums, extra);
+        self.flush(x, y, col, sa);
+    }
+
+    #[inline(never)]
+    fn num1(&mut self, x: f32, y: f32, col: u32, sa: u8, pat: &str, val: f32) {
+        self.fmt_txt(x, y, col, sa, pat, &[val], "");
+    }
+
+    /// Draws an auto-sized pill/chip/panel around `self.buf`; `meta = tb_meta(style, align, scale8)`.
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    fn text_box(
+        &mut self,
+        ax: f32,
+        y: f32,
+        h: f32,
+        pad: f32,
+        bg: u32,
+        bd: u32,
+        col: u32,
+        meta: u8,
+    ) -> f32 {
+        let scale8 = (meta >> 4) + 8;
+        let cs = snap_text_scale(((scale8 as f32) * 0.125) * self.s) / self.s;
+        let tw = if self.buf.len == 0 {
+            0.0
+        } else {
+            ((self.buf.len as f32) * GLYPH_ADVANCE - 1.0) * cs
+        };
+        let w = tw + pad;
+        let x = ax - w * (((meta >> 2) & 3) as f32) * 0.5;
+        self.box_ui(x, y, w, h, bg, bd, meta & 3);
+        self.flush(
+            x + w * 0.5,
+            y + (h - GLYPH_H * cs) * 0.5,
+            col,
+            (scale8 << 2) | ALIGN_CENTER,
+        );
+        w
+    }
+
+    /// Draws a centered distance/tag pill (`dist >= 0` formats `"~00M"`, `< 0` uses `self.buf`).
+    #[inline(never)]
+    fn pill(&mut self, cx: f32, y: f32, col: u32, dist: f32) {
+        if dist >= 0.0 {
+            self.fmt_buf("~00M", &[dist], "");
+        }
+        self.text_box(
+            cx,
+            y,
+            11.5,
+            8.0,
+            DARK_PILL,
+            0,
+            col,
+            tb_meta(BOX_RECT, ALIGN_CENTER, 8),
+        );
+    }
+
+    #[inline(never)]
+    fn set_str(&mut self, s: &str) {
+        self.buf.len = 0;
+        self.buf.push_bytes(s.as_bytes());
+    }
+
+    #[inline(never)]
+    fn draw_centered_rows(&mut self, base_y: f32, rows: &[(f32, u8, u32, &str)]) {
+        let cx = self.vw * 0.5;
+        for &(dy, sa, col, s) in rows {
+            self.txt(
+                cx,
+                if dy < 0.0 { self.vh + dy } else { base_y + dy },
+                col,
+                s,
+                sa | ALIGN_CENTER,
+            );
+        }
+    }
+
+    #[inline(never)]
+    fn feed_card(&mut self, x: f32, y: f32, sa: u8, fade: f32, fcol: u32, right: bool) {
+        let pw = (self.measure_n(self.buf.len, ((sa >> 2) as f32) * 0.125) + 18.0).min(330.0);
+        let bx = if right { x - pw } else { x };
+        let a = (saturate(fade) * 242.0) as u8;
+        self.rect(bx, y, pw, 18.0, ca(DARK_PILL, a - (a >> 2)), 2.5);
+        self.rect(
+            if right { bx + pw - 3.0 } else { bx },
+            y,
+            3.0,
+            18.0,
+            ca(fcol, a),
+            1.0,
+        );
+        self.flush(bx + 7.5, y + 5.0, ca(TEXT_WHITE, a), sa);
+    }
+
+    /// Draws a progress bar; `flags = (rtl as u8) | (segs << 1)`.
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    fn bar(&mut self, x: f32, y: f32, w: f32, h: f32, frac: f32, fill: u32, flags: u8) {
+        let rtl = (flags & 1) != 0;
+        let segs = (flags >> 1) as u32;
+        self.rect(x, y, w, h, TRACK_BG, 1.5);
+        let fw = w * saturate(frac);
+        if fw > 0.5 {
+            self.rect(if rtl { x + (w - fw) } else { x }, y, fw, h, fill, 1.5);
+        }
+        if segs > 1 {
+            let step = w / (segs as f32);
+            for i in 1..segs {
+                self.rect(x + step * (i as f32) - 0.5, y, 1.25, h, GLASS_DARK, 0.0);
+            }
+        }
     }
 }
 
@@ -255,977 +870,1277 @@ pub fn build_hud_quads(
         return;
     }
 
-    let s = clamp(height / 720.0, 0.75, 2.5);
-    let mut b = HudBuilder::new(out);
+    let accent = REGIME_ACCENT[regime_idx(hud.regime)];
+    let mut b = HudBuilder::new(out, width, height, time);
+    let s = b.s;
 
+    if hud.game_phase != GamePhase::Title {
+        draw_top_conquest_bar(&mut b, hud, accent);
+    }
     match hud.game_phase {
-        GamePhase::Title => {
-            draw_title_overlay(&mut b, hud, width, height, s, time);
-        }
+        GamePhase::Title => draw_title_overlay(&mut b),
         GamePhase::Playing => {
-            draw_world_markers(&mut b, hud, camera_eye, width, height, s, time);
-            draw_top_conquest_bar(&mut b, hud, width, s, time);
-            draw_reticle_and_flight(&mut b, hud, width, height, s, time);
-            draw_radar(&mut b, hud, height, s);
-            draw_status_cluster(&mut b, hud, width, height, s);
-            draw_kill_feed(&mut b, hud, width, s);
+            draw_world_markers(&mut b, hud, camera_eye);
+            draw_compass_tape(&mut b, hud, camera_eye, accent);
+            draw_altitude_ribbon(&mut b, hud, accent);
+            draw_center_avionics(&mut b, hud, accent);
+            let top_safe_y = draw_active_capture_and_alerts(&mut b, hud);
+            draw_offscreen_markers(&mut b, hud, top_safe_y);
+            draw_score_popups(&mut b, hud);
+            draw_radar_and_pad_cue(&mut b, hud, time, accent);
+            draw_status_cluster(&mut b, hud, accent);
+            draw_kill_feed(&mut b, hud);
+            if !hud.show_telemetry && !hud.cursor_locked {
+                b.set_str("[CLICK] LOCK AIM  [ESC] CURSOR");
+                b.text_box(
+                    14.0,
+                    14.0,
+                    18.0,
+                    18.0,
+                    GLASS_DARK,
+                    accent,
+                    TEXT_MUTED,
+                    tb_meta(BOX_CHIP, ALIGN_LEFT, 8),
+                );
+            }
         }
-        GamePhase::Respawn => {
-            draw_top_conquest_bar(&mut b, hud, width, s, time);
-            draw_respawn_overlay(&mut b, hud, width, height, s);
-        }
-        GamePhase::Victory | GamePhase::Defeat => {
-            draw_top_conquest_bar(&mut b, hud, width, s, time);
-            draw_endgame_overlay(&mut b, hud, width, height, s);
-        }
+        GamePhase::Respawn => draw_respawn_overlay(&mut b, hud),
+        GamePhase::Victory | GamePhase::Defeat => draw_endgame_overlay(&mut b, hud),
     }
 
     if hud.show_telemetry {
-        draw_telemetry_card(&mut b, hud, s);
+        draw_telemetry_card(&mut b, hud);
+    }
+
+    // Uniformly scale all non-glyph 720p logical quads into device pixel coordinates in one pass.
+    for q in out.iter_mut() {
+        let m = q.params[0];
+        if m != HUD_MODE_GLYPH {
+            for v in &mut q.rect {
+                *v *= s;
+            }
+            if m == HUD_MODE_RECT {
+                q.params[1] *= s;
+                if q.params[2] > 0.0 {
+                    q.params[2] = (q.params[2] * s).max(1.0);
+                }
+            } else if m == HUD_MODE_LINE {
+                q.params[1] = (q.params[1] * s).max(0.625);
+            }
+        }
     }
 }
 
-fn draw_top_conquest_bar(b: &mut HudBuilder<'_>, hud: &HudState, width: f32, s: f32, time: f32) {
-    let cx = width * 0.5;
-    let panel_w = 570.0 * s;
-    let panel_h = 52.0 * s;
-    let px = cx - panel_w * 0.5;
-    let py = 12.0 * s;
+/// Top-center 360-degree scrolling dynamic compass tape with 15-deg ticks, cardinals, and CP pips.
+fn draw_compass_tape(b: &mut HudBuilder<'_>, hud: &HudState, camera_eye: Vec3, accent: u32) {
+    const OPS: [Op; 4] = [
+        op_rect(0, -198.0, 8.0, 396.0, 23.0, DARK_PILL, 173, 3.0),
+        op_line(-192.0, 31.0, 192.0, 31.0, 1.0, 0, 108),
+        op_line(-3.0, 28.0, 0.0, 32.5, 1.5, 0, 0),
+        op_line(3.0, 28.0, 0.0, 32.5, 1.5, 0, 0),
+    ];
+    let cx = b.vw * 0.5;
+    let px_per_rad = 198.0 / (PI / 3.0);
+    b.run_ops(cx, 0.0, accent, &OPS);
 
-    b.glass_panel(px, py, panel_w, panel_h, 6.0 * s, GLASS_BORDER);
-    // Subtle faction accent strips along top edges
-    b.rect(
-        px + 2.0 * s,
-        py + 1.0,
-        170.0 * s,
-        2.5 * s,
-        VANGUARD_BLUE,
-        1.0,
+    for step in 0..24u32 {
+        let delta = wrap_pi((step as f32) * (PI / 12.0) - hud.camera_yaw_rad);
+        let t = delta.abs();
+        if t > 1.0 {
+            continue;
+        }
+        let x = cx + delta * px_per_rad;
+        let ef = 1.0 - t * t * t;
+        let (q, r) = (step / 3, step % 3);
+        let is_card = r == 0;
+        let is_n = step == 0;
+        let a = (ef * if is_card { 230.0 } else { 115.0 }) as u8;
+        let tcol = ca(
+            if is_n {
+                AMBER_ACCENT
+            } else if is_card {
+                accent
+            } else {
+                TEXT_MUTED
+            },
+            a,
+        );
+        b.line(x, if is_card { 24.5 } else { 27.5 }, x, 31.0, 1.25, tcol);
+        if is_card && t > 0.116 {
+            b.tc1(
+                x,
+                12.5,
+                if is_n { tcol } else { ca(TEXT_WHITE, a) },
+                CARDINALS[(q & 7) as usize],
+            );
+        }
+    }
+
+    for cp in &hud.command_posts {
+        let (dx, dz) = (cp.world_pos.x - camera_eye.x, cp.world_pos.z - camera_eye.z);
+        if dx * dx + dz * dz < 16.0 {
+            continue;
+        }
+        let delta = wrap_pi(dx.atan2(-dz) - hud.camera_yaw_rad);
+        if delta.abs() <= 0.985 {
+            let px = cx + delta * px_per_rad;
+            b.diamond(px, 29.5, 2.75, faction_col(cp.owner), 0.0, true);
+            if cp.contested {
+                b.diamond(px, 29.5, 5.0 + b.pulse * 1.5, AMBER_ACCENT, 0.75, false);
+            }
+        }
+    }
+
+    let hdg = ((hud.camera_yaw_rad * (180.0 / PI)).round() as i32).rem_euclid(360);
+    b.fmt_buf("~z", &[hdg as f32], "");
+    b.text_box(
+        cx,
+        9.5,
+        15.0,
+        16.0,
+        GLASS_DARK,
+        accent,
+        TEXT_WHITE,
+        tb_meta(BOX_CHIP, ALIGN_CENTER, 8),
     );
-    b.rect(
-        px + panel_w - 172.0 * s,
-        py + 1.0,
-        170.0 * s,
-        2.5 * s,
-        DOMINION_RED,
-        1.0,
-    );
+}
+
+#[inline(never)]
+fn draw_top_conquest_bar(b: &mut HudBuilder<'_>, hud: &HudState, accent: u32) {
+    const OPS: [Op; 2] = [
+        op_panel(-248.0, 36.0, 496.0, 40.0, GLASS_BG, 0, 0, BOX_PANEL),
+        op_panel(-216.0, 79.0, 432.0, 20.0, GLASS_DARK, 0, 82, BOX_CHIP),
+    ];
+    struct SideCfg {
+        name: &'static str,
+        arrows: &'static str,
+        lcol: u32,
+        fcol: u32,
+        bcol: u32,
+        bar_dx: f32,
+        edge_dx: f32,
+        inner_dx: f32,
+        bleed_dx: f32,
+        cr_dx: f32,
+        cr_lbl_dx: f32,
+        al_edge: u8,
+        al_in: u8,
+        rtl: u8,
+    }
+    const CFG: [SideCfg; 2] = [
+        SideCfg {
+            name: "VANGUARD",
+            arrows: "<<<",
+            lcol: VANGUARD_LABEL,
+            fcol: VANGUARD_BLUE,
+            bcol: RED_ACCENT,
+            bar_dx: -236.0,
+            edge_dx: -236.0,
+            inner_dx: -78.0,
+            bleed_dx: -118.0,
+            cr_dx: -208.0,
+            cr_lbl_dx: -208.0,
+            al_edge: ALIGN_LEFT,
+            al_in: ALIGN_RIGHT,
+            rtl: 1,
+        },
+        SideCfg {
+            name: "DOMINION",
+            arrows: ">>>",
+            lcol: DOMINION_LABEL,
+            fcol: DOMINION_RED,
+            bcol: AMBER_ACCENT,
+            bar_dx: 80.0,
+            edge_dx: 236.0,
+            inner_dx: 78.0,
+            bleed_dx: 118.0,
+            cr_dx: 8.0,
+            cr_lbl_dx: 208.0,
+            al_edge: ALIGN_RIGHT,
+            al_in: ALIGN_LEFT,
+            rtl: 0,
+        },
+    ];
+
+    let cx = b.vw * 0.5;
+    b.run_ops(cx, 0.0, accent, &OPS);
 
     let max_t = hud.max_tickets.max(1) as f32;
-    let van_frac = saturate(hud.vanguard_tickets.max(0) as f32 / max_t);
-    let dom_frac = saturate(hud.dominion_tickets.max(0) as f32 / max_t);
 
-    // Vanguard side (left)
-    b.text(
-        px + 14.0 * s,
-        py + 9.0 * s,
-        1.45 * s,
-        VANGUARD_LABEL,
-        "VANGUARD",
-    );
-    b.buf.clear();
-    let _ = write!(b.buf, "{}", hud.vanguard_tickets.max(0));
-    let van_num = b.buf.clone();
-    b.text_right(cx - 88.0 * s, py + 8.0 * s, 2.1 * s, TEXT_WHITE, &van_num);
-    b.progress_bar(
-        px + 14.0 * s,
-        py + 30.0 * s,
-        182.0 * s,
-        11.0 * s,
-        van_frac,
-        VANGUARD_BLUE,
-        true,
-    );
+    for (idx, c) in CFG.iter().enumerate() {
+        let is_left = idx == 0;
+        let (tickets, bleed, cruiser) = if is_left {
+            (
+                hud.vanguard_tickets.max(0),
+                hud.vanguard_ticket_bleed,
+                &hud.vanguard_cruiser,
+            )
+        } else {
+            (
+                hud.dominion_tickets.max(0),
+                hud.dominion_ticket_bleed,
+                &hud.dominion_cruiser,
+            )
+        };
+        b.rect(cx + c.bar_dx, 37.0, 156.0, 2.0, c.fcol, 1.0);
+        b.txt(cx + c.edge_dx, 43.0, c.lcol, c.name, S12 | c.al_edge);
+        b.num1(
+            cx + c.inner_dx,
+            42.0,
+            TEXT_WHITE,
+            S18 | c.al_in,
+            "~00",
+            tickets as f32,
+        );
+        if bleed {
+            b.txt(
+                cx + c.bleed_dx,
+                45.0,
+                b.pulse_col(c.bcol, false),
+                c.arrows,
+                S10 | c.al_in,
+            );
+        }
+        b.bar(
+            cx + c.bar_dx,
+            60.5,
+            156.0,
+            8.5,
+            tickets as f32 / max_t,
+            c.fcol,
+            c.rtl,
+        );
 
-    // Dominion side (right)
-    b.text_right(
-        px + panel_w - 14.0 * s,
-        py + 9.0 * s,
-        1.45 * s,
-        DOMINION_LABEL,
-        "DOMINION",
-    );
-    b.buf.clear();
-    let _ = write!(b.buf, "{}", hud.dominion_tickets.max(0));
-    let dom_num = b.buf.clone();
-    b.text(cx + 88.0 * s, py + 8.0 * s, 2.1 * s, TEXT_WHITE, &dom_num);
-    b.progress_bar(
-        px + panel_w - 196.0 * s,
-        py + 30.0 * s,
-        182.0 * s,
-        11.0 * s,
-        dom_frac,
-        DOMINION_RED,
-        false,
-    );
+        let cr_x = cx + c.cr_dx;
+        b.txt(
+            cx + c.cr_lbl_dx,
+            81.5,
+            c.lcol,
+            cruiser.name,
+            S10 | c.al_edge,
+        );
+        let pip_count = cruiser.subsystems.len().min(4);
+        let sub_base = cx
+            + if is_left {
+                -8.0 - (pip_count as f32) * 7.5
+            } else {
+                8.0
+            };
+        for (i, sub) in cruiser.subsystems.iter().take(pip_count).enumerate() {
+            b.rect(
+                sub_base + (i as f32) * 7.5,
+                82.5,
+                5.0,
+                5.0,
+                if sub.destroyed { TRACK_BG } else { c.fcol },
+                1.0,
+            );
+        }
+        b.bar(
+            cr_x,
+            89.5,
+            200.0,
+            3.5,
+            cruiser.hull / cruiser.max_hull.max(1.0),
+            c.fcol,
+            c.rtl,
+        );
+        b.bar(
+            cr_x,
+            94.0,
+            200.0,
+            2.0,
+            cruiser.shield / cruiser.max_shield.max(1.0),
+            CYAN_ACCENT,
+            c.rtl,
+        );
+    }
 
-    // Center 5 Command Post diamonds (A..E)
     let cp_count = hud.command_posts.len().min(5);
-    let spacing = 29.0 * s;
-    let start_x = cx - ((cp_count.saturating_sub(1) as f32) * spacing) * 0.5;
-    let cp_y = py + 26.0 * s;
-    let pulse = 0.55 + 0.45 * (time * 6.0).sin();
-
+    let start_x = cx - ((cp_count.saturating_sub(1) as f32) * 26.0) * 0.5;
     for (i, cp) in hud.command_posts.iter().take(5).enumerate() {
-        let dx = start_x + (i as f32) * spacing;
-        let col = cp.owner.color();
-        b.diamond(dx, cp_y, 12.0 * s, [0.02, 0.04, 0.08, 0.92], 0.0);
-        b.diamond(dx, cp_y, 10.5 * s, [col[0], col[1], col[2], 0.88], 0.0);
-        b.diamond(dx, cp_y, 12.5 * s, [col[0], col[1], col[2], 0.95], 0.78);
+        let dx = start_x + (i as f32) * 26.0;
+        b.diamond(dx, 56.0, 10.0, faction_col(cp.owner), 0.0, true);
         if cp.contested {
-            b.diamond(
-                dx,
-                cp_y,
-                (14.5 + pulse * 2.5) * s,
-                [1.0, 0.85, 0.25, 0.55 + 0.4 * pulse],
-                0.80,
-            );
+            b.diamond(dx, 56.0, 13.0 + b.pulse * 2.25, AMBER_ACCENT, 0.80, false);
         }
-        let letter = char::from(b'A' + (cp.id.min(4) as u8));
-        let mut lb = [0u8; 1];
-        lb[0] = letter as u8;
-        let label = core::str::from_utf8(&lb).unwrap_or("?");
-        b.text_centered(dx, cp_y - 3.5 * s, 1.0 * s, [0.02, 0.04, 0.08, 0.98], label);
+        b.tc1(dx, 52.5, DARK_PILL, CP_LABELS[cp.id.min(4)]);
+    }
+}
+
+/// Vertical 5-band Space-to-Ground Altitude Ribbon along the right flank.
+fn draw_altitude_ribbon(b: &mut HudBuilder<'_>, hud: &HudState, accent: u32) {
+    const SZ: [[f32; 4]; 2] = [[148.0, 40.0, 5.0, 183.0], [244.0, 52.0, 8.0, 268.0]];
+
+    let full = hud.in_ship;
+    let [ribbon_h, panel_w, rail_w, total_h] = SZ[usize::from(full)];
+    let y_mid = b.vh * 0.46;
+    let (y_top, y_bot) = (y_mid - ribbon_h * 0.5, y_mid + ribbon_h * 0.5);
+    let px = b.vw - panel_w - 14.0;
+    let rail_x = px + 8.0;
+
+    let acc_d = dim_a(accent, 240, full);
+    b.box_ui(
+        px,
+        y_top - 16.0,
+        panel_w,
+        total_h,
+        dim_a(GLASS_BG, 166, full),
+        acc_d,
+        BOX_PANEL,
+    );
+    b.tc1(px + panel_w * 0.5, y_top - 12.0, acc_d, "ALT");
+
+    let mut by1 = y_bot;
+    for (i, &(_, t1, col, name)) in ALT_BANDS.iter().enumerate() {
+        let by0 = y_bot - t1 * ribbon_h;
+        let bh = (by1 - by0 - 1.5).max(1.0);
+        let col_d = dim_a(col, 228, full);
+        b.rect(
+            rail_x,
+            by0 + 0.75,
+            rail_w,
+            bh,
+            dim_a(col, if i == 2 || i == 3 { 88 } else { 56 }, full),
+            1.0,
+        );
+        b.rect(rail_x, by0 + 0.75, 2.25, bh, col_d, 0.5);
+        if full || i.is_multiple_of(2) {
+            b.t1(rail_x + rail_w + 4.0, (by0 + by1) * 0.5 - 3.5, col_d, name);
+        }
+        by1 = by0;
     }
 
-    // Dual Orbital Cruiser mini-bars tucked directly below Conquest bar
-    let cruiser_w = 480.0 * s;
-    let cruiser_h = if hud.in_ship || hud.altitude > 400.0 {
-        26.0 * s
-    } else {
-        20.0 * s
-    };
-    let cr_x = cx - cruiser_w * 0.5;
-    let cr_y = py + panel_h + 4.0 * s;
-    b.rect(
-        cr_x,
-        cr_y,
-        cruiser_w,
-        cruiser_h,
-        [0.02, 0.04, 0.09, 0.78],
-        4.0 * s,
-    );
-    b.rect_outline(
-        cr_x,
-        cr_y,
-        cruiser_w,
-        cruiser_h,
-        [0.34, 0.62, 0.88, 0.42],
-        4.0 * s,
-        1.0,
-    );
-
-    draw_cruiser_mini_bar(
-        b,
-        &hud.vanguard_cruiser,
-        cr_x + 8.0 * s,
-        cr_y + 3.0 * s,
-        cruiser_w * 0.5 - 16.0 * s,
-        cruiser_h - 6.0 * s,
-        s,
-        true,
-    );
-    draw_cruiser_mini_bar(
-        b,
-        &hud.dominion_cruiser,
-        cx + 8.0 * s,
-        cr_y + 3.0 * s,
-        cruiser_w * 0.5 - 16.0 * s,
-        cruiser_h - 6.0 * s,
-        s,
+    b.diamond(
+        rail_x + rail_w * 0.5,
+        y_bot - 0.89 * ribbon_h,
+        3.25,
+        dim_a(CYAN_ACCENT, 224, full),
+        0.0,
         false,
     );
-}
 
-#[allow(clippy::too_many_arguments)]
-fn draw_cruiser_mini_bar(
-    b: &mut HudBuilder<'_>,
-    ship: &CapitalShipHud,
-    x: f32,
-    y: f32,
-    w: f32,
-    h: f32,
-    s: f32,
-    is_left: bool,
-) {
-    let hull_frac = saturate(ship.hull / ship.max_hull.max(1.0));
-    let shield_frac = saturate(ship.shield / ship.max_shield.max(1.0));
-    let col = ship.faction.color();
-    let name = if ship.name.is_empty() {
-        ship.faction.name()
-    } else {
-        ship.name
-    };
-
-    let label_col = match ship.faction {
-        Faction::Vanguard => VANGUARD_LABEL,
-        Faction::Dominion => DOMINION_LABEL,
-        Faction::Neutral => TEXT_WHITE,
-    };
-    let label_scale = 1.05 * s;
-    if is_left {
-        b.text(x, y, label_scale, label_col, name);
-    } else {
-        b.text_right(x + w, y, label_scale, label_col, name);
-    }
-
-    // Subsystem status pips
-    let pip_count = ship.subsystems.len().min(4);
-    for (i, sub) in ship.subsystems.iter().take(pip_count).enumerate() {
-        let px = if is_left {
-            x + w - ((pip_count - i) as f32) * 8.0 * s
-        } else {
-            x + (i as f32) * 8.0 * s
-        };
-        let pcol = if sub.destroyed {
-            [0.25, 0.25, 0.30, 0.55]
-        } else {
-            [col[0], col[1], col[2], 0.95]
-        };
-        b.rect(px, y + 1.0 * s, 5.5 * s, 5.5 * s, pcol, 1.0);
-    }
-
-    let bar_y = y + (h - 7.5 * s).max(8.0 * s);
-    b.progress_bar(x, bar_y, w, 4.0 * s, hull_frac, col, is_left);
-    b.progress_bar(
-        x,
-        bar_y + 4.8 * s,
-        w,
-        2.5 * s,
-        shield_frac,
-        CYAN_ACCENT,
-        is_left,
+    let ptr_y = y_bot - altitude_to_ribbon_t(hud.altitude) * ribbon_h;
+    let reg_col = ALT_BANDS[regime_idx(hud.regime)].2;
+    b.line(
+        rail_x - 4.0,
+        ptr_y,
+        rail_x + rail_w + 4.0,
+        ptr_y,
+        2.0,
+        TEXT_WHITE,
     );
+    b.chevron(rail_x - 2.0, ptr_y, 1.0, 0.0, 5.5, 1.75, reg_col);
+
+    let (ax, ay, asa) = if full {
+        let cx0 = px - 78.0;
+        let cy0 = clamp(ptr_y - 15.5, y_top - 10.0, y_bot - 25.0);
+        b.box_ui(cx0, cy0, 72.0, 31.0, GLASS_DARK, reg_col, BOX_CHIP);
+        b.num1(
+            cx0 + 66.0,
+            cy0 + 18.5,
+            rate_col(hud.vertical_speed),
+            S10 | ALIGN_RIGHT,
+            "~+ M/S",
+            hud.vertical_speed,
+        );
+        (cx0 + 66.0, cy0 + 4.5, S12 | ALIGN_RIGHT)
+    } else {
+        (px + panel_w * 0.5, y_bot + 6.5, S10 | ALIGN_CENTER)
+    };
+    b.num1(ax, ay, TEXT_WHITE, asa, "~00M", hud.altitude);
 }
 
-fn draw_world_markers(
-    b: &mut HudBuilder<'_>,
-    hud: &HudState,
-    camera_eye: Vec3,
-    width: f32,
-    height: f32,
-    s: f32,
-    time: f32,
-) {
-    let pulse = 0.5 + 0.5 * (time * 5.0).sin();
+fn draw_world_markers(b: &mut HudBuilder<'_>, hud: &HudState, camera_eye: Vec3) {
+    let (vw, vh) = (b.vw, b.vh);
 
-    // Ground Command Post 3D Markers
     for cp in &hud.command_posts {
-        let Some(sp) = cp.screen_pos else {
+        let Some((px, py)) = cp
+            .screen_pos
+            .and_then(|sp| b.on_screen(sp.x, sp.y, 0.03, 0.14))
+        else {
             continue;
         };
-        if !(0.03..=0.97).contains(&sp.x) || !(0.12..=0.88).contains(&sp.y) {
-            continue;
-        }
-        let px = sp.x * width;
-        let py = sp.y * height;
-        let col = cp.owner.color();
-        let dist = (cp.world_pos - camera_eye).length();
-
-        b.diamond(px, py, 10.5 * s, [0.02, 0.04, 0.08, 0.72], 0.0);
-        b.diamond(px, py, 9.0 * s, [col[0], col[1], col[2], 0.92], 0.62);
+        let col = faction_col(cp.owner);
+        b.diamond(px, py, 8.5, col, 0.625, true);
         if cp.contested {
-            b.diamond(
-                px,
-                py,
-                (12.5 + pulse * 3.0) * s,
-                [1.0, 0.85, 0.25, 0.75],
-                0.80,
-            );
+            b.diamond(px, py, 12.0 + b.pulse * 2.75, AMBER_ACCENT, 0.80, false);
         }
-
-        let letter = char::from(b'A' + (cp.id.min(4) as u8));
-        let mut lb = [0u8; 1];
-        lb[0] = letter as u8;
-        let label = core::str::from_utf8(&lb).unwrap_or("?");
-        b.text_centered(px, py - 3.5 * s, 1.0 * s, TEXT_WHITE, label);
-
-        b.buf.clear();
-        let _ = write!(b.buf, "{}M", dist.round() as i32);
-        let dist_str = b.buf.clone();
-        let dw = measure_text(&dist_str, (1.0 * s).round().max(1.0)) + 8.0 * s;
-        b.rect(
-            px - dw * 0.5,
-            py + 12.0 * s,
-            dw,
-            12.0 * s,
-            [0.02, 0.04, 0.08, 0.72],
-            2.5 * s,
-        );
-        b.text_centered(
-            px,
-            py + 14.5 * s,
-            1.0 * s,
-            [col[0], col[1], col[2], 0.96],
-            &dist_str,
-        );
+        b.tc1(px, py - 3.5, TEXT_WHITE, CP_LABELS[cp.id.min(4)]);
+        b.pill(px, py + 11.5, col, (cp.world_pos - camera_eye).length());
     }
 
-    // Orbital Capital Ship Subsystem 3D Markers (compact de-collided pills; full label on locked target)
-    let sub_scale = snap_text_scale(1.0 * s);
     let focus_px = hud
         .target_screen_pos
-        .map(|tp| (tp.x * width, tp.y * height))
-        .unwrap_or((width * 0.5, height * 0.5));
+        .map(|tp| (tp.x * vw, tp.y * vh))
+        .unwrap_or((vw * 0.5, vh * 0.5));
+    let locked_is_sub = hud.target_info.is_some_and(|ti| ti.is_subsystem);
 
-    let mut visible_subs: [(f32, f32, f32, f32, Faction, SubsystemKind, bool); 8] = [(
-        0.0,
-        0.0,
-        0.0,
-        0.0,
-        Faction::Neutral,
-        SubsystemKind::Bridge,
-        false,
-    ); 8];
-    let mut sub_count = 0usize;
-    let mut best_idx: Option<usize> = None;
-    let mut best_focus_d2 = f32::MAX;
-
-    let ships = [&hud.dominion_cruiser, &hud.vanguard_cruiser];
-    for ship in ships {
+    let mut placed = [(0.0f32, 0.0f32); 8];
+    let mut pcount = 0usize;
+    for side in 0..2u8 {
+        let ship = if side == 0 {
+            &hud.dominion_cruiser
+        } else {
+            &hud.vanguard_cruiser
+        };
         for sub in &ship.subsystems {
-            if sub.destroyed || sub_count >= visible_subs.len() {
+            if sub.destroyed {
                 continue;
             }
-            let Some(sp) = sub.screen_pos else {
+            let Some((px, py)) = sub
+                .screen_pos
+                .and_then(|sp| b.on_screen(sp.x, sp.y, 0.04, 0.14))
+            else {
                 continue;
             };
-            if !(0.04..=0.96).contains(&sp.x) || !(0.12..=0.88).contains(&sp.y) {
-                continue;
-            }
-            let px = sp.x * width;
-            let py = sp.y * height;
-            let hp_frac = saturate(sub.health / sub.max_health.max(1.0));
-            let dist = (sub.world_pos - camera_eye).length();
-            let fd2 = (px - focus_px.0).powi(2) + (py - focus_px.1).powi(2);
-            if fd2 < best_focus_d2 && (hud.target_screen_pos.is_some() || fd2 < (180.0 * s).powi(2))
-            {
-                best_focus_d2 = fd2;
-                best_idx = Some(sub_count);
-            }
-            visible_subs[sub_count] = (px, py, hp_frac, dist, sub.faction, sub.kind, false);
-            sub_count += 1;
-        }
-    }
-    if let Some(bi) = best_idx {
-        visible_subs[bi].6 = true;
-    }
-
-    // Track placed label pill rects `[x0, y0, x1, y1]` to prevent overlapping text pills.
-    let mut placed_pills: [[f32; 4]; 16] = [[0.0; 4]; 16];
-    let mut pill_count = 0usize;
-
-    for &(px, py, hp_frac, dist, faction, kind, is_primary) in &visible_subs[..sub_count] {
-        let col = faction.color();
-        let txt_col = match faction {
-            Faction::Vanguard => VANGUARD_LABEL,
-            Faction::Dominion => DOMINION_LABEL,
-            Faction::Neutral => TEXT_WHITE,
-        };
-
-        b.diamond(px, py, 7.5 * s, [0.02, 0.04, 0.08, 0.72], 0.0);
-        b.diamond(px, py, 6.5 * s, [col[0], col[1], col[2], 0.94], 0.62);
-        b.progress_bar(
-            px - 15.0 * s,
-            py + 9.0 * s,
-            30.0 * s,
-            3.0 * s,
-            hp_frac,
-            col,
-            false,
-        );
-
-        let lbl = if is_primary {
-            kind.label()
-        } else {
-            match kind {
-                SubsystemKind::ShieldGenerator => "SHD",
-                SubsystemKind::Bridge => "BRG",
-                SubsystemKind::Engines => "ENG",
-                SubsystemKind::Turrets => "TUR",
-            }
-        };
-        let lw = measure_text(lbl, sub_scale) + 8.0 * s;
-        let lh = 11.5 * s;
-
-        // Candidate vertical offsets alternating above/below diamond so clustered subsystems stagger cleanly.
-        let candidates = if is_primary {
-            [-36.0 * s, -48.0 * s, 26.0 * s, 38.0 * s]
-        } else {
-            [-20.0 * s, 16.0 * s, -34.0 * s, 30.0 * s]
-        };
-        let mut chosen_y = py + candidates[0];
-        for &dy in &candidates {
-            let cy0 = py + dy;
-            let r = [px - lw * 0.5, cy0, px + lw * 0.5, cy0 + lh];
-            let collides = placed_pills[..pill_count].iter().any(|p| {
-                r[0] < p[2] + 3.0 * s
-                    && r[2] + 3.0 * s > p[0]
-                    && r[1] < p[3] + 2.0 * s
-                    && r[3] + 2.0 * s > p[1]
-            });
-            if !collides {
-                chosen_y = cy0;
-                break;
-            }
-        }
-        if pill_count < placed_pills.len() {
-            placed_pills[pill_count] = [px - lw * 0.5, chosen_y, px + lw * 0.5, chosen_y + lh];
-            pill_count += 1;
-        }
-        // Subtle leader tick if staggered away from the diamond
-        if (chosen_y + lh * 0.5 - py).abs() > 22.0 * s {
-            let y_edge = if chosen_y < py {
-                chosen_y + lh
-            } else {
-                chosen_y
-            };
-            b.line(px, py, px, y_edge, 1.0 * s, [col[0], col[1], col[2], 0.55]);
-        }
-
-        b.rect(
-            px - lw * 0.5,
-            chosen_y,
-            lw,
-            lh,
-            [0.02, 0.04, 0.08, 0.80],
-            2.0 * s,
-        );
-        b.text_centered(px, chosen_y + 2.2 * s, sub_scale, txt_col, lbl);
-
-        // Show distance readout exclusively for the focused/locked subsystem to eliminate clutter.
-        if is_primary {
-            b.buf.clear();
-            let _ = write!(b.buf, "{}M", dist.round() as i32);
-            let dstr = b.buf.clone();
-            let dw = measure_text(&dstr, sub_scale) + 8.0 * s;
-            let dy_dist = if chosen_y < py {
-                chosen_y - 12.5 * s
-            } else {
-                chosen_y + lh + 2.0 * s
-            };
-            b.rect(
-                px - dw * 0.5,
-                dy_dist,
-                dw,
-                11.0 * s,
-                [0.02, 0.04, 0.08, 0.78],
-                2.0 * s,
+            let col = faction_col(sub.faction);
+            b.diamond(px, py, 6.25, col, 0.625, true);
+            b.bar(
+                px - 14.0,
+                py + 8.5,
+                28.0,
+                2.75,
+                sub.health / sub.max_health.max(1.0),
+                col,
+                0,
             );
-            b.text_centered(px, dy_dist + 2.0 * s, sub_scale, TEXT_WHITE, &dstr);
+
+            let (dfx, dfy) = (px - focus_px.0, py - focus_px.1);
+            let fd2 = dfx * dfx + dfy * dfy;
+            if locked_is_sub && fd2 < 784.0 {
+                continue;
+            }
+            let is_focus = !locked_is_sub && fd2 < 6400.0;
+            let lbl = if is_focus {
+                sub.kind.label()
+            } else {
+                match sub.kind {
+                    SubsystemKind::ShieldGenerator => "SHD",
+                    SubsystemKind::Bridge => "BRG",
+                    SubsystemKind::Engines => "ENG",
+                    SubsystemKind::Turrets => "TUR",
+                }
+            };
+            let mut cy0 = py - 20.0;
+            for &(ox, oy) in &placed[..pcount.min(8)] {
+                if (px - ox).abs() < 34.0 && (cy0 - oy).abs() < 13.5 {
+                    cy0 = py + 15.0;
+                    break;
+                }
+            }
+            if pcount < 8 {
+                placed[pcount] = (px, cy0);
+                pcount += 1;
+            }
+            b.set_str(lbl);
+            b.pill(px, cy0, faction_label_col(sub.faction), -1.0);
+            if is_focus {
+                b.pill(
+                    px,
+                    if cy0 < py { cy0 - 12.5 } else { cy0 + 13.5 },
+                    TEXT_WHITE,
+                    (sub.world_pos - camera_eye).length(),
+                );
+            }
         }
     }
 }
 
-fn draw_reticle_and_flight(
-    b: &mut HudBuilder<'_>,
-    hud: &HudState,
-    width: f32,
-    height: f32,
-    s: f32,
-    time: f32,
-) {
-    let cx = width * 0.5;
-    let cy = height * 0.5;
+/// Center combat avionics: Starfighter horizon/pitch-ladder/prograde/arcs OR Infantry crosshair,
+/// directional damage arcs, hit markers, lock-on box/lead-pip, target telemetry card, interact prompt.
+fn draw_center_avionics(b: &mut HudBuilder<'_>, hud: &HudState, accent: u32) {
+    const HIT_OPS: [Op; 4] = [
+        op_line(-6.0, -6.0, -14.5, -14.5, 2.25, 0, 0),
+        op_line(6.0, -6.0, 14.5, -14.5, 2.25, 0, 0),
+        op_line(-6.0, 6.0, -14.5, 14.5, 2.25, 0, 0),
+        op_line(6.0, 6.0, 14.5, 14.5, 2.25, 0, 0),
+    ];
+    const LEAD_OPS: [Op; 2] = [
+        op_circ(0.0, 0.0, 8.0, AMBER_ACCENT, 240, 72),
+        op_circ(0.0, 0.0, 2.0, TEXT_WHITE, 0, 0),
+    ];
+
+    let (cx, cy) = (b.vw * 0.5, b.vh * 0.5);
     let ret_col = if hud.weapon_overheated {
         RED_ACCENT
     } else {
-        [0.72, 0.94, 1.0, 0.90]
+        accent
     };
 
     if hud.in_ship {
-        // Starfighter tactical bracket reticle + flight telemetry ladders
-        let br = 34.0 * s;
-        let bh = 22.0 * s;
-        // Left & right angled brackets
-        b.line(cx - br, cy - bh, cx - br - 8.0 * s, cy, 2.0 * s, ret_col);
-        b.line(cx - br - 8.0 * s, cy, cx - br, cy + bh, 2.0 * s, ret_col);
-        b.line(cx + br, cy - bh, cx + br + 8.0 * s, cy, 2.0 * s, ret_col);
-        b.line(cx + br + 8.0 * s, cy, cx + br, cy + bh, 2.0 * s, ret_col);
-
-        // Horizon reference ticks
-        b.line(
-            cx - 88.0 * s,
-            cy,
-            cx - 56.0 * s,
-            cy,
-            1.6 * s,
-            [0.45, 0.85, 1.0, 0.55],
-        );
-        b.line(
-            cx + 56.0 * s,
-            cy,
-            cx + 88.0 * s,
-            cy,
-            1.6 * s,
-            [0.45, 0.85, 1.0, 0.55],
-        );
-        b.circle(cx, cy, 2.5 * s, TEXT_WHITE, 0.0);
-
-        // Left-of-reticle Speed indicator + Boost bar
-        let spd_x = cx - 156.0 * s;
-        b.glass_panel(
-            spd_x - 66.0 * s,
-            cy - 26.0 * s,
-            72.0 * s,
-            52.0 * s,
-            4.0 * s,
-            GLASS_BORDER,
-        );
-        b.text_centered(spd_x - 30.0 * s, cy - 21.0 * s, 1.1 * s, TEXT_MUTED, "SPD");
-        b.buf.clear();
-        let _ = write!(b.buf, "{}", hud.speed.round() as i32);
-        let spd_str = b.buf.clone();
-        b.text_centered(
-            spd_x - 30.0 * s,
-            cy - 8.0 * s,
-            1.8 * s,
-            CYAN_ACCENT,
-            &spd_str,
-        );
-        b.progress_bar(
-            spd_x - 58.0 * s,
-            cy + 14.0 * s,
-            56.0 * s,
-            5.0 * s,
-            hud.boost,
-            AMBER_ACCENT,
-            false,
-        );
-
-        // Right-of-reticle Altitude indicator + Regime badge
-        let alt_x = cx + 156.0 * s;
-        let reg_col = regime_badge_color(hud.regime);
-        b.glass_panel(
-            alt_x - 6.0 * s,
-            cy - 26.0 * s,
-            84.0 * s,
-            52.0 * s,
-            4.0 * s,
-            reg_col,
-        );
-        b.text_centered(
-            alt_x + 36.0 * s,
-            cy - 21.0 * s,
-            1.1 * s,
-            TEXT_MUTED,
-            "ALT M",
-        );
-        b.buf.clear();
-        let _ = write!(b.buf, "{}", hud.altitude.round() as i32);
-        let alt_str = b.buf.clone();
-        b.text_centered(
-            alt_x + 36.0 * s,
-            cy - 8.0 * s,
-            1.8 * s,
-            TEXT_WHITE,
-            &alt_str,
-        );
-        b.text_centered(
-            alt_x + 36.0 * s,
-            cy + 11.5 * s,
-            1.05 * s,
-            reg_col,
-            hud.regime.label(),
-        );
+        draw_starfighter_horizon_and_arcs(b, hud, cx, cy, accent, ret_col);
     } else {
-        // Infantry Battlefront dynamic 4-tick crosshair
-        let gap = (7.0 + hud.weapon_heat * 10.0) * s;
-        let len = 9.0 * s;
-        let thick = 2.0 * s;
-        b.line(cx - gap - len, cy, cx - gap, cy, thick, ret_col);
-        b.line(cx + gap, cy, cx + gap + len, cy, thick, ret_col);
-        b.line(cx, cy - gap - len, cx, cy - gap, thick, ret_col);
-        b.line(cx, cy + gap, cx, cy + gap + len, thick, ret_col);
-        b.circle(cx, cy, 2.0 * s, TEXT_WHITE, 0.0);
+        draw_infantry_reticle_and_arcs(b, hud, cx, cy, accent, ret_col);
     }
 
-    // Compact weapon heat bar directly under reticle when firing/hot
-    if hud.weapon_heat > 0.03 || hud.weapon_overheated {
-        let hw = 64.0 * s;
-        let heat_col = if hud.weapon_overheated {
-            RED_ACCENT
-        } else if hud.weapon_heat > 0.72 {
-            [1.0, 0.45, 0.16, 0.95]
-        } else {
-            AMBER_ACCENT
-        };
-        b.progress_bar(
-            cx - hw * 0.5,
-            cy + 30.0 * s,
-            hw,
-            4.5 * s,
-            hud.weapon_heat,
-            heat_col,
-            false,
-        );
-        if hud.weapon_overheated {
-            b.text_centered(cx, cy + 38.0 * s, 1.15 * s, RED_ACCENT, "OVERHEAT");
+    let dmg_r = if hud.in_ship { 96.0 } else { 86.0 };
+    for di in &hud.damage_indicators {
+        let inten = saturate(di.intensity);
+        if inten > 0.02 {
+            b.arc_at(
+                cx,
+                cy,
+                dmg_r,
+                ca(RED_ACCENT, (inten * 230.0) as u8),
+                0.84,
+                di.rel_angle_rad - 0.108 * PI,
+                0.108,
+            );
         }
     }
 
-    // Hit / Kill Confirmation X Marker
-    let hm = hud.hit_marker.max(hud.kill_marker);
+    let hm = saturate(hud.hit_marker.max(hud.kill_marker));
     if hm > 0.02 {
-        let col = if hud.kill_marker > 0.05 {
-            [1.0, 0.34, 0.24, saturate(hm)]
-        } else {
-            [1.0, 0.98, 0.92, saturate(hm)]
-        };
-        let d0 = 6.0 * s;
-        let d1 = 15.0 * s;
-        let th = 2.4 * s;
-        b.line(cx - d1, cy - d1, cx - d0, cy - d0, th, col);
-        b.line(cx + d0, cy - d0, cx + d1, cy - d1, th, col);
-        b.line(cx - d1, cy + d1, cx - d0, cy + d0, th, col);
-        b.line(cx + d0, cy + d0, cx + d1, cy + d1, th, col);
+        let col = ca(
+            if hud.kill_marker > 0.05 {
+                RED_ACCENT
+            } else {
+                TEXT_WHITE
+            },
+            (hm * 255.0) as u8,
+        );
+        b.run_ops(cx, cy, col, &HIT_OPS);
     }
 
-    // Enemy Target Bracket Box + Missile Lock Ring
-    let mut target_px = None;
-    if let Some(tp) = hud.target_screen_pos
-        && (0.02..=0.98).contains(&tp.x)
-        && (0.04..=0.96).contains(&tp.y)
-    {
-        let tx = tp.x * width;
-        let ty = tp.y * height;
-        target_px = Some((tx, ty));
-        let half = 16.0 * s;
-        let arm = 6.0 * s;
-        let tcol = if hud.missile_lock >= 0.95 {
-            RED_ACCENT
-        } else {
-            [1.0, 0.55, 0.24, 0.95]
-        };
-        // 4 crisp corner brackets
-        b.line(
-            tx - half,
-            ty - half,
-            tx - half + arm,
-            ty - half,
-            2.0 * s,
-            tcol,
-        );
-        b.line(
-            tx - half,
-            ty - half,
-            tx - half,
-            ty - half + arm,
-            2.0 * s,
-            tcol,
-        );
-        b.line(
-            tx + half,
-            ty - half,
-            tx + half - arm,
-            ty - half,
-            2.0 * s,
-            tcol,
-        );
-        b.line(
-            tx + half,
-            ty - half,
-            tx + half,
-            ty - half + arm,
-            2.0 * s,
-            tcol,
-        );
-        b.line(
-            tx - half,
-            ty + half,
-            tx - half + arm,
-            ty + half,
-            2.0 * s,
-            tcol,
-        );
-        b.line(
-            tx - half,
-            ty + half,
-            tx - half,
-            ty + half - arm,
-            2.0 * s,
-            tcol,
-        );
-        b.line(
-            tx + half,
-            ty + half,
-            tx + half - arm,
-            ty + half,
-            2.0 * s,
-            tcol,
-        );
-        b.line(
-            tx + half,
-            ty + half,
-            tx + half,
-            ty + half - arm,
-            2.0 * s,
-            tcol,
-        );
+    let lead_px = hud
+        .lead_pip_screen_pos
+        .and_then(|lp| b.on_screen(lp.x, lp.y, 0.02, 0.04));
+    let target_px = hud
+        .target_screen_pos
+        .and_then(|tp| b.on_screen(tp.x, tp.y, 0.02, 0.04));
 
-        if hud.missile_lock > 0.02 {
-            let lock_frac = saturate(hud.missile_lock);
-            let ring_r = (26.0 - 5.0 * lock_frac) * s;
-            let ring_col = if lock_frac >= 0.95 {
-                let blink = 0.65 + 0.35 * (time * 16.0).sin();
-                [1.0, 0.22, 0.22, blink]
+    if let Some((tx, ty)) = target_px {
+        let lf = saturate(hud.missile_lock);
+        let half = lerp(20.0, 14.5, lf);
+        b.box_ui(
+            tx - half,
+            ty - half,
+            half * 2.0,
+            half * 2.0,
+            0,
+            if lf >= 0.95 { RED_ACCENT } else { AMBER_ACCENT },
+            BOX_BRACKETS,
+        );
+        if lf > 0.02 {
+            let ring_col = if lf >= 0.95 {
+                b.pulse_col(RED_ACCENT, true)
             } else {
                 AMBER_ACCENT
             };
-            b.arc(tx, ty, ring_r, ring_col, 0.84, lock_frac);
-            if lock_frac >= 0.95 {
-                b.text_centered(tx, ty + half + 6.0 * s, 1.15 * s, RED_ACCENT, "LOCK");
+            b.arc_at(tx, ty, lerp(27.0, 20.5, lf), ring_col, 0.85, 0.0, lf);
+            if lf >= 0.95 {
+                b.tc1(tx, ty + half + 6.0, RED_ACCENT, "LOCK");
             }
         }
-    }
-
-    // Target Lead Pip Circle
-    if let Some(lp) = hud.lead_pip_screen_pos
-        && (0.02..=0.98).contains(&lp.x)
-        && (0.04..=0.96).contains(&lp.y)
-    {
-        let lx = lp.x * width;
-        let ly = lp.y * height;
-        if let Some((tx, ty)) = target_px {
-            b.line(tx, ty, lx, ly, 1.2 * s, [1.0, 0.82, 0.32, 0.45]);
+        if let Some(ti) = &hud.target_info {
+            draw_target_card(b, ti, tx, ty, lead_px.map_or(-1.0, |(lx, _)| lx));
         }
-        b.circle(lx, ly, 8.5 * s, [1.0, 0.86, 0.30, 0.92], 0.72);
-        b.circle(lx, ly, 2.0 * s, TEXT_WHITE, 0.0);
+    } else if !hud.in_ship
+        && let Some(ti) = &hud.target_info
+    {
+        draw_target_card(b, ti, -1.0, 0.0, -1.0);
     }
 
-    // Context Interaction Prompt Pill
+    if let Some((lx, ly)) = lead_px {
+        if let Some((tx, ty)) = target_px {
+            b.line(tx, ty, lx, ly, 1.0, ca(AMBER_ACCENT, 102));
+        }
+        b.run_ops(lx, ly, 0, &LEAD_OPS);
+    }
+
     if let Some(prompt) = &hud.interact_prompt
         && !prompt.is_empty()
     {
-        let pscale = snap_text_scale(1.6 * s);
-        let tw = measure_text(prompt, pscale);
-        let pw = tw + 28.0 * s;
-        let ph = 30.0 * s;
-        let px = cx - pw * 0.5;
-        let py = cy + 92.0 * s;
-        b.glass_panel(px, py, pw, ph, 6.0 * s, CYAN_ACCENT);
-        b.text_centered(
+        b.set_str(prompt);
+        b.text_box(
             cx,
-            py + (ph - GLYPH_H * pscale) * 0.5,
-            pscale,
+            cy + 146.0,
+            26.0,
+            26.0,
+            GLASS_DARK,
+            accent,
             TEXT_WHITE,
-            prompt,
+            tb_meta(BOX_PANEL, ALIGN_CENTER, 12),
         );
     }
 }
 
-fn draw_radar(b: &mut HudBuilder<'_>, hud: &HudState, height: f32, s: f32) {
-    let radius = 74.0 * s;
-    let cx = 20.0 * s + radius;
-    let cy = height - 22.0 * s - radius;
+#[inline(never)]
+fn draw_flight_pill(b: &mut HudBuilder<'_>, right: bool, val: f32, warn: bool, wcol: u32) {
+    const PILLS: [(f32, f32, u8, &str, &str, &str); 2] = [
+        (-128.0, -86.0, ALIGN_RIGHT, "SPD", "~00", "BOOST"),
+        (82.0, 86.0, ALIGN_LEFT, "THR", "~00%", "HEAT"),
+    ];
+    let (cx, cy) = (b.vw * 0.5, b.vh * 0.5);
+    let &(bxo, txo, align, lbl, pat, wtxt) = &PILLS[usize::from(right)];
+    b.rect(
+        cx + bxo,
+        cy - 15.0,
+        46.0,
+        if warn { 34.0 } else { 24.0 },
+        TRACK_BG,
+        2.5,
+    );
+    b.txt(cx + txo, cy - 12.5, TEXT_MUTED, lbl, S10 | align);
+    b.num1(cx + txo, cy - 2.0, TEXT_WHITE, S13 | align, pat, val);
+    if warn {
+        b.txt(cx + txo, cy + 10.5, wcol, wtxt, S10 | align);
+    }
+}
 
-    // Translucent dark circular radar dish + range rings + FOV cone
-    b.circle(cx, cy, radius, GLASS_BG, 0.0);
-    b.circle(cx, cy, radius, GLASS_BORDER, 0.96);
-    b.circle(cx, cy, radius * 0.52, [0.32, 0.66, 0.92, 0.22], 0.96);
-    b.line(
-        cx - radius * 0.92,
-        cy,
-        cx + radius * 0.92,
-        cy,
-        1.0 * s,
-        [0.32, 0.66, 0.92, 0.18],
+fn draw_starfighter_horizon_and_arcs(
+    b: &mut HudBuilder<'_>,
+    hud: &HudState,
+    cx: f32,
+    cy: f32,
+    accent: u32,
+    ret_col: u32,
+) {
+    const BORESIGHT_OPS: [Op; 5] = [
+        op_line(-16.0, 0.0, -6.5, 0.0, 1.75, 0, 0),
+        op_line(-6.5, 0.0, -3.0, 3.5, 1.75, 0, 0),
+        op_line(16.0, 0.0, 6.5, 0.0, 1.75, 0, 0),
+        op_line(6.5, 0.0, 3.0, 3.5, 1.75, 0, 0),
+        op_circ(0.0, 0.0, 2.25, TEXT_WHITE, 0, 0),
+    ];
+    const FPM_OPS: [Op; 4] = [
+        op_circ(0.0, 0.0, 6.25, 0, 0, 72),
+        op_line(-12.5, 0.0, -6.25, 0.0, 1.5, 0, 0),
+        op_line(6.25, 0.0, 12.5, 0.0, 1.5, 0, 0),
+        op_line(0.0, -6.25, 0.0, -11.0, 1.5, 0, 0),
+    ];
+
+    let roll = hud.ship_roll_rad;
+    let (tx, ty) = (roll.cos(), roll.sin());
+    let (nx, ny) = (-ty, tx);
+
+    for step in -5..=5i32 {
+        let shift = (hud.camera_pitch_rad - (step as f32) * (PI / 12.0)) * 240.0;
+        if shift.abs() > 79.0 {
+            continue;
+        }
+        let (rcx, rcy) = (cx + nx * shift, cy + ny * shift);
+        let u = shift * (1.0 / 84.5);
+        let fade = 1.0 - u * u;
+        let col = ca(accent, (fade * if step == 0 { 148.0 } else { 107.0 }) as u8);
+        let outer = if step == 0 { 54.0 } else { 44.0 };
+        let hook = if step > 0 { 4.5 } else { -4.5 };
+
+        for k in 0..2u8 {
+            let side = if k == 0 { -1.0 } else { 1.0 };
+            let (dx, dy) = (tx * side, ty * side);
+            b.clipped_seg(
+                rcx,
+                rcy,
+                dx,
+                dy,
+                20.0,
+                if step < 0 { 29.5 } else { outer },
+                col,
+            );
+            if step < 0 {
+                b.clipped_seg(rcx, rcy, dx, dy, 34.5, 44.0, col);
+            }
+            b.clipped_seg(rcx + dx * outer, rcy + dy * outer, nx, ny, 0.0, hook, col);
+        }
+
+        if step != 0 && fade > 0.35 {
+            // Tuck pitch degree labels cleanly inside the inner radius of the flanking arcs (r=61).
+            let (lx, ly) = (rcx + tx * 31.0 - nx * 8.5, rcy + ty * 31.0 - ny * 8.5);
+            let (dlx, dly) = (lx - cx, ly - cy);
+            if dlx * dlx + dly * dly < 2500.0 {
+                b.num1(
+                    lx,
+                    ly - 3.5,
+                    ca(TEXT_WHITE, (fade * 173.0) as u8),
+                    S10 | ALIGN_CENTER,
+                    "~+",
+                    (step * 15) as f32,
+                );
+            }
+        }
+    }
+
+    b.arc_at(cx, cy, 104.0, ca(accent, 76), 0.985, -PI * 0.25, 0.25);
+    for step in -3..=3i32 {
+        let a = (step as f32) * (PI / 12.0);
+        let (sx, sy, len) = (a.sin(), -a.cos(), if step == 0 { 7.0 } else { 4.5 });
+        let (x0, y0) = (cx + sx * 104.0, cy + sy * 104.0);
+        b.line(
+            x0,
+            y0,
+            x0 + sx * len,
+            y0 + sy * len,
+            1.25,
+            ca(accent, if step == 0 { 200 } else { 112 }),
+        );
+    }
+    let bank_a = clamp(roll, -PI * 0.25, PI * 0.25);
+    let (bsx, bsy) = (bank_a.sin(), -bank_a.cos());
+    b.chevron(
+        cx + bsx * 102.0,
+        cy + bsy * 102.0,
+        bsx,
+        bsy,
+        5.0,
+        1.5,
+        TEXT_WHITE,
     );
-    b.line(
-        cx,
-        cy - radius * 0.92,
-        cx,
-        cy + radius * 0.92,
-        1.0 * s,
-        [0.32, 0.66, 0.92, 0.18],
+
+    b.run_ops(cx, cy, ret_col, &BORESIGHT_OPS);
+
+    if let Some((vx, vy)) = hud
+        .velocity_screen_pos
+        .and_then(|vp| b.on_screen(vp.x, vp.y, 0.06, 0.12))
+    {
+        b.run_ops(vx, vy, GREEN_ACCENT, &FPM_OPS);
+    }
+
+    let boost_col = b.boost_col(hud);
+    let heat_col = b.heat_col(hud);
+
+    b.flank_arc(
+        76.0,
+        false,
+        hud.player_shield / hud.player_max_shield.max(1.0),
+        CYAN_ACCENT,
+        0,
     );
-    // Forward FOV wedge pointing UP (-Z)
-    let cone = radius * 0.88;
+    b.flank_arc(67.0, false, hud.boost, boost_col, 0);
+    b.flank_arc(76.0, true, hud.throttle, accent, 0);
+    b.flank_arc(67.0, true, hud.weapon_heat, heat_col, 0);
+
+    draw_flight_pill(b, false, hud.speed, hud.is_boosting, boost_col);
+    draw_flight_pill(
+        b,
+        true,
+        saturate(hud.throttle) * 100.0,
+        hud.weapon_overheated,
+        RED_ACCENT,
+    );
+}
+
+fn draw_infantry_reticle_and_arcs(
+    b: &mut HudBuilder<'_>,
+    hud: &HudState,
+    cx: f32,
+    cy: f32,
+    accent: u32,
+    ret_col: u32,
+) {
+    const MARKSMAN_OPS: [Op; 2] = [
+        op_line(-24.0, -7.0, -24.0, 7.0, 1.25, 0, 0),
+        op_line(24.0, -7.0, 24.0, 7.0, 1.25, 0, 0),
+    ];
+    let ads = saturate(hud.ads_factor);
+    let gap = lerp(8.0, 2.75, ads) + saturate(hud.fire_bloom) * 13.0 + hud.weapon_heat * 6.0;
+    let (len, thick) = (lerp(9.0, 6.5, ads), lerp(2.0, 1.5, ads));
+
+    for k in 0..2u8 {
+        let s = if k == 0 { -1.0 } else { 1.0 };
+        b.line(cx + s * gap, cy, cx + s * (gap + len), cy, thick, ret_col);
+        b.line(cx, cy + s * gap, cx, cy + s * (gap + len), thick, ret_col);
+    }
+    b.circle(cx, cy, lerp(2.0, 1.5, ads), TEXT_WHITE, 0.0);
+
+    if hud.player_class == InfantryClass::Marksman && ads > 0.25 {
+        b.run_ops(cx, cy, ca(accent, (ads * 166.0) as u8), &MARKSMAN_OPS);
+    }
+
+    let sh_frac = saturate(hud.player_shield / hud.player_max_shield.max(1.0));
+    b.flank_arc(
+        46.0,
+        false,
+        sh_frac,
+        CYAN_ACCENT,
+        if sh_frac < 0.95 { 224 } else { 64 },
+    );
+
+    let heat = saturate(hud.weapon_heat);
+    b.flank_arc(
+        46.0,
+        true,
+        heat,
+        b.heat_col(hud),
+        if hud.weapon_overheated || heat > 0.08 {
+            235
+        } else {
+            56
+        },
+    );
+}
+
+/// Unified target readout: holographic telemetry card (`tx >= 0`, starfighter lock),
+/// or compact centered target strip (`tx < 0`, infantry crosshair).
+#[inline(never)]
+fn draw_target_card(b: &mut HudBuilder<'_>, ti: &TargetInfoHud, tx: f32, ty: f32, lx: f32) {
+    // [w, h, pad, name_y, hp_y, hp_h, sh_y, sh_h, dist_x, dist_y] for infantry (0) vs ship (1).
+    const CFG: [[f32; 10]; 2] = [
+        [152.0, 25.0, 6.0, 4.0, 14.5, 3.5, 19.0, 2.25, 146.0, 4.0],
+        [164.0, 42.0, 7.0, 5.0, 16.0, 4.5, 21.5, 3.0, 7.0, 29.0],
+    ];
+    let (vw, vh) = (b.vw, b.vh);
+    let fcol = faction_col(ti.faction);
+    let is_ship = tx >= 0.0;
+    let cfg = &CFG[usize::from(is_ship)];
+
+    let (x, y, style, bd) = if is_ship {
+        let place_left = tx > vw - 300.0 || (lx > tx + 6.0 && tx > 260.0);
+        let cx0 = clamp(
+            if place_left { tx - 194.0 } else { tx + 30.0 },
+            120.0,
+            vw - 302.0,
+        );
+        let mut cy0 = clamp(ty - 21.0, 114.0, vh - 196.0);
+        let (scx, scy) = (vw * 0.5, vh * 0.5);
+        if (cx0 + 82.0 - scx).abs() < 214.0 && (cy0 + 19.0 - scy).abs() < 45.0 {
+            cy0 = (scy - 68.0).max(114.0);
+        }
+        let (ex, tex) = if place_left {
+            (cx0 + 164.0, tx - 21.0)
+        } else {
+            (cx0, tx + 21.0)
+        };
+        if (ex - tex).abs() < 42.0 {
+            b.line(ex, cy0 + 21.0, tex, ty, 1.0, fcol);
+        }
+        (cx0, cy0, BOX_PANEL, fcol)
+    } else {
+        (vw * 0.5 - 76.0, vh * 0.5 + 44.0, BOX_CHIP, fcol)
+    };
+
+    let (w, h, pad) = (cfg[0], cfg[1], cfg[2]);
+    let bw = w - pad * 2.0;
+    b.box_ui(x, y, w, h, GLASS_DARK, bd, style);
+    b.t1(x + pad, y + cfg[3], faction_label_col(ti.faction), ti.name);
+    b.bar(x + pad, y + cfg[4], bw, cfg[5], ti.health_frac, fcol, 0);
+    if is_ship || ti.shield_frac > 0.01 {
+        b.bar(
+            x + pad,
+            y + cfg[6],
+            bw,
+            cfg[7],
+            ti.shield_frac,
+            CYAN_ACCENT,
+            0,
+        );
+    }
+    b.num1(
+        x + cfg[8],
+        y + cfg[9],
+        if is_ship { TEXT_WHITE } else { TEXT_MUTED },
+        S10 | if is_ship { ALIGN_LEFT } else { ALIGN_RIGHT },
+        "~00M",
+        ti.distance_m,
+    );
+    if is_ship {
+        b.num1(
+            x + w - pad,
+            y + 29.0,
+            rate_col(ti.closing_speed),
+            S10 | ALIGN_RIGHT,
+            "~+ M/S",
+            ti.closing_speed,
+        );
+    }
+}
+
+/// Active Command Post Capture Widget (on foot) + Contextual Combat Alerts Stack.
+fn draw_active_capture_and_alerts(b: &mut HudBuilder<'_>, hud: &HudState) -> f32 {
+    const ALERT_CFG: [(u32, u32, u32); 3] = [
+        (RED_ACCENT, 0x3D08_0AD6, 0xFFDB_D6FA),
+        (AMBER_ACCENT, 0x331C_05CC, 0xFFEB_B3FA),
+        (CYAN_ACCENT, 0x081A_2EC7, TEXT_WHITE),
+    ];
+    let cx = b.vw * 0.5;
+    let mut alert_y = 108.0;
+
+    if let Some(cap) = &hud.active_capture {
+        draw_active_capture_widget(b, cap, cx, alert_y);
+        alert_y += 50.0;
+    }
+
+    for alert in hud.combat_alerts.iter().take(3) {
+        let idx = match alert.severity {
+            AlertSeverity::Critical => 0,
+            AlertSeverity::Warning => 1,
+            AlertSeverity::Info => 2,
+        };
+        let (bc, bg, txt_col) = ALERT_CFG[idx];
+        let border = b.pulse_col(bc, false);
+        b.set_str(alert.text);
+        let pw = b.text_box(
+            cx,
+            alert_y,
+            21.0,
+            34.0,
+            bg,
+            border,
+            txt_col,
+            tb_meta(BOX_CHIP, ALIGN_CENTER, 10),
+        );
+        let px = cx - pw * 0.5;
+        for k in 0..2u8 {
+            b.rect(
+                px + if k == 0 { 3.0 } else { pw - 6.0 },
+                alert_y + 4.0,
+                3.0,
+                13.0,
+                border,
+                1.0,
+            );
+        }
+        alert_y += 25.0;
+    }
+
+    alert_y
+}
+
+fn draw_active_capture_widget(b: &mut HudBuilder<'_>, cap: &ActiveCaptureHud, cx: f32, y: f32) {
+    const CAP_CFG: [(&str, u32, u32); 5] = [
+        ("CONTESTED ~s", VANGUARD_BLUE, AMBER_ACCENT),
+        ("SECURED ~s", VANGUARD_BLUE, VANGUARD_BLUE),
+        ("CAPTURING ~s", VANGUARD_BLUE, CYAN_ACCENT),
+        ("HOSTILE ~s", DOMINION_RED, DOMINION_RED),
+        ("NEUTRALIZING ~s", AMBER_ACCENT, AMBER_ACCENT),
+    ];
+    let x = cx - 143.0;
+    let idx = if cap.contested {
+        0
+    } else if cap.progress >= 0.99 {
+        1
+    } else if cap.progress > 0.0 {
+        2
+    } else if cap.progress <= -0.99 {
+        3
+    } else {
+        4
+    };
+    let (pat, mut fill_col, mut border_col) = CAP_CFG[idx];
+    if cap.contested {
+        if cap.progress < 0.0 {
+            fill_col = DOMINION_RED;
+        }
+        border_col = b.pulse_col(AMBER_ACCENT, false);
+    }
+
+    b.box_ui(x, y, 286.0, 44.0, GLASS_DARK, border_col, BOX_PANEL);
+    b.fmt_txt(x + 10.0, y + 6.0, border_col, S10, pat, &[], cap.name);
+    b.num1(
+        x + 276.0,
+        y + 6.0,
+        TEXT_WHITE,
+        S11 | ALIGN_RIGHT,
+        "~00%",
+        cap.progress.abs() * 100.0,
+    );
+    b.bar(
+        x + 10.0,
+        y + 18.5,
+        266.0,
+        8.0,
+        cap.progress.abs(),
+        fill_col,
+        8 << 1,
+    );
+
+    let py = y + 32.0;
+    for side in 0..2u8 {
+        let (cnt, sx, step, col) = if side == 0 {
+            (cap.friendly_count, x + 14.0, 9.0, VANGUARD_BLUE)
+        } else {
+            (cap.enemy_count, x + 272.0, -9.0, DOMINION_RED)
+        };
+        for i in 0..cnt.min(6) {
+            b.circle(sx + (i as f32) * step, py + 3.0, 3.0, col, 0.0);
+        }
+    }
+    b.fmt_txt(
+        cx,
+        py,
+        TEXT_MUTED,
+        S10 | ALIGN_CENTER,
+        "~00 VS ~00",
+        &[cap.friendly_count as f32, cap.enemy_count as f32],
+        "",
+    );
+}
+
+/// Sleek glowing off-screen directional edge chevrons clamped safely within viewport margins.
+fn draw_offscreen_markers(b: &mut HudBuilder<'_>, hud: &HudState, top_safe_y: f32) {
+    let (vw, vh) = (b.vw, b.vh);
+    let (cx, cy) = (vw * 0.5, vh * 0.5);
+    let right_pad = if hud.in_ship { 142.0 } else { 82.0 };
+
+    for m in hud.offscreen_markers.iter().take(4) {
+        let (dx, dy) = (m.angle_rad.sin(), -m.angle_rad.cos());
+        let px = clamp(cx + dx * vw * 0.43, 34.0, vw - right_pad);
+        let min_y = if (px - cx).abs() < 185.0 {
+            top_safe_y + 12.0
+        } else {
+            114.0
+        };
+        let py = clamp(cy + dy * vh * 0.37, min_y, vh - 168.0);
+
+        let mc = match m.kind {
+            OffscreenMarkerKind::NearestPad => CYAN_ACCENT,
+            OffscreenMarkerKind::ContestedCp => AMBER_ACCENT,
+            OffscreenMarkerKind::LockedTarget | OffscreenMarkerKind::CapitalCruiser => {
+                faction_col(m.faction)
+            }
+        };
+        let col = if m.kind == OffscreenMarkerKind::NearestPad {
+            CYAN_ACCENT
+        } else {
+            b.pulse_col(mc, false)
+        };
+        b.chevron(px, py, dx, dy, 10.0, 2.25, col);
+
+        b.fmt_buf(
+            if m.label.is_empty() {
+                "~00M"
+            } else {
+                "~s ~00M"
+            },
+            &[m.distance_m],
+            m.label,
+        );
+        let lw = b.measure_n(b.buf.len, 1.0) + 10.0;
+        let lx = clamp(
+            px - lw * 0.5 - dx * (lw * 0.5 + 14.0),
+            14.0,
+            vw - right_pad - lw + 4.0,
+        );
+        let ly = clamp(py - 6.5 - dy * 18.5, min_y, vh - 164.0);
+        b.text_box(
+            lx,
+            ly,
+            13.0,
+            10.0,
+            GLASS_DARK,
+            col,
+            col,
+            tb_meta(BOX_CHIP, ALIGN_LEFT, 8),
+        );
+    }
+}
+
+/// Rising, fading floating combat score popups offset cleanly right of center reticle.
+fn draw_score_popups(b: &mut HudBuilder<'_>, hud: &HudState) {
+    let (x, base_y) = (b.vw * 0.5 + 132.0, b.vh * 0.5 - 24.0);
+    for (idx, sp) in hud.score_popups.iter().take(4).enumerate() {
+        let fade = saturate(1.0 - (sp.age_sec - 1.45) / 0.95);
+        if fade > 0.02 {
+            b.fmt_buf("~+ ~s", &[sp.points as f32], sp.text);
+            b.feed_card(
+                x,
+                base_y - sp.age_sec * 16.0 + (idx as f32) * 21.0,
+                S11,
+                fade,
+                faction_col(sp.faction),
+                false,
+            );
+        }
+    }
+}
+
+/// Upgraded animated Tactical Radar (bottom-left) + Nearest Starfighter Pad directional cue.
+fn draw_radar_and_pad_cue(b: &mut HudBuilder<'_>, hud: &HudState, time: f32, accent: u32) {
+    const RADAR_OPS: [Op; 7] = [
+        op_circ(0.0, 0.0, 72.0, GLASS_BG, 0, 0),
+        op_circ(0.0, 0.0, 72.0, 0, 148, 96),
+        op_circ(0.0, 0.0, 36.0, 0, 52, 96),
+        op_line(-66.0, 0.0, 66.0, 0.0, 1.0, 0, 40),
+        op_line(0.0, -66.0, 0.0, 66.0, 1.0, 0, 40),
+        op_line(0.0, 0.0, -33.0, -53.0, 1.0, 0, 72),
+        op_line(0.0, 0.0, 33.0, -53.0, 1.0, 0, 72),
+    ];
+    const NORTH_OPS: [Op; 2] = [
+        op_circ(0.0, 0.0, 7.5, GLASS_DARK, 0, 0),
+        op_circ(0.0, 0.0, 7.5, AMBER_ACCENT, 217, 80),
+    ];
+    const PAD_OPS: [Op; 3] = [
+        op_panel(0.0, 0.0, 152.0, 30.0, GLASS_DARK, CYAN_ACCENT, 0, BOX_PANEL),
+        op_circ(16.0, 15.0, 9.5, TRACK_BG, 217, 0),
+        op_circ(16.0, 15.0, 9.5, CYAN_ACCENT, 115, 86),
+    ];
+    const SWEEPS: [(f32, u8); 2] = [(0.13, 16), (0.04, 34)];
+
+    let (r, cx, cy) = (72.0, 92.0, b.vh - 98.0);
+    b.run_ops(cx, cy, accent, &RADAR_OPS);
+    let sweep = time * 1.45;
+    for &(sw, a) in &SWEEPS {
+        b.arc_at(cx, cy, 70.0, ca(accent, a), 0.0, sweep - sw * TAU, sw);
+    }
     b.line(
         cx,
         cy,
-        cx - cone * 0.55,
-        cy - cone * 0.82,
-        1.2 * s,
-        [0.40, 0.85, 1.0, 0.30],
-    );
-    b.line(
-        cx,
-        cy,
-        cx + cone * 0.55,
-        cy - cone * 0.82,
-        1.2 * s,
-        [0.40, 0.85, 1.0, 0.30],
+        cx + sweep.sin() * 69.0,
+        cy - sweep.cos() * 69.0,
+        1.25,
+        ca(accent, 140),
     );
 
     let range = hud.radar_range.max(50.0);
+    let any_contested_cp = hud.command_posts.iter().any(|cp| cp.contested);
+
     for blip in &hud.radar_blips {
-        let mut nx = blip.rel_x / range;
-        let mut nz = blip.rel_z / range;
+        let (mut nx, mut nz) = (blip.rel_x / range, blip.rel_z / range);
         let len_sq = nx * nx + nz * nz;
         if len_sq > 0.8464 {
-            // Clamp to 0.92 radius edge
             let inv = 0.92 / len_sq.sqrt();
             nx *= inv;
             nz *= inv;
         }
-        let bx = cx + nx * radius;
-        let by = cy + nz * radius; // -Z forward => negative nz => UP on screen
-        let col = blip.faction.color();
+        let (bx, by, col) = (cx + nx * r, cy + nz * r, faction_col(blip.faction));
 
         match blip.kind {
             RadarBlipKind::CommandPost => {
-                b.diamond(bx, by, 5.5 * s, [0.02, 0.04, 0.08, 0.9], 0.0);
-                b.diamond(bx, by, 4.2 * s, col, 0.0);
+                b.diamond(bx, by, 4.0, col, 0.0, true);
+                if any_contested_cp && blip.faction == Faction::Neutral {
+                    b.circle(bx, by, 7.0 + b.pulse * 3.0, AMBER_ACCENT, 0.75);
+                }
             }
-            RadarBlipKind::CapitalShip => {
-                b.line(bx - 6.0 * s, by + 3.0 * s, bx, by - 5.0 * s, 2.2 * s, col);
-                b.line(bx, by - 5.0 * s, bx + 6.0 * s, by + 3.0 * s, 2.2 * s, col);
+            RadarBlipKind::CapitalShip | RadarBlipKind::Starfighter => {
+                let is_cap = blip.kind == RadarBlipKind::CapitalShip;
+                b.chevron(
+                    bx,
+                    by - if is_cap { 5.0 } else { 2.0 },
+                    0.0,
+                    -1.0,
+                    if is_cap { 8.5 } else { 5.5 },
+                    if is_cap { 2.0 } else { 1.5 },
+                    col,
+                );
             }
-            RadarBlipKind::Subsystem => {
-                b.diamond(bx, by, 3.6 * s, AMBER_ACCENT, 0.0);
-            }
-            RadarBlipKind::Starfighter => {
-                b.line(bx - 3.8 * s, by + 2.5 * s, bx, by - 3.8 * s, 1.7 * s, col);
-                b.line(bx, by - 3.8 * s, bx + 3.8 * s, by + 2.5 * s, 1.7 * s, col);
-            }
-            RadarBlipKind::HoverTank => {
-                b.rect(bx - 3.2 * s, by - 3.2 * s, 6.4 * s, 6.4 * s, col, 1.0);
-            }
-            RadarBlipKind::Infantry => {
-                b.circle(bx, by, 2.8 * s, col, 0.0);
-            }
+            RadarBlipKind::Subsystem => b.diamond(bx, by, 3.5, AMBER_ACCENT, 0.0, false),
+            RadarBlipKind::HoverTank => b.rect(bx - 3.0, by - 3.0, 6.0, 6.0, col, 1.0),
+            RadarBlipKind::Infantry => b.circle(bx, by, 2.5, col, 0.0),
         }
 
-        // Subtle altitude delta stalk for orbital / aerial blips
         if blip.rel_y.abs() > 90.0 {
-            let dir = if blip.rel_y > 0.0 { -1.0 } else { 1.0 };
-            b.line(
-                bx,
-                by + dir * 4.0 * s,
-                bx,
-                by + dir * 9.0 * s,
-                1.1 * s,
-                [col[0], col[1], col[2], 0.65],
-            );
+            let dir = -blip.rel_y.signum();
+            b.line(bx, by + dir * 4.0, bx, by + dir * 8.5, 1.0, col);
         }
     }
 
-    // Player center chevron
-    b.line(
-        cx - 4.0 * s,
-        cy + 4.0 * s,
-        cx,
-        cy - 5.0 * s,
-        2.0 * s,
-        TEXT_WHITE,
-    );
-    b.line(
-        cx,
-        cy - 5.0 * s,
-        cx + 4.0 * s,
-        cy + 4.0 * s,
-        2.0 * s,
-        TEXT_WHITE,
-    );
+    b.chevron(cx, cy - 4.5, 0.0, -1.0, 7.5, 2.0, TEXT_WHITE);
+    let na = -hud.camera_yaw_rad;
+    let (nx, ny) = (cx + na.sin() * 71.0, cy - na.cos() * 71.0);
+    b.run_ops(nx, ny, 0, &NORTH_OPS);
+    b.tc1(nx, ny - 3.5, AMBER_ACCENT, "N");
+    b.pill(cx, cy + 76.0, TEXT_MUTED, range);
 
-    // Radar range pill at bottom edge
-    b.buf.clear();
-    let _ = write!(b.buf, "{}M", range.round() as i32);
-    let rstr = b.buf.clone();
-    b.rect(
-        cx - 24.0 * s,
-        cy + radius - 9.0 * s,
-        48.0 * s,
-        14.0 * s,
-        GLASS_DARK,
-        3.0 * s,
-    );
-    b.text_centered(cx, cy + radius - 6.0 * s, 1.1 * s, TEXT_MUTED, &rstr);
+    if !hud.in_ship
+        && let Some(dist) = hud.nearest_pad_dist
+    {
+        let pad_y = b.vh - 48.0;
+        b.run_ops(180.0, pad_y, 0, &PAD_OPS);
+        let (adx, ady) = (
+            hud.nearest_pad_angle_rad.sin(),
+            -hud.nearest_pad_angle_rad.cos(),
+        );
+        b.chevron(
+            196.0 + adx * 5.0,
+            pad_y + 15.0 + ady * 5.0,
+            adx,
+            ady,
+            7.5,
+            1.75,
+            CYAN_ACCENT,
+        );
+        b.t1(211.0, pad_y + 5.0, CYAN_ACCENT, "STARFIGHTER PAD");
+        b.num1(
+            211.0,
+            pad_y + 16.5,
+            TEXT_WHITE,
+            S10,
+            "~00M  [E] LAUNCH",
+            dist,
+        );
+    }
 }
 
-fn draw_status_cluster(b: &mut HudBuilder<'_>, hud: &HudState, width: f32, height: f32, s: f32) {
-    let pw = 276.0 * s;
-    let ph = 116.0 * s;
-    let px = width - pw - 18.0 * s;
-    let py = height - ph - 18.0 * s;
+#[inline(never)]
+fn draw_stat_row(
+    b: &mut HudBuilder<'_>,
+    dy: f32,
+    lbl: &str,
+    col: u32,
+    frac: f32,
+    val: f32,
+    pat: &str,
+) {
+    let seg = dy < 50.0;
+    let (px, y) = (b.vw - 298.0, b.vh - 148.0 + dy);
+    b.t1(px + 12.0, y, col, lbl);
+    b.bar(
+        px + 42.0,
+        y - 0.5,
+        186.0,
+        if seg { 8.5 } else { 6.5 },
+        frac,
+        col,
+        if seg { 5 << 1 } else { 0 },
+    );
+    b.num1(
+        px + 271.0,
+        y,
+        if seg { TEXT_WHITE } else { TEXT_MUTED },
+        S10 | ALIGN_RIGHT,
+        pat,
+        if val < 0.0 {
+            saturate(frac) * 100.0
+        } else {
+            val
+        },
+    );
+}
 
-    b.glass_panel(px, py, pw, ph, 6.0 * s, GLASS_BORDER);
-
-    // Header: Class / Ship + Regime Badge
-    let unit_label = if hud.in_ship {
-        "STARFIGHTER"
-    } else {
-        hud.player_class.name()
-    };
-    b.text(
-        px + 12.0 * s,
-        py + 10.0 * s,
-        1.4 * s,
-        CYAN_ACCENT,
-        unit_label,
+/// Sleek redesigned bottom-right Status & Loadout Cluster with segmented bars, ordnance, and contextual hints.
+fn draw_status_cluster(b: &mut HudBuilder<'_>, hud: &HudState, accent: u32) {
+    const OPS: [Op; 2] = [
+        op_panel(0.0, 0.0, 282.0, 132.0, GLASS_BG, 0, 0, BOX_PANEL),
+        op_rect(0, 10.0, 87.0, 262.0, 19.0, GLASS_DARK, 194, 2.5),
+    ];
+    let (px, py) = (b.vw - 298.0, b.vh - 148.0);
+    b.run_ops(px, py, accent, &OPS);
+    b.txt(
+        px + 12.0,
+        py + 9.0,
+        accent,
+        if hud.in_ship {
+            "STARFIGHTER"
+        } else {
+            hud.player_class.name()
+        },
+        S13,
     );
 
-    let reg_col = regime_badge_color(hud.regime);
-    let reg_label = hud.regime.label();
-    let badge_scale = snap_text_scale(1.0 * s);
-    let badge_w = measure_text(reg_label, badge_scale) + 12.0 * s;
-    let badge_x = px + pw - badge_w - 10.0 * s;
-    b.rect(
-        badge_x,
-        py + 7.0 * s,
-        badge_w,
-        15.0 * s,
-        [
-            reg_col[0] * 0.22,
-            reg_col[1] * 0.22,
-            reg_col[2] * 0.22,
-            0.85,
-        ],
-        3.0 * s,
-    );
-    b.rect_outline(
-        badge_x,
-        py + 7.0 * s,
-        badge_w,
-        15.0 * s,
+    let reg_col = ALT_BANDS[regime_idx(hud.regime)].2;
+    b.set_str(hud.regime.label());
+    b.text_box(
+        px + 272.0,
+        py + 7.0,
+        14.0,
+        12.0,
+        GLASS_DARK,
         reg_col,
-        3.0 * s,
-        1.0,
-    );
-    b.text_centered(
-        badge_x + badge_w * 0.5,
-        py + 10.5 * s,
-        badge_scale,
         reg_col,
-        reg_label,
+        tb_meta(BOX_CHIP, ALIGN_RIGHT, 8),
     );
 
-    // Shield bar
-    let sh_frac = saturate(hud.player_shield / hud.player_max_shield.max(1.0));
-    b.text(px + 12.0 * s, py + 31.0 * s, 1.0 * s, CYAN_ACCENT, "SHD");
-    b.progress_bar(
-        px + 44.0 * s,
-        py + 31.0 * s,
-        172.0 * s,
-        9.0 * s,
-        sh_frac,
+    draw_stat_row(
+        b,
+        28.0,
+        "SHD",
         CYAN_ACCENT,
-        false,
+        hud.player_shield / hud.player_max_shield.max(1.0),
+        hud.player_shield,
+        "~00",
     );
-    b.buf.clear();
-    let _ = write!(b.buf, "{}", hud.player_shield.round() as i32);
-    let sh_str = b.buf.clone();
-    b.text_right(
-        px + pw - 12.0 * s,
-        py + 31.0 * s,
-        1.0 * s,
-        TEXT_WHITE,
-        &sh_str,
-    );
-
-    // Health bar
-    let hp_frac = saturate(hud.player_health / hud.player_max_health.max(1.0));
+    let hp_frac = hud.player_health / hud.player_max_health.max(1.0);
     let hp_col = if hp_frac > 0.5 {
         GREEN_ACCENT
     } else if hp_frac > 0.25 {
@@ -1233,586 +2148,363 @@ fn draw_status_cluster(b: &mut HudBuilder<'_>, hud: &HudState, width: f32, heigh
     } else {
         RED_ACCENT
     };
-    b.text(px + 12.0 * s, py + 48.0 * s, 1.0 * s, hp_col, "HP");
-    b.progress_bar(
-        px + 44.0 * s,
-        py + 48.0 * s,
-        172.0 * s,
-        11.0 * s,
-        hp_frac,
-        hp_col,
-        false,
-    );
-    b.buf.clear();
-    let _ = write!(b.buf, "{}", hud.player_health.round() as i32);
-    let hp_str = b.buf.clone();
-    b.text_right(
-        px + pw - 12.0 * s,
-        py + 49.0 * s,
-        1.0 * s,
-        TEXT_WHITE,
-        &hp_str,
-    );
-
-    // Weapon heat bar
-    let heat_col = if hud.weapon_overheated {
-        RED_ACCENT
-    } else {
-        AMBER_ACCENT
-    };
-    b.text(px + 12.0 * s, py + 67.0 * s, 1.0 * s, heat_col, "WPN");
-    b.progress_bar(
-        px + 44.0 * s,
-        py + 67.0 * s,
-        172.0 * s,
-        7.5 * s,
+    draw_stat_row(b, 43.0, "HP", hp_col, hp_frac, hud.player_health, "~00");
+    draw_stat_row(
+        b,
+        59.0,
+        "WPN",
+        b.heat_col(hud),
         hud.weapon_heat,
-        heat_col,
-        false,
+        -1.0,
+        "~00%",
     );
-    b.buf.clear();
-    let _ = write!(
-        b.buf,
-        "{}%",
-        (saturate(hud.weapon_heat) * 100.0).round() as i32
+    let (lbl, col, frac, val, pat) = if hud.in_ship {
+        (
+            "BST",
+            b.boost_col(hud),
+            hud.boost,
+            hud.ammo.max(0) as f32,
+            "MSL ~00",
+        )
+    } else {
+        ("STM", GREEN_ACCENT, hud.stamina, -1.0, "~00%")
+    };
+    draw_stat_row(b, 72.5, lbl, col, frac, val, pat);
+
+    let ord_y = py + 87.0;
+    let ready = hud.secondary_cooldown <= 0.05;
+    let ord_col = if ready { accent } else { TEXT_MUTED };
+    b.fmt_txt(
+        px + 15.0,
+        ord_y + 3.5,
+        ord_col,
+        S10,
+        if hud.in_ship { "[RMB] ~s" } else { "[Q] ~s" },
+        &[],
+        if hud.secondary_name.is_empty() {
+            "ORDNANCE"
+        } else {
+            hud.secondary_name
+        },
     );
-    let ht_str = b.buf.clone();
-    b.text_right(
-        px + pw - 12.0 * s,
-        py + 66.5 * s,
-        1.1 * s,
-        TEXT_MUTED,
-        &ht_str,
+    b.num1(
+        px + 268.0,
+        ord_y + 3.5,
+        if ready { GREEN_ACCENT } else { AMBER_ACCENT },
+        S10 | ALIGN_RIGHT,
+        if ready { "RDY" } else { "~00S" },
+        hud.secondary_cooldown.ceil(),
+    );
+    b.bar(
+        px + 15.0,
+        ord_y + 13.5,
+        252.0,
+        3.0,
+        saturate(1.0 - hud.secondary_cooldown * 0.125),
+        ord_col,
+        0,
     );
 
-    // Boost / Secondary bar
-    if hud.in_ship {
-        b.text(
-            px + 12.0 * s,
-            py + 82.0 * s,
-            1.1 * s,
-            [0.98, 0.72, 0.26, 0.95],
-            "BST",
-        );
-        b.progress_bar(
-            px + 44.0 * s,
-            py + 82.0 * s,
-            172.0 * s,
-            7.0 * s,
-            hud.boost,
-            [0.98, 0.72, 0.26, 0.95],
-            false,
-        );
-        b.buf.clear();
-        let _ = write!(b.buf, "MSL {}", hud.ammo.max(0));
-        let msl = b.buf.clone();
-        b.text_right(
-            px + pw - 12.0 * s,
-            py + 81.5 * s,
-            1.05 * s,
-            TEXT_MUTED,
-            &msl,
-        );
+    let foot_y = py + 113.0;
+    if !hud.in_ship && hud.can_switch_class {
+        const SHORT: [&str; 4] = ["[1]TRP", "[2]HVY", "[3]MRK", "[4]ENG"];
+        for (i, cls) in InfantryClass::ALL.iter().enumerate() {
+            b.tc1(
+                px + 44.25 + (i as f32) * 64.5,
+                foot_y,
+                if *cls == hud.player_class {
+                    CYAN_ACCENT
+                } else {
+                    TEXT_MUTED
+                },
+                SHORT[i],
+            );
+        }
     } else {
-        let ready = hud.secondary_cooldown <= 0.05;
-        let cd_frac = if ready {
-            1.0
-        } else {
-            saturate(1.0 - hud.secondary_cooldown / 8.0)
-        };
-        b.text(px + 12.0 * s, py + 82.0 * s, 1.1 * s, TEXT_MUTED, "ORD");
-        b.progress_bar(
-            px + 44.0 * s,
-            py + 82.0 * s,
-            172.0 * s,
-            7.0 * s,
-            cd_frac,
-            if ready {
-                CYAN_ACCENT
+        b.t1(
+            px + 12.0,
+            foot_y,
+            TEXT_MUTED,
+            if hud.in_ship {
+                "[V] CAM  [SHF] BST  [F3] STAT"
             } else {
-                [0.45, 0.55, 0.65, 0.8]
+                "[V] CAM  [E] BOARD  [F3] STAT"
             },
-            false,
         );
-        b.text_right(
-            px + pw - 12.0 * s,
-            py + 81.5 * s,
-            1.05 * s,
-            if ready { CYAN_ACCENT } else { TEXT_MUTED },
-            if ready { "RDY" } else { "WAIT" },
+        b.num1(
+            px + 271.0,
+            foot_y,
+            accent,
+            S10 | ALIGN_RIGHT,
+            "K ~00",
+            hud.player_kills as f32,
         );
     }
-
-    // Bottom telemetry strip: Speed, Altitude, Kills
-    b.buf.clear();
-    let _ = write!(
-        b.buf,
-        "SPD {:>3}   ALT {:>4}M   K {}",
-        hud.speed.round() as i32,
-        hud.altitude.round() as i32,
-        hud.player_kills
-    );
-    let foot = b.buf.clone();
-    b.text(px + 12.0 * s, py + 98.0 * s, 1.15 * s, TEXT_MUTED, &foot);
 }
 
-fn draw_kill_feed(b: &mut HudBuilder<'_>, hud: &HudState, width: f32, s: f32) {
-    if hud.kill_feed.is_empty() {
-        return;
-    }
-    let scale = snap_text_scale(1.0 * s);
-    let right_edge = width - 18.0 * s;
-    let mut y = 16.0 * s;
-
+fn draw_kill_feed(b: &mut HudBuilder<'_>, hud: &HudState) {
+    let mut y = 14.0;
     for entry in hud.kill_feed.iter().rev().take(4) {
         let fade = clamp(1.0 - (entry.age_sec - 4.5) * 0.5, 0.0, 1.0);
-        if fade <= 0.02 {
-            continue;
+        if fade > 0.02 {
+            b.set_str(&entry.text);
+            b.feed_card(b.vw - 14.0, y, S10, fade, faction_col(entry.faction), true);
+            y += 21.5;
         }
-        let tw = measure_text(&entry.text, scale);
-        let bw = (tw + 20.0 * s).min(340.0 * s);
-        let bh = 19.0 * s;
-        let bx = right_edge - bw;
-        let fcol = entry.faction.color();
-
-        b.rect(bx, y, bw, bh, [0.02, 0.05, 0.09, 0.64 * fade], 3.0 * s);
-        b.rect(
-            bx + bw - 3.5 * s,
-            y,
-            3.5 * s,
-            bh,
-            [fcol[0], fcol[1], fcol[2], 0.95 * fade],
-            1.0,
-        );
-        b.text(
-            bx + 8.0 * s,
-            y + 5.5 * s,
-            scale,
-            [0.94, 0.97, 1.0, 0.95 * fade],
-            &entry.text,
-        );
-        y += bh + 4.0 * s;
     }
 }
 
-/// Formats a finite `f32` with 0, 1, or 2 decimal places right-aligned to `min_width`
-/// without pulling `core::num::flt2dec` into the release binary.
-#[inline(never)]
-fn push_hud_fixed(out: &mut String, val: f32, decimals: u8, min_width: usize) {
-    let mut tmp = [0u8; 24];
-    let mut len = 0usize;
-    let scale: u64 = match decimals {
-        0 => 1,
-        1 => 10,
-        _ => 100,
-    };
-    let clean = if val.is_finite() { val } else { 0.0 };
-    let negative = clean < 0.0;
-    let scaled = ((clean.abs() as f64) * (scale as f64)).round() as u64;
-    let mut int_part = scaled / scale;
-    let frac = scaled % scale;
-
-    if decimals >= 2 {
-        tmp[len] = b'0' + (frac % 10) as u8;
-        len += 1;
-        tmp[len] = b'0' + ((frac / 10) % 10) as u8;
-        len += 1;
-        tmp[len] = b'.';
-        len += 1;
-    } else if decimals == 1 {
-        tmp[len] = b'0' + (frac % 10) as u8;
-        len += 1;
-        tmp[len] = b'.';
-        len += 1;
-    }
-
-    loop {
-        tmp[len] = b'0' + (int_part % 10) as u8;
-        len += 1;
-        int_part /= 10;
-        if int_part == 0 {
-            break;
-        }
-    }
-    if negative && scaled > 0 {
-        tmp[len] = b'-';
-        len += 1;
-    }
-    for _ in len..min_width {
-        out.push(' ');
-    }
-    while len > 0 {
-        len -= 1;
-        out.push(tmp[len] as char);
-    }
-}
-
-fn draw_telemetry_card(b: &mut HudBuilder<'_>, hud: &HudState, s: f32) {
+fn draw_telemetry_card(b: &mut HudBuilder<'_>, hud: &HudState) {
+    const OPS: [Op; 2] = [
+        op_panel(
+            0.0,
+            0.0,
+            264.0,
+            130.0,
+            GLASS_DARK,
+            GREEN_ACCENT,
+            0,
+            BOX_PANEL,
+        ),
+        op_rect(0, 10.0, 1.0, 244.0, 2.0, GREEN_ACCENT, 0, 1.0),
+    ];
+    const ROWS: [(&str, u32, usize); 7] = [
+        ("TELEMETRY [F3]", GREEN_ACCENT, 0),
+        ("FPS ~51   FRAME ~52 MS", TEXT_WHITE, 0),
+        ("P50 ~41  P95 ~41  P99 ~41", TEXT_MUTED, 2),
+        ("SIM ~42 MS   RND ~42 MS", TEXT_MUTED, 5),
+        ("DRAWS ~30    INST ~50", CYAN_ACCENT, 7),
+        ("ALT ~50M   [~s]", 0, 9),
+        ("POS ~00, ~00, ~00", TEXT_MUTED, 10),
+    ];
     let t = &hud.telemetry_snapshot;
-    let x = 16.0 * s;
-    let y = 16.0 * s;
-    let w = 266.0 * s;
-    let h = 132.0 * s;
+    b.run_ops(14.0, 14.0, 0, &OPS);
 
-    b.glass_panel(x, y, w, h, 6.0 * s, GREEN_ACCENT);
-    b.rect(
-        x + 2.0 * s,
-        y + 1.0,
-        w - 4.0 * s,
-        2.5 * s,
-        GREEN_ACCENT,
-        1.0,
-    );
-    b.text(
-        x + 10.0 * s,
-        y + 9.0 * s,
-        1.25 * s,
-        GREEN_ACCENT,
-        "TELEMETRY [F3]",
-    );
-
-    let sc = 1.15 * s;
-    let mut row_y = y + 27.0 * s;
-    let step = 16.5 * s;
-
-    b.buf.clear();
-    b.buf.push_str("FPS ");
-    push_hud_fixed(&mut b.buf, t.fps, 1, 5);
-    b.buf.push_str("   FRAME ");
-    push_hud_fixed(&mut b.buf, t.frame_ms, 2, 5);
-    b.buf.push_str(" MS");
-    let l1 = b.buf.clone();
-    b.text(x + 10.0 * s, row_y, sc, TEXT_WHITE, &l1);
-    row_y += step;
-
-    b.buf.clear();
-    b.buf.push_str("P50 ");
-    push_hud_fixed(&mut b.buf, t.p50_ms, 1, 4);
-    b.buf.push_str("  P95 ");
-    push_hud_fixed(&mut b.buf, t.p95_ms, 1, 4);
-    b.buf.push_str("  P99 ");
-    push_hud_fixed(&mut b.buf, t.p99_ms, 1, 4);
-    let l2 = b.buf.clone();
-    b.text(x + 10.0 * s, row_y, sc, TEXT_MUTED, &l2);
-    row_y += step;
-
-    b.buf.clear();
-    b.buf.push_str("SIM ");
-    push_hud_fixed(&mut b.buf, t.sim_ms, 2, 4);
-    b.buf.push_str(" MS   RND ");
-    push_hud_fixed(&mut b.buf, t.render_ms, 2, 4);
-    b.buf.push_str(" MS");
-    let l3 = b.buf.clone();
-    b.text(x + 10.0 * s, row_y, sc, TEXT_MUTED, &l3);
-    row_y += step;
-
-    b.buf.clear();
-    let _ = write!(
-        b.buf,
-        "DRAWS {:>3}    INST {:>5}",
-        t.draw_calls, t.instances
-    );
-    let l4 = b.buf.clone();
-    b.text(x + 10.0 * s, row_y, sc, CYAN_ACCENT, &l4);
-    row_y += step;
-
-    b.buf.clear();
-    b.buf.push_str("ALT ");
-    push_hud_fixed(&mut b.buf, t.altitude_m, 0, 5);
-    b.buf.push_str("M   [");
-    b.buf.push_str(t.regime.label());
-    b.buf.push(']');
-    let l5 = b.buf.clone();
-    b.text(x + 10.0 * s, row_y, sc, regime_badge_color(t.regime), &l5);
-    row_y += step;
-
-    b.buf.clear();
-    b.buf.push_str("POS ");
-    push_hud_fixed(&mut b.buf, t.player_pos.x, 0, 0);
-    b.buf.push_str(", ");
-    push_hud_fixed(&mut b.buf, t.player_pos.y, 0, 0);
-    b.buf.push_str(", ");
-    push_hud_fixed(&mut b.buf, t.player_pos.z, 0, 0);
-    let l6 = b.buf.clone();
-    b.text(x + 10.0 * s, row_y, sc, TEXT_MUTED, &l6);
+    let vals = [
+        t.fps,
+        t.frame_ms,
+        t.p50_ms,
+        t.p95_ms,
+        t.p99_ms,
+        t.sim_ms,
+        t.render_ms,
+        t.draw_calls as f32,
+        t.instances as f32,
+        t.altitude_m,
+        t.player_pos.x,
+        t.player_pos.y,
+        t.player_pos.z,
+    ];
+    for (i, &(pat, c, off)) in ROWS.iter().enumerate() {
+        b.fmt_txt(
+            24.0,
+            23.5 + (i as f32) * 16.5,
+            if c == 0 {
+                ALT_BANDS[regime_idx(t.regime)].2
+            } else {
+                c
+            },
+            if i == 0 { S12 } else { S11 },
+            pat,
+            vals.get(off..).unwrap_or(&[]),
+            t.regime.label(),
+        );
+    }
 }
 
-fn draw_title_overlay(
-    b: &mut HudBuilder<'_>,
-    _hud: &HudState,
-    width: f32,
-    height: f32,
-    s: f32,
-    time: f32,
-) {
-    let cx = width * 0.5;
-    // Sleek dark cinematic letterbox bars top & bottom with hairline cyan border
-    b.rect(0.0, 0.0, width, 128.0 * s, [0.01, 0.02, 0.05, 0.74], 0.0);
-    b.rect(0.0, 128.0 * s, width, 1.5 * s, [0.24, 0.78, 1.0, 0.35], 0.0);
-    b.rect(
-        0.0,
-        height - 132.0 * s,
-        width,
-        132.0 * s,
-        [0.01, 0.02, 0.05, 0.78],
-        0.0,
-    );
-    b.rect(
-        0.0,
-        height - 133.5 * s,
-        width,
-        1.5 * s,
-        [0.24, 0.78, 1.0, 0.35],
-        0.0,
-    );
+fn draw_title_overlay(b: &mut HudBuilder<'_>) {
+    const OPS: [Op; 5] = [
+        op_rect(F_VW, 0.0, 0.0, 0.0, 126.0, DARK_PILL, 189, 0.0),
+        op_rect(F_VW | F_BOT, 0.0, -130.0, 0.0, 130.0, DARK_PILL, 199, 0.0),
+        op_rect(F_VW, 0.0, 126.0, 0.0, 1.5, CYAN_ACCENT, 97, 0.0),
+        op_rect(F_VW | F_BOT, 0.0, -131.5, 0.0, 1.5, CYAN_ACCENT, 97, 0.0),
+        op_rect(0, -230.0, 68.0, 460.0, 2.25, CYAN_ACCENT, 0, 1.0),
+    ];
+    const TITLE_ROWS: [(f32, u8, u32, &str); 4] = [
+        (24.0, S52, TEXT_WHITE, "ORBITAL FRONT"),
+        (
+            78.0,
+            S15,
+            TEXT_WHITE,
+            "CONTINUOUS SPACE-TO-GROUND COMBINED ARMS",
+        ),
+        (
+            -46.0,
+            S12,
+            TEXT_MUTED,
+            "WASD MOVE/FLY   MOUSE AIM   LMB FIRE   RMB MISSILE   Q ORDNANCE   E BOARD/EXIT   V CAM   F3 STATS",
+        ),
+        (
+            -24.0,
+            S10,
+            TEXT_MUTED,
+            "VANGUARD COALITION VS IRON DOMINION  //  SEAMLESS CANYON TO LOW ORBIT",
+        ),
+    ];
+    let cx = b.vw * 0.5;
+    b.run_ops(cx, 0.0, 0, &OPS);
+    b.draw_centered_rows(0.0, &TITLE_ROWS);
 
-    // Main title emblem
-    let title_y = 26.0 * s;
-    b.text_centered(cx, title_y, 5.2 * s, TEXT_WHITE, "ORBITAL FRONT");
-    // Sleek flanking cyan/gold accent lines
-    b.rect(
-        cx - 230.0 * s,
-        title_y + 44.0 * s,
-        460.0 * s,
-        2.5 * s,
-        CYAN_ACCENT,
-        1.0,
-    );
-    b.text_centered(
+    let cta_col = b.pulse_col(CYAN_ACCENT, false);
+    let cta_y = b.vh - 106.0;
+    b.set_str("[ENTER / CLICK] DEPLOY TO BATTLE");
+    let cta_w = b.text_box(
         cx,
-        title_y + 54.0 * s,
-        1.55 * s,
-        [0.78, 0.90, 1.0, 0.95],
-        "CONTINUOUS SPACE-TO-GROUND COMBINED ARMS",
-    );
-
-    // Pulsing Deploy CTA button (dynamically sized to exact snapped text width + generous padding)
-    let pulse = 0.65 + 0.35 * (time * 3.5).sin();
-    let cta_text = "[ENTER / CLICK] DEPLOY TO BATTLE";
-    let cta_scale = snap_text_scale(1.8 * s);
-    let cta_w = measure_text(cta_text, cta_scale) + 48.0 * s;
-    let cta_h = 40.0 * s;
-    let cta_x = cx - cta_w * 0.5;
-    let cta_y = height - 108.0 * s;
-    b.rect(
-        cta_x,
         cta_y,
-        cta_w,
-        cta_h,
-        [0.05, 0.14, 0.26, 0.88],
-        6.0 * s,
-    );
-    b.rect_outline(
-        cta_x,
-        cta_y,
-        cta_w,
-        cta_h,
-        [0.32, 0.84, 1.0, 0.65 + 0.35 * pulse],
-        6.0 * s,
-        2.0 * s,
-    );
-    b.text_centered(
-        cx,
-        cta_y + (cta_h - GLYPH_H * cta_scale) * 0.5,
-        cta_scale,
+        40.0,
+        48.0,
+        0x0A24_42E0,
+        cta_col,
         TEXT_WHITE,
-        cta_text,
+        tb_meta(BOX_PANEL, ALIGN_CENTER, 14),
     );
-
-    // Concise keybind strip
-    b.text_centered(
-        cx,
-        height - 46.0 * s,
-        1.25 * s,
-        TEXT_MUTED,
-        "WASD MOVE/FLY   MOUSE AIM   LMB FIRE   RMB MISSILE   E BOARD/EXIT   V CAM   1-4 CLASS   F3 STATS",
-    );
-    b.text_centered(
-        cx,
-        height - 24.0 * s,
-        1.1 * s,
-        [0.45, 0.72, 0.95, 0.80],
-        "VANGUARD COALITION VS IRON DOMINION  //  SEAMLESS CANYON TO LOW ORBIT",
-    );
+    b.rbox(cx - cta_w * 0.5, cta_y, cta_w, 40.0, cta_col, 5.0, 1.75);
 }
 
-fn draw_respawn_overlay(b: &mut HudBuilder<'_>, hud: &HudState, width: f32, height: f32, s: f32) {
-    let cx = width * 0.5;
-    let cy = height * 0.5;
-    let pw = 560.0 * s;
-    let ph = 256.0 * s;
-    let px = cx - pw * 0.5;
-    let py = cy - ph * 0.5 + 16.0 * s;
-
-    b.rect(0.0, 0.0, width, height, [0.01, 0.02, 0.05, 0.48], 0.0);
-    b.glass_panel(px, py, pw, ph, 8.0 * s, CYAN_ACCENT);
-    b.text_centered(cx, py + 18.0 * s, 2.4 * s, TEXT_WHITE, "REDEPLOYMENT");
-
-    // Class selection row ([1]..[4])
-    b.text_centered(
-        cx,
-        py + 52.0 * s,
-        1.25 * s,
-        TEXT_MUTED,
-        "SELECT INFANTRY CLASS [1-4]",
-    );
-    let card_w = 122.0 * s;
-    let card_h = 54.0 * s;
-    let gap = 10.0 * s;
-    let row_w = card_w * 4.0 + gap * 3.0;
-    let row_x = cx - row_w * 0.5;
-    let row_y = py + 72.0 * s;
-
-    for (i, cls) in InfantryClass::ALL.iter().enumerate() {
-        let x = row_x + (i as f32) * (card_w + gap);
-        let selected = *cls == hud.player_class;
-        let bg = if selected {
-            [0.10, 0.26, 0.44, 0.90]
-        } else {
-            [0.04, 0.08, 0.14, 0.78]
-        };
-        let border = if selected { CYAN_ACCENT } else { GLASS_BORDER };
-        b.rect(x, row_y, card_w, card_h, bg, 5.0 * s);
-        b.rect_outline(
-            x,
-            row_y,
-            card_w,
-            card_h,
-            border,
-            5.0 * s,
-            if selected { 2.0 } else { 1.0 },
-        );
-
-        b.buf.clear();
-        let _ = write!(b.buf, "[{}] {}", i + 1, cls.name());
-        let cname = b.buf.clone();
-        b.text_centered(
-            x + card_w * 0.5,
-            row_y + 12.0 * s,
-            1.25 * s,
-            if selected { TEXT_WHITE } else { TEXT_MUTED },
-            &cname,
-        );
-        b.buf.clear();
-        let _ = write!(
-            b.buf,
-            "HP {} SHD {}",
-            cls.max_health() as i32,
-            cls.max_shield() as i32
-        );
-        let stats = b.buf.clone();
-        b.text_centered(
-            x + card_w * 0.5,
-            row_y + 32.0 * s,
-            1.05 * s,
+fn draw_respawn_overlay(b: &mut HudBuilder<'_>, hud: &HudState) {
+    const OPS: [Op; 2] = [
+        op_rect(F_VW | F_VH, 0.0, 0.0, 0.0, 0.0, DARK_PILL, 122, 0.0),
+        op_panel(
+            -280.0,
+            0.0,
+            560.0,
+            254.0,
+            GLASS_DARK,
             CYAN_ACCENT,
-            &stats,
+            0,
+            BOX_PANEL,
+        ),
+    ];
+    const HDR: [(f32, u8, u32, &str); 2] = [
+        (18.0, S25, TEXT_WHITE, "REDEPLOYMENT"),
+        (52.0, S12, TEXT_MUTED, "SELECT INFANTRY CLASS [1-4]"),
+    ];
+    const LABELS: [&str; 4] = ["[1] TROOPER", "[2] HEAVY", "[3] MARKSMAN", "[4] ENGINEER"];
+    let (cx, py) = (b.vw * 0.5, b.vh * 0.5 - 109.0);
+    b.run_ops(cx, py, 0, &OPS);
+    b.draw_centered_rows(py, &HDR);
+
+    let (row_x, row_y) = (cx - 259.0, py + 72.0);
+    for (i, cls) in InfantryClass::ALL.iter().enumerate() {
+        let x = row_x + (i as f32) * 132.0;
+        let (acc, bg, tc) = if *cls == hud.player_class {
+            (CYAN_ACCENT, 0x1A42_70E6, TEXT_WHITE)
+        } else {
+            (GLASS_BORDER, TRACK_BG, TEXT_MUTED)
+        };
+        b.box_ui(x, row_y, 122.0, 54.0, bg, acc, BOX_PANEL);
+        b.txt(x + 61.0, row_y + 12.0, tc, LABELS[i], S12 | ALIGN_CENTER);
+        b.fmt_txt(
+            x + 61.0,
+            row_y + 32.0,
+            CYAN_ACCENT,
+            S10 | ALIGN_CENTER,
+            "HP ~00 SHD ~00",
+            &[cls.max_health(), cls.max_shield()],
+            "",
         );
     }
 
-    // Spawn Command Post status
     let cp_name = hud
         .command_posts
         .get(hud.selected_spawn_cp)
         .map(|cp| cp.name)
         .unwrap_or("VANGUARD FORWARD BASE");
-    b.buf.clear();
-    let _ = write!(b.buf, "SPAWN ZONE [LEFT/RIGHT]: {cp_name}");
-    let sp_str = b.buf.clone();
-    b.text_centered(cx, py + 148.0 * s, 1.35 * s, VANGUARD_BLUE, &sp_str);
+    b.fmt_txt(
+        cx,
+        py + 146.0,
+        VANGUARD_BLUE,
+        S12 | ALIGN_CENTER,
+        "SPAWN ZONE [LEFT/RIGHT]: ~s",
+        &[],
+        cp_name,
+    );
 
-    // Countdown or Ready Deploy prompt
-    let cta_y = py + 188.0 * s;
+    let cta_y = py + 186.0;
     if hud.respawn_timer > 0.05 {
-        b.buf.clear();
-        b.buf.push_str("REDEPLOY READY IN ");
-        push_hud_fixed(&mut b.buf, hud.respawn_timer, 1, 0);
-        b.buf.push('S');
-        let wait_str = b.buf.clone();
-        b.text_centered(cx, cta_y + 8.0 * s, 1.75 * s, AMBER_ACCENT, &wait_str);
-    } else {
-        b.rect(
-            cx - 140.0 * s,
-            cta_y,
-            280.0 * s,
-            36.0 * s,
-            [0.08, 0.24, 0.42, 0.90],
-            5.0 * s,
-        );
-        b.rect_outline(
-            cx - 140.0 * s,
-            cta_y,
-            280.0 * s,
-            36.0 * s,
-            CYAN_ACCENT,
-            5.0 * s,
-            1.8,
-        );
-        b.text_centered(
+        b.num1(
             cx,
-            cta_y + 11.0 * s,
-            1.65 * s,
+            cta_y + 8.0,
+            AMBER_ACCENT,
+            S17 | ALIGN_CENTER,
+            "REDEPLOY READY IN ~01S",
+            hud.respawn_timer,
+        );
+    } else {
+        b.set_str("[ENTER / SPACE] DEPLOY");
+        b.text_box(
+            cx,
+            cta_y,
+            36.0,
+            98.0,
+            0x143D_6BE6,
+            CYAN_ACCENT,
             TEXT_WHITE,
-            "[ENTER / SPACE] DEPLOY",
+            tb_meta(BOX_PANEL, ALIGN_CENTER, 12),
         );
     }
 }
 
-fn draw_endgame_overlay(b: &mut HudBuilder<'_>, hud: &HudState, width: f32, height: f32, s: f32) {
-    let cx = width * 0.5;
-    let cy = height * 0.5;
-    let victory = hud.game_phase == GamePhase::Victory;
-    let accent = if victory { VANGUARD_BLUE } else { DOMINION_RED };
+fn draw_endgame_overlay(b: &mut HudBuilder<'_>, hud: &HudState) {
+    const OPS: [Op; 4] = [
+        op_rect(F_VW | F_VH, 0.0, 0.0, 0.0, 0.0, DARK_PILL, 140, 0.0),
+        op_rect(F_VW, 0.0, 0.0, 0.0, 210.0, GLASS_DARK, 0, 0.0),
+        op_rect(F_VW, 0.0, 0.0, 0.0, 3.0, 0, 0, 0.0),
+        op_rect(F_VW, 0.0, 207.0, 0.0, 3.0, 0, 0, 0.0),
+    ];
+    const END_CFG: [(u32, &str, &str); 2] = [
+        (DOMINION_RED, "DEFEAT", "IRON DOMINION OVERRAN THE SECTOR"),
+        (
+            VANGUARD_BLUE,
+            "VICTORY",
+            "VANGUARD COALITION SECURED THE ORBITAL FRONT",
+        ),
+    ];
+    const END_ROWS: [(f32, u8, u32, &str, usize); 3] = [
+        (96.0, S17, TEXT_WHITE, "VANGUARD ~00  -  ~00 DOMINION", 0),
+        (
+            130.0,
+            S13,
+            CYAN_ACCENT,
+            "KILLS: ~00    CAPTURES: ~00    SUBSYSTEMS: ~00",
+            2,
+        ),
+        (168.0, S16, AMBER_ACCENT, "[R / ENTER] PLAY AGAIN", 0),
+    ];
+    let (cx, by) = (b.vw * 0.5, b.vh * 0.5 - 105.0);
+    let (accent, title, sub) = END_CFG[usize::from(hud.game_phase == GamePhase::Victory)];
+    b.run_ops(0.0, by, accent, &OPS);
 
-    b.rect(0.0, 0.0, width, height, [0.01, 0.02, 0.05, 0.55], 0.0);
-    let bh = 210.0 * s;
-    let by = cy - bh * 0.5;
-    b.rect(0.0, by, width, bh, GLASS_DARK, 0.0);
-    b.rect(0.0, by, width, 3.0 * s, accent, 0.0);
-    b.rect(0.0, by + bh - 3.0 * s, width, 3.0 * s, accent, 0.0);
-
-    let title = if victory { "VICTORY" } else { "DEFEAT" };
-    let subtitle = if victory {
-        "VANGUARD COALITION SECURED THE ORBITAL FRONT"
-    } else {
-        "IRON DOMINION OVERRAN THE SECTOR"
-    };
-    b.text_centered(cx, by + 22.0 * s, 4.4 * s, accent, title);
-    b.text_centered(cx, by + 64.0 * s, 1.5 * s, TEXT_WHITE, subtitle);
-
-    b.buf.clear();
-    let _ = write!(
-        b.buf,
-        "VANGUARD {}  -  {} DOMINION",
-        hud.vanguard_tickets.max(0),
-        hud.dominion_tickets.max(0)
-    );
-    let score = b.buf.clone();
-    b.text_centered(cx, by + 96.0 * s, 1.8 * s, TEXT_WHITE, &score);
-
-    b.buf.clear();
-    let _ = write!(
-        b.buf,
-        "KILLS: {}    CAPTURES: {}    SUBSYSTEMS: {}",
-        hud.player_kills, hud.player_captures, hud.player_subsystems_destroyed
-    );
-    let stats = b.buf.clone();
-    b.text_centered(cx, by + 130.0 * s, 1.4 * s, CYAN_ACCENT, &stats);
-
-    b.text_centered(
-        cx,
-        by + 168.0 * s,
-        1.65 * s,
-        AMBER_ACCENT,
-        "[R / ENTER] PLAY AGAIN",
-    );
+    b.txt(cx, by + 22.0, accent, title, S45 | ALIGN_CENTER);
+    b.txt(cx, by + 64.0, TEXT_WHITE, sub, S15 | ALIGN_CENTER);
+    let vals = [
+        hud.vanguard_tickets.max(0) as f32,
+        hud.dominion_tickets.max(0) as f32,
+        hud.player_kills as f32,
+        hud.player_captures as f32,
+        hud.player_subsystems_destroyed as f32,
+    ];
+    for &(dy, sa, col, pat, off) in &END_ROWS {
+        b.fmt_txt(
+            cx,
+            by + dy,
+            col,
+            sa | ALIGN_CENTER,
+            pat,
+            vals.get(off..).unwrap_or(&[]),
+            "",
+        );
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::math::Vec2;
-    use crate::types::{CommandPostHud, KillFeedEntry, RadarBlip, SubsystemHud};
+    use crate::math::{FRAC_PI_2, Vec2};
+    use crate::types::{
+        CombatAlert, CommandPostHud, DamageIndicator, KillFeedEntry, OffscreenMarker, RadarBlip,
+        ScorePopup, SubsystemHud,
+    };
 
     fn rich_playing_hud() -> HudState {
         let mut hud = HudState {
@@ -1822,22 +2514,42 @@ mod tests {
             in_ship: true,
             speed: 245.0,
             altitude: 1420.0,
+            vertical_speed: 185.0,
+            throttle: 0.92,
+            is_boosting: true,
+            camera_yaw_rad: 0.72,
+            camera_pitch_rad: 0.34,
+            ship_roll_rad: -0.25,
             regime: AltitudeRegime::CloudDeck,
             boost: 0.72,
             weapon_heat: 0.45,
             missile_lock: 0.98,
             hit_marker: 0.8,
+            vanguard_ticket_bleed: false,
+            dominion_ticket_bleed: true,
+            velocity_screen_pos: Some(Vec2::new(0.48, 0.53)),
             target_screen_pos: Some(Vec2::new(0.54, 0.46)),
             lead_pip_screen_pos: Some(Vec2::new(0.57, 0.44)),
-            interact_prompt: Some("[E] BOARD VANGUARD INTERCEPTOR".to_string()),
+            target_info: Some(TargetInfoHud {
+                name: "DOMINION INTERCEPTOR",
+                faction: Faction::Dominion,
+                health_frac: 0.72,
+                shield_frac: 0.40,
+                distance_m: 318.0,
+                closing_speed: 142.0,
+                is_subsystem: false,
+            }),
+            interact_prompt: Some("[E] LAND IN HANGAR".to_string()),
             show_telemetry: true,
             radar_range: 1800.0,
+            secondary_name: "CONCUSSION MISSILE",
+            cursor_locked: true,
             ..HudState::default()
         };
         hud.command_posts.push(CommandPostHud {
             id: 2,
             name: "CENTRAL CITADEL",
-            world_pos: Vec3::new(0.0, 58.0, 0.0),
+            world_pos: Vec3::new(120.0, 58.0, -180.0),
             screen_pos: Some(Vec3::new(0.5, 0.65, 0.3)),
             owner: Faction::Vanguard,
             capture_progress: 0.6,
@@ -1858,6 +2570,28 @@ mod tests {
             rel_y: 180.0,
             faction: Faction::Dominion,
             kind: RadarBlipKind::Starfighter,
+        });
+        hud.damage_indicators.push(DamageIndicator {
+            rel_angle_rad: FRAC_PI_2,
+            intensity: 0.85,
+        });
+        hud.offscreen_markers.push(OffscreenMarker {
+            angle_rad: 1.2,
+            faction: Faction::Dominion,
+            kind: OffscreenMarkerKind::LockedTarget,
+            label: "HOSTILE FIGHTER",
+            distance_m: 410.0,
+        });
+        hud.combat_alerts.push(CombatAlert {
+            text: "ATMOSPHERIC RE-ENTRY",
+            severity: AlertSeverity::Warning,
+            pulse: 0.8,
+        });
+        hud.score_popups.push(ScorePopup {
+            text: "ELIMINATION",
+            points: 100,
+            age_sec: 0.4,
+            faction: Faction::Vanguard,
         });
         hud.kill_feed.push(KillFeedEntry {
             text: "VANGUARD PILOT DESTROYED IDS TURRETS".to_string(),
@@ -1880,14 +2614,11 @@ mod tests {
             let mut hud = rich_playing_hud();
             hud.game_phase = phase;
             build_hud_quads(&hud, Vec3::ZERO, 1280.0, 720.0, 2.5, &mut quads);
-            assert!(
-                quads.len() > 20,
-                "phase {phase:?} should generate rich HUD quads, got {}",
-                quads.len()
-            );
+            assert!(quads.len() > 20 && quads.len() < 1800);
             for q in &quads {
                 assert!(q.rect.iter().all(|v| v.is_finite()));
                 assert!(q.color.iter().all(|v| v.is_finite()));
+                assert!(q.params.iter().all(|v| v.is_finite()));
             }
         }
     }
@@ -1910,6 +2641,143 @@ mod tests {
     }
 
     #[test]
+    fn dynamic_starfighter_elements_emit_arcs_horizon_and_target_card() {
+        let hud = rich_playing_hud();
+        let mut quads = Vec::new();
+        build_hud_quads(&hud, Vec3::ZERO, 1280.0, 720.0, 2.5, &mut quads);
+
+        let angled_arcs = quads
+            .iter()
+            .filter(|q| {
+                q.params[0] == HUD_MODE_CIRCLE && q.params[2] > 0.002 && q.params[3].abs() > 0.01
+            })
+            .count();
+        assert!(
+            angled_arcs >= 8,
+            "expected >= 8 angled arcs, got {angled_arcs}"
+        );
+
+        let lines = quads
+            .iter()
+            .filter(|q| q.params[0] == HUD_MODE_LINE)
+            .count();
+        assert!(lines >= 50, "expected >= 50 lines, got {lines}");
+    }
+
+    #[test]
+    fn infantry_capture_widget_pad_cue_and_damage_arcs_emit_cleanly() {
+        let mut hud = HudState {
+            game_phase: GamePhase::Playing,
+            in_ship: false,
+            player_health: 82.0,
+            player_shield: 24.0,
+            weapon_heat: 0.48,
+            stamina: 0.72,
+            ads_factor: 0.4,
+            fire_bloom: 0.35,
+            can_switch_class: true,
+            nearest_pad_dist: Some(84.0),
+            nearest_pad_angle_rad: -0.75,
+            active_capture: Some(ActiveCaptureHud {
+                cp_id: 2,
+                name: "CENTRAL CITADEL",
+                owner: Faction::Neutral,
+                progress: 0.64,
+                contested: true,
+                friendly_count: 3,
+                enemy_count: 2,
+            }),
+            target_info: Some(TargetInfoHud {
+                name: "DOMINION HEAVY",
+                faction: Faction::Dominion,
+                health_frac: 0.65,
+                shield_frac: 0.30,
+                distance_m: 44.0,
+                closing_speed: 6.0,
+                is_subsystem: false,
+            }),
+            ..HudState::default()
+        };
+        hud.damage_indicators.push(DamageIndicator {
+            rel_angle_rad: 1.1,
+            intensity: 0.9,
+        });
+        hud.score_popups.push(ScorePopup {
+            text: "ELIMINATION",
+            points: 100,
+            age_sec: 0.3,
+            faction: Faction::Vanguard,
+        });
+
+        let mut base = HudState {
+            game_phase: GamePhase::Playing,
+            in_ship: false,
+            ..HudState::default()
+        };
+        let mut q_base = Vec::new();
+        let mut q_rich = Vec::new();
+        build_hud_quads(&base, Vec3::ZERO, 1280.0, 720.0, 1.5, &mut q_base);
+        build_hud_quads(&hud, Vec3::ZERO, 1280.0, 720.0, 1.5, &mut q_rich);
+        assert!(q_rich.len() > q_base.len() + 60);
+        assert!(q_rich.len() < 1800);
+
+        let alts = [0.0, 160.0, 900.0, 1700.0, 3000.0, 4200.0];
+        for w in alts.windows(2) {
+            assert!(altitude_to_ribbon_t(w[1]) > altitude_to_ribbon_t(w[0]));
+        }
+
+        base.dominion_ticket_bleed = true;
+        let mut q_bleed = Vec::new();
+        build_hud_quads(&base, Vec3::ZERO, 1280.0, 720.0, 1.5, &mut q_bleed);
+        assert!(q_bleed.len() > q_base.len());
+    }
+
+    #[test]
+    fn offscreen_top_marker_avoids_overlapping_active_combat_alert() {
+        let mut hud = HudState {
+            game_phase: GamePhase::Playing,
+            in_ship: true,
+            ..HudState::default()
+        };
+        hud.combat_alerts.push(CombatAlert {
+            text: "ATMOSPHERIC RE-ENTRY",
+            severity: AlertSeverity::Warning,
+            pulse: 0.8,
+        });
+        hud.offscreen_markers.push(OffscreenMarker {
+            angle_rad: 0.0,
+            faction: Faction::Dominion,
+            kind: OffscreenMarkerKind::CapitalCruiser,
+            label: "IDS SOVEREIGN",
+            distance_m: 2700.0,
+        });
+        let mut quads = Vec::new();
+        build_hud_quads(&hud, Vec3::ZERO, 1280.0, 720.0, 1.0, &mut quads);
+
+        let alert_bottom = quads
+            .iter()
+            .find(|q| {
+                q.params[0] == HUD_MODE_RECT && (q.rect[1] - 108.0).abs() < 1.0 && q.rect[3] > 18.0
+            })
+            .map(|q| q.rect[1] + q.rect[3])
+            .expect("combat alert banner");
+        let marker_top = quads
+            .iter()
+            .find(|q| {
+                q.params[0] == HUD_MODE_RECT
+                    && q.params[2] == 0.0
+                    && q.rect[2] > 40.0
+                    && (q.rect[3] - 13.0).abs() < 0.5
+            })
+            .map(|q| q.rect[1])
+            .expect("offscreen marker label box");
+        assert!(
+            marker_top >= alert_bottom + 8.0,
+            "offscreen marker ({marker_top}) must sit cleanly below combat alert ({alert_bottom})"
+        );
+    }
+
+    #[test]
     fn title_cta_box_contains_all_glyphs_without_overflow() {
         let hud = HudState {
             game_phase: GamePhase::Title,
@@ -1918,7 +2786,6 @@ mod tests {
         let mut quads = Vec::new();
         build_hud_quads(&hud, Vec3::ZERO, 1280.0, 720.0, 1.0, &mut quads);
 
-        // Locate the outlined CTA button rect (mode 0, thickness > 1.5, y > 550)
         let cta = quads
             .iter()
             .find(|q| {
@@ -1929,7 +2796,6 @@ mod tests {
             })
             .expect("title CTA button outline");
 
-        // Every glyph vertically inside the CTA button must fit cleanly within its horizontal bounds
         let mut inside_glyphs = 0usize;
         for q in &quads {
             if q.params[0] == HUD_MODE_GLYPH
@@ -1937,42 +2803,39 @@ mod tests {
                 && q.rect[1] + q.rect[3] <= cta.rect[1] + cta.rect[3]
             {
                 inside_glyphs += 1;
-                assert!(
-                    q.rect[0] >= cta.rect[0] + 8.0,
-                    "CTA glyph left overflow: {} < {}",
-                    q.rect[0],
-                    cta.rect[0]
-                );
-                assert!(
-                    q.rect[0] + q.rect[2] <= cta.rect[0] + cta.rect[2] - 8.0,
-                    "CTA glyph right overflow: {} > {}",
-                    q.rect[0] + q.rect[2],
-                    cta.rect[0] + cta.rect[2]
-                );
+                assert!(q.rect[0] >= cta.rect[0] + 8.0);
+                assert!(q.rect[0] + q.rect[2] <= cta.rect[0] + cta.rect[2] - 8.0);
             }
         }
         assert!(inside_glyphs >= 20, "expected CTA button glyphs");
     }
 
     #[test]
-    fn push_hud_fixed_matches_standard_width_and_decimals() {
-        let mut s = String::new();
-        push_hud_fixed(&mut s, 451.4, 1, 5);
-        assert_eq!(s, "451.4");
-        s.clear();
-        push_hud_fixed(&mut s, 2.202, 2, 5);
-        assert_eq!(s, " 2.20");
-        s.clear();
-        push_hud_fixed(&mut s, 0.05, 2, 4);
-        assert_eq!(s, "0.05");
-        s.clear();
-        push_hud_fixed(&mut s, 128.0, 0, 5);
-        assert_eq!(s, "  128");
-        s.clear();
-        push_hud_fixed(&mut s, -42.4, 0, 0);
-        assert_eq!(s, "-42");
-        s.clear();
-        push_hud_fixed(&mut s, f32::NAN, 1, 4);
-        assert_eq!(s, " 0.0");
+    fn fmt_fixed_bytes_formats_floats_and_integers_accurately() {
+        let fmt = |v: f32, d: u8, w: usize, plus: bool, zpad: bool| {
+            let mut b = StrBuf::new();
+            fmt_fixed_bytes(&mut b, v, d, w, plus, zpad);
+            core::str::from_utf8(b.as_bytes()).unwrap().to_string()
+        };
+        assert_eq!(fmt(451.4, 1, 5, false, false), "451.4");
+        assert_eq!(fmt(2.202, 2, 5, false, false), " 2.20");
+        assert_eq!(fmt(0.05, 2, 4, false, false), "0.05");
+        assert_eq!(fmt(128.0, 0, 5, false, false), "  128");
+        assert_eq!(fmt(-42.4, 0, 0, false, false), "-42");
+        assert_eq!(fmt(f32::NAN, 1, 4, false, false), " 0.0");
+        assert_eq!(fmt(45.0, 0, 3, false, true), "045");
+        assert_eq!(fmt(142.0, 0, 0, true, false), "+142");
+        assert_eq!(fmt(-265.0, 0, 0, true, false), "-265");
+        assert_eq!(fmt(0.0, 0, 0, true, false), "0");
+
+        let mut quads = Vec::new();
+        let mut hb = HudBuilder::new(&mut quads, 1280.0, 720.0, 0.0);
+        hb.fmt_buf("DRAWS ~30    INST ~50", &[22.0, 530.0], "");
+        assert_eq!(
+            core::str::from_utf8(hb.buf.as_bytes()).unwrap(),
+            "DRAWS  22    INST   530"
+        );
+        hb.fmt_buf("~z", &[45.0], "");
+        assert_eq!(core::str::from_utf8(hb.buf.as_bytes()).unwrap(), "045");
     }
 }

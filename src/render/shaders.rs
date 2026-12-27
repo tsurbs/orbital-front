@@ -213,17 +213,16 @@ float3 srgb=pow(max(aces_filmic(col*0.92),float3(0.0)),float3(1.0/2.2));
 float dmg=saturate(u.fx_params.y);
 if(dmg>0.005){srgb=mix(srgb,float3(0.95,0.08,0.06),saturate(smoothstep(0.35,1.18,r)*dmg*0.75));}
 return float4(saturate(srgb+(hash21(in.position.xy)-0.5)*(1.0/255.0)),1.0);}
-struct HudOut{float4 position [[position]];float2 local_uv;float2 px_size;float2 font_uv;float4 color;float4 params;};
-constant float2 QUAD_CORNERS[6]={float2(0,0),float2(0,1),float2(1,0),float2(1,0),float2(0,1),float2(1,1)};
-vertex HudOut vs_hud(const device HudQuad* quads [[buffer(0)]],constant FrameUniforms& u [[buffer(1)]],uint vid [[vertex_id]],uint iid [[instance_id]]){
-HudQuad q=quads[iid];float2 c=QUAD_CORNERS[vid];float2 px,psz,luv=c;
-if(q.params.x>3.5){float2 p0=q.rect.xy,d=q.rect.zw-p0;float len=max(length(d),0.001);float2 dr=d/len,nm=float2(-dr.y,dr.x);float hw=q.params.y+1.25;float al=mix(-1.25,len+1.25,c.x),ac=mix(-hw,hw,c.y);px=p0+dr*al+nm*ac;psz=float2(len,q.params.y);luv=float2(al,ac);}else{px=q.rect.xy+c*q.rect.zw;psz=q.rect.zw;}
-HudOut o;o.position=float4((px.x*u.screen_params.z)*2.0-1.0,1.0-(px.y*u.screen_params.w)*2.0,0,1);o.local_uv=luv;o.px_size=psz;o.font_uv=mix(q.uv_rect.xy,q.uv_rect.zw,c);o.color=q.color;o.params=q.params;return o;}
+struct HudOut{float4 position [[position]];float2 lu;float2 ps;float2 fu;float4 co;float4 pr;};
+vertex HudOut vs_hud(const device HudQuad* qs [[buffer(0)]],constant FrameUniforms& u [[buffer(1)]],uint vid [[vertex_id]],uint iid [[instance_id]]){
+HudQuad q=qs[iid];float4 r=q.rect,p=q.params;float2 c=float2(float((44u>>vid)&1u),float((50u>>vid)&1u)),px,ps,lu=c;
+if(p.x>3.5){float2 d=r.zw-r.xy;float l=max(length(d),1e-3),hw=p.y+1.25,al=mix(-1.25,l+1.25,c.x),ac=mix(-hw,hw,c.y);float2 dr=d/l;px=r.xy+dr*al+float2(-dr.y,dr.x)*ac;ps=float2(l,p.y);lu=float2(al,ac);}else{px=r.xy+c*r.zw;ps=r.zw;}
+return {float4(px.x*u.screen_params.z*2-1,1-px.y*u.screen_params.w*2,0,1),lu,ps,mix(q.uv_rect.xy,q.uv_rect.zw,c),q.color,p};}
 fragment float4 fs_hud(HudOut in [[stage_in]],texture2d<float> ftex [[texture(0)]]){
-int mode=int(round(in.params.x));float4 col=in.color;
-if(mode==1){constexpr sampler fs(coord::normalized,address::clamp_to_edge,filter::nearest);float g=ftex.sample(fs,in.font_uv).r;float sh=ftex.sample(fs,in.font_uv-float2(1.0/128.0,1.0/48.0)).r*step(1.0/7.0,in.local_uv.y)*in.params.y*0.68;if(g>0.5)return col;if(sh>0.1)return float4(0.01,0.02,0.04,sh*col.a);discard_fragment();}
-else if(mode==0){float2 hs=in.px_size*0.5,p=(in.local_uv-0.5)*in.px_size;float r=min(in.params.y,min(hs.x,hs.y));float2 q=abs(p)-(hs-float2(r));float d=length(max(q,0.0))+min(max(q.x,q.y),0.0)-r;float a=1.0-smoothstep(-0.75,0.75,d);if(in.params.z>0.5)a=saturate(a-(1.0-smoothstep(-0.75,0.75,d+in.params.z)));col.a*=a;if(col.a<0.005)discard_fragment();return col;}
-else if(mode==2){float rad=min(in.px_size.x,in.px_size.y)*0.5;float2 p=(in.local_uv-0.5)*2.0;float d=length(p),aa=max(1.5/max(rad,1.0),0.02);float a=1.0-smoothstep(1.0-aa,1.0+aa,d);if(in.params.y>0.001)a*=smoothstep(in.params.y-aa,in.params.y+aa,d);if(in.params.z>0.001){a*=step(fract(atan2(p.x,-p.y)/6.2831853+1.0),in.params.z);}col.a*=a;if(col.a<0.005)discard_fragment();return col;}
-else if(mode==3){float rad=min(in.px_size.x,in.px_size.y)*0.5;float2 p=abs((in.local_uv-0.5)*2.0);float d=p.x+p.y,aa=max(2.0/max(rad,1.0),0.03);float a=1.0-smoothstep(1.0-aa,1.0+aa,d);if(in.params.y>0.001)a*=smoothstep(in.params.y-aa,in.params.y+aa,d);col.a*=a;if(col.a<0.005)discard_fragment();return col;}
-else{float cx=clamp(in.local_uv.x,0.0,in.px_size.x);float d=length(float2(in.local_uv.x-cx,in.local_uv.y));col.a*=1.0-smoothstep(in.px_size.y-0.75,in.px_size.y+0.75,d);if(col.a<0.005)discard_fragment();return col;}}
+float4 p=in.pr;float2 u=in.lu,s=in.ps;int m=int(round(p.x));float a=1,e=.75;
+if(m==1){constexpr sampler fs(coord::normalized,address::clamp_to_edge,filter::nearest);if(ftex.sample(fs,in.fu).r>.5)return in.co;float sh=ftex.sample(fs,in.fu-float2(1./128,1./48)).r*step(1./7,u.y)*p.y*.68;if(sh>.1)return float4(.01,.02,.04,sh*in.co.a);discard_fragment();}
+else if(m==0){float2 hs=s*.5;float r=min(p.y,min(hs.x,hs.y));float2 q=abs((u-.5)*s)-(hs-r);float d=length(max(q,0.f))+min(max(q.x,q.y),0.f)-r;a=1-smoothstep(-e,e,d);if(p.z>.5)a=saturate(a-(1-smoothstep(-e,e,d+p.z)));}
+else if(m==2||m==3){float rad=min(s.x,s.y)*.5;float2 v=(u-.5)*2;float d=m==2?length(v):abs(v.x)+abs(v.y),aa=max((m==2?1.5:2.0)/max(rad,1.f),m==2?.02:.03);a=1-smoothstep(1-aa,1+aa,d);if(p.y>1e-3)a*=smoothstep(p.y-aa,p.y+aa,d);if(p.z>1e-3&&p.z<.999){float pi=3.1415927,hs=p.z*pi,df=atan2(v.x,-v.y)-(p.w+hs);df-=2*pi*floor((df+pi)/(2*pi));a*=1-smoothstep(-e,e,(abs(df)-hs)*max(d*rad,1.f));}}
+else{a=1-smoothstep(s.y-e,s.y+e,length(float2(u.x-clamp(u.x,0.f,s.x),u.y)));}
+in.co.a*=a;if(in.co.a<5e-3)discard_fragment();return in.co;}
 "#;
