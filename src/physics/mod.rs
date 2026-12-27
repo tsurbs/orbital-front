@@ -3,6 +3,8 @@
 pub mod primitives;
 pub mod solver;
 pub mod terrain;
+#[cfg(test)]
+mod tests;
 pub mod world_colliders;
 
 pub use primitives::{Contact, Obb, ray_sphere, sphere_sphere_contact};
