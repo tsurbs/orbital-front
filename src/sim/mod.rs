@@ -1062,7 +1062,11 @@ impl Simulation {
 
     #[inline(never)]
     fn closest_friendly_cp_to_center(&self) -> usize {
-        let center = self.world.command_posts[2].position;
+        let center = self
+            .world
+            .command_posts
+            .get(2)
+            .map_or(Vec3::ZERO, |c| c.position);
         let mut best: Option<(usize, f32)> = None;
         for (i, cp) in self.world.command_posts.iter().enumerate() {
             if cp.owner != Faction::Vanguard {
@@ -1073,7 +1077,7 @@ impl Simulation {
                 best = Some((i, d));
             }
         }
-        best.map(|(i, _)| i).unwrap_or(0)
+        best.map_or(0, |(i, _)| i)
     }
 
     fn ensure_valid_spawn_cp(&mut self) {
@@ -1111,20 +1115,9 @@ impl Simulation {
 
     fn respawn_player(&mut self) {
         self.ensure_valid_spawn_cp();
-        let cp_pos = self.world.command_posts[self.selected_spawn_cp].position;
-        let focus = if self.selected_spawn_cp == 2 {
-            self.world.command_posts[4].position
-        } else {
-            self.world.command_posts[2].position
-        };
-        let pref_dir = Vec3::new(focus.x - cp_pos.x, 0.0, focus.z - cp_pos.z).normalize_or_zero();
-        let spawn = self.world.safe_spawn_point_for_cp(
-            self.selected_spawn_cp,
-            pref_dir,
-            Faction::Vanguard,
-            self.time,
-        );
-        let to_c = Vec3::new(focus.x - spawn.x, 0.0, focus.z - spawn.z).normalize_or_zero();
+        let (spawn, to_c) =
+            self.world
+                .frontline_spawn_for_cp(self.selected_spawn_cp, Faction::Vanguard, self.time);
         let spawn_yaw = if to_c.length_sq() > 1e-4 {
             (-to_c.x).atan2(-to_c.z)
         } else {

@@ -96,24 +96,8 @@ impl AiController {
                     };
                     if can_spawn {
                         let cp_idx = self.pick_spawn_cp(&cp_info, faction);
-                        let focus = if cp_idx == 2 {
-                            if faction == Faction::Vanguard {
-                                cp_info[4].0
-                            } else {
-                                cp_info[0].0
-                            }
-                        } else {
-                            cp_info[2].0
-                        };
-                        let pref_dir = Vec3::new(
-                            focus.x - cp_info[cp_idx].0.x,
-                            0.0,
-                            focus.z - cp_info[cp_idx].0.z,
-                        )
-                        .normalize_or_zero();
-                        let spawn_pos = world.safe_spawn_point_for_cp(
+                        let (spawn_pos, _) = world.frontline_spawn_for_cp(
                             cp_idx,
-                            pref_dir,
                             faction,
                             self.rng.range_f32(0.0, TAU),
                         );

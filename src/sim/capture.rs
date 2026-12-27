@@ -747,22 +747,27 @@ fn stage_troopers(
     face_pos: Option<Vec3>,
     default_yaw: f32,
 ) {
-    let mut placed = 0usize;
-    let count = sim.world.troopers.len();
-    for idx in 0..count {
-        if placed >= spots.len() {
-            break;
-        }
-        if sim.world.troopers[idx].is_player || sim.world.troopers[idx].faction != faction {
-            continue;
-        }
-        let (x, z) = spots[placed];
+    let mut resolved = [Vec3::ZERO; 4];
+    for (dst, &(x, z)) in resolved.iter_mut().zip(spots.iter()) {
         let gy = sim.world.map.terrain_height(x, z);
         let mut pos = sim
             .world
             .resolve_structure_collision(Vec3::new(x, gy, z), 0.9, 1.85);
         pos.y = sim.world.ground_support_y(pos.x, pos.z);
-        let t = &mut sim.world.troopers[idx];
+        *dst = pos;
+    }
+    let mut placed = 0usize;
+    let limit = spots.len().min(resolved.len());
+    for t in &mut sim.world.troopers {
+        if t.is_player || t.faction != faction {
+            continue;
+        }
+        let Some(&pos) = resolved.get(placed) else {
+            break;
+        };
+        if placed >= limit {
+            break;
+        }
         t.alive = true;
         t.in_ship_id = None;
         t.position = pos;

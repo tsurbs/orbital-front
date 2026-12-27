@@ -367,6 +367,37 @@ impl World {
         self.safe_spawn_point_for_cp(fallback_cp, preferred_dir, faction, seed_angle)
     }
 
+    /// Computes a safe, enemy-aware spawn point and forward facing direction at `cp_idx`.
+    #[inline(never)]
+    pub fn frontline_spawn_for_cp(
+        &self,
+        cp_idx: usize,
+        faction: Faction,
+        rng_seed_angle: f32,
+    ) -> (Vec3, Vec3) {
+        let Some(cp) = self
+            .command_posts
+            .get(cp_idx)
+            .or(self.command_posts.first())
+        else {
+            return (Vec3::ZERO, Vec3::NEG_Z);
+        };
+        let focus_idx = if cp_idx == 2 {
+            if faction == Faction::Vanguard { 4 } else { 0 }
+        } else {
+            2
+        };
+        let focus = self
+            .command_posts
+            .get(focus_idx)
+            .map_or(Vec3::ZERO, |c| c.position);
+        let pref_dir =
+            Vec3::new(focus.x - cp.position.x, 0.0, focus.z - cp.position.z).normalize_or_zero();
+        let pos = self.safe_spawn_point_for_cp(cp_idx, pref_dir, faction, rng_seed_angle);
+        let face_dir = Vec3::new(focus.x - pos.x, 0.0, focus.z - pos.z).normalize_or_zero();
+        (pos, face_dir)
+    }
+
     /// Evaluates obstacle-free, level, enemy-aware candidates around `cp_idx` (`r = 16..30m`) and
     /// guarantees zero overlap with any `StructureProp` AABB.
     #[inline(never)]
@@ -377,7 +408,13 @@ impl World {
         faction: Faction,
         rng_seed_angle: f32,
     ) -> Vec3 {
-        let cp = &self.command_posts[cp_idx.min(self.command_posts.len() - 1)];
+        let Some(cp) = self
+            .command_posts
+            .get(cp_idx)
+            .or_else(|| self.command_posts.last())
+        else {
+            return Vec3::ZERO;
+        };
         let pref_xz = Vec2::new(preferred_dir.x, preferred_dir.z).normalize_or_zero();
         let base_angle = if pref_xz.length_sq() > 1e-4 {
             pref_xz.y.atan2(pref_xz.x)
@@ -388,18 +425,17 @@ impl World {
         let mut best_pos: Option<Vec3> = None;
         let mut best_score = f32::NEG_INFINITY;
 
-        const RINGS: [f32; 2] = [23.5, 17.5];
-        for &ring_r in &RINGS {
+        for &ring_r in &[23.5f32, 17.5] {
             for k in 0..8 {
                 let a = base_angle + (k as f32) * (TAU / 8.0) + rng_seed_angle * 0.12;
+                let (sa, ca) = a.sin_cos();
                 let r = ring_r + if k % 2 == 0 { 4.5 } else { -1.0 };
-                let x = clamp(cp.position.x + a.cos() * r, -1080.0, 1080.0);
-                let z = clamp(cp.position.z + a.sin() * r, -1080.0, 1080.0);
+                let x = clamp(cp.position.x + ca * r, -1080.0, 1080.0);
+                let z = clamp(cp.position.z + sa * r, -1080.0, 1080.0);
                 if self.map.terrain_normal(x, z).y < 0.84 {
                     continue;
                 }
-                let y = self.ground_support_y(x, z);
-                let cand = Vec3::new(x, y, z);
+                let cand = Vec3::new(x, self.ground_support_y(x, z), z);
                 if self.overlaps_any_structure(cand, 1.6, 1.85) {
                     continue;
                 }
@@ -419,12 +455,7 @@ impl World {
                         min_enemy_d = min_enemy_d.min(cand.distance(tank.position));
                     }
                 }
-                let dir_dot = if pref_xz.length_sq() > 1e-4 {
-                    Vec2::new(a.cos(), a.sin()).dot(pref_xz)
-                } else {
-                    0.0
-                };
-                let score = min_enemy_d.min(120.0) + dir_dot * 18.0;
+                let score = min_enemy_d.min(120.0) + (ca * pref_xz.x + sa * pref_xz.y) * 18.0;
                 if score > best_score {
                     best_score = score;
                     best_pos = Some(cand);
@@ -435,9 +466,10 @@ impl World {
             }
         }
 
+        let (sb, cb) = base_angle.sin_cos();
         let raw = best_pos.unwrap_or_else(|| {
-            let x = cp.position.x + base_angle.cos() * 10.5;
-            let z = cp.position.z + base_angle.sin() * 10.5;
+            let x = cp.position.x + cb * 10.5;
+            let z = cp.position.z + sb * 10.5;
             Vec3::new(x, self.ground_support_y(x, z), z)
         });
         let mut resolved = self.resolve_structure_collision(raw, 1.2, 1.85);
@@ -729,7 +761,8 @@ fn build_fortifications(
     command_posts: &[CommandPostState],
     rng: &mut Rng,
 ) -> Vec<StructureProp> {
-    const CITADEL: [(u8, f32, f32, f32); 6] = [
+    type FortEntry = (u8, f32, f32, f32);
+    const CITADEL: [FortEntry; 6] = [
         (0, -34.0, -30.0, -0.78),
         (0, 34.0, -30.0, 0.78),
         (0, -34.0, 30.0, -2.35),
@@ -737,14 +770,14 @@ fn build_fortifications(
         (1, -44.0, 0.0, 0.0),
         (1, 44.0, 0.0, PI),
     ];
-    const BASE: [(u8, f32, f32, f32); 5] = [
+    const BASE: [FortEntry; 5] = [
         (0, -34.0, 30.0, -0.25),
         (0, 34.0, 30.0, 0.25),
         (0, 0.0, -38.0, 0.0),
         (1, -44.0, 6.0, 0.0),
         (1, 44.0, 6.0, 0.0),
     ];
-    const FLANK: [(u8, f32, f32, f32); 3] = [
+    const FLANK: [FortEntry; 3] = [
         (0, 26.0, -20.0, -0.35),
         (0, 26.0, 20.0, 0.35),
         (1, -30.0, 0.0, 0.0),
@@ -767,76 +800,52 @@ fn build_fortifications(
         };
         let (cx, cz) = (cp.position.x, cp.position.z);
 
-        match cp.spec.id {
-            2 => {
-                for &(k, ox, oz, dyaw) in &CITADEL {
-                    let (rx, rz) = rot_offset(ox, oz, axis_yaw);
-                    push_struct(map, &mut props, k, cx + rx, cz + rz, axis_yaw + dyaw, &tint);
-                }
-                for k in 0..6 {
-                    let a = (k as f32) * (TAU / 6.0) + 0.3 + axis_yaw;
-                    push_struct(
-                        map,
-                        &mut props,
-                        2,
-                        cx + a.cos() * 21.0,
-                        cz + a.sin() * 21.0,
-                        -a + PI * 0.5,
-                        &tint,
-                    );
-                }
-            }
+        let to_c = Vec2::new(cp2.x - cx, cp2.z - cz).normalize_or_zero();
+        let (layout, frame_yaw, yaw_base): (&[FortEntry], f32, f32) = match cp.spec.id {
+            2 => (&CITADEL, axis_yaw, axis_yaw),
             0 | 4 => {
-                let to_c = Vec2::new(cp2.x - cx, cp2.z - cz).normalize_or_zero();
                 let fwd_yaw = (-to_c.x).atan2(-to_c.y);
-                let frame_yaw = fwd_yaw + PI;
-                for &(k, ox, oz, dyaw) in &BASE {
-                    let (rx, rz) = rot_offset(ox, oz, frame_yaw);
-                    push_struct(map, &mut props, k, cx + rx, cz + rz, fwd_yaw + dyaw, &tint);
-                }
-                let base_a = to_c.y.atan2(to_c.x);
-                for &da in &PERIM_ANGLES {
-                    let a = base_a + da;
-                    push_struct(
-                        map,
-                        &mut props,
-                        2,
-                        cx + a.cos() * 20.0,
-                        cz + a.sin() * 20.0,
-                        -a + PI * 0.5,
-                        &tint,
-                    );
-                }
+                (&BASE, fwd_yaw + PI, fwd_yaw)
             }
-            _ => {
-                let to_c = Vec2::new(cp2.x - cx, cp2.z - cz).normalize_or_zero();
-                let to_center_yaw = (-to_c.x).atan2(-to_c.y);
-                let frame_yaw = (-to_c.y).atan2(to_c.x);
-                for &(k, ox, oz, dyaw) in &FLANK {
-                    let (rx, rz) = rot_offset(ox, oz, frame_yaw);
-                    push_struct(
-                        map,
-                        &mut props,
-                        k,
-                        cx + rx,
-                        cz + rz,
-                        to_center_yaw + dyaw,
-                        &tint,
-                    );
-                }
-                let base_a = to_c.y.atan2(to_c.x);
-                for &da in &PERIM_ANGLES {
-                    let a = base_a + da;
-                    push_struct(
-                        map,
-                        &mut props,
-                        2,
-                        cx + a.cos() * 19.5,
-                        cz + a.sin() * 19.5,
-                        -a + PI * 0.5,
-                        &tint,
-                    );
-                }
+            _ => (&FLANK, (-to_c.y).atan2(to_c.x), (-to_c.x).atan2(-to_c.y)),
+        };
+        for &(k, ox, oz, dyaw) in layout {
+            let (rx, rz) = rot_offset(ox, oz, frame_yaw);
+            push_struct(map, &mut props, k, cx + rx, cz + rz, yaw_base + dyaw, &tint);
+        }
+        if cp.spec.id == 2 {
+            for k in 0..6 {
+                let a = (k as f32) * (TAU / 6.0) + 0.3 + axis_yaw;
+                let (sa, ca) = a.sin_cos();
+                push_struct(
+                    map,
+                    &mut props,
+                    2,
+                    cx + ca * 21.0,
+                    cz + sa * 21.0,
+                    -a + PI * 0.5,
+                    &tint,
+                );
+            }
+        } else {
+            let base_a = to_c.y.atan2(to_c.x);
+            let ring_r = if cp.spec.id == 0 || cp.spec.id == 4 {
+                20.0
+            } else {
+                19.5
+            };
+            for &da in &PERIM_ANGLES {
+                let a = base_a + da;
+                let (sa, ca) = a.sin_cos();
+                push_struct(
+                    map,
+                    &mut props,
+                    2,
+                    cx + ca * ring_r,
+                    cz + sa * ring_r,
+                    -a + PI * 0.5,
+                    &tint,
+                );
             }
         }
     }
