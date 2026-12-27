@@ -292,6 +292,16 @@ pub struct Trooper {
     pub jet_fuel: f32,
     pub walk_phase: f32,
     pub hit_flash: f32,
+    // Movement feel & procedural animation state (PRD 008)
+    pub legs_yaw: f32,
+    pub recoil_timer: f32,
+    pub muzzle_flash_timer: f32,
+    pub landing_squash: f32,
+    pub jet_active: bool,
+    pub air_time: f32,
+    pub coyote_timer: f32,
+    pub jump_buffer: f32,
+    pub last_fire_cd: f32,
     pub in_ship_id: Option<u32>,
     pub on_cruiser_hangar: Option<usize>,
     // AI fields
@@ -312,6 +322,11 @@ impl Trooper {
         class: InfantryClass,
         pos: Vec3,
     ) -> Self {
+        let initial_yaw = if faction == Faction::Vanguard {
+            core::f32::consts::PI
+        } else {
+            0.0
+        };
         Self {
             id,
             is_player,
@@ -321,11 +336,7 @@ impl Trooper {
             respawn_timer: 0.0,
             position: pos,
             velocity: Vec3::ZERO,
-            yaw: if faction == Faction::Vanguard {
-                core::f32::consts::PI
-            } else {
-                0.0
-            },
+            yaw: initial_yaw,
             pitch: 0.0,
             grounded: true,
             health: class.max_health(),
@@ -345,6 +356,15 @@ impl Trooper {
             jet_fuel: 1.0,
             walk_phase: 0.0,
             hit_flash: 0.0,
+            legs_yaw: initial_yaw,
+            recoil_timer: 0.0,
+            muzzle_flash_timer: 0.0,
+            landing_squash: 0.0,
+            jet_active: false,
+            air_time: 0.0,
+            coyote_timer: 0.0,
+            jump_buffer: 0.0,
+            last_fire_cd: 0.0,
             in_ship_id: None,
             on_cruiser_hangar: None,
             ai_state: InfantryAiState::AdvanceToObjective,
@@ -479,6 +499,8 @@ pub struct Starfighter {
     pub pitch: f32,
     pub roll: f32,
     pub visual_bank: f32,
+    pub yaw_rate: f32,
+    pub pitch_rate: f32,
     pub throttle: f32,
     pub speed: f32,
     pub boost: f32,
@@ -498,6 +520,8 @@ pub struct Starfighter {
     pub locked_target: Option<LockTarget>,
     pub reentry_intensity: f32,
     pub hit_flash: f32,
+    pub muzzle_flash_timer: f32,
+    pub last_fire_cd: f32,
     pub gun_side: f32,
     // AI fields
     pub ai_role: FighterAiRole,
@@ -533,6 +557,8 @@ impl Starfighter {
             pitch: 0.0,
             roll: 0.0,
             visual_bank: 0.0,
+            yaw_rate: 0.0,
+            pitch_rate: 0.0,
             throttle: 0.0,
             speed: 0.0,
             boost: 1.0,
@@ -552,6 +578,8 @@ impl Starfighter {
             locked_target: None,
             reentry_intensity: 0.0,
             hit_flash: 0.0,
+            muzzle_flash_timer: 0.0,
+            last_fire_cd: 0.0,
             gun_side: 1.0,
             ai_role: FighterAiRole::OrbitalDogfight,
             orbit_angle: 0.0,
@@ -637,6 +665,8 @@ pub struct HoverTank {
     pub velocity: Vec3,
     pub yaw: f32,
     pub turret_yaw: f32,
+    pub prev_yaw: f32,
+    pub visual_bank: f32,
     pub health: f32,
     pub max_health: f32,
     pub shield: f32,
@@ -649,6 +679,11 @@ pub struct HoverTank {
 
 impl HoverTank {
     pub fn new(id: u32, faction: Faction, pos: Vec3, patrol_phase: f32) -> Self {
+        let initial_yaw = if faction == Faction::Vanguard {
+            core::f32::consts::PI
+        } else {
+            0.0
+        };
         Self {
             id,
             faction,
@@ -656,12 +691,10 @@ impl HoverTank {
             respawn_timer: 0.0,
             position: pos,
             velocity: Vec3::ZERO,
-            yaw: if faction == Faction::Vanguard {
-                core::f32::consts::PI
-            } else {
-                0.0
-            },
+            yaw: initial_yaw,
             turret_yaw: 0.0,
+            prev_yaw: initial_yaw,
+            visual_bank: 0.0,
             health: 480.0,
             max_health: 480.0,
             shield: 180.0,

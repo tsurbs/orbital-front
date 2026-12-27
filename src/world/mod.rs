@@ -127,6 +127,7 @@ impl World {
         );
         // Face inward toward Central Citadel (+Z is PI in our -Z forward convention)
         player.yaw = PI;
+        player.legs_yaw = PI;
         self.troopers.push(player);
 
         // 2. 28 Autonomous AI Infantry (14 Vanguard, 14 Dominion)
