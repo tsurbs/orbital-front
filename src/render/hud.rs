@@ -1610,10 +1610,14 @@ fn draw_center_avionics(b: &mut HudBuilder<'_>, hud: &HudState, accent: u32) {
                 if is_locked { RED_ACCENT } else { AMBER_ACCENT },
                 BOX_BRACKETS,
             );
+            let clear_of_reticle = (tx - cx).abs() > 96.0 || (ty - cy).abs() > 86.0;
             if is_locked {
                 b.diamond(tx, ty, 11.0, AMBER_ACCENT, 0.78, false);
                 b.arc_at(tx, ty, 20.5, primary_col, 0.85, 0.0, 1.0);
-                b.tc1(tx, ty + half + 7.0, RED_ACCENT, "LOCKED [Q]");
+                if clear_of_reticle {
+                    b.set_str("LOCKED [Q]");
+                    b.pill(tx, ty + half + 9.0, RED_ACCENT, -1.0);
+                }
             } else {
                 b.arc_at(
                     tx,
@@ -1624,7 +1628,10 @@ fn draw_center_avionics(b: &mut HudBuilder<'_>, hud: &HudState, accent: u32) {
                     0.0,
                     lf.max(0.04),
                 );
-                b.tc1(tx, ty + half + 6.5, AMBER_ACCENT, "ACQUIRING");
+                if clear_of_reticle {
+                    b.set_str("ACQUIRING");
+                    b.pill(tx, ty + half + 9.0, AMBER_ACCENT, -1.0);
+                }
             }
             if let Some(ti) = &hud.target_info {
                 draw_target_card(b, ti, tx, ty, lead_px.map_or(-1.0, |(lx, _)| lx));
@@ -2014,7 +2021,7 @@ fn draw_target_card(b: &mut HudBuilder<'_>, ti: &TargetInfoHud, tx: f32, ty: f32
     // [w, h, pad, name_y, hp_y, hp_h, sh_y, sh_h, dist_x, dist_y] for infantry (0) vs ship (1).
     const CFG: [[f32; 10]; 2] = [
         [236.0, 29.0, 8.0, 4.5, 16.0, 4.5, 22.0, 2.5, 228.0, 4.5],
-        [196.0, 42.0, 7.0, 5.0, 16.0, 4.5, 21.5, 3.0, 7.0, 29.0],
+        [222.0, 42.0, 7.0, 5.0, 16.0, 4.5, 21.5, 3.0, 7.0, 29.0],
     ];
     let (vw, vh) = (b.vw, b.vh);
     let (fcol, lcol, pat) = match ti.faction {
@@ -2038,19 +2045,19 @@ fn draw_target_card(b: &mut HudBuilder<'_>, ti: &TargetInfoHud, tx: f32, ty: f32
     let cfg = &CFG[usize::from(is_ship)];
 
     let (x, y, style, bd) = if is_ship {
-        let place_left = tx > vw - 332.0 || (lx > tx + 6.0 && tx > 280.0);
+        let place_left = tx > vw - 358.0 || (lx > tx + 6.0 && tx > 306.0);
         let cx0 = clamp(
-            if place_left { tx - 226.0 } else { tx + 30.0 },
+            if place_left { tx - 252.0 } else { tx + 30.0 },
             120.0,
-            vw - 334.0,
+            vw - 360.0,
         );
         let mut cy0 = clamp(ty - 21.0, 114.0, vh - 196.0);
         let (scx, scy) = (vw * 0.5, vh * 0.5);
-        if (cx0 + 98.0 - scx).abs() < 230.0 && (cy0 + 19.0 - scy).abs() < 45.0 {
+        if (cx0 + 111.0 - scx).abs() < 230.0 && (cy0 + 19.0 - scy).abs() < 45.0 {
             cy0 = (scy - 68.0).max(114.0);
         }
         let (ex, tex) = if place_left {
-            (cx0 + 196.0, tx - 21.0)
+            (cx0 + 222.0, tx - 21.0)
         } else {
             (cx0, tx + 21.0)
         };
@@ -5221,6 +5228,69 @@ mod tests {
                     has_fov_arc,
                     "expanded tactical map must emit player FOV cone arc at {w}x{h}"
                 );
+            }
+        }
+    }
+
+    #[test]
+    fn manual_target_lock_hud_distinguishes_none_acquiring_and_locked_states_across_modes() {
+        let tgt_info = TargetInfoHud {
+            name: "DOMINION HOVER TANK",
+            faction: Faction::Dominion,
+            health_frac: 0.72,
+            shield_frac: 0.45,
+            distance_m: 118.0,
+            closing_speed: 14.0,
+            is_subsystem: false,
+        };
+        for (in_ship, in_tank) in [(true, false), (false, true), (false, false)] {
+            let base = HudState {
+                game_phase: GamePhase::Playing,
+                in_ship,
+                in_tank,
+                player_class: InfantryClass::Heavy,
+                has_manual_lock: false,
+                missile_lock: 0.0,
+                target_screen_pos: None,
+                lead_pip_screen_pos: None,
+                target_info: None,
+                ..HudState::default()
+            };
+            let mut acq = base.clone();
+            acq.has_manual_lock = true;
+            acq.missile_lock = 0.48;
+            acq.target_screen_pos = Some(Vec2::new(0.54, 0.46));
+            acq.lead_pip_screen_pos = Some(Vec2::new(0.57, 0.45));
+            acq.target_info = Some(tgt_info);
+
+            let mut locked = acq.clone();
+            locked.missile_lock = 1.0;
+
+            for &(w, h) in &[(1280.0f32, 720.0f32), (1920.0, 1080.0)] {
+                let mut q_base = Vec::new();
+                let mut q_acq = Vec::new();
+                let mut q_locked = Vec::new();
+                build_hud_quads(&base, Vec3::ZERO, w, h, 1.0, &mut q_base);
+                build_hud_quads(&acq, Vec3::ZERO, w, h, 1.0, &mut q_acq);
+                build_hud_quads(&locked, Vec3::ZERO, w, h, 1.0, &mut q_locked);
+
+                assert!(
+                    q_acq.len() > q_base.len() + 30,
+                    "Acquiring manual lock must emit diamond, chip, lead pip & card ({} vs {})",
+                    q_acq.len(),
+                    q_base.len()
+                );
+                assert!(
+                    q_locked.len() > q_base.len() + 30,
+                    "Full manual lock must emit locked diamond, LOCKED [Q] badge & card ({} vs {})",
+                    q_locked.len(),
+                    q_base.len()
+                );
+                for q in q_base.iter().chain(q_acq.iter()).chain(q_locked.iter()) {
+                    assert!(q.rect.iter().all(|v| v.is_finite()));
+                    assert!(q.color.iter().all(|v| v.is_finite()));
+                    assert!(q.params.iter().all(|v| v.is_finite()));
+                }
             }
         }
     }
