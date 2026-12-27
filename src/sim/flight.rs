@@ -89,6 +89,7 @@ pub fn try_board_starfighter(
         player.position = ship_pos;
         player.velocity = sync_vel;
         player.on_cruiser_hangar = None;
+        player.cloak_timer = 0.0;
     }
     AudioCue::push_ui(sounds, SoundEvent::ShipBoard);
     true
@@ -707,7 +708,12 @@ fn scan_hostile_target(
 
     if !is_ship {
         for t in &world.troopers {
-            if t.alive && !t.is_player && !t.in_vehicle() && t.faction != fac {
+            if t.alive
+                && !t.is_player
+                && !t.in_vehicle()
+                && t.faction != fac
+                && !t.is_hidden_from_at(t.position.distance(origin))
+            {
                 consider(
                     t.position + Vec3::new(0.0, 1.14, 0.0),
                     2.0,

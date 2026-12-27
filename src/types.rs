@@ -44,10 +44,19 @@ pub enum InfantryClass {
     Heavy,
     Marksman,
     Engineer,
+    Jet,
+    Infiltrator,
 }
 
 impl InfantryClass {
-    pub const ALL: [Self; 4] = [Self::Trooper, Self::Heavy, Self::Marksman, Self::Engineer];
+    pub const ALL: [Self; 6] = [
+        Self::Trooper,
+        Self::Heavy,
+        Self::Marksman,
+        Self::Engineer,
+        Self::Jet,
+        Self::Infiltrator,
+    ];
 
     pub const fn name(self) -> &'static str {
         match self {
@@ -55,6 +64,8 @@ impl InfantryClass {
             Self::Heavy => "HEAVY",
             Self::Marksman => "MARKSMAN",
             Self::Engineer => "ENGINEER",
+            Self::Jet => "JET",
+            Self::Infiltrator => "INFILTRATOR",
         }
     }
 
@@ -64,6 +75,8 @@ impl InfantryClass {
             Self::Heavy => 150.0,
             Self::Marksman => 85.0,
             Self::Engineer => 105.0,
+            Self::Jet => 115.0,
+            Self::Infiltrator => 95.0,
         }
     }
 
@@ -73,6 +86,8 @@ impl InfantryClass {
             Self::Heavy => 65.0,
             Self::Marksman => 35.0,
             Self::Engineer => 55.0,
+            Self::Jet => 55.0,
+            Self::Infiltrator => 45.0,
         }
     }
 
@@ -82,6 +97,16 @@ impl InfantryClass {
             Self::Heavy => "AV ROCKET",
             Self::Marksman => "RECON OVERCHARGE",
             Self::Engineer => "REPAIR BURST",
+            Self::Jet => "EMP MICRO-ROCKET",
+            Self::Infiltrator => "OPTICAL CAMO",
+        }
+    }
+
+    pub const fn unlock_threshold(self) -> u32 {
+        match self {
+            Self::Jet => 400,
+            Self::Infiltrator => 750,
+            _ => 0,
         }
     }
 }
@@ -422,7 +447,7 @@ pub mod respawn_layout {
         pub map_canvas: UiRect,
         pub orbital_badge: UiRect,
         pub zone_info: UiRect,
-        pub class_cards: [UiRect; 4],
+        pub class_cards: [UiRect; 6],
         pub deploy_btn: UiRect,
     }
 
@@ -449,12 +474,15 @@ pub mod respawn_layout {
             let rw = 294.0;
             let zone_info = UiRect::new(rx, col_y, rw, 74.0);
             let card_y0 = col_y + 98.0;
-            let class_cards = [
-                UiRect::new(rx, card_y0, rw, 56.0),
-                UiRect::new(rx, card_y0 + 64.0, rw, 56.0),
-                UiRect::new(rx, card_y0 + 128.0, rw, 56.0),
-                UiRect::new(rx, card_y0 + 192.0, rw, 56.0),
-            ];
+            let cw = 143.0;
+            let ch = 78.0;
+            let gx = 8.0;
+            let gy = 8.0;
+            let class_cards = core::array::from_fn(|i| {
+                let col = (i % 2) as f32;
+                let row = (i / 2) as f32;
+                UiRect::new(rx + col * (cw + gx), card_y0 + row * (ch + gy), cw, ch)
+            });
             let deploy_btn = UiRect::new(rx, col_y + 362.0, rw, 48.0);
 
             Self {
@@ -526,7 +554,7 @@ pub mod respawn_layout {
             best.map(|(i, _)| i)
         }
 
-        /// Hit-tests `mp_logical` against the 4 infantry class cards.
+        /// Hit-tests `mp_logical` against the 6 infantry class cards (`2x3` grid).
         #[inline(never)]
         pub fn hit_test_class(&self, mp_logical: Vec2) -> Option<usize> {
             for (i, rect) in self.class_cards.iter().enumerate() {
@@ -787,6 +815,12 @@ pub struct HudState {
     pub hovered_spawn_id: Option<usize>,
     pub orbital_spawn_available: bool,
     pub weather_label: &'static str,
+    // Performance-Unlocked Bonus Classes state (PRD 021)
+    pub player_score: u32,
+    pub cloak_frac: f32,
+    pub jet_fuel: f32,
+    pub unlocked_jet: bool,
+    pub unlocked_infiltrator: bool,
 }
 
 impl Default for HudState {
@@ -875,6 +909,11 @@ impl Default for HudState {
             hovered_spawn_id: None,
             orbital_spawn_available: false,
             weather_label: "CLEAR SKIES",
+            player_score: 0,
+            cloak_frac: 0.0,
+            jet_fuel: 1.0,
+            unlocked_jet: false,
+            unlocked_infiltrator: false,
         }
     }
 }
@@ -972,10 +1011,12 @@ pub enum Key {
     N = 36,
     B = 37,
     M = 38,
+    Num5 = 39,
+    Num6 = 40,
 }
 
 impl Key {
-    pub const COUNT: usize = 39;
+    pub const COUNT: usize = 41;
 
     #[inline]
     pub const fn index(self) -> usize {
@@ -1276,7 +1317,7 @@ mod tests {
     #[test]
     fn input_state_trackpad_helpers_scroll_reset_and_focus_clear_work() {
         let mut input = InputState::default();
-        assert_eq!(Key::M.index() + 1, Key::COUNT);
+        assert_eq!(Key::Num6.index() + 1, Key::COUNT);
         assert!(!input.has_precise_scroll);
         assert_eq!(input.scroll_delta_x, 0.0);
 
@@ -1379,7 +1420,16 @@ mod tests {
             );
             assert!(layout.map_panel.x + layout.map_panel.w < layout.zone_info.x);
             assert!(layout.zone_info.y + layout.zone_info.h < layout.class_cards[0].y);
-            assert!(layout.class_cards[3].y + layout.class_cards[3].h < layout.deploy_btn.y);
+            assert!(layout.class_cards[5].y + layout.class_cards[5].h < layout.deploy_btn.y);
+            for i in 0..6 {
+                for j in (i + 1)..6 {
+                    let a = layout.class_cards[i];
+                    let b = layout.class_cards[j];
+                    let overlap =
+                        a.x < b.x + b.w && a.x + a.w > b.x && a.y < b.y + b.h && a.y + a.h > b.y;
+                    assert!(!overlap, "class cards {i} and {j} must not overlap");
+                }
+            }
 
             for (i, &n) in cp_norm.iter().enumerate() {
                 let px = layout.cp_center_px(n);
