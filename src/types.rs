@@ -954,6 +954,29 @@ pub enum SoundEvent {
     Defeat,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct AudioCue {
+    pub event: SoundEvent,
+    pub gain: f32,
+    pub pan: f32,
+}
+
+impl AudioCue {
+    #[inline]
+    pub const fn ui(event: SoundEvent) -> Self {
+        Self {
+            event,
+            gain: 1.0,
+            pan: 0.0,
+        }
+    }
+
+    #[inline]
+    pub const fn spatial(event: SoundEvent, gain: f32, pan: f32) -> Self {
+        Self { event, gain, pan }
+    }
+}
+
 #[derive(Debug, Clone, Copy, Default)]
 pub struct EngineAudioState {
     pub in_ship: bool,

@@ -1,9 +1,34 @@
 use crate::math::{Vec2, Vec3, clamp};
-use crate::types::{Faction, KillFeedEntry, ScorePopup, SoundEvent};
+use crate::types::{AudioCue, Faction, KillFeedEntry, ScorePopup, SoundEvent};
 use crate::world::{PilotKind, ProjectileKind, World, push_explosion as push_exp};
 
 use super::flight::locked_target_pos;
 use super::{DAMAGE_INDICATOR_DURATION, DamageSource};
+
+/// Spatializes a world-space sound event using 3D Euclidean quadratic rolloff and stereo panning.
+#[inline(never)]
+pub fn spatialize_cue(
+    event: SoundEvent,
+    world_pos: Vec3,
+    listener_pos: Vec3,
+    listener_right: Vec3,
+    ref_dist: f32,
+    max_dist: f32,
+) -> Option<AudioCue> {
+    let delta = world_pos - listener_pos;
+    let dist = delta.length();
+    if dist >= max_dist {
+        return None;
+    }
+    let t = clamp((dist - ref_dist) / (max_dist - ref_dist).max(1.0), 0.0, 1.0);
+    let atten = (1.0 - t) * (1.0 - t);
+    if atten <= 0.015 {
+        return None;
+    }
+    let to_src = delta.normalize_or_zero();
+    let pan = clamp(to_src.dot(listener_right) * 0.85, -0.85, 0.85);
+    Some(AudioCue::spatial(event, atten, pan))
+}
 
 /// Mutable match-level scoring & feedback passed into combat & conquest updates.
 pub struct MatchState<'a> {
@@ -18,7 +43,9 @@ pub struct MatchState<'a> {
     pub kill_feed: &'a mut Vec<KillFeedEntry>,
     pub damage_sources: &'a mut Vec<DamageSource>,
     pub score_popups: &'a mut Vec<ScorePopup>,
-    pub sounds: &'a mut Vec<SoundEvent>,
+    pub listener_pos: Vec3,
+    pub listener_right: Vec3,
+    pub sounds: &'a mut Vec<AudioCue>,
 }
 
 impl MatchState<'_> {
@@ -96,10 +123,45 @@ impl MatchState<'_> {
         }
     }
 
+    #[inline]
+    pub fn push_ui_sound(&mut self, event: SoundEvent) {
+        self.sounds.push(AudioCue::ui(event));
+    }
+
+    #[inline]
+    pub fn push_spatial_sound(
+        &mut self,
+        event: SoundEvent,
+        world_pos: Vec3,
+        ref_dist: f32,
+        max_dist: f32,
+    ) {
+        if let Some(cue) = spatialize_cue(
+            event,
+            world_pos,
+            self.listener_pos,
+            self.listener_right,
+            ref_dist,
+            max_dist,
+        ) {
+            self.sounds.push(cue);
+        }
+    }
+
+    #[inline]
+    fn push_splash_explosion(&mut self, world_pos: Vec3, owner_is_player: bool) {
+        let (ref_d, max_d) = if owner_is_player {
+            (45.0, 320.0)
+        } else {
+            (24.0, 190.0)
+        };
+        self.push_spatial_sound(SoundEvent::Explosion, world_pos, ref_d, max_d);
+    }
+
     #[inline(never)]
     fn on_player_hit(&mut self, shield_hit: bool, marker: f32) {
         *self.hit_marker = marker;
-        self.sounds.push(if shield_hit {
+        self.push_ui_sound(if shield_hit {
             SoundEvent::ShieldHit
         } else {
             SoundEvent::HitConfirm
@@ -111,7 +173,7 @@ impl MatchState<'_> {
         *self.damage_flash = flash;
         self.push_damage_direction(from_dir);
         if shield_hit {
-            self.sounds.push(SoundEvent::ShieldHit);
+            self.push_ui_sound(SoundEvent::ShieldHit);
         }
     }
 
@@ -158,7 +220,7 @@ pub fn step_projectiles_and_explosions(dt: f32, world: &mut World, state: &mut M
                     &ORANGE,
                     0.75,
                 );
-                state.sounds.push(SoundEvent::Explosion);
+                state.push_splash_explosion(proj.position, proj.owner_is_player);
             }
             continue;
         }
@@ -209,7 +271,7 @@ pub fn step_projectiles_and_explosions(dt: f32, world: &mut World, state: &mut M
                         0.65,
                     );
                     if proj.owner_is_player || proj.splash_radius >= 6.0 {
-                        state.sounds.push(SoundEvent::Explosion);
+                        state.push_splash_explosion(hit_pos, proj.owner_is_player);
                     }
                 } else {
                     push_exp(&mut world.explosions, &hit_pos, 1.1, &proj.color, 0.22);
@@ -315,7 +377,7 @@ pub fn step_projectiles_and_explosions(dt: f32, world: &mut World, state: &mut M
 
                 if killed {
                     push_exp(&mut world.explosions, &ship_pos, 18.0, &ORANGE, 0.95);
-                    state.sounds.push(SoundEvent::Explosion);
+                    state.push_spatial_sound(SoundEvent::Explosion, ship_pos, 65.0, 480.0);
                     state.penalize_faction(victim_fac, 2);
                     if proj.owner_is_player {
                         state.on_player_kill(0.45, "STARFIGHTER DOWN", 150, proj.faction);
@@ -360,7 +422,7 @@ pub fn step_projectiles_and_explosions(dt: f32, world: &mut World, state: &mut M
                 }
                 if killed {
                     push_exp(&mut world.explosions, &center, 14.0, &ORANGE, 0.9);
-                    state.sounds.push(SoundEvent::Explosion);
+                    state.push_spatial_sound(SoundEvent::Explosion, center, 50.0, 320.0);
                     state.penalize_faction(victim_fac, 3);
                     if proj.owner_is_player {
                         state.on_player_kill(0.45, "ARMOR DESTROYED", 175, proj.faction);
@@ -472,7 +534,7 @@ pub fn step_projectiles_and_explosions(dt: f32, world: &mut World, state: &mut M
                     &ORANGE,
                     0.55,
                 );
-                state.sounds.push(SoundEvent::Explosion);
+                state.push_splash_explosion(chest, proj.owner_is_player);
             }
             if hit_entity {
                 continue;
@@ -507,6 +569,9 @@ pub fn step_projectiles_and_explosions(dt: f32, world: &mut World, state: &mut M
                         &ORANGE,
                         0.55,
                     );
+                    if proj.owner_is_player || proj.splash_radius >= 6.0 {
+                        state.push_splash_explosion(next_pos, proj.owner_is_player);
+                    }
                 } else {
                     push_exp(&mut world.explosions, &next_pos, 1.0, &proj.color, 0.18);
                 }
@@ -578,7 +643,7 @@ pub fn damage_cruiser_subsystem(
                 1.35 + (i as f32) * 0.22,
             );
         }
-        state.sounds.push(SoundEvent::Explosion);
+        state.push_spatial_sound(SoundEvent::Explosion, sub_pos, 260.0, 1500.0);
         state.penalize_faction(ship_faction, 25);
 
         if by_player {
@@ -720,7 +785,7 @@ pub fn step_conquest(
                     cp.capture_tick_accum += dt;
                     if cp.capture_tick_accum >= 0.85 {
                         cp.capture_tick_accum = 0.0;
-                        state.sounds.push(SoundEvent::CaptureTick);
+                        state.push_ui_sound(SoundEvent::CaptureTick);
                     }
                 }
             }
@@ -737,7 +802,7 @@ pub fn step_conquest(
             }
 
             if cp.owner != prev_owner && cp.owner != Faction::Neutral {
-                state.sounds.push(SoundEvent::CaptureComplete);
+                state.push_ui_sound(SoundEvent::CaptureComplete);
                 if player_inside && cp.owner == Faction::Vanguard {
                     *state.player_captures += 1;
                     state.push_score("CP CAPTURED", 150, Faction::Vanguard);

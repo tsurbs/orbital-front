@@ -1,5 +1,5 @@
 use crate::math::{PI, Quat, Rng, TAU, Vec3, clamp, lerp};
-use crate::types::{Faction, InfantryClass, SoundEvent};
+use crate::types::{AudioCue, Faction, InfantryClass};
 use crate::world::{
     FighterAiRole, InfantryAiState, LockTarget, PilotKind, Projectile, ProjectileKind, World,
 };
@@ -11,7 +11,7 @@ type CruiserSubTargets = Vec<(usize, Faction, Vec<(usize, Vec3)>)>;
 pub struct AiStepOutcome {
     pub vanguard_spawns: i32,
     pub dominion_spawns: i32,
-    pub sounds: Vec<SoundEvent>,
+    pub sounds: Vec<AudioCue>,
 }
 
 /// Autonomous combined-arms Battlefront AI coordinator.
