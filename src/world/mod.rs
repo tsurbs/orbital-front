@@ -225,7 +225,6 @@ impl World {
             } else {
                 (Faction::Dominion, dom_to_center, dom_yaw, dom_home_cp)
             };
-            let right_dir = Vec3::new(-fwd_dir.z, 0.0, fwd_dir.x);
             let mut owned_cps = [0usize; crate::terrain_math::MAX_CPS];
             let mut owned_n = 0usize;
             let mut target_cps = [0usize; crate::terrain_math::MAX_CPS];
@@ -250,50 +249,28 @@ impl World {
             for i in 0..ai_per_side {
                 let class = CLASSES[i % CLASSES.len()];
                 let target_cp = target_cps[i % target_n];
-                let spawn_cp = if is_indoor {
-                    // Spread spawns across owned CPs AND forward neutral/contested wings so
-                    // multi-front indoor battles erupt immediately across the entire floorplan!
-                    if i < 6 && target_n > 0 {
-                        // Prefer a non-owned wing if neutral, else forward owned CP
-                        let cand = target_cps[i % target_n];
-                        if self.command_posts[cand].owner == Faction::Neutral {
-                            cand
-                        } else {
-                            owned_cps[i % owned_n]
-                        }
-                    } else {
-                        owned_cps[i % owned_n]
-                    }
+                // Anchor every initial ground AI trooper strictly to one of its faction's
+                // owned starting Command Posts (round-robin; never neutral or mid-field).
+                let spawn_cp = owned_cps[i % owned_n];
+                let sp_pos = self.command_posts[spawn_cp].position;
+                let tgt_pos = self.command_posts[target_cp].position;
+                let pref =
+                    Vec3::new(tgt_pos.x - sp_pos.x, 0.0, tgt_pos.z - sp_pos.z).normalize_or_zero();
+                let pref = if pref.length_sq() > 1e-4 {
+                    pref
                 } else {
-                    owned_cps[i % owned_n]
+                    fwd_dir
                 };
-                let pos = if is_indoor {
-                    let tgt_pos = self.command_posts[target_cp].position;
-                    let sp_pos = self.command_posts[spawn_cp].position;
-                    let pref = Vec3::new(tgt_pos.x - sp_pos.x, 0.0, tgt_pos.z - sp_pos.z)
-                        .normalize_or_zero();
-                    let pref = if pref.length_sq() > 1e-4 {
-                        pref
-                    } else {
-                        fwd_dir
-                    };
-                    self.safe_spawn_point_for_cp(spawn_cp, pref, fac, (i as f32) * 0.91 + 0.3)
+                let pos = self.initial_cp_spawn_point(spawn_cp, pref, i);
+                let face_yaw = if pref.length_sq() > 1e-4 {
+                    (-pref.x).atan2(-pref.z)
                 } else {
-                    let sp_pos = self.command_posts[spawn_cp].position;
-                    let tgt_pos = self.command_posts[target_cp].position;
-                    let anchor = if i < 6 {
-                        tgt_pos - fwd_dir * rng.range_f32(28.0, 74.0)
-                            + right_dir * rng.range_f32(-30.0, 30.0)
-                    } else {
-                        sp_pos.lerp(tgt_pos, rng.range_f32(0.10, 0.42))
-                            + right_dir * rng.range_f32(-22.0, 22.0)
-                    };
-                    self.clear_initial_spawn(anchor, spawn_cp, fwd_dir, fac, (i as f32) * 0.73)
+                    yaw
                 };
                 let mut t = Trooper::new(self.alloc_id(), false, fac, class, pos);
                 t.target_cp = target_cp;
-                t.yaw = yaw;
-                t.legs_yaw = yaw;
+                t.yaw = face_yaw;
+                t.legs_yaw = face_yaw;
                 let pr = if is_indoor { 4.5 } else { 10.0 };
                 t.patrol_offset = Vec3::new(rng.range_f32(-pr, pr), 0.0, rng.range_f32(-pr, pr));
                 self.troopers.push(t);
@@ -550,34 +527,111 @@ impl World {
         self.arch.overlaps_solid(pos, pad, height)
     }
 
+    /// Finds a collision-free walkable match-start spawn right around `cp_idx` (`~5..14 m`),
+    /// spreading initial squadmates cleanly around their owned starting Command Post (PRD 030).
     #[inline(never)]
-    fn clear_initial_spawn(
-        &self,
-        anchor: Vec3,
-        fallback_cp: usize,
-        preferred_dir: Vec3,
-        faction: Faction,
-        seed_angle: f32,
-    ) -> Vec3 {
-        let bx = clamp(anchor.x, -1080.0, 1080.0);
-        let bz = clamp(anchor.z, -1080.0, 1080.0);
-        if self.map.terrain_normal(bx, bz).y < 0.84 {
-            return self.safe_spawn_point_for_cp(fallback_cp, preferred_dir, faction, seed_angle);
+    fn initial_cp_spawn_point(&self, cp_idx: usize, preferred_dir: Vec3, slot_idx: usize) -> Vec3 {
+        let Some(cp) = self
+            .command_posts
+            .get(cp_idx)
+            .or_else(|| self.command_posts.first())
+        else {
+            return Vec3::ZERO;
+        };
+        let is_indoor = self.arch.is_indoor_base;
+        let pref_xz = Vec2::new(preferred_dir.x, preferred_dir.z).normalize_or_zero();
+        let base_angle = if pref_xz.length_sq() > 1e-4 {
+            pref_xz.y.atan2(pref_xz.x)
+        } else {
+            0.0
+        } + (slot_idx as f32) * 0.91;
+
+        let rings: &[f32] = if is_indoor {
+            &[6.5, 9.5, 12.0, 5.2]
+        } else {
+            &[7.0, 10.0, 12.8, 5.4]
+        };
+        let pad = if is_indoor { 0.85 } else { 1.0 };
+
+        let mut best_pos: Option<Vec3> = None;
+        let mut best_score = f32::NEG_INFINITY;
+        for &r in rings {
+            for k in 0..12 {
+                let a = base_angle + (k as f32) * (TAU / 12.0);
+                let (sa, ca) = a.sin_cos();
+                let x = clamp(cp.position.x + ca * r, -1080.0, 1080.0);
+                let z = clamp(cp.position.z + sa * r, -1080.0, 1080.0);
+                if is_indoor {
+                    if self.arch.ground_floor_y(x, z).is_none() {
+                        continue;
+                    }
+                } else if self.map.terrain_normal(x, z).y < 0.80 {
+                    continue;
+                }
+                let cand = Vec3::new(x, self.ground_support_y(x, z), z);
+                if !is_indoor && self.map.liquid_level.is_some_and(|ly| cand.y < ly + 0.5) {
+                    continue;
+                }
+                if self.overlaps_any_structure(cand, pad, 1.85) {
+                    continue;
+                }
+                if is_indoor
+                    && self
+                        .arch
+                        .hangar_bays
+                        .iter()
+                        .flatten()
+                        .any(|b| b.ship_spawn.distance_sq(cand) < 56.25)
+                {
+                    continue;
+                }
+                let mut min_ally_d = 12.0f32;
+                for t in &self.troopers {
+                    if t.alive && t.cruiser_home.is_none() {
+                        min_ally_d = min_ally_d.min(cand.distance(t.position));
+                    }
+                }
+                let align = ca * pref_xz.x + sa * pref_xz.y;
+                let score = min_ally_d.min(4.0) * 12.0 + align * 3.0;
+                if score > best_score {
+                    best_score = score;
+                    best_pos = Some(cand);
+                }
+            }
+            if best_pos.is_some() && best_score >= 22.0 {
+                break;
+            }
         }
-        let mut pos = Vec3::new(bx, self.ground_support_y(bx, bz), bz);
-        if !self.overlaps_any_structure(pos, 0.85, 1.85) {
+        if let Some(pos) = best_pos {
             return pos;
         }
-        for _ in 0..2 {
-            pos = self.resolve_structure_collision(pos, 1.35, 1.85);
-            pos.y = self.ground_support_y(pos.x, pos.z);
+
+        // Relaxed walkability pass strictly within 5..13.5 m of the CP pad
+        for &r in &[5.5f32, 8.5, 11.5, 13.5] {
+            for k in 0..16 {
+                let a = base_angle + (k as f32) * (TAU / 16.0);
+                let (sa, ca) = a.sin_cos();
+                let x = clamp(cp.position.x + ca * r, -1080.0, 1080.0);
+                let z = clamp(cp.position.z + sa * r, -1080.0, 1080.0);
+                if is_indoor && self.arch.ground_floor_y(x, z).is_none() {
+                    continue;
+                }
+                let cand = Vec3::new(x, self.ground_support_y(x, z), z);
+                if !self.overlaps_any_structure(cand, 0.45, 1.85) {
+                    return cand;
+                }
+            }
         }
-        if self.map.terrain_normal(pos.x, pos.z).y >= 0.84
-            && !self.overlaps_any_structure(pos, 0.5, 1.85)
-        {
-            return pos;
-        }
-        self.safe_spawn_point_for_cp(fallback_cp, preferred_dir, faction, seed_angle)
+
+        let (sb, cb) = base_angle.sin_cos();
+        let raw = Vec3::new(
+            cp.position.x + cb * 6.0,
+            self.ground_support_y(cp.position.x + cb * 6.0, cp.position.z + sb * 6.0),
+            cp.position.z + sb * 6.0,
+        );
+        let mut resolved = self.resolve_structure_collision(raw, 1.0, 1.85);
+        resolved.y = self.ground_support_y(resolved.x, resolved.z);
+        resolved
     }
 
     /// Computes a safe, enemy-aware spawn point and forward facing direction at `cp_idx`.
