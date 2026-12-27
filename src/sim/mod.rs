@@ -18,15 +18,16 @@ use crate::types::{
     SubsystemHud, TargetInfoHud, TelemetrySnapshot, menu_layout, respawn_layout,
 };
 use crate::world::{
-    BlastDoorState, BoardingKind, HoverTank, MAX_SECONDARY_AMMO, PLANET_CENTER, PLANET_RADIUS,
-    PilotKind, Projectile, ProjectileKind, Trooper, World, push_explosion,
+    BlastDoorState, BoardingKind, HoverTank, LockTarget, MAX_SECONDARY_AMMO, PLANET_CENTER,
+    PLANET_RADIUS, PilotKind, Projectile, ProjectileKind, Trooper, World, push_explosion,
 };
 
 use combat::{MatchState, step_conquest, step_projectiles_and_explosions, trooper_ground_pos};
 pub use combat::{hit_confirm_pitch, spatialize_cue};
 use flight::{
-    AimAssistQuery, FlightControlParams, build_target_info, compute_locked_target_info,
-    compute_target_screen_pips, damp, damp_vec3, evaluate_aim_assist, locked_target_pos,
+    FlightControlParams, LockMode, TargetLockState, build_target_info,
+    compute_locked_target_info_for, compute_target_screen_pips_for, damp, damp_vec3,
+    evaluate_infantry_friction, locked_target_pos, step_manual_target_lock,
     step_player_starfighter, try_board_starfighter, vehicle_target_name,
 };
 use tank::{handle_destroyed_player_tank, step_player_hover_tank, try_board_hover_tank};
@@ -146,6 +147,7 @@ pub struct Simulation {
     pub look_sensitivity: f32,
     pub invert_flight_pitch: bool,
     pub cam_zoom_offset: f32,
+    pub ground_lock: TargetLockState,
     sens_step: i8,
     control_alert_text: &'static str,
     control_alert_timer: f32,
@@ -208,6 +210,7 @@ impl Simulation {
             look_sensitivity: 1.0,
             invert_flight_pitch: false,
             cam_zoom_offset: 0.0,
+            ground_lock: TargetLockState::default(),
             sens_step: 3,
             control_alert_text: "",
             control_alert_timer: 0.0,
@@ -222,6 +225,28 @@ impl Simulation {
             reentry_sound_cooldown: 0.0,
             match_end_sound_played: false,
             suppress_lmb_until_release: false,
+        }
+    }
+
+    /// Returns the player's currently designated manual lock target across Starfighter, Hover Tank, or Infantry.
+    pub fn active_locked_target(&self) -> Option<LockTarget> {
+        if let Some(ship_id) = self.world.player().in_ship_id {
+            self.world
+                .fighter_by_id(ship_id)
+                .and_then(|s| s.locked_target)
+        } else {
+            self.ground_lock.target
+        }
+    }
+
+    /// Returns the player's current manual target lock progression (`0.0..=1.0`).
+    pub fn active_lock_progress(&self) -> f32 {
+        if let Some(ship_id) = self.world.player().in_ship_id {
+            self.world
+                .fighter_by_id(ship_id)
+                .map_or(0.0, |s| s.missile_lock)
+        } else {
+            self.ground_lock.progress
         }
     }
 
@@ -787,6 +812,7 @@ impl Simulation {
                         tank_id,
                         input,
                         ctrl,
+                        &mut self.ground_lock,
                         &mut sounds,
                         &mut self.fire_bloom,
                         &mut self.cam_rig.recoil_pitch,
@@ -806,6 +832,7 @@ impl Simulation {
 
                 // Transition to Respawn if player died this tick (default cursor to frontline CP!)
                 if !self.world.player().alive {
+                    self.ground_lock.clear();
                     self.vanguard_tickets = (self.vanguard_tickets - 1).max(0);
                     self.game_phase = GamePhase::Respawn;
                     self.map_expanded = false;
@@ -920,6 +947,7 @@ impl Simulation {
 
         // If enemy fire destroyed the player's Hover Tank this tick, enter Respawn immediately
         if self.game_phase == GamePhase::Playing && handle_destroyed_player_tank(&mut self.world) {
+            self.ground_lock.clear();
             self.vanguard_tickets = (self.vanguard_tickets - 1).max(0);
             self.game_phase = GamePhase::Respawn;
             self.map_expanded = false;
@@ -1008,6 +1036,7 @@ impl Simulation {
                 && let Some(cand) = tank_cand
                 && try_board_hover_tank(&mut self.world, cand, sounds)
             {
+                self.ground_lock.clear();
                 if cand.kind == BoardingKind::HijackEnemy {
                     let p_fac = self.world.player().faction;
                     let chassis_fac = self.world.hover_tanks[cand.tank_idx].chassis_faction;
@@ -1020,6 +1049,7 @@ impl Simulation {
                 && let Some(cand) = ship_cand
                 && try_board_starfighter(&mut self.world, cand, sounds)
             {
+                self.ground_lock.clear();
                 if cand.kind == BoardingKind::HijackEnemy {
                     let p_fac = self.world.player().faction;
                     let chassis_fac = self.world.starfighters[cand.ship_idx].chassis_faction;
@@ -1061,31 +1091,11 @@ impl Simulation {
             }
         }
 
-        // Skill-respecting infantry aim-assist (friction slowdown + gentle rotational magnetism)
+        // Subtle direct-aim crosshair friction on foot (zero rotational nose-pull, PRD 032)
         let gp_look = input.gamepad.look_stick;
-        let (friction, assist_yaw_rate, assist_pitch_rate, assist_target) = {
+        let friction = {
             let p = self.world.player();
-            let boost = if p.aiming || input.has_precise_scroll || input.using_gamepad {
-                1.18
-            } else {
-                1.0
-            };
-            evaluate_aim_assist(
-                &self.world,
-                &AimAssistQuery {
-                    origin: p.eye_pos(),
-                    aim: p.aim_dir(),
-                    cur_yp: Vec2::new(p.yaw, p.pitch),
-                    faction: p.faction,
-                    ship_idx: None,
-                    preferred: None,
-                    mouse_delta: self.smooth_mouse_delta,
-                    kb_axis: kb_axis + gp_look,
-                    firing: input.primary_fire_down(),
-                    invert_pitch: self.invert_flight_pitch && gp_look.length_sq() > 1e-6,
-                    boost_k: boost,
-                },
-            )
+            evaluate_infantry_friction(&self.world, p.eye_pos(), p.aim_dir(), p.faction)
         };
 
         let mdx = if input.has_precise_scroll && self.smooth_mouse_delta.x.abs() < 0.12 {
@@ -1104,12 +1114,10 @@ impl Simulation {
         let gp_pitch_sign = if self.invert_flight_pitch { -1.0 } else { 1.0 };
         let yaw_delta = -mdx * 0.0026 * sens * friction
             - kb_axis.x * 2.0 * sens * dt
-            - gp_look.x * 2.45 * gp_sens * friction * dt
-            + assist_yaw_rate * dt;
+            - gp_look.x * 2.45 * gp_sens * friction * dt;
         let pitch_delta = -mdy * 0.0026 * sens * friction
             + kb_axis.y * 1.6 * sens * dt
-            + gp_look.y * 1.85 * gp_sens * friction * gp_pitch_sign * dt
-            + assist_pitch_rate * dt;
+            + gp_look.y * 1.85 * gp_sens * friction * gp_pitch_sign * dt;
 
         let kb_fwd = (if input.is_down(Key::W) { 1.0 } else { 0.0 })
             - (if input.is_down(Key::S) { 1.0 } else { 0.0 });
@@ -1444,29 +1452,32 @@ impl Simulation {
         let target_ads = if is_aiming_now { 1.0 } else { 0.0 };
         self.ads_factor = damp(self.ads_factor, target_ads, 12.0, dt);
 
+        // Explicit manual [X] target lock & calibrated lock-on progression for Infantry (PRD 032)
+        {
+            let (eye, aim_dir, fac, cruiser_idx) = {
+                let p = self.world.player();
+                (p.eye_pos(), p.aim_dir(), p.faction, p.on_cruiser_hangar)
+            };
+            step_manual_target_lock(
+                dt,
+                &self.world,
+                eye,
+                aim_dir,
+                fac,
+                LockMode::Infantry { cruiser_idx },
+                input.target_lock_pressed(),
+                &mut self.ground_lock,
+                sounds,
+            );
+        }
+
         if fire_primary {
-            let (class, faction, base_aim, right_h, muzzle) = {
+            let (class, faction, aim, right_h, muzzle) = {
                 let p = self.world.player();
                 let aim = p.aim_dir();
                 let right_h = p.right_horizontal();
                 let muzzle = p.eye_pos() + right_h * 0.24 + aim * 0.7;
                 (p.class, p.faction, aim, right_h, muzzle)
-            };
-            // Subtle 2.4-deg bolt magnetism toward enemy center within 140m (preserves precision headshots!)
-            let aim = if class != InfantryClass::Marksman
-                && let Some((tpos, align)) = assist_target
-                && align > 0.9991
-                && muzzle.distance(tpos) <= 140.0
-            {
-                let to_t = (tpos - muzzle).normalize_or_zero();
-                let desired = if base_aim.y > to_t.y {
-                    Vec3::new(to_t.x, base_aim.y, to_t.z).normalize_or_zero()
-                } else {
-                    to_t
-                };
-                base_aim.lerp(desired, 0.72).normalize_or_zero()
-            } else {
-                base_aim
             };
             let (bloom_kick, recoil_kick) = class_recoil_kicks(class);
             self.fire_bloom = (self.fire_bloom + bloom_kick).min(1.0);
@@ -1485,7 +1496,15 @@ impl Simulation {
                 ];
                 for &(ox, oy) in &STAR {
                     let d = (aim + right_h * ox + up_aim * oy).normalize_or_zero();
-                    spawn_weapon_proj(&mut self.world, muzzle, d * spec.speed, faction, spec, 1.0);
+                    spawn_weapon_proj(
+                        &mut self.world,
+                        muzzle,
+                        d * spec.speed,
+                        faction,
+                        spec,
+                        1.0,
+                        None,
+                    );
                 }
             } else {
                 let d = if class == InfantryClass::Heavy {
@@ -1506,6 +1525,7 @@ impl Simulation {
                     faction,
                     spec,
                     dmg_mul,
+                    None,
                 );
             }
             AudioCue::push_ui_pitched(
@@ -1614,7 +1634,14 @@ impl Simulation {
                     } else {
                         Vec3::ZERO
                     };
-                spawn_weapon_proj(&mut self.world, muzzle, vel, faction, spec, 1.0);
+                let homing = if matches!(class, InfantryClass::Heavy | InfantryClass::Jet)
+                    && self.ground_lock.is_locked()
+                {
+                    self.ground_lock.target
+                } else {
+                    None
+                };
+                spawn_weapon_proj(&mut self.world, muzzle, vel, faction, spec, 1.0, homing);
                 AudioCue::push_ui(sounds, spec.sound);
             }
         }
@@ -2018,6 +2045,7 @@ impl Simulation {
         self.ads_factor = 0.0;
         self.fire_bloom = 0.0;
         self.gamepad_sprint_latched = false;
+        self.ground_lock.clear();
         self.cam_rig = CameraRig::default();
         self.damage_sources.clear();
         self.orbit_achieved_timer = 0.0;
@@ -3444,6 +3472,7 @@ impl Simulation {
             hud.altitude = ship.position.y;
             hud.boost = ship.boost;
             hud.missile_lock = ship.missile_lock;
+            hud.has_manual_lock = ship.locked_target.is_some();
             hud.camera_pitch_rad = ship.pitch;
             hud.ship_roll_rad = ship.roll;
             hud.vertical_speed = ship.velocity.y;
@@ -3461,10 +3490,22 @@ impl Simulation {
                     world_to_screen(view_proj, cam_eye + vel_dir * 120.0, 1.0, 1.0)
                         .map(|v| Vec2::new(v.x, v.y));
             }
-            let (t_sp, lead_sp) = compute_target_screen_pips(&self.world, ship, view_proj);
+            let (t_sp, lead_sp) = compute_target_screen_pips_for(
+                &self.world,
+                ship.position,
+                ship.velocity,
+                ship.locked_target,
+                640.0,
+                view_proj,
+            );
             hud.target_screen_pos = t_sp;
             hud.lead_pip_screen_pos = lead_sp;
-            hud.target_info = compute_locked_target_info(&self.world, ship);
+            hud.target_info = compute_locked_target_info_for(
+                &self.world,
+                ship.position,
+                ship.velocity,
+                ship.locked_target,
+            );
         } else if let Some(tank_id) = player.in_tank_id
             && let Some(tank) = self.world.tank_by_id(tank_id)
         {
@@ -3481,14 +3522,39 @@ impl Simulation {
             hud.speed = Vec2::new(tank.velocity.x, tank.velocity.z).length();
             hud.altitude = tank.position.y;
             hud.boost = tank.boost;
+            hud.missile_lock = self.ground_lock.progress;
+            hud.has_manual_lock = self.ground_lock.target.is_some();
             hud.is_boosting = tank.boosting;
             hud.camera_pitch_rad = tank.turret_pitch;
             hud.vertical_speed = tank.velocity.y;
             hud.stamina = tank.boost;
-            hud.secondary_name = "CANNON";
+            hud.secondary_name = if self.ground_lock.is_locked() && tank.missile_cooldown <= 0.0 {
+                "GUIDED MISSILE"
+            } else {
+                "CANNON"
+            };
             if self.game_phase == GamePhase::Playing && player.alive {
-                hud.target_info =
-                    compute_infantry_target_info(&self.world, cam_eye, cam_fwd, player);
+                if self.ground_lock.target.is_some() {
+                    let (t_sp, lead_sp) = compute_target_screen_pips_for(
+                        &self.world,
+                        tank.position + Vec3::new(0.0, 2.52, 0.0),
+                        tank.velocity,
+                        self.ground_lock.target,
+                        285.0,
+                        view_proj,
+                    );
+                    hud.target_screen_pos = t_sp;
+                    hud.lead_pip_screen_pos = lead_sp;
+                    hud.target_info = compute_locked_target_info_for(
+                        &self.world,
+                        tank.position,
+                        tank.velocity,
+                        self.ground_lock.target,
+                    );
+                } else {
+                    hud.target_info =
+                        compute_infantry_target_info(&self.world, cam_eye, cam_fwd, player);
+                }
             }
         } else {
             hud.player_health = player.health;
@@ -3502,6 +3568,8 @@ impl Simulation {
             hud.speed = Vec2::new(player.velocity.x, player.velocity.z).length();
             hud.altitude = player.position.y;
             hud.boost = player.jet_fuel;
+            hud.missile_lock = self.ground_lock.progress;
+            hud.has_manual_lock = self.ground_lock.target.is_some();
             hud.camera_pitch_rad = clamp(cam_fwd.y, -1.0, 1.0).asin();
             hud.vertical_speed = player.velocity.y;
             hud.in_hangar = player.on_cruiser_hangar.is_some();
@@ -3511,8 +3579,27 @@ impl Simulation {
             hud.can_switch_class = self.player_can_switch_class();
 
             if self.game_phase == GamePhase::Playing && player.alive {
-                hud.target_info =
-                    compute_infantry_target_info(&self.world, cam_eye, cam_fwd, player);
+                if self.ground_lock.target.is_some() {
+                    let (t_sp, lead_sp) = compute_target_screen_pips_for(
+                        &self.world,
+                        player.eye_pos(),
+                        player.velocity,
+                        self.ground_lock.target,
+                        220.0,
+                        view_proj,
+                    );
+                    hud.target_screen_pos = t_sp;
+                    hud.lead_pip_screen_pos = lead_sp;
+                    hud.target_info = compute_locked_target_info_for(
+                        &self.world,
+                        player.position,
+                        player.velocity,
+                        self.ground_lock.target,
+                    );
+                } else {
+                    hud.target_info =
+                        compute_infantry_target_info(&self.world, cam_eye, cam_fwd, player);
+                }
             }
 
             if !hud.in_hangar && player.alive {
@@ -3568,9 +3655,14 @@ impl Simulation {
         if self.game_phase == GamePhase::Playing {
             let axes = [cam_eye, cam_right, cam_fwd];
             let mut locked_offscreen_emitted = false;
-            if let Some(ship) = piloted_ship
-                && let Some(t_pos) = locked_target_pos(&self.world, ship.locked_target)
-            {
+            let active_lock_target = piloted_ship
+                .and_then(|s| s.locked_target)
+                .or(self.ground_lock.target);
+            let active_ref_pos = piloted_ship
+                .map(|s| s.position)
+                .or_else(|| piloted_tank.map(|t| t.position))
+                .unwrap_or(player.position);
+            if let Some(t_pos) = locked_target_pos(&self.world, active_lock_target) {
                 let faction = hud
                     .target_info
                     .map(|ti| ti.faction)
@@ -3583,7 +3675,7 @@ impl Simulation {
                     faction,
                     OffscreenMarkerKind::LockedTarget,
                     "TARGET",
-                    ship.position.distance(t_pos),
+                    active_ref_pos.distance(t_pos),
                 );
             }
 
@@ -4803,6 +4895,7 @@ fn spawn_weapon_proj(
     faction: Faction,
     s: &WeaponSpec,
     dmg_mul: f32,
+    homing_target: Option<LockTarget>,
 ) {
     world.spawn_projectile(Projectile {
         position,
@@ -4817,7 +4910,7 @@ fn spawn_weapon_proj(
         max_ttl: s.ttl,
         scale: Vec3::from_array(s.scale),
         color: s.color,
-        homing_target: None,
+        homing_target,
     });
 }
 
@@ -5757,7 +5850,7 @@ const fn cp_short_label(cp_id: usize) -> &'static str {
     LABELS[if cp_id < 9 { cp_id } else { 8 }]
 }
 
-fn trooper_target_name(faction: Faction, class: InfantryClass) -> &'static str {
+pub(crate) fn trooper_target_name(faction: Faction, class: InfantryClass) -> &'static str {
     const PACKED: &str = "DOMINION TROOPERDOMINION HEAVYDOMINION MARKSMANDOMINION ENGINEERDOMINION JETDOMINION INFILTRATORVANGUARD TROOPERVANGUARD HEAVYVANGUARD MARKSMANVANGUARD ENGINEERVANGUARD JETVANGUARD INFILTRATOR";
     const SPAN: [(u8, u8); 12] = [
         (0, 16),
@@ -8508,7 +8601,7 @@ mod tests {
             (sub0_dmg - 243.0).abs() < 0.5,
             "Concussion Missile should deal 1.35x (243) dmg to cruiser subsystem, got {sub0_dmg}"
         );
-        // Verify subsystem lock completes cleanly within 0.70s (0.65s target)
+        // Verify NO passive auto-lock without [X], and manual [X] subsystem lock reaches 100% within ~0.80s
         let pad_idx = sim
             .world
             .starfighters
@@ -8528,13 +8621,28 @@ mod tests {
             s.locked_target = None;
             s.missile_lock = 0.0;
         }
-        for _ in 0..42 {
-            // 0.70s > 0.65s subsystem lock time
+        for _ in 0..30 {
+            sim.step(1.0 / 60.0, &idle);
+        }
+        assert!(
+            sim.world.starfighters[pad_idx].locked_target.is_none()
+                && sim.world.starfighters[pad_idx].missile_lock == 0.0,
+            "Starfighter must NOT passively auto-lock subsystem without pressing [X]"
+        );
+        let mut press_x = InputState::default();
+        press_x.set_key(Key::X, true);
+        sim.step(1.0 / 60.0, &press_x);
+        assert!(
+            sim.world.starfighters[pad_idx].locked_target.is_some(),
+            "Pressing [X] must manually designate cruiser subsystem"
+        );
+        for _ in 0..48 {
+            // 0.80s > 0.74s calibrated acquisition time
             sim.step(1.0 / 60.0, &idle);
         }
         assert!(
             sim.world.starfighters[pad_idx].missile_lock >= 0.99,
-            "Cruiser subsystem lock must reach 100% within 0.70s, got {}",
+            "Manual [X] cruiser subsystem lock must reach 100% within 0.80s, got {}",
             sim.world.starfighters[pad_idx].missile_lock
         );
         sim.world.player_mut().in_ship_id = None;
@@ -13964,6 +14072,214 @@ mod tests {
     }
 
     #[test]
+    fn prd032_no_passive_auto_lock_and_dumb_fire_across_fighter_tank_and_infantry() {
+        let idle = InputState::default();
+
+        // 1. Starfighter: 2 seconds facing enemy fighter directly ahead WITHOUT [X] -> zero passive lock + dumb-fire missile + zero off-axis laser snap
+        let mut sim = Simulation::new(3201);
+        sim.game_phase = GamePhase::Playing;
+        let p_idx = sim
+            .world
+            .starfighters
+            .iter()
+            .position(|s| s.faction == Faction::Vanguard && s.pilot == PilotKind::Parked)
+            .unwrap();
+        let e_idx = sim
+            .world
+            .starfighters
+            .iter()
+            .position(|s| s.faction == Faction::Dominion && s.alive)
+            .unwrap();
+        let ship_id = sim.world.starfighters[p_idx].id;
+        sim.world.player_mut().in_ship_id = Some(ship_id);
+        let p_pos = Vec3::new(0.0, 900.0, 0.0);
+        {
+            let s = &mut sim.world.starfighters[p_idx];
+            s.pilot = PilotKind::Player;
+            s.position = p_pos;
+            s.velocity = Vec3::ZERO;
+            s.speed = 0.0;
+            s.throttle = 0.0;
+            s.yaw = 0.0;
+            s.pitch = 0.0;
+            s.rotation = Quat::IDENTITY;
+            s.locked_target = None;
+            s.missile_lock = 0.0;
+            s.missile_cooldown = 0.0;
+            s.fire_cooldown = 0.0;
+        }
+        for _ in 0..120 {
+            let cur_p = sim.world.starfighters[p_idx].position;
+            {
+                let e = &mut sim.world.starfighters[e_idx];
+                e.alive = true;
+                e.position = cur_p + Vec3::new(0.0, 0.0, -320.0);
+                e.velocity = Vec3::ZERO;
+            }
+            sim.step(1.0 / 60.0, &idle);
+        }
+        assert_eq!(sim.active_locked_target(), None);
+        assert_eq!(sim.active_lock_progress(), 0.0);
+        assert!(sim.world.starfighters[p_idx].locked_target.is_none());
+        assert_eq!(sim.world.starfighters[p_idx].missile_lock, 0.0);
+
+        // Fire [Q] missile without lock -> MUST launch dumb-fire (homing_target == None)
+        sim.world.projectiles.clear();
+        let mut fire_q = InputState::default();
+        fire_q.set_key(Key::Q, true);
+        sim.step(1.0 / 60.0, &fire_q);
+        let msl = sim
+            .world
+            .projectiles
+            .iter()
+            .find(|p| p.kind == ProjectileKind::Missile && p.owner_is_player)
+            .expect("Starfighter [Q] should fire concussion missile");
+        assert_eq!(
+            msl.homing_target, None,
+            "Unlocked Starfighter missile must fire dumb-fire!"
+        );
+
+        // Verify twin lasers fire along boresight ray with zero off-axis snap toward an enemy 10 deg off-axis
+        sim.world.projectiles.clear();
+        sim.world.starfighters[p_idx].fire_cooldown = 0.0;
+        sim.world.starfighters[p_idx].yaw = 0.0;
+        sim.world.starfighters[p_idx].pitch = 0.0;
+        sim.world.starfighters[p_idx].yaw_rate = 0.0;
+        sim.world.starfighters[p_idx].pitch_rate = 0.0;
+        sim.world.starfighters[p_idx].rotation = Quat::IDENTITY;
+        let off_pos = sim.world.starfighters[p_idx].position + Vec3::new(55.0, 0.0, -300.0);
+        sim.world.starfighters[e_idx].position = off_pos;
+        let mut fire_f = InputState::default();
+        fire_f.set_key(Key::F, true);
+        sim.step(1.0 / 60.0, &fire_f);
+        let lasers: Vec<&Projectile> = sim
+            .world
+            .projectiles
+            .iter()
+            .filter(|p| p.kind == ProjectileKind::FighterLaser && p.owner_is_player)
+            .collect();
+        assert_eq!(lasers.len(), 2);
+        let avg_dir = (lasers[0].velocity.normalize_or_zero()
+            + lasers[1].velocity.normalize_or_zero())
+        .normalize_or_zero();
+        let boresight = sim.world.starfighters[p_idx].rotation.forward();
+        assert!(
+            avg_dir.dot(boresight) > 0.9995,
+            "Starfighter lasers must fire along actual boresight without off-axis snap, dot={}",
+            avg_dir.dot(boresight)
+        );
+
+        // 2. Hover Tank: 2 seconds facing enemy Hover Tank WITHOUT [X] -> zero passive lock & dumb-fire [Q]
+        let mut sim_t = Simulation::new(3202);
+        sim_t.game_phase = GamePhase::Playing;
+        for t in sim_t.world.troopers.iter_mut().skip(1) {
+            t.alive = false;
+            t.respawn_timer = 999.0;
+        }
+        let vt_idx = sim_t
+            .world
+            .hover_tanks
+            .iter()
+            .position(|t| t.faction == Faction::Vanguard && t.pilot == PilotKind::Parked)
+            .unwrap();
+        let dt_idx = sim_t
+            .world
+            .hover_tanks
+            .iter()
+            .position(|t| t.faction == Faction::Dominion)
+            .unwrap();
+        let vt_id = sim_t.world.hover_tanks[vt_idx].id;
+        let base_xz = sim_t.world.command_posts[2].position;
+        let p_y = sim_t.world.ground_support_y(base_xz.x, base_xz.z) + 1.45;
+        let e_y = sim_t.world.ground_support_y(base_xz.x, base_xz.z - 55.0) + 1.45;
+        sim_t.world.player_mut().in_tank_id = Some(vt_id);
+        {
+            let vt = &mut sim_t.world.hover_tanks[vt_idx];
+            vt.pilot = PilotKind::Player;
+            vt.position = Vec3::new(base_xz.x, p_y, base_xz.z);
+            vt.yaw = 0.0;
+            vt.turret_yaw = 0.0;
+            vt.turret_pitch = 0.0;
+            vt.fire_cooldown = 0.0;
+            vt.coax_cooldown = 0.0;
+        }
+        {
+            let dt = &mut sim_t.world.hover_tanks[dt_idx];
+            dt.alive = true;
+            dt.pilot = PilotKind::Parked;
+            dt.position = Vec3::new(base_xz.x, e_y, base_xz.z - 55.0);
+        }
+        for _ in 0..120 {
+            sim_t.step(1.0 / 60.0, &idle);
+        }
+        assert_eq!(sim_t.active_locked_target(), None);
+        assert_eq!(sim_t.active_lock_progress(), 0.0);
+        sim_t.world.projectiles.clear();
+        sim_t.step(1.0 / 60.0, &fire_q);
+        assert!(
+            sim_t
+                .world
+                .projectiles
+                .iter()
+                .filter(|p| p.owner_is_player)
+                .all(|p| p.homing_target.is_none()),
+            "Unlocked Hover Tank secondary must fire dumb-fire with zero homing!"
+        );
+
+        // 3. Infantry (Heavy & Jet): 2 seconds facing enemy tank WITHOUT [X] -> zero passive lock & dumb-fire rockets
+        for cls in [InfantryClass::Heavy, InfantryClass::Jet] {
+            let mut sim_i = Simulation::new(3203);
+            sim_i.game_phase = GamePhase::Playing;
+            sim_i.unlocked_jet = true;
+            sim_i.selected_class = cls;
+            for t in sim_i.world.troopers.iter_mut().skip(1) {
+                t.alive = false;
+                t.respawn_timer = 999.0;
+            }
+            let cp = sim_i.world.command_posts[2].position;
+            let py = sim_i.world.ground_support_y(cp.x, cp.z);
+            let ey = sim_i.world.ground_support_y(cp.x, cp.z - 42.0) + 1.45;
+            {
+                let p = sim_i.world.player_mut();
+                p.apply_class(cls);
+                p.position = Vec3::new(cp.x, py, cp.z);
+                p.yaw = 0.0;
+                p.pitch = 0.0;
+                p.secondary_cooldown = 0.0;
+            }
+            let dti = sim_i
+                .world
+                .hover_tanks
+                .iter()
+                .position(|t| t.faction == Faction::Dominion)
+                .unwrap();
+            sim_i.world.hover_tanks[dti].alive = true;
+            sim_i.world.hover_tanks[dti].pilot = PilotKind::Parked;
+            sim_i.world.hover_tanks[dti].position = Vec3::new(cp.x, ey, cp.z - 42.0);
+            for _ in 0..120 {
+                sim_i.step(1.0 / 60.0, &idle);
+            }
+            assert_eq!(sim_i.active_locked_target(), None);
+            assert_eq!(sim_i.active_lock_progress(), 0.0);
+            sim_i.world.projectiles.clear();
+            sim_i.step(1.0 / 60.0, &fire_q);
+            let rocket = sim_i
+                .world
+                .projectiles
+                .iter()
+                .find(|p| {
+                    p.owner_is_player
+                        && matches!(p.kind, ProjectileKind::Rocket | ProjectileKind::EmpRocket)
+                })
+                .expect("Heavy/Jet [Q] should fire rocket");
+            assert_eq!(
+                rocket.homing_target, None,
+                "Unlocked {cls:?} rocket must fire dumb-fire!"
+            );
+        }
+    }
+
+    #[test]
     fn pause_and_endgame_main_menu_navigation_hotkeys_and_button_clicks_work() {
         use crate::terrain_math::{BiomeId, BuildingDensity, MapArchetype, MapSize, WeatherKind};
         let custom_ovr = MapOverrides {
@@ -14310,6 +14626,630 @@ mod tests {
                         cp.owner
                     );
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn prd032_manual_x_designation_cycling_clearing_and_infiltrator_stealth() {
+        let mut press_x = InputState::default();
+        press_x.set_key(Key::X, true);
+
+        // 1. Starfighter: closest-to-crosshair selection, cycling to second hostile, and clearing on empty sky
+        let mut sim = Simulation::new(3204);
+        sim.game_phase = GamePhase::Playing;
+        let p_idx = sim
+            .world
+            .starfighters
+            .iter()
+            .position(|s| s.faction == Faction::Vanguard && s.pilot == PilotKind::Parked)
+            .unwrap();
+        let dom_ships: Vec<usize> = sim
+            .world
+            .starfighters
+            .iter()
+            .enumerate()
+            .filter(|(_, s)| s.faction == Faction::Dominion)
+            .map(|(i, _)| i)
+            .collect();
+        assert!(dom_ships.len() >= 2);
+        let a_idx = dom_ships[0];
+        let b_idx = dom_ships[1];
+        let a_id = sim.world.starfighters[a_idx].id;
+        let b_id = sim.world.starfighters[b_idx].id;
+
+        // Move all other Dominion ships & tanks far away so only A and B are in the 20-deg forward cone
+        for (i, s) in sim.world.starfighters.iter_mut().enumerate() {
+            if i != p_idx && i != a_idx && i != b_idx {
+                s.alive = false;
+                s.respawn_timer = 999.0;
+            }
+        }
+        for t in &mut sim.world.hover_tanks {
+            t.alive = false;
+            t.respawn_timer = 999.0;
+        }
+        let ship_id = sim.world.starfighters[p_idx].id;
+        sim.world.player_mut().in_ship_id = Some(ship_id);
+        let origin = Vec3::new(0.0, 1200.0, 0.0);
+        {
+            let s = &mut sim.world.starfighters[p_idx];
+            s.pilot = PilotKind::Player;
+            s.position = origin;
+            s.velocity = Vec3::ZERO;
+            s.speed = 0.0;
+            s.throttle = 0.0;
+            s.yaw = 0.0;
+            s.pitch = 0.0;
+            s.rotation = Quat::IDENTITY;
+        }
+        // Place A at ~1.9 deg off-axis, B at ~11.3 deg off-axis (both within 20 deg cone)
+        sim.world.starfighters[a_idx].alive = true;
+        sim.world.starfighters[a_idx].position = origin + Vec3::new(10.0, 0.0, -300.0);
+        sim.world.starfighters[a_idx].velocity = Vec3::ZERO;
+        sim.world.starfighters[b_idx].alive = true;
+        sim.world.starfighters[b_idx].position = origin + Vec3::new(60.0, 0.0, -300.0);
+        sim.world.starfighters[b_idx].velocity = Vec3::ZERO;
+
+        // First [X]: designates closest-to-crosshair hostile A + plays designation ping
+        let (ev1, _) = sim.step(1.0 / 60.0, &press_x);
+        assert_eq!(
+            sim.active_locked_target(),
+            Some(LockTarget::Starfighter(a_id))
+        );
+        assert!(
+            ev1.iter()
+                .any(|c| c.event == SoundEvent::CaptureTick && (c.pitch_mul - 1.18).abs() < 0.05)
+        );
+
+        // Second [X]: cycles to second hostile B in the cone
+        sim.world.starfighters[a_idx].position =
+            sim.world.starfighters[p_idx].position + Vec3::new(10.0, 0.0, -300.0);
+        sim.world.starfighters[b_idx].position =
+            sim.world.starfighters[p_idx].position + Vec3::new(60.0, 0.0, -300.0);
+        sim.step(1.0 / 60.0, &press_x);
+        assert_eq!(
+            sim.active_locked_target(),
+            Some(LockTarget::Starfighter(b_id))
+        );
+
+        // Turn to face empty sky (yaw = PI, facing +Z) and press [X] -> clears lock cleanly!
+        {
+            let s = &mut sim.world.starfighters[p_idx];
+            s.yaw = PI;
+            s.rotation = Quat::from_euler_yxz(PI, 0.0, 0.0);
+        }
+        sim.step(1.0 / 60.0, &press_x);
+        assert_eq!(sim.active_locked_target(), None);
+        assert_eq!(sim.active_lock_progress(), 0.0);
+
+        // 2. Infantry: cloaked enemy Infiltrator (> 8 m) cannot be locked via [X] and drops lock upon cloaking
+        let mut sim_i = Simulation::new(3205);
+        sim_i.game_phase = GamePhase::Playing;
+        let cp = sim_i.world.command_posts[2].position;
+        let py = sim_i.world.ground_support_y(cp.x, cp.z);
+        let ey = sim_i.world.ground_support_y(cp.x, cp.z - 28.0);
+        {
+            let p = sim_i.world.player_mut();
+            p.position = Vec3::new(cp.x, py, cp.z);
+            p.yaw = 0.0;
+            p.pitch = 0.0;
+        }
+        let enemy_idx = sim_i
+            .world
+            .troopers
+            .iter()
+            .position(|t| !t.is_player && t.faction == Faction::Dominion)
+            .unwrap();
+        let enemy_id = sim_i.world.troopers[enemy_idx].id;
+        for (i, t) in sim_i.world.troopers.iter_mut().enumerate() {
+            if i != 0 && i != enemy_idx {
+                t.alive = false;
+                t.respawn_timer = 999.0;
+            }
+        }
+        for tank in &mut sim_i.world.hover_tanks {
+            tank.alive = false;
+            tank.respawn_timer = 999.0;
+        }
+        {
+            let e = &mut sim_i.world.troopers[enemy_idx];
+            e.alive = true;
+            e.apply_class(InfantryClass::Infiltrator);
+            e.position = Vec3::new(cp.x, ey, cp.z - 28.0);
+            e.cloak_timer = 5.0; // Cloaked at 28 m (> 8 m)
+        }
+        sim_i.step(1.0 / 60.0, &press_x);
+        assert_eq!(
+            sim_i.active_locked_target(),
+            None,
+            "Cloaked enemy Infiltrator (> 8 m) must NOT be lockable via [X]"
+        );
+
+        // Uncloak -> [X] locks the enemy trooper
+        sim_i.world.troopers[enemy_idx].cloak_timer = 0.0;
+        sim_i.world.troopers[enemy_idx].position = Vec3::new(cp.x, ey, cp.z - 28.0);
+        sim_i.step(1.0 / 60.0, &press_x);
+        assert_eq!(
+            sim_i.active_locked_target(),
+            Some(LockTarget::Trooper(enemy_id))
+        );
+
+        // Re-cloak at 28 m -> next tick drops lock immediately!
+        sim_i.world.troopers[enemy_idx].cloak_timer = 5.0;
+        sim_i.step(1.0 / 60.0, &InputState::default());
+        assert_eq!(
+            sim_i.active_locked_target(),
+            None,
+            "Lock must drop immediately when targeted trooper cloaks beyond 8 m"
+        );
+    }
+
+    #[test]
+    fn prd032_gradual_lock_progression_decay_auto_drop_and_calibrated_homing() {
+        let idle = InputState::default();
+        let mut press_x = InputState::default();
+        press_x.set_key(Key::X, true);
+        let mut press_q = InputState::default();
+        press_q.set_key(Key::Q, true);
+
+        // 1. Starfighter gradual ~0.75s acquisition, dumb-fire at 0.3s, full homing at 0.85s, calibrated turn rate, decay & drops
+        let mut sim = Simulation::new(3206);
+        sim.game_phase = GamePhase::Playing;
+        let p_idx = sim
+            .world
+            .starfighters
+            .iter()
+            .position(|s| s.faction == Faction::Vanguard && s.pilot == PilotKind::Parked)
+            .unwrap();
+        let e_idx = sim
+            .world
+            .starfighters
+            .iter()
+            .position(|s| s.faction == Faction::Dominion)
+            .unwrap();
+        let e_id = sim.world.starfighters[e_idx].id;
+        for (i, s) in sim.world.starfighters.iter_mut().enumerate() {
+            if i != p_idx && i != e_idx {
+                s.alive = false;
+                s.respawn_timer = 999.0;
+            }
+        }
+        for t in &mut sim.world.hover_tanks {
+            t.alive = false;
+            t.respawn_timer = 999.0;
+        }
+        let ship_id = sim.world.starfighters[p_idx].id;
+        sim.world.player_mut().in_ship_id = Some(ship_id);
+        let origin = Vec3::new(0.0, 1200.0, 0.0);
+        {
+            let s = &mut sim.world.starfighters[p_idx];
+            s.pilot = PilotKind::Player;
+            s.position = origin;
+            s.velocity = Vec3::ZERO;
+            s.speed = 0.0;
+            s.throttle = 0.0;
+            s.yaw = 0.0;
+            s.pitch = 0.0;
+            s.rotation = Quat::IDENTITY;
+            s.missile_cooldown = 0.0;
+        }
+        sim.world.starfighters[e_idx].alive = true;
+        sim.world.starfighters[e_idx].position = origin + Vec3::new(0.0, 0.0, -340.0);
+        sim.world.starfighters[e_idx].velocity = Vec3::ZERO;
+
+        // Designate with [X]
+        sim.step(1.0 / 60.0, &press_x);
+        assert_eq!(
+            sim.active_locked_target(),
+            Some(LockTarget::Starfighter(e_id))
+        );
+
+        // Advance to 0.30s (17 more frames): progress must be < 1.0 and [Q] fires dumb-fire
+        for _ in 0..17 {
+            sim.world.starfighters[e_idx].position =
+                sim.world.starfighters[p_idx].position + Vec3::new(0.0, 0.0, -340.0);
+            sim.step(1.0 / 60.0, &idle);
+        }
+        let prog_03 = sim.active_lock_progress();
+        assert!(
+            prog_03 > 0.25 && prog_03 < 0.70,
+            "At 0.30s, lock_progress must be partial (<1.0), got {prog_03}"
+        );
+        sim.world.projectiles.clear();
+        sim.world.starfighters[p_idx].missile_cooldown = 0.0;
+        sim.step(1.0 / 60.0, &press_q);
+        let early_msl = sim
+            .world
+            .projectiles
+            .iter()
+            .find(|p| p.kind == ProjectileKind::Missile && p.owner_is_player)
+            .expect("missile at 0.3s");
+        assert_eq!(
+            early_msl.homing_target, None,
+            "Missile fired before lock_progress reaches 1.0 must be dumb-fire!"
+        );
+
+        // Advance to ~0.85s total: reaches 1.0 and plays one-shot lock-ready tone exactly once
+        let mut lock_ready_tones = 0usize;
+        for _ in 0..34 {
+            sim.world.starfighters[e_idx].position =
+                sim.world.starfighters[p_idx].position + Vec3::new(0.0, 0.0, -340.0);
+            let (ev, _) = sim.step(1.0 / 60.0, &idle);
+            lock_ready_tones += ev
+                .iter()
+                .filter(|c| c.event == SoundEvent::CaptureTick && c.pitch_mul > 1.5)
+                .count();
+        }
+        assert!(
+            sim.active_lock_progress() >= 1.0,
+            "Lock must reach 1.0 by ~0.85s, got {}",
+            sim.active_lock_progress()
+        );
+        assert_eq!(
+            lock_ready_tones, 1,
+            "Lock-ready tone must fire exactly once per lock (no spam!)"
+        );
+
+        // Fire [Q] at full lock -> attaches homing_target and turns smoothly with clamped rad/s rate
+        sim.world.projectiles.clear();
+        sim.world.starfighters[p_idx].missile_cooldown = 0.0;
+        sim.step(1.0 / 60.0, &press_q);
+        let m_idx = sim
+            .world
+            .projectiles
+            .iter()
+            .position(|p| p.kind == ProjectileKind::Missile && p.owner_is_player)
+            .expect("locked missile");
+        assert_eq!(
+            sim.world.projectiles[m_idx].homing_target,
+            Some(LockTarget::Starfighter(e_id))
+        );
+
+        // Place target 45 deg off-axis from missile velocity and verify turn angle per tick is calibrated (<= 1.45 * dt)
+        let m_pos = sim.world.projectiles[m_idx].position;
+        let pre_dir = sim.world.projectiles[m_idx].velocity.normalize_or_zero();
+        sim.world.starfighters[e_idx].position = m_pos + Vec3::new(140.0, 0.0, -140.0);
+        sim.step(1.0 / 60.0, &idle);
+        let post_dir = sim
+            .world
+            .projectiles
+            .iter()
+            .find(|p| p.kind == ProjectileKind::Missile && p.owner_is_player)
+            .unwrap()
+            .velocity
+            .normalize_or_zero();
+        let turn_rad = clamp(pre_dir.dot(post_dir), -1.0, 1.0).acos();
+        assert!(
+            turn_rad > 0.005 && turn_rad <= 1.45 / 60.0 + 0.002,
+            "Missile turn rate must be calibrated (~1.45 rad/s), got {turn_rad} rad in 1/60s"
+        );
+
+        // Hard break behind seeker FOV (> 80 deg) -> missile breaks lock!
+        let m_pos2 = sim
+            .world
+            .projectiles
+            .iter()
+            .find(|p| p.kind == ProjectileKind::Missile && p.owner_is_player)
+            .unwrap()
+            .position;
+        sim.world.starfighters[e_idx].position = m_pos2 + Vec3::new(0.0, 0.0, 150.0);
+        sim.step(1.0 / 60.0, &idle);
+        let m_after = sim
+            .world
+            .projectiles
+            .iter()
+            .find(|p| p.kind == ProjectileKind::Missile && p.owner_is_player)
+            .unwrap();
+        assert_eq!(
+            m_after.homing_target, None,
+            "Missile must break lock when target maneuvers behind seeker gimbal FOV!"
+        );
+
+        // Turn away > 25 deg (outside 18 deg acquire cone, within 48 deg drop cone) -> lock_progress decays smoothly
+        sim.world.starfighters[p_idx].missile_lock = 1.0;
+        sim.world.starfighters[p_idx].locked_target = Some(LockTarget::Starfighter(e_id));
+        sim.world.starfighters[p_idx].yaw = 0.0;
+        sim.world.starfighters[p_idx].pitch = 0.0;
+        sim.world.starfighters[p_idx].rotation = Quat::IDENTITY;
+        for _ in 0..30 {
+            // 30 deg off-axis (`tan(30 deg) * 300 = 173`)
+            sim.world.starfighters[e_idx].position =
+                sim.world.starfighters[p_idx].position + Vec3::new(173.0, 0.0, -300.0);
+            sim.step(1.0 / 60.0, &idle);
+        }
+        assert_eq!(
+            sim.active_locked_target(),
+            Some(LockTarget::Starfighter(e_id))
+        );
+        assert!(
+            sim.active_lock_progress() < 0.65,
+            "Turning away > 25 deg must decay lock_progress smoothly, got {}",
+            sim.active_lock_progress()
+        );
+
+        // Kill locked target -> lock drops immediately!
+        sim.world.starfighters[e_idx].alive = false;
+        sim.step(1.0 / 60.0, &idle);
+        assert_eq!(sim.active_locked_target(), None);
+        assert_eq!(sim.active_lock_progress(), 0.0);
+
+        // 2. Hover Tank & Heavy/Jet Infantry full [X] lock -> guided homing missile/rocket!
+        let mut sim_gt = Simulation::new(3207);
+        sim_gt.game_phase = GamePhase::Playing;
+        for t in sim_gt.world.troopers.iter_mut().skip(1) {
+            t.alive = false;
+            t.respawn_timer = 999.0;
+        }
+        let vt_idx = sim_gt
+            .world
+            .hover_tanks
+            .iter()
+            .position(|t| t.faction == Faction::Vanguard && t.pilot == PilotKind::Parked)
+            .unwrap();
+        let dt_idx = sim_gt
+            .world
+            .hover_tanks
+            .iter()
+            .position(|t| t.faction == Faction::Dominion)
+            .unwrap();
+        let dt_id = sim_gt.world.hover_tanks[dt_idx].id;
+        let cp = sim_gt.world.command_posts[2].position;
+        let py = sim_gt.world.ground_support_y(cp.x, cp.z) + 1.45;
+        let ey = sim_gt.world.ground_support_y(cp.x, cp.z - 50.0) + 1.45;
+        sim_gt.world.player_mut().in_tank_id = Some(sim_gt.world.hover_tanks[vt_idx].id);
+        {
+            let vt = &mut sim_gt.world.hover_tanks[vt_idx];
+            vt.pilot = PilotKind::Player;
+            vt.position = Vec3::new(cp.x, py, cp.z);
+            vt.yaw = 0.0;
+            vt.turret_yaw = 0.0;
+            vt.turret_pitch = 0.0;
+            vt.missile_cooldown = 0.0;
+        }
+        sim_gt.world.hover_tanks[dt_idx].alive = true;
+        sim_gt.world.hover_tanks[dt_idx].pilot = PilotKind::Parked;
+        sim_gt.world.hover_tanks[dt_idx].position = Vec3::new(cp.x, ey, cp.z - 50.0);
+
+        sim_gt.step(1.0 / 60.0, &press_x);
+        assert_eq!(
+            sim_gt.active_locked_target(),
+            Some(LockTarget::HoverTank(dt_id))
+        );
+        for _ in 0..50 {
+            sim_gt.step(1.0 / 60.0, &idle);
+        }
+        assert!(sim_gt.active_lock_progress() >= 1.0);
+        sim_gt.world.projectiles.clear();
+        let (ev_tm, _) = sim_gt.step(1.0 / 60.0, &press_q);
+        assert!(ev_tm.iter().any(|c| c.event == SoundEvent::MissileLaunch));
+        let t_msl = sim_gt
+            .world
+            .projectiles
+            .iter()
+            .find(|p| p.kind == ProjectileKind::Missile && p.owner_is_player)
+            .expect("Locked Hover Tank [Q] should fire Guided Missile");
+        assert_eq!(t_msl.homing_target, Some(LockTarget::HoverTank(dt_id)));
+
+        // Heavy AV Rocket & Jet EMP Micro-Rocket full [X] lock -> guided homing!
+        for (cls, expected_kind) in [
+            (InfantryClass::Heavy, ProjectileKind::Rocket),
+            (InfantryClass::Jet, ProjectileKind::EmpRocket),
+        ] {
+            let mut sim_inf = Simulation::new(3208);
+            sim_inf.game_phase = GamePhase::Playing;
+            sim_inf.unlocked_jet = true;
+            sim_inf.selected_class = cls;
+            for t in sim_inf.world.troopers.iter_mut().skip(1) {
+                t.alive = false;
+                t.respawn_timer = 999.0;
+            }
+            let cp = sim_inf.world.command_posts[2].position;
+            let py = sim_inf.world.ground_support_y(cp.x, cp.z);
+            let ey = sim_inf.world.ground_support_y(cp.x, cp.z - 42.0) + 1.45;
+            {
+                let p = sim_inf.world.player_mut();
+                p.apply_class(cls);
+                p.position = Vec3::new(cp.x, py, cp.z);
+                p.yaw = 0.0;
+                p.pitch = 0.0;
+            }
+            let dti = sim_inf
+                .world
+                .hover_tanks
+                .iter()
+                .position(|t| t.faction == Faction::Dominion)
+                .unwrap();
+            let d_id = sim_inf.world.hover_tanks[dti].id;
+            sim_inf.world.hover_tanks[dti].alive = true;
+            sim_inf.world.hover_tanks[dti].pilot = PilotKind::Parked;
+            sim_inf.world.hover_tanks[dti].position = Vec3::new(cp.x, ey, cp.z - 42.0);
+            sim_inf.step(1.0 / 60.0, &press_x);
+            assert_eq!(
+                sim_inf.active_locked_target(),
+                Some(LockTarget::HoverTank(d_id))
+            );
+            for _ in 0..50 {
+                sim_inf.step(1.0 / 60.0, &idle);
+            }
+            assert!(sim_inf.active_lock_progress() >= 1.0);
+            sim_inf.world.projectiles.clear();
+            sim_inf.step(1.0 / 60.0, &press_q);
+            let rkt = sim_inf
+                .world
+                .projectiles
+                .iter()
+                .find(|p| p.kind == expected_kind && p.owner_is_player)
+                .expect("Locked Heavy/Jet [Q] should fire guided rocket");
+            assert_eq!(rkt.homing_target, Some(LockTarget::HoverTank(d_id)));
+        }
+    }
+
+    #[test]
+    fn prd032_visual_verification_scenes_build_and_optionally_render_pngs() {
+        let tel = TelemetrySnapshot::default();
+        let idle = InputState::default();
+        let out_dir = std::env::var("PRD032_CAPTURE_DIR").ok();
+
+        // Scene 1: Starfighter manual [X] LOCKED on moving Dominion Interceptor (pulsing diamond + lead pip + LOCKED [Q] + [X] LOCK footer)
+        let mut sim1 = Simulation::new(42);
+        sim1.game_phase = GamePhase::Playing;
+        sim1.cursor_locked = true;
+        let p_ship = sim1
+            .world
+            .starfighters
+            .iter()
+            .position(|s| s.faction == Faction::Vanguard && s.pilot == PilotKind::Parked)
+            .unwrap();
+        let e_ship = sim1
+            .world
+            .starfighters
+            .iter()
+            .position(|s| s.faction == Faction::Dominion && s.alive)
+            .unwrap();
+        let e_ship_id = sim1.world.starfighters[e_ship].id;
+        sim1.world.player_mut().in_ship_id = Some(sim1.world.starfighters[p_ship].id);
+        let f_pos = Vec3::new(-40.0, 220.0, 140.0);
+        {
+            let s = &mut sim1.world.starfighters[p_ship];
+            s.pilot = PilotKind::Player;
+            s.position = f_pos;
+            s.yaw = 0.0;
+            s.pitch = -0.06;
+            s.roll = -0.14;
+            s.visual_bank = -0.14;
+            s.rotation = Quat::from_euler_yxz(s.yaw, s.pitch, s.roll);
+            s.speed = 148.0;
+            s.throttle = 0.82;
+            s.velocity = s.rotation.forward() * 148.0;
+            s.locked_target = Some(LockTarget::Starfighter(e_ship_id));
+            s.missile_lock = 1.0;
+        }
+        {
+            let e = &mut sim1.world.starfighters[e_ship];
+            e.alive = true;
+            e.position = f_pos + Vec3::new(16.0, -8.0, -185.0);
+            e.velocity = Vec3::new(72.0, 12.0, -48.0);
+            e.rotation = Quat::looking_to(e.velocity.normalize_or_zero(), Vec3::UP);
+            e.health = 165.0;
+            e.shield = 60.0;
+        }
+        sim1.cam_rig = CameraRig::default();
+        let snap1 = sim1.build_snapshot(&tel, 16.0 / 9.0);
+        assert!(snap1.hud.has_manual_lock);
+        assert!(snap1.hud.missile_lock >= 1.0);
+        assert!(snap1.hud.target_screen_pos.is_some());
+        assert!(snap1.hud.lead_pip_screen_pos.is_some());
+
+        // Scene 2: Starfighter mid-acquisition (amber tightening diamond + ACQUIRING bar + lead pip)
+        sim1.world.starfighters[p_ship].missile_lock = 0.56;
+        let snap2 = sim1.build_snapshot(&tel, 16.0 / 9.0);
+        assert!(snap2.hud.has_manual_lock && (snap2.hud.missile_lock - 0.56).abs() < 0.01);
+
+        // Scene 3: Ground unit (Heavy Infantry) manual [X] LOCKED on enemy Dominion Hover Tank
+        let mut sim3 = Simulation::new(42);
+        sim3.game_phase = GamePhase::Playing;
+        sim3.cursor_locked = true;
+        sim3.selected_class = InfantryClass::Heavy;
+        for _ in 0..10 {
+            sim3.step(1.0 / 60.0, &idle);
+        }
+        let cp = sim3.world.command_posts[2].position;
+        let py = sim3.world.ground_support_y(cp.x, cp.z + 44.0);
+        let ey = sim3.world.ground_support_y(cp.x + 5.0, cp.z - 6.0) + 1.45;
+        let dti = sim3
+            .world
+            .hover_tanks
+            .iter()
+            .position(|t| t.faction == Faction::Dominion)
+            .unwrap();
+        let dt_id = sim3.world.hover_tanks[dti].id;
+        {
+            let p = sim3.world.player_mut();
+            p.apply_class(InfantryClass::Heavy);
+            p.position = Vec3::new(cp.x, py, cp.z + 44.0);
+            p.yaw = -0.08;
+            p.legs_yaw = -0.08;
+            p.pitch = -0.02;
+        }
+        {
+            let dt = &mut sim3.world.hover_tanks[dti];
+            dt.alive = true;
+            dt.position = Vec3::new(cp.x + 5.0, ey, cp.z - 6.0);
+            dt.velocity = Vec3::new(14.0, 0.0, -4.0);
+            dt.health = 340.0;
+            dt.shield = 90.0;
+        }
+        sim3.ground_lock = TargetLockState {
+            target: Some(LockTarget::HoverTank(dt_id)),
+            progress: 1.0,
+            lost_timer: 0.0,
+            lock_tone_played: true,
+        };
+        sim3.cam_rig = CameraRig::default();
+        let snap3 = sim3.build_snapshot(&tel, 16.0 / 9.0);
+        assert!(snap3.hud.has_manual_lock);
+        assert!(snap3.hud.target_screen_pos.is_some());
+        assert!(snap3.hud.lead_pip_screen_pos.is_some());
+
+        // Scene 4: Hover Tank manual [X] ACQUIRING on enemy Dominion Hover Tank
+        let mut sim4 = Simulation::new(42);
+        sim4.game_phase = GamePhase::Playing;
+        sim4.cursor_locked = true;
+        let vti = sim4
+            .world
+            .hover_tanks
+            .iter()
+            .position(|t| t.faction == Faction::Vanguard && t.pilot == PilotKind::Parked)
+            .unwrap();
+        let dti4 = sim4
+            .world
+            .hover_tanks
+            .iter()
+            .position(|t| t.faction == Faction::Dominion)
+            .unwrap();
+        let dt4_id = sim4.world.hover_tanks[dti4].id;
+        sim4.world.player_mut().in_tank_id = Some(sim4.world.hover_tanks[vti].id);
+        {
+            let vt = &mut sim4.world.hover_tanks[vti];
+            vt.pilot = PilotKind::Player;
+            vt.position = Vec3::new(cp.x, py + 1.45, cp.z + 28.0);
+            vt.yaw = -0.06;
+            vt.turret_yaw = -0.06;
+            vt.turret_pitch = -0.02;
+        }
+        {
+            let dt = &mut sim4.world.hover_tanks[dti4];
+            dt.alive = true;
+            dt.position = Vec3::new(cp.x + 5.0, ey, cp.z - 26.0);
+            dt.velocity = Vec3::new(16.0, 0.0, 0.0);
+            dt.health = 390.0;
+            dt.shield = 120.0;
+        }
+        sim4.ground_lock = TargetLockState {
+            target: Some(LockTarget::HoverTank(dt4_id)),
+            progress: 0.62,
+            lost_timer: 0.0,
+            lock_tone_played: false,
+        };
+        sim4.cam_rig = CameraRig::default();
+        let snap4 = sim4.build_snapshot(&tel, 16.0 / 9.0);
+        assert!(snap4.hud.in_tank && snap4.hud.has_manual_lock);
+        assert!(snap4.hud.target_screen_pos.is_some());
+
+        if let Some(dir) = out_dir {
+            let dir_path = std::path::Path::new(&dir);
+            let _ = std::fs::create_dir_all(dir_path);
+            for (name, sim_ref, snap) in [
+                ("01_starfighter_manual_lock_locked.png", &sim1, &snap1),
+                ("02_starfighter_manual_lock_acquiring.png", &sim1, &snap2),
+                ("03_infantry_heavy_manual_lock.png", &sim3, &snap3),
+                ("04_hover_tank_manual_lock_acquiring.png", &sim4, &snap4),
+            ] {
+                let meshes = crate::procgen::build_all_meshes(&sim_ref.world.map);
+                let mut renderer = crate::render::Renderer::new(1920, 1080, true).unwrap();
+                renderer.upload_meshes(&meshes);
+                renderer.render_to_png(snap, &dir_path.join(name)).unwrap();
             }
         }
     }

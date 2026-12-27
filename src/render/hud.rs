@@ -1356,12 +1356,14 @@ fn draw_world_markers(b: &mut HudBuilder<'_>, hud: &HudState, camera_eye: Vec3) 
     }
 
     // In-world overhead Friend-or-Foe IFF chevrons + mini enemy HP bars
-    let lock_px = if hud.in_ship {
+    let manual_lock_active =
+        hud.has_manual_lock || (hud.in_ship && hud.target_screen_pos.is_some());
+    let lock_px = if manual_lock_active {
         hud.target_screen_pos.map(|tp| (tp.x * vw, tp.y * vh))
     } else {
         None
     };
-    let card_active = !hud.in_ship && hud.target_info.is_some();
+    let card_active = !hud.in_ship && !manual_lock_active && hud.target_info.is_some();
     for m in &hud.iff_markers {
         let Some((px, py)) = b.on_screen(m.screen_pos.x, m.screen_pos.y, 0.03, 0.14) else {
             continue;
@@ -1589,32 +1591,82 @@ fn draw_center_avionics(b: &mut HudBuilder<'_>, hud: &HudState, accent: u32) {
     let target_px = hud
         .target_screen_pos
         .and_then(|tp| b.on_screen(tp.x, tp.y, 0.02, 0.04));
+    let manual_active = hud.has_manual_lock || (hud.in_ship && target_px.is_some());
+    let lf = saturate(hud.missile_lock);
+    let is_locked = lf >= 0.98;
 
-    if let Some((tx, ty)) = target_px {
-        let lf = saturate(hud.missile_lock);
-        let half = lerp(20.0, 14.5, lf);
-        b.box_ui(
-            tx - half,
-            ty - half,
-            half * 2.0,
-            half * 2.0,
-            0,
-            if lf >= 0.95 { RED_ACCENT } else { AMBER_ACCENT },
-            BOX_BRACKETS,
-        );
-        if lf > 0.02 {
-            let ring_col = if lf >= 0.95 {
+    if manual_active {
+        if let Some((tx, ty)) = target_px {
+            let half = lerp(21.0, 15.0, lf);
+            let diam_r = if is_locked {
+                15.5 + b.pulse * 2.0
+            } else {
+                lerp(24.0, 15.5, lf)
+            };
+            let primary_col = if is_locked {
                 b.pulse_col(RED_ACCENT, true)
             } else {
                 AMBER_ACCENT
             };
-            b.arc_at(tx, ty, lerp(27.0, 20.5, lf), ring_col, 0.85, 0.0, lf);
-            if lf >= 0.95 {
-                b.tc1(tx, ty + half + 6.0, RED_ACCENT, "LOCK");
+            b.diamond(tx, ty, diam_r, primary_col, 0.78, false);
+            b.box_ui(
+                tx - half,
+                ty - half,
+                half * 2.0,
+                half * 2.0,
+                0,
+                if is_locked { RED_ACCENT } else { AMBER_ACCENT },
+                BOX_BRACKETS,
+            );
+            let clear_of_reticle = (tx - cx).abs() > 96.0 || (ty - cy).abs() > 86.0;
+            if is_locked {
+                b.diamond(tx, ty, 11.0, AMBER_ACCENT, 0.78, false);
+                b.arc_at(tx, ty, 20.5, primary_col, 0.85, 0.0, 1.0);
+                if clear_of_reticle {
+                    b.set_str("LOCKED [Q]");
+                    b.pill(tx, ty + half + 9.0, RED_ACCENT, -1.0);
+                }
+            } else {
+                b.arc_at(
+                    tx,
+                    ty,
+                    lerp(27.5, 20.5, lf),
+                    AMBER_ACCENT,
+                    0.85,
+                    0.0,
+                    lf.max(0.04),
+                );
+                if clear_of_reticle {
+                    b.set_str("ACQUIRING");
+                    b.pill(tx, ty + half + 9.0, AMBER_ACCENT, -1.0);
+                }
+            }
+            if let Some(ti) = &hud.target_info {
+                draw_target_card(b, ti, tx, ty, lead_px.map_or(-1.0, |(lx, _)| lx));
             }
         }
-        if let Some(ti) = &hud.target_info {
-            draw_target_card(b, ti, tx, ty, lead_px.map_or(-1.0, |(lx, _)| lx));
+
+        // Compact reticle lock progression chip (strictly clear of pitch ladder, flank arcs & interact prompt)
+        let chip_y = cy + 88.0;
+        let chip_col = if is_locked {
+            b.pulse_col(RED_ACCENT, true)
+        } else {
+            AMBER_ACCENT
+        };
+        b.box_ui(
+            cx - 46.0,
+            chip_y,
+            92.0,
+            if is_locked { 16.0 } else { 19.0 },
+            GLASS_DARK,
+            chip_col,
+            BOX_CHIP,
+        );
+        if is_locked {
+            b.tc1(cx, chip_y + 3.5, RED_ACCENT, "LOCKED [Q]");
+        } else {
+            b.tc1(cx, chip_y + 2.5, AMBER_ACCENT, "ACQUIRING");
+            b.bar(cx - 40.0, chip_y + 13.0, 80.0, 3.0, lf, AMBER_ACCENT, 0);
         }
     } else if !hud.in_ship
         && let Some(ti) = &hud.target_info
@@ -1985,7 +2037,7 @@ fn draw_target_card(b: &mut HudBuilder<'_>, ti: &TargetInfoHud, tx: f32, ty: f32
     // [w, h, pad, name_y, hp_y, hp_h, sh_y, sh_h, dist_x, dist_y] for infantry (0) vs ship (1).
     const CFG: [[f32; 10]; 2] = [
         [236.0, 29.0, 8.0, 4.5, 16.0, 4.5, 22.0, 2.5, 228.0, 4.5],
-        [196.0, 42.0, 7.0, 5.0, 16.0, 4.5, 21.5, 3.0, 7.0, 29.0],
+        [222.0, 42.0, 7.0, 5.0, 16.0, 4.5, 21.5, 3.0, 7.0, 29.0],
     ];
     let (vw, vh) = (b.vw, b.vh);
     let (fcol, lcol, pat) = match ti.faction {
@@ -2009,19 +2061,19 @@ fn draw_target_card(b: &mut HudBuilder<'_>, ti: &TargetInfoHud, tx: f32, ty: f32
     let cfg = &CFG[usize::from(is_ship)];
 
     let (x, y, style, bd) = if is_ship {
-        let place_left = tx > vw - 332.0 || (lx > tx + 6.0 && tx > 280.0);
+        let place_left = tx > vw - 358.0 || (lx > tx + 6.0 && tx > 306.0);
         let cx0 = clamp(
-            if place_left { tx - 226.0 } else { tx + 30.0 },
+            if place_left { tx - 252.0 } else { tx + 30.0 },
             120.0,
-            vw - 334.0,
+            vw - 360.0,
         );
         let mut cy0 = clamp(ty - 21.0, 114.0, vh - 196.0);
         let (scx, scy) = (vw * 0.5, vh * 0.5);
-        if (cx0 + 98.0 - scx).abs() < 230.0 && (cy0 + 19.0 - scy).abs() < 45.0 {
+        if (cx0 + 111.0 - scx).abs() < 230.0 && (cy0 + 19.0 - scy).abs() < 45.0 {
             cy0 = (scy - 68.0).max(114.0);
         }
         let (ex, tex) = if place_left {
-            (cx0 + 196.0, tx - 21.0)
+            (cx0 + 222.0, tx - 21.0)
         } else {
             (cx0, tx + 21.0)
         };
@@ -3046,13 +3098,13 @@ fn draw_status_cluster(b: &mut HudBuilder<'_>, hud: &HudState, accent: u32) {
                     "RT FIRE LT ADS RB SEC LB ROLL"
                 }
             } else if hud.in_ship {
-                "[F] FIRE  [Q] MSL  [T] INV"
+                "[F] FIRE [X] LOCK [Q] MSL"
             } else if hud.in_tank {
-                "[F] CANNON  [Q] COAX  [E] EXIT"
+                "[F] CAN [X] LOCK [Q] MSL"
             } else if hud.player_class == InfantryClass::Jet {
-                "[F] FIRE  [Z] ADS  [C] DASH"
+                "[F] FIRE [X] TGT [C] DASH"
             } else {
-                "[F] FIRE  [Z] ADS  [C] ROLL"
+                "[F] FIRE [X] TGT [Z] ADS"
             },
         );
         b.num1(
@@ -3172,7 +3224,7 @@ fn draw_title_overlay(b: &mut HudBuilder<'_>, hud: &HudState) {
         gp_str(
             hud,
             "[A] DEPLOY  [DPAD] MODE/MAP  [X] SEED  [Y] BIOME  [RB] WEATHER",
-            "WASD MOVE/FLY   TRACKPAD/IJKL AIM   F/LMB FIRE   Z/ALT ADS   Q/RMB MSL   C ROLL   E BOARD   [/] SENS   T INV",
+            "WASD MOVE/FLY  IJKL/MOUSE AIM  F/LMB FIRE  X LOCK  Q/RMB MSL  Z/ALT ADS  C ROLL  E BOARD  [/] SENS  T INV",
         ),
         S12 | ALIGN_CENTER,
     );
@@ -5524,6 +5576,69 @@ mod tests {
                             assert!(q.rect[1] + q.rect[3] <= card_y + card_h - 8.0 * s);
                         }
                     }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn manual_target_lock_hud_distinguishes_none_acquiring_and_locked_states_across_modes() {
+        let tgt_info = TargetInfoHud {
+            name: "DOMINION HOVER TANK",
+            faction: Faction::Dominion,
+            health_frac: 0.72,
+            shield_frac: 0.45,
+            distance_m: 118.0,
+            closing_speed: 14.0,
+            is_subsystem: false,
+        };
+        for (in_ship, in_tank) in [(true, false), (false, true), (false, false)] {
+            let base = HudState {
+                game_phase: GamePhase::Playing,
+                in_ship,
+                in_tank,
+                player_class: InfantryClass::Heavy,
+                has_manual_lock: false,
+                missile_lock: 0.0,
+                target_screen_pos: None,
+                lead_pip_screen_pos: None,
+                target_info: None,
+                ..HudState::default()
+            };
+            let mut acq = base.clone();
+            acq.has_manual_lock = true;
+            acq.missile_lock = 0.48;
+            acq.target_screen_pos = Some(Vec2::new(0.54, 0.46));
+            acq.lead_pip_screen_pos = Some(Vec2::new(0.57, 0.45));
+            acq.target_info = Some(tgt_info);
+
+            let mut locked = acq.clone();
+            locked.missile_lock = 1.0;
+
+            for &(w, h) in &[(1280.0f32, 720.0f32), (1920.0, 1080.0)] {
+                let mut q_base = Vec::new();
+                let mut q_acq = Vec::new();
+                let mut q_locked = Vec::new();
+                build_hud_quads(&base, Vec3::ZERO, w, h, 1.0, &mut q_base);
+                build_hud_quads(&acq, Vec3::ZERO, w, h, 1.0, &mut q_acq);
+                build_hud_quads(&locked, Vec3::ZERO, w, h, 1.0, &mut q_locked);
+
+                assert!(
+                    q_acq.len() > q_base.len() + 30,
+                    "Acquiring manual lock must emit diamond, chip, lead pip & card ({} vs {})",
+                    q_acq.len(),
+                    q_base.len()
+                );
+                assert!(
+                    q_locked.len() > q_base.len() + 30,
+                    "Full manual lock must emit locked diamond, LOCKED [Q] badge & card ({} vs {})",
+                    q_locked.len(),
+                    q_base.len()
+                );
+                for q in q_base.iter().chain(q_acq.iter()).chain(q_locked.iter()) {
+                    assert!(q.rect.iter().all(|v| v.is_finite()));
+                    assert!(q.color.iter().all(|v| v.is_finite()));
+                    assert!(q.params.iter().all(|v| v.is_finite()));
                 }
             }
         }

@@ -1,9 +1,13 @@
-use crate::math::{PI, Quat, TAU, Vec2, Vec3, clamp};
+use crate::math::{PI, Quat, TAU, Vec3, clamp};
 use crate::platform::gamepad::GamepadButton;
 use crate::types::{AudioCue, Faction, InputState, Key, SoundEvent};
-use crate::world::{PilotKind, Projectile, ProjectileKind, TankBoardingCandidate, World};
+use crate::world::{
+    LockTarget, PilotKind, Projectile, ProjectileKind, TankBoardingCandidate, World,
+};
 
-use super::flight::{AimAssistQuery, FlightControlParams, damp, evaluate_aim_assist};
+use super::flight::{
+    FlightControlParams, LockMode, TargetLockState, damp, step_manual_target_lock,
+};
 
 #[inline]
 fn wrap_angle(mut a: f32) -> f32 {
@@ -176,19 +180,23 @@ pub fn step_player_hover_tank(
     tank_id: u32,
     input: &InputState,
     ctrl: FlightControlParams,
+    ground_lock: &mut TargetLockState,
     sounds: &mut Vec<AudioCue>,
     fire_bloom: &mut f32,
     recoil_pitch: &mut f32,
 ) {
     if handle_destroyed_player_tank(world) {
+        ground_lock.clear();
         return;
     }
     let Some(tank_idx) = world.hover_tanks.iter().position(|t| t.id == tank_id) else {
         world.player_mut().in_tank_id = None;
+        ground_lock.clear();
         return;
     };
 
     if input.interact_pressed() {
+        ground_lock.clear();
         disembark_hover_tank(world, tank_id, sounds);
         return;
     }
@@ -199,48 +207,18 @@ pub fn step_player_hover_tank(
         t.health = (t.health + 12.0 * dt).min(t.max_health);
     }
 
-    let (turret_origin, pre_aim, pre_tyaw, pre_tpitch, tank_fac) = {
-        let t = &world.hover_tanks[tank_idx];
-        let aim = Quat::from_euler_yxz(t.turret_yaw, t.turret_pitch, 0.0).forward();
-        (
-            t.position + Vec3::new(0.0, 2.52, 0.0),
-            aim,
-            t.turret_yaw,
-            t.turret_pitch,
-            t.faction,
-        )
-    };
-
+    let tank_fac = world.hover_tanks[tank_idx].faction;
     let wants_cannon = input.primary_fire_down();
     let wants_coax = input.mouse_right_down
         || input.is_down(Key::Q)
         || input.is_down(Key::G)
         || input.gamepad.down(GamepadButton::Rb)
         || input.gamepad.down(GamepadButton::Lt);
+    let wants_missile_edge =
+        input.secondary_missile_pressed() || input.gamepad.pressed(GamepadButton::Lt);
 
+    // Crisp direct turret aiming (zero aggressive rotational turret auto-pull)
     let gp_look = input.gamepad.look_stick;
-    let boost_k = if ctrl.has_precise_scroll || input.using_gamepad {
-        1.15
-    } else {
-        1.0
-    };
-    let (friction, assist_yaw, assist_pitch, assist_target) = evaluate_aim_assist(
-        world,
-        &AimAssistQuery {
-            origin: turret_origin,
-            aim: pre_aim,
-            cur_yp: Vec2::new(pre_tyaw, pre_tpitch),
-            faction: tank_fac,
-            ship_idx: None,
-            preferred: None,
-            mouse_delta: ctrl.mouse_delta,
-            kb_axis: ctrl.kb_axis + gp_look,
-            firing: wants_cannon || wants_coax,
-            invert_pitch: false,
-            boost_k,
-        },
-    );
-
     let mdx = if ctrl.has_precise_scroll && ctrl.mouse_delta.x.abs() < 0.12 {
         0.0
     } else {
@@ -252,14 +230,10 @@ pub fn step_player_hover_tank(
         ctrl.mouse_delta.y
     };
     let sens = ctrl.look_sensitivity;
-    let yaw_delta = -mdx * 0.0024 * sens * friction
-        - ctrl.kb_axis.x * 1.85 * sens * dt
-        - gp_look.x * 2.15 * sens * friction * dt
-        + assist_yaw * dt;
-    let pitch_delta = -mdy * 0.0022 * sens * friction
-        + ctrl.kb_axis.y * 1.35 * sens * dt
-        + gp_look.y * 1.45 * sens * friction * dt
-        + assist_pitch * dt;
+    let yaw_delta =
+        -mdx * 0.0024 * sens - ctrl.kb_axis.x * 1.85 * sens * dt - gp_look.x * 2.15 * sens * dt;
+    let pitch_delta =
+        -mdy * 0.0022 * sens + ctrl.kb_axis.y * 1.35 * sens * dt + gp_look.y * 1.45 * sens * dt;
 
     let fwd_in: f32 = clamp(
         (if input.is_down(Key::W) { 1.0 } else { 0.0 })
@@ -278,11 +252,13 @@ pub fn step_player_hover_tank(
 
     let mut fire_cannon = false;
     let mut fire_coax = false;
+    let mut fire_guided_missile = false;
 
     let (start_pos, vel, pre_yaw, next_tyaw, next_tpitch) = {
         let t = &mut world.hover_tanks[tank_idx];
         t.fire_cooldown = (t.fire_cooldown - dt).max(0.0);
         t.coax_cooldown = (t.coax_cooldown - dt).max(0.0);
+        t.missile_cooldown = (t.missile_cooldown - dt).max(0.0);
         t.hit_flash = (t.hit_flash - dt).max(0.0);
         t.recoil_timer = (t.recoil_timer - dt).max(0.0);
         t.muzzle_flash_timer = (t.muzzle_flash_timer - dt).max(0.0);
@@ -368,8 +344,11 @@ pub fn step_player_hover_tank(
             t.muzzle_flash_timer = 0.095;
         }
 
-        // Secondary Twin Rapid Coaxial Blasters (Q / G / RMB)
-        if wants_coax && !t.overheated && t.coax_cooldown <= 0.0 {
+        // Secondary: Guided Missile on full [X] lock (`progress >= 1.0`), else Twin Rapid Coax Blasters (dumb-fire!)
+        if wants_missile_edge && ground_lock.is_locked() && t.missile_cooldown <= 0.0 {
+            fire_guided_missile = true;
+            t.missile_cooldown = 3.2;
+        } else if wants_coax && !t.overheated && t.coax_cooldown <= 0.0 {
             fire_coax = true;
             t.coax_cooldown = 0.15;
             t.weapon_heat = (t.weapon_heat + 0.068).min(1.0);
@@ -416,10 +395,21 @@ pub fn step_player_hover_tank(
     let cannon_dir = cannon_rot.forward();
     let cannon_right = cannon_rot.right();
     let pivot = final_pos + Vec3::new(0.0, 2.52, 0.0);
-    let converge_pt = assist_target
-        .filter(|&(tp, align)| align > 0.998 && pivot.distance(tp) <= 220.0)
-        .map(|(tp, _)| tp)
-        .unwrap_or(pivot + cannon_dir * 140.0);
+
+    // Explicit manual [X] target lock & calibrated progression for Hover Tank (PRD 032)
+    step_manual_target_lock(
+        dt,
+        world,
+        pivot,
+        cannon_dir,
+        tank_fac,
+        LockMode::HoverTank { tank_idx },
+        input.target_lock_pressed(),
+        ground_lock,
+        sounds,
+    );
+
+    let converge_pt = pivot + cannon_dir * 140.0;
 
     let bolt_color = if tank_fac == Faction::Vanguard {
         [0.28, 0.90, 1.0, 1.0]
@@ -430,48 +420,76 @@ pub fn step_player_hover_tank(
     if fire_cannon {
         let muzzle = pivot + cannon_dir * 5.85;
         let dir = (converge_pt - muzzle).normalize_or_zero();
-        spawn_tank_proj(world, muzzle, dir * 285.0, tank_fac, true, &bolt_color);
+        spawn_tank_proj(world, muzzle, dir * 285.0, tank_fac, 0, &bolt_color, None);
         *fire_bloom = (*fire_bloom + 0.42).min(1.0);
         *recoil_pitch = (*recoil_pitch + 0.032).min(0.085);
         AudioCue::push_ui(sounds, SoundEvent::HeavyFire);
+    }
+
+    if fire_guided_missile {
+        let homing = if ground_lock.is_locked() {
+            ground_lock.target
+        } else {
+            None
+        };
+        let muzzle = pivot + cannon_dir * 4.4 + Vec3::new(0.0, 0.45, 0.0);
+        spawn_tank_proj(
+            world,
+            muzzle,
+            cannon_dir * 215.0 + vel * 0.25,
+            tank_fac,
+            2,
+            &[1.0, 0.72, 0.20, 1.0],
+            homing,
+        );
+        *fire_bloom = (*fire_bloom + 0.28).min(1.0);
+        AudioCue::push_ui(sounds, SoundEvent::MissileLaunch);
     }
 
     if fire_coax {
         for &side in &[-1.55f32, 1.55] {
             let muzzle = pivot + cannon_right * side + cannon_dir * 2.25;
             let dir = (converge_pt - muzzle).normalize_or_zero();
-            spawn_tank_proj(world, muzzle, dir * 270.0, tank_fac, false, &bolt_color);
+            spawn_tank_proj(world, muzzle, dir * 270.0, tank_fac, 1, &bolt_color, None);
         }
         *fire_bloom = (*fire_bloom + 0.14).min(1.0);
         AudioCue::push_ui(sounds, SoundEvent::BlasterFire);
     }
 }
 
+/// `mode`: `0` = Heavy Plasma Cannon shell, `1` = Twin Coax Blaster bolt, `2` = Guided Anti-Armor Missile.
 #[inline(never)]
 fn spawn_tank_proj(
     world: &mut World,
     position: Vec3,
     velocity: Vec3,
     faction: Faction,
-    is_cannon: bool,
+    mode: u8,
     color: &[f32; 4],
+    homing_target: Option<LockTarget>,
 ) {
-    let (kind, damage, splash_radius, ttl, scale) = if is_cannon {
-        (
+    let (kind, damage, splash_radius, ttl, scale) = match mode {
+        0 => (
             ProjectileKind::TankShell,
             95.0,
             7.5,
             2.8,
             Vec3::new(1.35, 1.35, 2.45),
-        )
-    } else {
-        (
+        ),
+        2 => (
+            ProjectileKind::Missile,
+            135.0,
+            10.0,
+            3.6,
+            Vec3::new(1.15, 1.15, 2.25),
+        ),
+        _ => (
             ProjectileKind::InfantryBlaster,
             18.0,
             0.0,
             1.6,
             Vec3::new(0.75, 0.75, 1.65),
-        )
+        ),
     };
     world.spawn_projectile(Projectile {
         position,
@@ -486,6 +504,6 @@ fn spawn_tank_proj(
         max_ttl: ttl,
         scale,
         color: *color,
-        homing_target: None,
+        homing_target,
     });
 }

@@ -964,6 +964,7 @@ pub struct HudState {
     pub regime: AltitudeRegime,
     pub boost: f32,
     pub missile_lock: f32,
+    pub has_manual_lock: bool,
     pub target_screen_pos: Option<Vec2>,
     pub lead_pip_screen_pos: Option<Vec2>,
     pub interact_prompt: Option<String>,
@@ -1082,6 +1083,7 @@ impl Default for HudState {
             regime: AltitudeRegime::Ground,
             boost: 1.0,
             missile_lock: 0.0,
+            has_manual_lock: false,
             target_screen_pos: None,
             lead_pip_screen_pos: None,
             interact_prompt: None,
@@ -1258,10 +1260,11 @@ pub enum Key {
     Num5 = 39,
     Num6 = 40,
     H = 41,
+    X = 42,
 }
 
 impl Key {
-    pub const COUNT: usize = 42;
+    pub const COUNT: usize = 43;
 
     #[inline]
     pub const fn index(self) -> usize {
@@ -1445,7 +1448,7 @@ impl InputState {
     #[allow(dead_code)]
     #[inline]
     pub fn target_lock_pressed(&self) -> bool {
-        self.gamepad.pressed(GamepadButton::Y)
+        self.just_pressed(Key::X) || self.gamepad.pressed(GamepadButton::Y)
     }
 
     /// Returns `(yaw_right, pitch_up)` in `[-1.0, 1.0]` combining Arrow keys and `I/J/K/L`.
@@ -1615,7 +1618,7 @@ mod tests {
     #[test]
     fn input_state_trackpad_helpers_scroll_reset_and_focus_clear_work() {
         let mut input = InputState::default();
-        assert_eq!(Key::H.index() + 1, Key::COUNT);
+        assert_eq!(Key::X.index() + 1, Key::COUNT);
         assert!(!input.has_precise_scroll);
         assert_eq!(input.scroll_delta_x, 0.0);
 
