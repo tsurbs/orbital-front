@@ -292,7 +292,10 @@ pub fn arch_capsule_deepest_contact(
             .mul_vec3(base + Vec3::new(0.0, (height - r).max(r), 0.0) - b.origin);
         let start = b.box_start as usize;
         let end = start + b.box_len as usize;
-        for bx in &world.arch.boxes[start..end] {
+        let Some(boxes) = world.arch.boxes.get(start..end) else {
+            continue;
+        };
+        for bx in boxes {
             if bx.kind == ArchBoxKind::FloorDeck && bx.max.y <= 0.8 && !include_ground_decks {
                 continue;
             }
@@ -331,7 +334,10 @@ pub fn arch_sphere_deepest_contact(
         let lp = b.inv_rot.mul_vec3(center - b.origin);
         let start = b.box_start as usize;
         let end = start + b.box_len as usize;
-        for bx in &world.arch.boxes[start..end] {
+        let Some(boxes) = world.arch.boxes.get(start..end) else {
+            continue;
+        };
+        for bx in boxes {
             if bx.kind == ArchBoxKind::FloorDeck && bx.max.y <= 0.8 && !include_ground_decks {
                 continue;
             }

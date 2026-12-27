@@ -221,15 +221,16 @@ pub fn move_and_slide_infantry(
                         pos.x -= slide_n.x * into;
                         pos.z -= slide_n.z * into;
                     }
-                    // Gentle downhill push if perimeter point is still buried inside steep slope
+                    // Push downhill if perimeter or center entered an unwalkable steep slope
                     let re_fp =
                         world
                             .terrain
                             .sample_circle(&world.map, pos.x, pos.z, radius * 0.92);
                     if re_fp.steepest_normal.y < INFANTRY_MAX_SLOPE_COS
-                        && re_fp.max_y > pos.y + 0.32
+                        && (re_fp.max_y > pos.y + 0.25
+                            || re_fp.center_normal.y < INFANTRY_MAX_SLOPE_COS)
                     {
-                        let push = clamp((re_fp.max_y - pos.y - 0.32) * 0.65, 0.04, radius);
+                        let push = clamp((re_fp.max_y - pos.y).max(0.10) * 0.45, 0.05, radius);
                         pos.x += slide_n.x * push;
                         pos.z += slide_n.z * push;
                     }
@@ -502,9 +503,11 @@ pub fn move_and_slide_tank(
                 c.depth.max(0.35)
             };
 
-            if let Some(oi) = other_tank {
+            if let Some(oi) = other_tank
+                && let Some(other) = world.hover_tanks.get_mut(oi)
+            {
                 // Symmetric tank-vs-tank separation + momentum-conserving impulse!
-                let other_parked = world.hover_tanks[oi].pilot == crate::world::PilotKind::Parked;
+                let other_parked = other.pilot == crate::world::PilotKind::Parked;
                 let (w_self, w_other) = if other_parked {
                     (0.85, 0.15)
                 } else {
@@ -512,7 +515,6 @@ pub fn move_and_slide_tank(
                 };
                 pos.x = clamp(pos.x + n.x * (push_depth * w_self), -xy_bound, xy_bound);
                 pos.z = clamp(pos.z + n.z * (push_depth * w_self), -xy_bound, xy_bound);
-                let other = &mut world.hover_tanks[oi];
                 other.position.x = clamp(
                     other.position.x - n.x * (push_depth * w_other),
                     -xy_bound,
@@ -824,11 +826,12 @@ pub fn move_and_slide_starfighter(
             else {
                 break;
             };
-            if let Some(oi) = other_ship {
-                let other_parked = world.starfighters[oi].pilot == crate::world::PilotKind::Parked;
+            if let Some(oi) = other_ship
+                && let Some(other) = world.starfighters.get_mut(oi)
+            {
+                let other_parked = other.pilot == crate::world::PilotKind::Parked;
                 let (ws, wo) = if other_parked { (1.0, 0.0) } else { (0.5, 0.5) };
                 pos += c.normal * (c.depth * ws);
-                let other = &mut world.starfighters[oi];
                 if wo > 0.0 {
                     other.position -= c.normal * (c.depth * wo);
                 }
@@ -924,8 +927,9 @@ pub fn find_safe_disembark_pos(
             let offset = (r_dir * ca + f_dir * sa) * dist;
             let mut cand = vehicle_pos + offset;
 
-            if let Some(ci) = hangar_cruiser {
-                let cruiser = &world.capital_ships[ci];
+            if let Some(ci) = hangar_cruiser
+                && let Some(cruiser) = world.capital_ships.get(ci)
+            {
                 let mut local = cruiser.world_to_local(cand);
                 local.x = clamp(local.x, -38.0, 38.0);
                 local.z = clamp(local.z, -18.0, 62.0);
@@ -952,8 +956,9 @@ pub fn find_safe_disembark_pos(
         let a = (k as f32) * (TAU / 12.0);
         let (sa, ca) = a.sin_cos();
         let mut cand = vehicle_pos + (r_dir * ca + f_dir * sa) * (base_dist + 6.5);
-        if let Some(ci) = hangar_cruiser {
-            let cruiser = &world.capital_ships[ci];
+        if let Some(ci) = hangar_cruiser
+            && let Some(cruiser) = world.capital_ships.get(ci)
+        {
             let mut local = cruiser.world_to_local(cand);
             local.x = clamp(local.x, -38.0, 38.0);
             local.z = clamp(local.z, -18.0, 62.0);
@@ -969,8 +974,9 @@ pub fn find_safe_disembark_pos(
         }
     }
 
-    if let Some(ci) = hangar_cruiser {
-        let cruiser = &world.capital_ships[ci];
+    if let Some(ci) = hangar_cruiser
+        && let Some(cruiser) = world.capital_ships.get(ci)
+    {
         cruiser.local_to_world(Vec3::new(-10.5, cruiser.hangar_deck_local_y, 26.0))
     } else {
         let x = clamp(vehicle_pos.x, -1140.0, 1140.0);

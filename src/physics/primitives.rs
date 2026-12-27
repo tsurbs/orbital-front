@@ -169,32 +169,31 @@ pub fn local_segment_box_contact(
         return local_sphere_box_contact(a, r, bmin, bmax);
     }
 
-    // Collect critical parameter values along [0, 1]: endpoints + slab boundary crossings.
-    let mut ts = [0.0f32; 10];
-    let mut n_ts = 2usize;
+    // Collect critical parameter values along [0, 1]: endpoints, midpoint, and slab boundary crossings.
+    let mut ts = [0.0f32; 9];
     ts[0] = 0.0;
     ts[1] = 1.0;
-
-    let aa = a.to_array();
-    let da = d.to_array();
-    let mn = bmin.to_array();
-    let mx = bmax.to_array();
-    for i in 0..3 {
-        if da[i].abs() > 1e-6 {
-            let inv = 1.0 / da[i];
-            ts[n_ts] = clamp((mn[i] - aa[i]) * inv, 0.0, 1.0);
-            n_ts += 1;
-            ts[n_ts] = clamp((mx[i] - aa[i]) * inv, 0.0, 1.0);
-            n_ts += 1;
+    ts[2] = 0.5;
+    let axis_pairs = [
+        (a.x, d.x, bmin.x, bmax.x),
+        (a.y, d.y, bmin.y, bmax.y),
+        (a.z, d.z, bmin.z, bmax.z),
+    ];
+    for (k, &(ak, dk, mnk, mxk)) in axis_pairs.iter().enumerate() {
+        if dk.abs() > 1e-6 {
+            let inv = 1.0 / dk;
+            if let Some(slot) = ts.get_mut(3 + k * 2) {
+                *slot = clamp((mnk - ak) * inv, 0.0, 1.0);
+            }
+            if let Some(slot) = ts.get_mut(4 + k * 2) {
+                *slot = clamp((mxk - ak) * inv, 0.0, 1.0);
+            }
         }
     }
-    // Also evaluate midpoint of the segment for symmetric overlap cases.
-    ts[n_ts] = 0.5;
-    n_ts += 1;
 
     let mut best_t = 0.0f32;
     let mut best_d2 = f32::INFINITY;
-    for &t in &ts[..n_ts] {
+    for &t in &ts {
         let p = a + d * t;
         let q = Vec3::new(
             clamp(p.x, bmin.x, bmax.x),

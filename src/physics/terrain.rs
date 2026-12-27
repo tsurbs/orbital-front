@@ -53,7 +53,10 @@ impl TerrainCollider {
 
     #[inline]
     fn grid_h(&self, ix: usize, iz: usize) -> f32 {
-        self.heights[iz * TERRAIN_GRID_STRIDE + ix]
+        self.heights
+            .get(iz * TERRAIN_GRID_STRIDE + ix)
+            .copied()
+            .unwrap_or(0.0)
     }
 
     /// Exact barycentric triangle `(height, unit_normal)` matching the rendered `MeshId::Terrain`
