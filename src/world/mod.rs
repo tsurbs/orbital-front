@@ -225,7 +225,7 @@ impl World {
                 t.yaw = yaw;
                 t.legs_yaw = yaw;
                 t.patrol_offset =
-                    Vec3::new(rng.range_f32(-18.0, 18.0), 0.0, rng.range_f32(-18.0, 18.0));
+                    Vec3::new(rng.range_f32(-10.0, 10.0), 0.0, rng.range_f32(-10.0, 10.0));
                 self.troopers.push(t);
             }
         }

@@ -514,6 +514,59 @@ impl ArchitectureWorld {
         hit.then_some((best_t, best_n))
     }
 
+    /// Swept raycast against all solid walls & sills padded horizontally by `pad_xz`
+    /// so doorway-clearance queries honor infantry shoulder width.
+    #[inline(never)]
+    pub fn raycast_padded(
+        &self,
+        origin: Vec3,
+        dir: Vec3,
+        max_t: f32,
+        pad_xz: f32,
+        include_window_sills: bool,
+    ) -> Option<(f32, Vec3)> {
+        let mut best_t = max_t;
+        let mut best_n = Vec3::Y;
+        let mut hit = false;
+        let pad_v = Vec3::new(pad_xz, 0.0, pad_xz);
+
+        for b in &self.buildings {
+            let b_min = b.world_aabb.min - pad_v;
+            let b_max = b.world_aabb.max + pad_v;
+            if ray_aabb_with_normal(b_min, b_max, origin, dir, best_t).is_none() {
+                continue;
+            }
+            let lo = b.inv_rot.mul_vec3(origin - b.origin);
+            let ld = b.inv_rot.mul_vec3(dir);
+            let start = b.box_start as usize;
+            let end = start + b.box_len as usize;
+            let Some(boxes) = self.boxes.get(start..end) else {
+                continue;
+            };
+            for bx in boxes {
+                if bx.kind == ArchBoxKind::FloorDeck
+                    || (!include_window_sills && bx.kind == ArchBoxKind::WindowSlit)
+                {
+                    continue;
+                }
+                if let Some((t, ln)) =
+                    ray_aabb_with_normal(bx.min - pad_v, bx.max + pad_v, lo, ld, best_t)
+                {
+                    let wn = b.rot.mul_vec3(ln).normalize_or_zero();
+                    if t <= 1e-4 && dir.dot(wn) >= -0.15 {
+                        continue;
+                    }
+                    if t < best_t {
+                        best_t = t;
+                        best_n = wn;
+                        hit = true;
+                    }
+                }
+            }
+        }
+        hit.then_some((best_t, best_n))
+    }
+
     /// Returns `true` if `pos` overlaps any building footprint padded horizontally by `margin`.
     pub fn overlaps_footprint(&self, x: f32, z: f32, margin: f32) -> bool {
         self.buildings.iter().any(|b| {
@@ -525,7 +578,7 @@ impl ArchitectureWorld {
     }
 
     /// Returns the next world waypoint toward `target_cp` from `pos`, selecting only nodes
-    /// reachable without crossing solid walls or waist-high window sills.
+    /// reachable with shoulder-width doorway clearance without crossing solid walls or window sills.
     #[inline(never)]
     pub fn next_waypoint(&self, pos: Vec3, target_cp: usize) -> Option<Vec3> {
         if target_cp >= 5 || self.nav.nodes.is_empty() {
@@ -538,7 +591,7 @@ impl ArchitectureWorld {
             let dist = delta.length();
             dist <= 1.0
                 || self
-                    .raycast(origin, delta / dist, (dist - 0.15).max(0.0), true)
+                    .raycast_padded(origin, delta / dist, (dist - 0.15).max(0.0), 0.45, true)
                     .is_none()
         };
 
@@ -581,10 +634,14 @@ impl ArchitectureWorld {
         }
         let cur_nd = *self.nav.nodes.get(best_idx)?;
         let hop_nd = *self.nav.nodes.get(hop as usize)?;
-        // Steer into our nearest doorway/portal node first if > 3.5m away or hop is occluded
+        // Square up on doorway threshold nodes before crossing indoor <-> outdoor portals
+        let crossing_door = cur_nd.indoor != hop_nd.indoor;
         let d_cur = (cur_nd.pos.xz() - pos.xz()).length();
         let hop_dist = (hop_nd.pos.xz() - pos.xz()).length();
-        if !clear_to(hop_nd.pos) || (d_cur > 3.5 && d_cur + 3.0 < hop_dist) {
+        if !clear_to(hop_nd.pos)
+            || (crossing_door && d_cur > 1.8 && d_cur < hop_dist)
+            || (d_cur > 3.5 && d_cur + 3.0 < hop_dist)
+        {
             Some(cur_nd.pos)
         } else {
             Some(hop_nd.pos)
