@@ -23,7 +23,7 @@ use crate::observability::{Config, FrameMetrics, Telemetry};
 use crate::platform::{PlatformWindow, probe_metal_device};
 use crate::render::Renderer;
 use crate::sim::Simulation;
-use crate::types::{AltitudeRegime, GamePhase, InputState, Key};
+use crate::types::{AltitudeRegime, GamePhase, InputState};
 
 const FIXED_DT: f32 = 1.0 / 60.0;
 
@@ -182,26 +182,6 @@ fn run_bench_mode(
     out_line(&telemetry.summary_json());
 }
 
-#[inline]
-fn handle_playing_cursor_toggle(
-    is_playing: bool,
-    cursor_released_by_esc: &mut bool,
-    input: &mut InputState,
-) {
-    if !is_playing {
-        return;
-    }
-    if input.just_pressed(Key::Escape) {
-        *cursor_released_by_esc = !*cursor_released_by_esc;
-    } else if *cursor_released_by_esc && input.mouse_left_pressed {
-        *cursor_released_by_esc = false;
-        // Swallow the re-lock click so refocusing never fires an accidental shot.
-        input.mouse_left_pressed = false;
-        input.mouse_left_down = false;
-        input.mouse_delta = crate::math::Vec2::ZERO;
-    }
-}
-
 #[cfg_attr(test, allow(dead_code))]
 #[inline(never)]
 fn run_interactive_mode(
@@ -220,8 +200,6 @@ fn run_interactive_mode(
     };
     let mut last_tick = Instant::now();
     let mut accumulator = 0.0f32;
-    let mut cursor_released_by_esc = false;
-    let mut was_playing = false;
 
     while window.poll_events(&mut input) {
         let frame_start = Instant::now();
@@ -233,7 +211,6 @@ fn run_interactive_mode(
         // Consume one-frame key edges & mouse deltas strictly inside the fixed-step loop so
         // high-refresh displays (>=120 Hz) never drop clicks/keys between 60 Hz simulation ticks.
         while accumulator >= FIXED_DT {
-            handle_playing_cursor_toggle(was_playing, &mut cursor_released_by_esc, &mut input);
             let (events, engine_state) = sim.step(FIXED_DT, &input);
             audio.push_events(&events);
             audio.update_engine(&engine_state);
@@ -246,12 +223,7 @@ fn run_interactive_mode(
         let dyn_aspect = (w as f32) / (h as f32).max(1.0);
         let snap_telemetry = telemetry.snapshot();
         let snapshot = sim.build_snapshot(&snap_telemetry, dyn_aspect);
-        let is_playing = snapshot.hud.game_phase == GamePhase::Playing;
-        if !is_playing || !was_playing {
-            cursor_released_by_esc = false;
-        }
-        was_playing = is_playing;
-        window.set_cursor_locked(is_playing && !cursor_released_by_esc);
+        window.set_cursor_locked(snapshot.hud.game_phase == GamePhase::Playing);
         let sim_ms = sim_start.elapsed().as_secs_f32() * 1000.0;
 
         let render_stats = renderer.render_frame(&snapshot);
@@ -322,8 +294,6 @@ fn run_with_args(args: Vec<String>) -> Result<(), String> {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
-
     #[cfg(target_os = "macos")]
     #[test]
     fn metal_device_smoke_test() {
@@ -334,41 +304,5 @@ mod tests {
             "Metal device name must be non-empty"
         );
         eprintln!("Detected Metal GPU: {device_name}");
-    }
-
-    #[test]
-    fn relock_click_after_esc_is_swallowed_during_playing() {
-        let mut released = false;
-        let mut input = InputState::default();
-
-        // Esc during Playing releases cursor lock
-        input.set_key(Key::Escape, true);
-        handle_playing_cursor_toggle(true, &mut released, &mut input);
-        assert!(released);
-        input.begin_frame();
-
-        // Clicking LMB to re-lock clears released flag AND swallows the click + drag nudge
-        input.set_mouse_left(true);
-        input.mouse_delta = crate::math::Vec2::new(6.0, -4.0);
-        handle_playing_cursor_toggle(true, &mut released, &mut input);
-        assert!(!released);
-        assert!(!input.mouse_left_pressed);
-        assert!(!input.mouse_left_down);
-        assert_eq!(input.mouse_delta, crate::math::Vec2::ZERO);
-        input.begin_frame();
-
-        // Subsequent normal click while locked is NOT swallowed
-        input.set_mouse_left(true);
-        handle_playing_cursor_toggle(true, &mut released, &mut input);
-        assert!(!released);
-        assert!(input.mouse_left_pressed);
-        assert!(input.mouse_left_down);
-
-        // Esc on Title screen does not toggle cursor release
-        input.begin_frame();
-        input.set_key(Key::Escape, false);
-        input.set_key(Key::Escape, true);
-        handle_playing_cursor_toggle(false, &mut released, &mut input);
-        assert!(!released);
     }
 }

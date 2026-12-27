@@ -142,6 +142,7 @@ pub struct Simulation {
     ticket_bleed_accum: f32,
     reentry_sound_cooldown: f32,
     match_end_sound_played: bool,
+    suppress_lmb_until_release: bool,
 }
 
 impl Simulation {
@@ -186,6 +187,7 @@ impl Simulation {
             ticket_bleed_accum: 0.0,
             reentry_sound_cooldown: 0.0,
             match_end_sound_played: false,
+            suppress_lmb_until_release: false,
         }
     }
 
@@ -203,25 +205,27 @@ impl Simulation {
         self.game_phase = GamePhase::Playing;
     }
 
-    pub fn step(&mut self, dt: f32, input: &InputState) -> (Vec<SoundEvent>, EngineAudioState) {
-        let dt = clamp(dt, 0.0001, 0.05);
-        self.time += dt;
+    #[inline(never)]
+    fn apply_resume_fire_guard(&mut self, min_cd: f32) {
+        let p = self.world.player_mut();
+        p.fire_cooldown = p.fire_cooldown.max(min_cd);
+        if let Some(ship_id) = p.in_ship_id
+            && let Some(ship) = self.world.fighter_by_id_mut(ship_id)
+        {
+            ship.fire_cooldown = ship.fire_cooldown.max(min_cd);
+        }
+    }
 
-        let mut sounds: Vec<SoundEvent> = Vec::with_capacity(8);
+    pub fn step(&mut self, dt: f32, input: &InputState) -> (Vec<SoundEvent>, EngineAudioState) {
+        self.cursor_locked = input.cursor_locked;
 
         if input.just_pressed(Key::F3) {
             self.show_telemetry = !self.show_telemetry;
         }
-        if input.just_pressed(Key::V) {
-            self.first_person = !self.first_person;
-        }
-        if input.just_pressed(Key::BracketLeft) {
-            self.sens_step = (self.sens_step - 1).max(0);
-            self.look_sensitivity = 0.4 + (self.sens_step as f32) * 0.2;
-            self.control_alert_text = SENS_LABELS[self.sens_step as usize];
-            self.control_alert_timer = 1.6;
-        } else if input.just_pressed(Key::BracketRight) {
-            self.sens_step = (self.sens_step + 1).min(9);
+        let sens_dir = i8::from(input.just_pressed(Key::BracketRight))
+            - i8::from(input.just_pressed(Key::BracketLeft));
+        if sens_dir != 0 {
+            self.sens_step = (self.sens_step + sens_dir).clamp(0, 9);
             self.look_sensitivity = 0.4 + (self.sens_step as f32) * 0.2;
             self.control_alert_text = SENS_LABELS[self.sens_step as usize];
             self.control_alert_timer = 1.6;
@@ -234,6 +238,41 @@ impl Simulation {
                 "FLIGHT PITCH NORMAL"
             };
             self.control_alert_timer = 1.8;
+        }
+
+        let pause_key = input.just_pressed(Key::Escape) || input.just_pressed(Key::P);
+        if self.game_phase == GamePhase::Paused
+            || (self.game_phase == GamePhase::Playing && pause_key)
+        {
+            if self.game_phase == GamePhase::Playing {
+                self.game_phase = GamePhase::Paused;
+                self.interact_prompt = None;
+            } else if input.just_pressed(Key::R) {
+                self.reset_match();
+            } else if pause_key || input.just_pressed(Key::Enter) || input.mouse_left_pressed {
+                self.game_phase = GamePhase::Playing;
+                self.suppress_lmb_until_release = input.mouse_left_down;
+                self.apply_resume_fire_guard(0.15);
+            }
+            self.smooth_mouse_delta = Vec2::ZERO;
+            self.kb_look_ramp = 0.0;
+            return (Vec::new(), self.build_engine_audio_state());
+        }
+
+        let dt = clamp(dt, 0.0001, 0.05);
+        self.time += dt;
+
+        let mut sounds: Vec<SoundEvent> = Vec::with_capacity(8);
+
+        if input.just_pressed(Key::V) {
+            self.first_person = !self.first_person;
+        }
+        if self.suppress_lmb_until_release {
+            if !input.mouse_left_down {
+                self.suppress_lmb_until_release = false;
+            } else {
+                self.apply_resume_fire_guard(0.08);
+            }
         }
 
         // Gentle trackpad look smoothing + ramped keyboard look axis (Arrows / I,J,K,L)
@@ -251,7 +290,6 @@ impl Simulation {
         let kb_axis = raw_kb * lerp(0.38, 1.0, self.kb_look_ramp);
 
         // Decay transient UI & feedback timers
-        self.cursor_locked = input.cursor_locked;
         self.hit_marker = (self.hit_marker - dt).max(0.0);
         self.kill_marker = (self.kill_marker - dt).max(0.0);
         self.damage_flash = (self.damage_flash - dt).max(0.0);
@@ -303,6 +341,7 @@ impl Simulation {
                     self.game_phase = GamePhase::Playing;
                 }
             }
+            GamePhase::Paused => {}
             GamePhase::Victory | GamePhase::Defeat => {
                 if input.just_pressed(Key::R)
                     || input.just_pressed(Key::Enter)
@@ -1020,6 +1059,7 @@ impl Simulation {
     }
 
     fn build_engine_audio_state(&self) -> EngineAudioState {
+        let muted = matches!(self.game_phase, GamePhase::Title | GamePhase::Paused);
         if let Some(ship_id) = self.world.player().in_ship_id
             && let Some(ship) = self.world.fighter_by_id(ship_id)
         {
@@ -1030,7 +1070,7 @@ impl Simulation {
                 boosting: ship.boosting,
                 altitude: ship.position.y,
                 reentry_intensity: ship.reentry_intensity,
-                muted: self.game_phase == GamePhase::Title,
+                muted,
             };
         }
         EngineAudioState {
@@ -1040,7 +1080,7 @@ impl Simulation {
             boosting: false,
             altitude: self.world.player().position.y,
             reentry_intensity: 0.0,
-            muted: self.game_phase == GamePhase::Title,
+            muted,
         }
     }
 

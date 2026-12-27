@@ -104,6 +104,7 @@ pub const fn map_macos_keycode(code: u16) -> Option<Key> {
         30 => Some(Key::BracketRight),
         33 => Some(Key::BracketLeft),
         34 => Some(Key::I),
+        35 => Some(Key::P),
         36 | 76 => Some(Key::Enter),
         37 => Some(Key::L),
         38 => Some(Key::J),

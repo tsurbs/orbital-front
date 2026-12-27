@@ -891,7 +891,7 @@ pub fn build_hud_quads(
             draw_status_cluster(&mut b, hud, accent);
             draw_kill_feed(&mut b, hud);
             if !hud.show_telemetry && !hud.cursor_locked {
-                b.set_str("[CLICK] LOCK  [F] FIRE  [ESC] FREE");
+                b.set_str("[CLICK] LOCK  [F] FIRE  [ESC] PAUSE");
                 b.text_box(
                     14.0,
                     14.0,
@@ -904,6 +904,7 @@ pub fn build_hud_quads(
                 );
             }
         }
+        GamePhase::Paused => draw_pause_overlay(&mut b),
         GamePhase::Respawn => draw_respawn_overlay(&mut b, hud),
         GamePhase::Victory | GamePhase::Defeat => draw_endgame_overlay(&mut b, hud),
     }
@@ -2359,6 +2360,48 @@ fn draw_title_overlay(b: &mut HudBuilder<'_>) {
         tb_meta(BOX_PANEL, ALIGN_CENTER, 14),
     );
     b.rbox(cx - cta_w * 0.5, cta_y, cta_w, 40.0, cta_col, 5.0, 1.75);
+}
+
+fn draw_pause_overlay(b: &mut HudBuilder<'_>) {
+    const OPS: [Op; 4] = [
+        op_rect(F_VW | F_VH, 0.0, 0.0, 0.0, 0.0, DARK_PILL, 138, 0.0),
+        op_panel(
+            -310.0,
+            0.0,
+            620.0,
+            218.0,
+            GLASS_DARK,
+            CYAN_ACCENT,
+            0,
+            BOX_PANEL,
+        ),
+        op_rect(0, -180.0, 64.0, 360.0, 2.0, CYAN_ACCENT, 180, 1.0),
+        op_rect(0, -280.0, 172.0, 560.0, 1.0, GLASS_BORDER, 110, 0.0),
+    ];
+    const ROWS: [(f32, u8, u32, &str); 3] = [
+        (22.0, S45, TEXT_WHITE, "PAUSED"),
+        (140.0, S15, AMBER_ACCENT, "[R] RESTART MATCH"),
+        (
+            188.0,
+            S10,
+            TEXT_MUTED,
+            "WASD MOVE/FLY  F/LMB FIRE  Z/ALT ADS  Q/RMB MSL  E BOARD  [/] SENS  T INV",
+        ),
+    ];
+    let (cx, py) = (b.vw * 0.5, b.vh * 0.5 - 109.0);
+    b.run_ops(cx, py, 0, &OPS);
+    b.draw_centered_rows(py, &ROWS);
+    b.set_str("[ESC / P / CLICK] RESUME");
+    b.text_box(
+        cx,
+        py + 84.0,
+        38.0,
+        44.0,
+        0x143D_6BE6,
+        CYAN_ACCENT,
+        TEXT_WHITE,
+        tb_meta(BOX_PANEL, ALIGN_CENTER, 12),
+    );
 }
 
 fn draw_respawn_overlay(b: &mut HudBuilder<'_>, hud: &HudState) {
