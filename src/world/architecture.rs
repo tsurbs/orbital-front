@@ -2494,13 +2494,13 @@ mod tests {
                     }
 
                     // 4. Every added Dense/Urban building must have zero AABB overlap with any other building
-                    for i in base_count..arch.buildings.len() {
-                        let bi = &arch.buildings[i].world_aabb;
-                        for j in 0..arch.buildings.len() {
+                    for (i, added) in arch.buildings.iter().enumerate().skip(base_count) {
+                        let bi = &added.world_aabb;
+                        for (j, other) in arch.buildings.iter().enumerate() {
                             if i == j {
                                 continue;
                             }
-                            let bj = &arch.buildings[j].world_aabb;
+                            let bj = &other.world_aabb;
                             let overlap_xz = bi.max.x > bj.min.x
                                 && bi.min.x < bj.max.x
                                 && bi.max.z > bj.min.z
