@@ -1348,12 +1348,14 @@ fn draw_world_markers(b: &mut HudBuilder<'_>, hud: &HudState, camera_eye: Vec3) 
     }
 
     // In-world overhead Friend-or-Foe IFF chevrons + mini enemy HP bars
-    let lock_px = if hud.in_ship {
+    let manual_lock_active =
+        hud.has_manual_lock || (hud.in_ship && hud.target_screen_pos.is_some());
+    let lock_px = if manual_lock_active {
         hud.target_screen_pos.map(|tp| (tp.x * vw, tp.y * vh))
     } else {
         None
     };
-    let card_active = !hud.in_ship && hud.target_info.is_some();
+    let card_active = !hud.in_ship && !manual_lock_active && hud.target_info.is_some();
     for m in &hud.iff_markers {
         let Some((px, py)) = b.on_screen(m.screen_pos.x, m.screen_pos.y, 0.03, 0.14) else {
             continue;
@@ -1581,32 +1583,75 @@ fn draw_center_avionics(b: &mut HudBuilder<'_>, hud: &HudState, accent: u32) {
     let target_px = hud
         .target_screen_pos
         .and_then(|tp| b.on_screen(tp.x, tp.y, 0.02, 0.04));
+    let manual_active = hud.has_manual_lock || (hud.in_ship && target_px.is_some());
+    let lf = saturate(hud.missile_lock);
+    let is_locked = lf >= 0.98;
 
-    if let Some((tx, ty)) = target_px {
-        let lf = saturate(hud.missile_lock);
-        let half = lerp(20.0, 14.5, lf);
-        b.box_ui(
-            tx - half,
-            ty - half,
-            half * 2.0,
-            half * 2.0,
-            0,
-            if lf >= 0.95 { RED_ACCENT } else { AMBER_ACCENT },
-            BOX_BRACKETS,
-        );
-        if lf > 0.02 {
-            let ring_col = if lf >= 0.95 {
+    if manual_active {
+        if let Some((tx, ty)) = target_px {
+            let half = lerp(21.0, 15.0, lf);
+            let diam_r = if is_locked {
+                15.5 + b.pulse * 2.0
+            } else {
+                lerp(24.0, 15.5, lf)
+            };
+            let primary_col = if is_locked {
                 b.pulse_col(RED_ACCENT, true)
             } else {
                 AMBER_ACCENT
             };
-            b.arc_at(tx, ty, lerp(27.0, 20.5, lf), ring_col, 0.85, 0.0, lf);
-            if lf >= 0.95 {
-                b.tc1(tx, ty + half + 6.0, RED_ACCENT, "LOCK");
+            b.diamond(tx, ty, diam_r, primary_col, 0.78, false);
+            b.box_ui(
+                tx - half,
+                ty - half,
+                half * 2.0,
+                half * 2.0,
+                0,
+                if is_locked { RED_ACCENT } else { AMBER_ACCENT },
+                BOX_BRACKETS,
+            );
+            if is_locked {
+                b.diamond(tx, ty, 11.0, AMBER_ACCENT, 0.78, false);
+                b.arc_at(tx, ty, 20.5, primary_col, 0.85, 0.0, 1.0);
+                b.tc1(tx, ty + half + 7.0, RED_ACCENT, "LOCKED [Q]");
+            } else {
+                b.arc_at(
+                    tx,
+                    ty,
+                    lerp(27.5, 20.5, lf),
+                    AMBER_ACCENT,
+                    0.85,
+                    0.0,
+                    lf.max(0.04),
+                );
+                b.tc1(tx, ty + half + 6.5, AMBER_ACCENT, "ACQUIRING");
+            }
+            if let Some(ti) = &hud.target_info {
+                draw_target_card(b, ti, tx, ty, lead_px.map_or(-1.0, |(lx, _)| lx));
             }
         }
-        if let Some(ti) = &hud.target_info {
-            draw_target_card(b, ti, tx, ty, lead_px.map_or(-1.0, |(lx, _)| lx));
+
+        // Compact reticle lock progression chip (strictly clear of pitch ladder, flank arcs & interact prompt)
+        let chip_y = cy + 88.0;
+        let chip_col = if is_locked {
+            b.pulse_col(RED_ACCENT, true)
+        } else {
+            AMBER_ACCENT
+        };
+        b.box_ui(
+            cx - 46.0,
+            chip_y,
+            92.0,
+            if is_locked { 16.0 } else { 19.0 },
+            GLASS_DARK,
+            chip_col,
+            BOX_CHIP,
+        );
+        if is_locked {
+            b.tc1(cx, chip_y + 3.5, RED_ACCENT, "LOCKED [Q]");
+        } else {
+            b.tc1(cx, chip_y + 2.5, AMBER_ACCENT, "ACQUIRING");
+            b.bar(cx - 40.0, chip_y + 13.0, 80.0, 3.0, lf, AMBER_ACCENT, 0);
         }
     } else if !hud.in_ship
         && let Some(ti) = &hud.target_info
@@ -3004,13 +3049,13 @@ fn draw_status_cluster(b: &mut HudBuilder<'_>, hud: &HudState, accent: u32) {
             foot_y,
             TEXT_MUTED,
             if hud.in_ship {
-                "[F] FIRE  [Q] MSL  [T] INV"
+                "[F] FIRE [X] LOCK [Q] MSL"
             } else if hud.in_tank {
-                "[F] CANNON  [Q] COAX  [E] EXIT"
+                "[F] CAN [X] LOCK [Q] MSL"
             } else if hud.player_class == InfantryClass::Jet {
-                "[F] FIRE  [Z] ADS  [C] DASH"
+                "[F] FIRE [X] TGT [C] DASH"
             } else {
-                "[F] FIRE  [Z] ADS  [C] ROLL"
+                "[F] FIRE [X] TGT [Z] ADS"
             },
         );
         b.num1(
@@ -3117,7 +3162,7 @@ fn draw_title_overlay(b: &mut HudBuilder<'_>, hud: &HudState) {
             -46.0,
             S12,
             TEXT_MUTED,
-            "WASD MOVE/FLY   TRACKPAD/IJKL AIM   F/LMB FIRE   Z/ALT ADS   Q/RMB MSL   C ROLL   E BOARD   [/] SENS   T INV",
+            "WASD MOVE/FLY  IJKL/MOUSE AIM  F/LMB FIRE  X LOCK  Q/RMB MSL  Z/ALT ADS  C ROLL  E BOARD  [/] SENS  T INV",
         ),
         (
             -24.0,
