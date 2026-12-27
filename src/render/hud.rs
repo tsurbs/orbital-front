@@ -278,6 +278,16 @@ fn faction_label_col(faction: Faction) -> u32 {
     }
 }
 
+#[inline]
+fn is_friendly(hud: &HudState, faction: Faction) -> bool {
+    faction == hud.player_faction
+}
+
+#[inline]
+fn is_enemy(hud: &HudState, faction: Faction) -> bool {
+    faction != Faction::Neutral && faction != hud.player_faction
+}
+
 fn regime_idx(regime: AltitudeRegime) -> usize {
     match regime {
         AltitudeRegime::Ground => 0,
@@ -1374,13 +1384,13 @@ fn draw_world_markers(b: &mut HudBuilder<'_>, hud: &HudState, camera_eye: Vec3) 
         let near_lock =
             lock_px.is_some_and(|(lx, ly)| (px - lx).abs() < 24.0 && (py - ly).abs() < 24.0);
         let in_card = card_active
-            && (px - vw * 0.5).abs() < 124.0
+            && (px - vw * 0.5).abs() < 152.0
             && py > vh * 0.5 + 38.0
             && py < vh * 0.5 + 84.0;
         if near_cp || near_lock || in_card {
             continue;
         }
-        if m.faction == Faction::Dominion {
+        if is_enemy(hud, m.faction) {
             let sz = if m.is_vehicle { 6.5 } else { 5.25 };
             b.chevron(px, py + 0.5, 0.0, 1.0, sz + 1.25, 3.25, DARK_PILL);
             b.chevron(px, py, 0.0, 1.0, sz, 1.85, HOSTILE_RED);
@@ -1404,7 +1414,7 @@ fn draw_world_markers(b: &mut HudBuilder<'_>, hud: &HudState, camera_eye: Vec3) 
                 );
                 b.bar(px - bw * 0.5, by, bw, bh, m.health_frac, HOSTILE_RED, 0);
             }
-        } else if m.faction == Faction::Vanguard {
+        } else if is_friendly(hud, m.faction) {
             b.chevron(px, py - 4.5, 0.0, -1.0, 5.75, 2.8, ca(DARK_PILL, 150));
             b.chevron(px, py - 5.0, 0.0, -1.0, 5.0, 1.6, ALLY_CHEVRON);
             if m.health_frac < 0.75 {
@@ -1434,7 +1444,7 @@ fn draw_world_markers(b: &mut HudBuilder<'_>, hud: &HudState, camera_eye: Vec3) 
                 continue;
             }
             let can_revive = in_cruiser_on_foot
-                && sub.faction == Faction::Vanguard
+                && is_friendly(hud, sub.faction)
                 && hud.player_class == InfantryClass::Engineer;
             if sub.destroyed && !can_revive {
                 continue;
@@ -1446,7 +1456,7 @@ fn draw_world_markers(b: &mut HudBuilder<'_>, hud: &HudState, camera_eye: Vec3) 
                 continue;
             };
             let hp_frac = sub.health / sub.max_health.max(1.0);
-            let col = if in_cruiser_on_foot && sub.faction == Faction::Vanguard && hp_frac < 0.99 {
+            let col = if in_cruiser_on_foot && is_friendly(hud, sub.faction) && hp_frac < 0.99 {
                 ALLY_TEAL
             } else {
                 faction_col(sub.faction)
@@ -1477,7 +1487,7 @@ fn draw_world_markers(b: &mut HudBuilder<'_>, hud: &HudState, camera_eye: Vec3) 
                 } else {
                     b.fmt_buf("~s ~00%", &[hp_frac * 100.0], sub.kind.core_label());
                 }
-                let lbl_col = if sub.faction == Faction::Vanguard && hp_frac < 0.99 {
+                let lbl_col = if is_friendly(hud, sub.faction) && hp_frac < 0.99 {
                     ALLY_TEAL
                 } else {
                     faction_label_col(sub.faction)
@@ -1544,8 +1554,8 @@ fn draw_center_avionics(b: &mut HudBuilder<'_>, hud: &HudState, accent: u32) {
         RED_ACCENT
     } else {
         match aim_faction {
-            Some(Faction::Dominion) => HOSTILE_RED,
-            Some(Faction::Vanguard) => ALLY_TEAL,
+            Some(f) if is_enemy(hud, f) => HOSTILE_RED,
+            Some(f) if is_friendly(hud, f) => ALLY_TEAL,
             _ => accent,
         }
     };
@@ -1642,7 +1652,14 @@ fn draw_center_avionics(b: &mut HudBuilder<'_>, hud: &HudState, accent: u32) {
                 }
             }
             if let Some(ti) = &hud.target_info {
-                draw_target_card(b, ti, tx, ty, lead_px.map_or(-1.0, |(lx, _)| lx));
+                draw_target_card(
+                    b,
+                    ti,
+                    hud.player_faction,
+                    tx,
+                    ty,
+                    lead_px.map_or(-1.0, |(lx, _)| lx),
+                );
             }
         }
 
@@ -1676,7 +1693,7 @@ fn draw_center_avionics(b: &mut HudBuilder<'_>, hud: &HudState, accent: u32) {
     } else if !hud.in_ship
         && let Some(ti) = &hud.target_info
     {
-        draw_target_card(b, ti, -1.0, 0.0, -1.0);
+        draw_target_card(b, ti, hud.player_faction, -1.0, 0.0, -1.0);
     }
 
     if let Some((lx, ly)) = lead_px {
@@ -1888,8 +1905,8 @@ fn draw_infantry_reticle_and_arcs(
     ];
     let ads = saturate(hud.ads_factor);
     let gap = lerp(8.0, 2.75, ads) + saturate(hud.fire_bloom) * 13.0 + hud.weapon_heat * 6.0;
-    let is_hostile = aim_faction == Some(Faction::Dominion);
-    let is_ally = aim_faction == Some(Faction::Vanguard);
+    let is_hostile = aim_faction.is_some_and(|f| is_enemy(hud, f));
+    let is_ally = aim_faction.is_some_and(|f| is_friendly(hud, f));
 
     if hud.in_tank {
         let spread = saturate(hud.fire_bloom) * 8.0;
@@ -2059,15 +2076,28 @@ fn draw_infantry_reticle_and_arcs(
 /// Unified target readout: holographic telemetry card (`tx >= 0`, starfighter lock),
 /// or compact centered target strip (`tx < 0`, infantry crosshair).
 #[inline(never)]
-fn draw_target_card(b: &mut HudBuilder<'_>, ti: &TargetInfoHud, tx: f32, ty: f32, lx: f32) {
+fn draw_target_card(
+    b: &mut HudBuilder<'_>,
+    ti: &TargetInfoHud,
+    player_faction: Faction,
+    tx: f32,
+    ty: f32,
+    lx: f32,
+) {
     // [w, h, pad, name_y, hp_y, hp_h, sh_y, sh_h, dist_x, dist_y] for infantry (0) vs ship (1).
     const CFG: [[f32; 10]; 2] = [
-        [236.0, 29.0, 8.0, 4.5, 16.0, 4.5, 22.0, 2.5, 228.0, 4.5],
+        [292.0, 29.0, 8.0, 4.5, 16.0, 4.5, 22.0, 2.5, 284.0, 4.5],
         [222.0, 42.0, 7.0, 5.0, 16.0, 4.5, 21.5, 3.0, 7.0, 29.0],
     ];
     let (vw, vh) = (b.vw, b.vh);
-    let (fcol, lcol, pat) = match ti.faction {
-        Faction::Dominion => (
+    let (fcol, lcol, pat) = if ti.faction == player_faction {
+        (
+            ALLY_TEAL,
+            ALLY_TEAL,
+            if tx >= 0.0 { "[ALLY] ~s" } else { "ALLY // ~s" },
+        )
+    } else if ti.faction != Faction::Neutral {
+        (
             HOSTILE_RED,
             0xFF6E_6EFF,
             if tx >= 0.0 && ti.name != "AUTO-TURRET" {
@@ -2075,13 +2105,9 @@ fn draw_target_card(b: &mut HudBuilder<'_>, ti: &TargetInfoHud, tx: f32, ty: f32
             } else {
                 "HOSTILE // ~s"
             },
-        ),
-        Faction::Vanguard => (
-            ALLY_TEAL,
-            ALLY_TEAL,
-            if tx >= 0.0 { "[ALLY] ~s" } else { "ALLY // ~s" },
-        ),
-        Faction::Neutral => (faction_col(ti.faction), TEXT_WHITE, "~s"),
+        )
+    } else {
+        (faction_col(ti.faction), TEXT_WHITE, "~s")
     };
     let is_ship = tx >= 0.0;
     let cfg = &CFG[usize::from(is_ship)];
@@ -2108,7 +2134,7 @@ fn draw_target_card(b: &mut HudBuilder<'_>, ti: &TargetInfoHud, tx: f32, ty: f32
         }
         (cx0, cy0, BOX_PANEL, fcol)
     } else {
-        (vw * 0.5 - 118.0, vh * 0.5 + 48.0, BOX_PANEL, fcol)
+        (vw * 0.5 - 146.0, vh * 0.5 + 48.0, BOX_PANEL, fcol)
     };
 
     let (w, h, pad) = (cfg[0], cfg[1], cfg[2]);
@@ -2162,7 +2188,7 @@ fn draw_active_capture_and_alerts(b: &mut HudBuilder<'_>, hud: &HudState) -> f32
     let mut alert_y = 108.0;
 
     if let Some(cap) = &hud.active_capture {
-        draw_active_capture_widget(b, cap, cx, alert_y);
+        draw_active_capture_widget(b, cap, hud.player_faction, cx, alert_y);
         alert_y += 50.0;
     }
 
@@ -2203,30 +2229,35 @@ fn draw_active_capture_and_alerts(b: &mut HudBuilder<'_>, hud: &HudState) -> f32
     alert_y
 }
 
-fn draw_active_capture_widget(b: &mut HudBuilder<'_>, cap: &ActiveCaptureHud, cx: f32, y: f32) {
-    const CAP_CFG: [(&str, u32, u32); 5] = [
-        ("CONTESTED ~s", VANGUARD_BLUE, AMBER_ACCENT),
-        ("SECURED ~s", VANGUARD_BLUE, VANGUARD_BLUE),
-        ("CAPTURING ~s", VANGUARD_BLUE, CYAN_ACCENT),
-        ("HOSTILE ~s", DOMINION_RED, DOMINION_RED),
-        ("NEUTRALIZING ~s", AMBER_ACCENT, AMBER_ACCENT),
-    ];
-    let x = cx - 143.0;
-    let idx = if cap.contested {
-        0
-    } else if cap.progress >= 0.99 {
-        1
-    } else if cap.progress > 0.0 {
-        2
-    } else if cap.progress <= -0.99 {
-        3
+fn draw_active_capture_widget(
+    b: &mut HudBuilder<'_>,
+    cap: &ActiveCaptureHud,
+    player_faction: Faction,
+    cx: f32,
+    y: f32,
+) {
+    let my_col = faction_col(player_faction);
+    let foe_col = faction_col(player_faction.enemy());
+    let rel_prog = if player_faction == Faction::Dominion {
+        -cap.progress
     } else {
-        4
+        cap.progress
     };
-    let (pat, mut fill_col, mut border_col) = CAP_CFG[idx];
+    let x = cx - 143.0;
+    let (pat, mut fill_col, mut border_col) = if cap.contested {
+        ("CONTESTED ~s", my_col, AMBER_ACCENT)
+    } else if rel_prog >= 0.99 {
+        ("SECURED ~s", my_col, my_col)
+    } else if rel_prog > 0.0 {
+        ("CAPTURING ~s", my_col, CYAN_ACCENT)
+    } else if rel_prog <= -0.99 {
+        ("HOSTILE ~s", foe_col, foe_col)
+    } else {
+        ("NEUTRALIZING ~s", AMBER_ACCENT, AMBER_ACCENT)
+    };
     if cap.contested {
-        if cap.progress < 0.0 {
-            fill_col = DOMINION_RED;
+        if rel_prog < 0.0 {
+            fill_col = foe_col;
         }
         border_col = b.pulse_col(AMBER_ACCENT, false);
     }
@@ -2254,9 +2285,9 @@ fn draw_active_capture_widget(b: &mut HudBuilder<'_>, cap: &ActiveCaptureHud, cx
     let py = y + 32.0;
     for side in 0..2u8 {
         let (cnt, sx, step, col) = if side == 0 {
-            (cap.friendly_count, x + 14.0, 9.0, VANGUARD_BLUE)
+            (cap.friendly_count, x + 14.0, 9.0, my_col)
         } else {
-            (cap.enemy_count, x + 272.0, -9.0, DOMINION_RED)
+            (cap.enemy_count, x + 272.0, -9.0, foe_col)
         };
         for i in 0..cnt.min(6) {
             b.circle(sx + (i as f32) * step, py + 3.0, 3.0, col, 0.0);
@@ -3357,17 +3388,46 @@ fn draw_title_overlay(b: &mut HudBuilder<'_>, hud: &HudState) {
     );
     b.flush(cx, 78.0, CYAN_ACCENT, S12 | ALIGN_CENTER);
 
+    let side_col = faction_col(hud.player_faction);
+    let side_lbl_col = faction_label_col(hud.player_faction);
+    let side_chip = if hud.player_faction == Faction::Dominion {
+        "SIDE: DOMINION"
+    } else {
+        "SIDE: VANGUARD"
+    };
+    b.set_str(side_chip);
+    b.text_box(
+        16.0,
+        14.0,
+        22.0,
+        18.0,
+        if hud.player_faction == Faction::Dominion {
+            0x360C_0EE6
+        } else {
+            0x0B24_42E6
+        },
+        side_col,
+        side_lbl_col,
+        tb_meta(BOX_PANEL, ALIGN_LEFT, 10),
+    );
+    b.t1(
+        16.0,
+        40.0,
+        TEXT_MUTED,
+        gp_str(hud, "[LB] SWITCH SIDE", "[F] SWITCH SIDE"),
+    );
+
     b.txt(
         cx,
         108.0,
         AMBER_ACCENT,
         gp_str(
             hud,
-            "[DPAD R/L] MODE/SIZE   [DPAD U/D] MAP/LAYOUT   [X] SEED   [Y] BIOME   [RB] WEATHER",
+            "[DPAD R/L] MODE/SIZE  [DPAD U/D] MAP/LAYOUT  [X] SEED  [Y] BIOME  [RB] WEATHER  [LB] SIDE",
             if hud.is_indoor_base {
-                "[D] MODE   [S] SIZE   [L] LAYOUT   [N] SEED   [B] BIOME   [M] TERRAIN"
+                "[D] MODE   [S] SIZE   [L] LAYOUT   [N] SEED   [B] BIOME   [M] TERRAIN   [F] SIDE"
             } else {
-                "[D] MODE   [S] SIZE   [M] TERRAIN   [N] SEED   [B] BIOME   [W] WEATHER"
+                "[D] MODE   [S] SIZE   [M] TERRAIN   [N] SEED   [B] BIOME   [W] WEATHER   [F] SIDE"
             },
         ),
         S12 | ALIGN_CENTER,
@@ -3616,8 +3676,12 @@ fn draw_tactical_map_contents(
         let col = faction_col(dot.faction);
         match dot.kind {
             RadarBlipKind::Starfighter => {
-                let pcol = if dot.faction == Faction::Vanguard {
-                    CYAN_ACCENT
+                let pcol = if is_friendly(hud, dot.faction) {
+                    if hud.player_faction == Faction::Dominion {
+                        DOMINION_LABEL
+                    } else {
+                        CYAN_ACCENT
+                    }
                 } else {
                     ca(col, 195)
                 };
@@ -3638,7 +3702,7 @@ fn draw_tactical_map_contents(
     for cp in hud.command_posts.iter().take(9) {
         let idx = cp.id.min(8);
         let (px, py) = pt(hud.respawn_cp_map_pos[idx]);
-        let is_friendly = cp.owner == Faction::Vanguard;
+        let is_friendly = cp.owner == hud.player_faction;
         let is_sel = selectable && hud.selected_spawn_cp == idx;
         let is_hov = selectable && hud.hovered_spawn_id == Some(idx);
         let col = faction_col(cp.owner);
@@ -3655,7 +3719,14 @@ fn draw_tactical_map_contents(
             b.box_ui(px - 16.0, py - 16.0, 32.0, 32.0, 0, sel_col, BOX_BRACKETS);
         }
         if selectable && is_friendly {
-            b.diamond(px, py, 13.0, ca(VANGUARD_LABEL, 128), 0.84, false);
+            b.diamond(
+                px,
+                py,
+                13.0,
+                ca(faction_label_col(hud.player_faction), 128),
+                0.84,
+                false,
+            );
         }
         let rad = if is_sel {
             11.5
@@ -3798,30 +3869,62 @@ fn draw_respawn_overlay(b: &mut HudBuilder<'_>, hud: &HudState) {
 
     draw_tactical_map_contents(b, hud, mc, true, false);
 
-    // VCS RESOLUTE [ORBIT] Selectable Orbital Hangar Badge (top-right inside map canvas)
+    // Friendly Flagship [ORBIT] Selectable Orbital Hangar Badge (top-right inside map canvas)
     let ob = layout.orbital_badge;
     let orb_sel = hud.selected_spawn_cp == ORBITAL_SPAWN_ID;
     let orb_hov = hud.hovered_spawn_id == Some(ORBITAL_SPAWN_ID);
+    let my_ship_name = crate::world::flagship_name(hud.player_faction);
+    let my_fcol = faction_col(hud.player_faction);
+    let my_lcol = faction_label_col(hud.player_faction);
+    let my_accent = if hud.player_faction == Faction::Dominion {
+        DOMINION_LABEL
+    } else {
+        CYAN_ACCENT
+    };
     if hud.orbital_spawn_available {
         let (ob_bg, ob_bd, ob_style) = if orb_sel {
-            (0x1642_74EB, b.pulse_col(CYAN_ACCENT, false), BOX_PANEL)
+            (
+                if hud.player_faction == Faction::Dominion {
+                    0x4A14_1AEB
+                } else {
+                    0x1642_74EB
+                },
+                b.pulse_col(my_accent, false),
+                BOX_PANEL,
+            )
         } else if orb_hov {
-            (0x102E_54EB, TEXT_WHITE, BOX_CHIP)
+            (
+                if hud.player_faction == Faction::Dominion {
+                    0x3610_14EB
+                } else {
+                    0x102E_54EB
+                },
+                TEXT_WHITE,
+                BOX_CHIP,
+            )
         } else {
-            (0x0817_2CE0, VANGUARD_BLUE, BOX_CHIP)
+            (
+                if hud.player_faction == Faction::Dominion {
+                    0x2409_0CE0
+                } else {
+                    0x0817_2CE0
+                },
+                my_fcol,
+                BOX_CHIP,
+            )
         };
         b.box_ui(ob.x, ob.y, ob.w, ob.h, ob_bg, ob_bd, ob_style);
-        b.chevron(ob.x + 12.0, ob.y + 14.0, 0.0, -1.0, 6.0, 1.8, CYAN_ACCENT);
+        b.chevron(ob.x + 12.0, ob.y + 14.0, 0.0, -1.0, 6.0, 1.8, my_accent);
         b.t1(
             ob.x + 22.0,
             ob.y + 6.5,
-            if orb_sel { TEXT_WHITE } else { VANGUARD_LABEL },
-            "VCS RESOLUTE",
+            if orb_sel { TEXT_WHITE } else { my_lcol },
+            my_ship_name,
         );
         b.t1(
             ob.x + 22.0,
             ob.y + 19.5,
-            if orb_sel { GREEN_ACCENT } else { CYAN_ACCENT },
+            if orb_sel { GREEN_ACCENT } else { my_accent },
             if orb_sel {
                 "[ORBIT] ACTIVE"
             } else {
@@ -3838,7 +3941,7 @@ fn draw_respawn_overlay(b: &mut HudBuilder<'_>, hud: &HudState) {
             ca(DOMINION_RED, 110),
             BOX_CHIP,
         );
-        b.t1(ob.x + 12.0, ob.y + 6.5, TEXT_MUTED, "VCS RESOLUTE");
+        b.t1(ob.x + 12.0, ob.y + 6.5, TEXT_MUTED, my_ship_name);
         b.t1(ob.x + 12.0, ob.y + 19.5, DOMINION_RED, "[ORBIT LOST]");
     }
 
@@ -3848,28 +3951,44 @@ fn draw_respawn_overlay(b: &mut HudBuilder<'_>, hud: &HudState) {
         mp.y + mp.h - 17.5,
         TEXT_MUTED,
         if hud.using_gamepad {
-            "BLUE:SPAWN  RED:FOE  [DPAD/LS] ZONE  [LB/RB] CLASS"
+            if hud.player_faction == Faction::Dominion {
+                "RED:SPAWN  BLUE:FOE  [DPAD/LS] ZONE  [LB/RB] CLASS"
+            } else {
+                "BLUE:SPAWN  RED:FOE  [DPAD/LS] ZONE  [LB/RB] CLASS"
+            }
         } else if hud.is_indoor_base {
-            "FLOORPLAN  BLUE:SPAWN  RED:FOE  CLICK / A-I / ARROWS"
+            if hud.player_faction == Faction::Dominion {
+                "FLOORPLAN  RED:SPAWN  BLUE:FOE  CLICK / A-I / ARROWS"
+            } else {
+                "FLOORPLAN  BLUE:SPAWN  RED:FOE  CLICK / A-I / ARROWS"
+            }
+        } else if hud.player_faction == Faction::Dominion {
+            "RED:SPAWN  BLUE:FOE  ^:PAD  CLICK / A-I / ARROWS"
         } else {
             "BLUE:SPAWN  RED:FOE  ^:PAD  CLICK / A-I / ARROWS"
         },
     );
 
     // -------------------------------------------------------------------------
-    // Right Column: Selected Zone Info + 4 Clickable Class Cards + Deploy CTA
+    // Right Column: Selected Zone Info + 6 Clickable Class Cards + Deploy CTA
     // -------------------------------------------------------------------------
     let zi = layout.zone_info;
     let is_orbital_sel = hud.selected_spawn_cp == ORBITAL_SPAWN_ID && hud.orbital_spawn_available;
     let sel_cp = hud.command_posts.get(hud.selected_spawn_cp);
     let (badge_txt, badge_col, zone_name) = if is_orbital_sel {
-        ("ORBITAL HANGAR", CYAN_ACCENT, "VCS RESOLUTE HANGAR")
+        if hud.player_faction == Faction::Dominion {
+            ("ORBITAL HANGAR", my_accent, "IDS SOVEREIGN HANGAR")
+        } else {
+            ("ORBITAL HANGAR", CYAN_ACCENT, "VCS RESOLUTE HANGAR")
+        }
     } else if let Some(cp) = sel_cp {
         if cp.contested {
             ("CONTESTED", AMBER_ACCENT, cp.name)
         } else {
             ("READY", GREEN_ACCENT, cp.name)
         }
+    } else if hud.player_faction == Faction::Dominion {
+        ("READY", GREEN_ACCENT, "DOMINION FORWARD BASE")
     } else {
         ("READY", GREEN_ACCENT, "VANGUARD FORWARD BASE")
     };
@@ -4036,23 +4155,26 @@ fn draw_respawn_overlay(b: &mut HudBuilder<'_>, hud: &HudState) {
                     S10 | ALIGN_RIGHT,
                 );
             }
+            let fprof = crate::world::FactionProfile::for_faction(hud.player_faction);
+            let cls_hp = cls.max_health() * fprof.hp_mul;
+            let cls_sh = cls.max_shield() * fprof.shield_mul;
             b.fmt_txt(
                 bar_x,
                 card.y + 32.0,
                 GREEN_ACCENT,
                 S10,
                 "HP ~00  SHD ~00",
-                &[cls.max_health(), cls.max_shield()],
+                &[cls_hp, cls_sh],
                 "",
             );
             b.t1(
                 bar_x,
                 card.y + 44.0,
-                if active { VANGUARD_LABEL } else { TEXT_MUTED },
+                if active { my_lcol } else { TEXT_MUTED },
                 cls.secondary_name(),
             );
-            let hp_w = bar_w * saturate(cls.max_health() / 215.0);
-            let sh_w = bar_w * saturate(cls.max_shield() / 215.0);
+            let hp_w = bar_w * saturate(cls_hp / 230.0);
+            let sh_w = bar_w * saturate(cls_sh / 230.0);
             b.rect(bar_x, bar_y, bar_w, 4.0, TRACK_BG, 1.5);
             b.rect(bar_x, bar_y, hp_w, 4.0, GREEN_ACCENT, 1.5);
             b.rect(bar_x + hp_w + 1.0, bar_y, sh_w, 4.0, CYAN_ACCENT, 1.5);
@@ -4163,14 +4285,19 @@ fn draw_endgame_overlay(b: &mut HudBuilder<'_>, hud: &HudState) {
         op_rect(F_VW, 0.0, 0.0, 0.0, 3.0, 0, 0, 0.0),
         op_rect(F_VW, 0.0, 237.0, 0.0, 3.0, 0, 0, 0.0),
     ];
-    const END_CFG: [(u32, &str, &str); 2] = [
-        (DOMINION_RED, "DEFEAT", "IRON DOMINION OVERRAN THE SECTOR"),
-        (
-            VANGUARD_BLUE,
-            "VICTORY",
-            "VANGUARD COALITION SECURED THE ORBITAL FRONT",
-        ),
-    ];
+    let is_victory = hud.game_phase == GamePhase::Victory;
+    let winning_fac = if is_victory {
+        hud.player_faction
+    } else {
+        hud.player_faction.enemy()
+    };
+    let accent = faction_col(winning_fac);
+    let (title, sub) = match (is_victory, hud.player_faction) {
+        (true, Faction::Dominion) => ("VICTORY", "IRON DOMINION SECURED THE ORBITAL FRONT"),
+        (true, _) => ("VICTORY", "VANGUARD COALITION SECURED THE ORBITAL FRONT"),
+        (false, Faction::Dominion) => ("DEFEAT", "VANGUARD COALITION OVERRAN THE SECTOR"),
+        (false, _) => ("DEFEAT", "IRON DOMINION OVERRAN THE SECTOR"),
+    };
     const END_ROWS: [(f32, u8, u32, &str, usize); 2] = [
         (94.0, S17, TEXT_WHITE, "VANGUARD ~00  -  ~00 DOMINION", 0),
         (
@@ -4182,7 +4309,6 @@ fn draw_endgame_overlay(b: &mut HudBuilder<'_>, hud: &HudState) {
         ),
     ];
     let (cx, by) = (b.vw * 0.5, layout.banner.y);
-    let (accent, title, sub) = END_CFG[usize::from(hud.game_phase == GamePhase::Victory)];
     b.run_ops(0.0, by, accent, &OPS);
 
     b.txt(cx, by + 20.0, accent, title, S45 | ALIGN_CENTER);
