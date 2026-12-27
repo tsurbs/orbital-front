@@ -2112,13 +2112,13 @@ impl Simulation {
                     tank.position + Vec3::new(0.0, 2.85, 0.0) + aim * (2.2 - recoil_back * 0.35);
                 (e, e + aim * 160.0, 58.0 + speed_factor * 4.0)
             } else {
-                let mut e = tank.position + Vec3::new(0.0, 4.45, 0.0)
-                    - aim * (10.8 + speed_factor * 1.8 + recoil_back)
-                    + right * 0.55;
-                e.y = e.y.max(self.world.map.terrain_height(e.x, e.z) + 1.35);
+                let mut e = tank.position + Vec3::new(0.0, 5.55, 0.0)
+                    - aim * (12.2 + speed_factor * 1.8 + recoil_back)
+                    + right * 0.70;
+                e.y = e.y.max(self.world.map.terrain_height(e.x, e.z) + 1.45);
                 (
                     e,
-                    tank.position + Vec3::new(0.0, 2.55, 0.0) + aim * 140.0,
+                    tank.position + Vec3::new(0.0, 2.75, 0.0) + aim * 140.0,
                     66.0 + speed_factor * 6.5 + if tank.boosting { 3.5 } else { 0.0 },
                 )
             };
@@ -2313,6 +2313,7 @@ impl Simulation {
         hud.respawn_timer = player.respawn_timer;
         let mut nearest_pad_world: Option<(Vec3, f32)> = None;
         let mut piloted_ship = None;
+        let mut piloted_tank = None;
 
         if let Some(ship_id) = player.in_ship_id
             && let Some(ship) = self.world.fighter_by_id(ship_id)
@@ -2352,6 +2353,31 @@ impl Simulation {
             hud.target_screen_pos = t_sp;
             hud.lead_pip_screen_pos = lead_sp;
             hud.target_info = compute_locked_target_info(&self.world, ship);
+        } else if let Some(tank_id) = player.in_tank_id
+            && let Some(tank) = self.world.tank_by_id(tank_id)
+        {
+            piloted_tank = Some(tank);
+            hud.in_tank = true;
+            hud.player_health = tank.health;
+            hud.player_max_health = tank.max_health;
+            hud.player_shield = tank.shield;
+            hud.player_max_shield = tank.max_shield;
+            hud.weapon_heat = tank.weapon_heat;
+            hud.weapon_overheated = tank.overheated;
+            hud.ammo = i32::from(tank.fire_cooldown <= 0.05);
+            hud.secondary_cooldown = tank.fire_cooldown;
+            hud.speed = Vec2::new(tank.velocity.x, tank.velocity.z).length();
+            hud.altitude = tank.position.y;
+            hud.boost = tank.boost;
+            hud.is_boosting = tank.boosting;
+            hud.camera_pitch_rad = tank.turret_pitch;
+            hud.vertical_speed = tank.velocity.y;
+            hud.stamina = tank.boost;
+            hud.secondary_name = "CANNON";
+            if self.game_phase == GamePhase::Playing && player.alive {
+                hud.target_info =
+                    compute_infantry_target_info(&self.world, cam_eye, cam_fwd, player);
+            }
         } else {
             hud.player_health = player.health;
             hud.player_max_health = player.max_health;
@@ -2392,7 +2418,10 @@ impl Simulation {
         // In-world Friend-or-Foe overhead IFF markers (up to 12 closest units in forward cone)
         hud.iff_markers.clear();
         if self.game_phase == GamePhase::Playing && player.alive {
-            let ref_pos = piloted_ship.map_or(player.position, |s| s.position);
+            let ref_pos = piloted_ship
+                .map(|s| s.position)
+                .or_else(|| piloted_tank.map(|t| t.position))
+                .unwrap_or(player.position);
             populate_iff_markers(
                 &self.world,
                 view_proj,
@@ -3119,18 +3148,18 @@ fn emit_hover_tank_instances(
     }
     if tank.pilot != PilotKind::Parked {
         let spd_f = clamp(tank.velocity.xz().length() / 28.0, 0.15, 1.5);
-        let plume = (0.28 + 0.34 * spd_f)
-            * if tank.boosting { 1.65 } else { 1.0 }
+        let plume = (0.14 + 0.16 * spd_f)
+            * if tank.boosting { 1.45 } else { 1.0 }
             * (1.0 + 0.10 * (time * 34.0 + tank.id as f32).sin());
-        let tmat = [0.0, 1.0, if tank.boosting { 4.2 } else { 2.3 }, 3.0];
+        let tmat = [0.0, 1.0, if tank.boosting { 3.8 } else { 2.2 }, 3.0];
         for &side in &[-0.92f32, 0.92] {
-            let epos = tpos + hull_rot.mul_vec3(Vec3::new(side, 1.38, 4.95 + plume * 2.2));
+            let epos = tpos + hull_rot.mul_vec3(Vec3::new(side, 1.38, 4.78 + plume * 2.4));
             push_inst(
                 additive,
                 MeshId::BlasterBolt,
                 &epos,
                 &hull_rot,
-                &[0.44, 0.34, plume],
+                &[0.36, 0.26, plume],
                 &glow_col,
                 &tmat,
                 false,
@@ -3141,16 +3170,16 @@ fn emit_hover_tank_instances(
     // 5. Heavy Plasma Cannon Muzzle Flash Flare + Dynamic Light
     if tank.muzzle_flash_timer > 0.0 {
         let ff = clamp(tank.muzzle_flash_timer / 0.095, 0.0, 1.0);
-        let fs = 0.72 + 0.55 * ff;
+        let fs = 0.65 + 0.45 * ff;
         let muzzle_pos =
-            turret_base + cannon_rot.mul_vec3(Vec3::new(0.0, 0.02, -6.15 + recoil_kick));
-        let fmat = [0.0, 1.0, 5.2 * ff, 3.0];
+            turret_base + cannon_rot.mul_vec3(Vec3::new(0.0, 0.02, -6.05 + recoil_kick));
+        let fmat = [0.0, 1.0, 4.8 * ff, 3.0];
         push_inst(
             additive,
             MeshId::ExplosionSphere,
             &muzzle_pos,
             &cannon_rot,
-            &[0.88 * fs, 0.88 * fs, 1.65 * fs],
+            &[0.56 * fs, 0.56 * fs, 1.15 * fs],
             &glow_col,
             &fmat,
             false,
@@ -7628,5 +7657,538 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn hover_tank_staging_boarding_hijack_allied_ai_and_enemy_ai_rejection() {
+        let idle = InputState::default();
+        let mut press_e = InputState::default();
+        press_e.set_key(Key::E, true);
+
+        // 1. World stages 4 Hover Tanks (1 patrolling AI + 1 parked per faction) clear of structures & pads across seeds
+        for seed in [42u64, 101, 202, 303, 404, 505] {
+            let world = World::new(seed);
+            assert_eq!(world.hover_tanks.len(), 4, "seed {seed}: expected 4 tanks");
+            let parked: Vec<_> = world
+                .hover_tanks
+                .iter()
+                .filter(|t| t.pilot == PilotKind::Parked)
+                .collect();
+            let ai: Vec<_> = world
+                .hover_tanks
+                .iter()
+                .filter(|t| t.pilot == PilotKind::Ai)
+                .collect();
+            assert_eq!(parked.len(), 2, "seed {seed}: 2 parked tanks");
+            assert_eq!(ai.len(), 2, "seed {seed}: 2 AI tanks");
+            for t in parked {
+                let g = Vec3::new(
+                    t.position.x,
+                    world.ground_support_y(t.position.x, t.position.z),
+                    t.position.z,
+                );
+                assert!(
+                    !world.overlaps_any_structure(g, 3.6, 3.2),
+                    "seed {seed}: parked tank at {:?} overlaps structure",
+                    t.position
+                );
+                for pad in &world.landing_pads {
+                    let d = Vec2::new(t.position.x - pad.position.x, t.position.z - pad.position.z)
+                        .length();
+                    assert!(
+                        d >= pad.spec.radius + 5.0,
+                        "seed {seed}: parked tank too close to landing pad (d={d})"
+                    );
+                }
+            }
+        }
+
+        let make_quiet_sim = |seed: u64| {
+            let mut sim = Simulation::new(seed);
+            sim.game_phase = GamePhase::Playing;
+            for t in sim.world.troopers.iter_mut().skip(1) {
+                t.alive = false;
+                t.respawn_timer = 999.0;
+            }
+            sim.world.player_mut().spawn_invuln_timer = 10.0;
+            sim
+        };
+
+        // 2. Board parked friendly Hover Tank (<= 14 m) -> "[E] BOARD HOVER TANK"
+        {
+            let mut sim = make_quiet_sim(801);
+            let parked_idx = sim
+                .world
+                .hover_tanks
+                .iter()
+                .position(|t| t.faction == Faction::Vanguard && t.pilot == PilotKind::Parked)
+                .unwrap();
+            let tank_id = sim.world.hover_tanks[parked_idx].id;
+            let tpos = sim.world.hover_tanks[parked_idx].position;
+            sim.world.player_mut().position = tpos + Vec3::new(11.5, 0.0, 0.0);
+            sim.step(1.0 / 60.0, &idle);
+            assert_eq!(sim.interact_prompt.as_deref(), Some("[E] BOARD HOVER TANK"));
+
+            let (ev, _) = sim.step(1.0 / 60.0, &press_e);
+            assert_eq!(sim.world.player().in_tank_id, Some(tank_id));
+            assert!(sim.world.player().in_ship_id.is_none());
+            assert_eq!(sim.world.hover_tanks[parked_idx].pilot, PilotKind::Player);
+            assert!(ev.iter().any(|c| c.event == SoundEvent::ShipBoard));
+        }
+
+        // 3. Hijack empty Dominion Hover Tank (<= 14 m) -> flips faction, preserves Dominion chassis_faction, +75 popup & kill feed!
+        {
+            let mut sim = make_quiet_sim(802);
+            let dom_parked_idx = sim
+                .world
+                .hover_tanks
+                .iter()
+                .position(|t| t.faction == Faction::Dominion && t.pilot == PilotKind::Parked)
+                .unwrap();
+            let tank_id = sim.world.hover_tanks[dom_parked_idx].id;
+            let tpos = sim.world.hover_tanks[dom_parked_idx].position;
+            sim.world.player_mut().position = tpos + Vec3::new(10.0, 0.0, 0.0);
+            sim.step(1.0 / 60.0, &idle);
+            assert_eq!(
+                sim.interact_prompt.as_deref(),
+                Some("[E] HIJACK ENEMY HOVER TANK")
+            );
+
+            sim.step(1.0 / 60.0, &press_e);
+            assert_eq!(sim.world.player().in_tank_id, Some(tank_id));
+            let tank = &sim.world.hover_tanks[dom_parked_idx];
+            assert_eq!(tank.pilot, PilotKind::Player);
+            assert_eq!(tank.faction, Faction::Vanguard);
+            assert_eq!(
+                tank.chassis_faction,
+                Faction::Dominion,
+                "hijacked Dominion tank must preserve Dominion chassis_faction"
+            );
+            assert!(
+                sim.score_popups
+                    .iter()
+                    .any(|p| p.text == "TANK HIJACKED" && p.points == 75),
+                "expected +75 TANK HIJACKED popup"
+            );
+            assert!(
+                sim.kill_feed
+                    .iter()
+                    .any(|k| k.text.contains("HIJACKED DOMINION HOVER TANK")),
+                "expected kill feed entry for hijacked Dominion Hover Tank"
+            );
+        }
+
+        // 4. Take command of allied AI Hover Tank (<= 18 m)
+        {
+            let mut sim = make_quiet_sim(803);
+            let ally_ai_idx = sim
+                .world
+                .hover_tanks
+                .iter()
+                .position(|t| t.faction == Faction::Vanguard && t.pilot == PilotKind::Ai)
+                .unwrap();
+            let tank_id = sim.world.hover_tanks[ally_ai_idx].id;
+            let tpos = sim.world.hover_tanks[ally_ai_idx].position;
+            sim.world.player_mut().position = tpos + Vec3::new(15.5, 0.0, 0.0);
+            sim.step(1.0 / 60.0, &idle);
+            assert_eq!(
+                sim.interact_prompt.as_deref(),
+                Some("[E] TAKE COMMAND OF HOVER TANK")
+            );
+            sim.step(1.0 / 60.0, &press_e);
+            assert_eq!(sim.world.player().in_tank_id, Some(tank_id));
+            assert_eq!(sim.world.hover_tanks[ally_ai_idx].pilot, PilotKind::Player);
+        }
+
+        // 5. Strictly REJECT occupied enemy AI Hover Tank even at 5 m!
+        {
+            let mut sim = make_quiet_sim(804);
+            let enemy_ai_idx = sim
+                .world
+                .hover_tanks
+                .iter()
+                .position(|t| t.faction == Faction::Dominion && t.pilot == PilotKind::Ai)
+                .unwrap();
+            let tpos = sim.world.hover_tanks[enemy_ai_idx].position;
+            sim.world.player_mut().position = tpos + Vec3::new(5.0, 0.0, 0.0);
+            // Move all parked starfighters/tanks away so only occupied enemy AI tank is nearby
+            for s in &mut sim.world.starfighters {
+                s.position += Vec3::new(0.0, 900.0, 0.0);
+            }
+            sim.step(1.0 / 60.0, &idle);
+            assert!(
+                sim.interact_prompt.is_none(),
+                "occupied enemy AI tank must NEVER produce a board prompt"
+            );
+            sim.step(1.0 / 60.0, &press_e);
+            assert!(
+                sim.world.player().in_tank_id.is_none(),
+                "pressing E next to occupied enemy AI tank must keep player on foot"
+            );
+            assert_eq!(sim.world.hover_tanks[enemy_ai_idx].pilot, PilotKind::Ai);
+        }
+
+        // 6. Closest-vehicle arbitration: closer Hover Tank beats Starfighter and vice versa
+        {
+            let mut sim = make_quiet_sim(805);
+            let ship_idx = sim
+                .world
+                .starfighters
+                .iter()
+                .position(|s| s.faction == Faction::Vanguard && s.pilot == PilotKind::Parked)
+                .unwrap();
+            let tank_idx = sim
+                .world
+                .hover_tanks
+                .iter()
+                .position(|t| t.faction == Faction::Vanguard && t.pilot == PilotKind::Parked)
+                .unwrap();
+            let anchor = Vec3::new(0.0, sim.world.ground_support_y(0.0, 0.0), 0.0);
+            sim.world.starfighters[ship_idx].position = anchor + Vec3::new(12.0, 2.4, 0.0);
+            sim.world.hover_tanks[tank_idx].position = anchor + Vec3::new(-7.0, 1.45, 0.0);
+            sim.world.player_mut().position = anchor;
+            sim.step(1.0 / 60.0, &idle);
+            assert_eq!(sim.interact_prompt.as_deref(), Some("[E] BOARD HOVER TANK"));
+
+            sim.world.player_mut().position = anchor + Vec3::new(9.0, 0.0, 0.0);
+            sim.step(1.0 / 60.0, &idle);
+            assert_eq!(
+                sim.interact_prompt.as_deref(),
+                Some("[E] BOARD STARFIGHTER")
+            );
+        }
+    }
+
+    #[test]
+    fn hover_tank_driving_weapons_engineer_repair_capture_disembark_and_respawn_lifecycle() {
+        let idle = InputState::default();
+        let mut press_e = InputState::default();
+        press_e.set_key(Key::E, true);
+        let tel = TelemetrySnapshot::default();
+
+        let mut sim = Simulation::new(812);
+        sim.game_phase = GamePhase::Playing;
+        for t in sim.world.troopers.iter_mut().skip(1) {
+            t.alive = false;
+            t.respawn_timer = 999.0;
+        }
+        // Keep AI tanks far/inactive unless explicitly tested
+        for t in &mut sim.world.hover_tanks {
+            t.fire_cooldown = 99.0;
+        }
+
+        // Board Vanguard parked tank and place on open central area
+        let tank_idx = sim
+            .world
+            .hover_tanks
+            .iter()
+            .position(|t| t.faction == Faction::Vanguard && t.pilot == PilotKind::Parked)
+            .unwrap();
+        let tank_id = sim.world.hover_tanks[tank_idx].id;
+        let open_pos = sim.world.command_posts[2].position + Vec3::new(0.0, 1.45, 0.0);
+        sim.world.hover_tanks[tank_idx].position = open_pos;
+        sim.world.hover_tanks[tank_idx].yaw = 0.0;
+        sim.world.hover_tanks[tank_idx].turret_yaw = 0.0;
+        sim.world.hover_tanks[tank_idx].turret_pitch = 0.0;
+        sim.world.player_mut().position = open_pos + Vec3::new(4.0, 0.0, 0.0);
+        sim.step(1.0 / 60.0, &press_e);
+        assert_eq!(sim.world.player().in_tank_id, Some(tank_id));
+
+        // 1. WASD + Shift hover drive & independent turret yaw/pitch + terrain height tracking
+        let start_pos = sim.world.hover_tanks[tank_idx].position;
+        let mut drive_in = InputState::default();
+        drive_in.set_key(Key::W, true);
+        drive_in.set_key(Key::Shift, true);
+        drive_in.mouse_delta = Vec2::new(6.0, -3.0);
+        for _ in 0..30 {
+            sim.step(1.0 / 60.0, &drive_in);
+        }
+        let tank = &sim.world.hover_tanks[tank_idx];
+        assert!(
+            tank.position.distance(start_pos) > 8.0,
+            "WASD + Shift must glide Hover Tank smoothly across terrain"
+        );
+        assert!(
+            tank.boost < 0.95,
+            "Shift repulsor boost must drain boost gauge"
+        );
+        assert!(
+            tank.turret_pitch >= -0.22
+                && tank.turret_pitch <= 0.48
+                && tank.turret_pitch.abs() > 0.01,
+            "turret pitch must respond and stay clamped in [-0.22..0.48]"
+        );
+        let expected_y = sim.world.ground_support_y(tank.position.x, tank.position.z) + 1.45;
+        assert!(
+            (tank.position.y - expected_y).abs() < 0.7,
+            "hover tank must hug terrain height + 1.45 m"
+        );
+
+        // 2. Structure collision sliding: drive straight into a solid bunker -> never penetrates AABB!
+        let bunker_idx = sim
+            .world
+            .structures
+            .iter()
+            .position(|s| s.mesh == MeshId::Bunker && s.blocks_movement)
+            .expect("bunker structure");
+        let b_aabb = sim.world.structures[bunker_idx].aabb;
+        let b_center = (b_aabb.min + b_aabb.max) * 0.5;
+        let approach = Vec3::new(
+            b_center.x,
+            sim.world.ground_support_y(b_center.x, b_aabb.max.z + 4.5) + 1.45,
+            b_aabb.max.z + 4.5,
+        );
+        {
+            let t = &mut sim.world.hover_tanks[tank_idx];
+            t.position = approach;
+            t.velocity = Vec3::ZERO;
+            t.yaw = 0.0;
+            t.turret_yaw = 0.0;
+            t.turret_pitch = 0.0;
+        }
+        let mut fwd_in = InputState::default();
+        fwd_in.set_key(Key::W, true);
+        for _ in 0..40 {
+            sim.step(1.0 / 60.0, &fwd_in);
+        }
+        let after_pos = sim.world.hover_tanks[tank_idx].position;
+        assert!(
+            after_pos.z >= b_aabb.max.z + 3.2,
+            "hover tank must slide outside bunker AABB (z={}, max_z={})",
+            after_pos.z,
+            b_aabb.max.z
+        );
+
+        // 3. Dual weapons: Primary Heavy Plasma Cannon (1.5x vs enemy Hover Tank) + Twin Coax Blasters
+        let dom_tank_idx = sim
+            .world
+            .hover_tanks
+            .iter()
+            .position(|t| t.faction == Faction::Dominion && t.pilot == PilotKind::Parked)
+            .unwrap();
+        let duel_base = sim.world.command_posts[2].position;
+        let p_pos = Vec3::new(
+            duel_base.x,
+            sim.world.ground_support_y(duel_base.x, duel_base.z) + 1.45,
+            duel_base.z,
+        );
+        let e_pos = Vec3::new(
+            duel_base.x,
+            sim.world.ground_support_y(duel_base.x, duel_base.z - 26.0) + 1.45,
+            duel_base.z - 26.0,
+        );
+        {
+            let t = &mut sim.world.hover_tanks[tank_idx];
+            t.position = p_pos;
+            t.velocity = Vec3::ZERO;
+            t.yaw = 0.0;
+            t.turret_yaw = 0.0;
+            t.turret_pitch = 0.0;
+            t.fire_cooldown = 0.0;
+            t.coax_cooldown = 0.0;
+            t.weapon_heat = 0.0;
+            t.overheated = false;
+        }
+        {
+            let dtank = &mut sim.world.hover_tanks[dom_tank_idx];
+            dtank.alive = true;
+            dtank.position = e_pos;
+            dtank.health = dtank.max_health;
+            dtank.shield = dtank.max_shield;
+        }
+        sim.world.projectiles.clear();
+        let mut fire_cannon_in = InputState::default();
+        fire_cannon_in.set_key(Key::F, true);
+        let (ev_c, _) = sim.step(1.0 / 60.0, &fire_cannon_in);
+        assert!(ev_c.iter().any(|c| c.event == SoundEvent::HeavyFire));
+        assert!(sim.world.hover_tanks[tank_idx].fire_cooldown > 1.0);
+        assert!(sim.world.hover_tanks[tank_idx].muzzle_flash_timer > 0.0);
+        assert!(sim.world.hover_tanks[tank_idx].recoil_timer > 0.0);
+        assert!(
+            sim.world
+                .projectiles
+                .iter()
+                .any(|p| p.kind == ProjectileKind::TankShell && p.owner_is_player),
+            "Heavy Cannon must spawn player TankShell"
+        );
+        // Advance until TankShell strikes enemy Dominion Hover Tank -> deals 95 * 1.5 = 142.5 dmg!
+        for _ in 0..15 {
+            sim.step(1.0 / 60.0, &idle);
+        }
+        let dom_ehp_after =
+            sim.world.hover_tanks[dom_tank_idx].health + sim.world.hover_tanks[dom_tank_idx].shield;
+        let dmg_dealt = 660.0 - dom_ehp_after;
+        assert!(
+            (dmg_dealt - 142.5).abs() < 4.0,
+            "Heavy Plasma Cannon must apply 1.5x anti-armor dmg (142.5), got {dmg_dealt}"
+        );
+
+        // Fire Twin Rapid Coaxial Blasters via Q -> 2 bolts per burst + weapon_heat rises + BlasterFire!
+        sim.world.projectiles.clear();
+        let mut coax_in = InputState::default();
+        coax_in.set_key(Key::Q, true);
+        let (ev_q, _) = sim.step(1.0 / 60.0, &coax_in);
+        assert!(ev_q.iter().any(|c| c.event == SoundEvent::BlasterFire));
+        let coax_bolts = sim
+            .world
+            .projectiles
+            .iter()
+            .filter(|p| p.kind == ProjectileKind::InfantryBlaster && p.owner_is_player)
+            .count();
+        assert_eq!(coax_bolts, 2, "Twin Coaxial Blasters must fire 2 bolts");
+        assert!(sim.world.hover_tanks[tank_idx].weapon_heat > 0.05);
+
+        // 4. Engineer passive +12 HP/s auto-repair while driving Hover Tank (vs Trooper: 0)
+        sim.world.hover_tanks[tank_idx].health = 240.0;
+        sim.selected_class = InfantryClass::Trooper;
+        for _ in 0..60 {
+            sim.step(1.0 / 60.0, &idle);
+        }
+        assert!(
+            (sim.world.hover_tanks[tank_idx].health - 240.0).abs() < 0.05,
+            "Trooper must NOT passively repair Hover Tank hull"
+        );
+        sim.selected_class = InfantryClass::Engineer;
+        for _ in 0..60 {
+            sim.step(1.0 / 60.0, &idle);
+        }
+        assert!(
+            (sim.world.hover_tanks[tank_idx].health - 252.0).abs() < 0.25,
+            "Engineer must passively repair +12 HP/s while driving Hover Tank, got {}",
+            sim.world.hover_tanks[tank_idx].health
+        );
+
+        // 5. Command Post capture from inside Hover Tank + HUD snapshot verifies in_tank & active_capture!
+        let cp2_pos = sim.world.command_posts[2].position;
+        sim.world.command_posts[2].owner = Faction::Neutral;
+        sim.world.command_posts[2].capture_progress = 0.0;
+        sim.world.hover_tanks[tank_idx].position = cp2_pos + Vec3::new(3.0, 1.45, 0.0);
+        sim.world.hover_tanks[tank_idx].velocity = Vec3::ZERO;
+        for _ in 0..60 {
+            sim.step(1.0 / 60.0, &idle);
+        }
+        assert!(
+            sim.world.command_posts[2].capture_progress > 0.1,
+            "driving Hover Tank inside CP radius must advance capture_progress"
+        );
+        let snap = sim.build_snapshot(&tel, 16.0 / 9.0);
+        assert!(snap.hud.in_tank);
+        assert!(!snap.hud.in_ship);
+        assert!(snap.hud.active_capture.is_some());
+
+        // 6. Player Tank damage feedback (damage_flash + directional indicator)
+        sim.damage_flash = 0.0;
+        sim.damage_sources.clear();
+        let tp = sim.world.hover_tanks[tank_idx].position;
+        sim.world.spawn_projectile(Projectile {
+            position: tp + Vec3::new(0.0, 1.4, -3.0),
+            origin: tp + Vec3::new(0.0, 1.4, -20.0),
+            velocity: Vec3::new(0.0, 0.0, 220.0),
+            faction: Faction::Dominion,
+            kind: ProjectileKind::TankShell,
+            owner_is_player: false,
+            damage: 40.0,
+            splash_radius: 0.0,
+            ttl: 1.0,
+            max_ttl: 1.0,
+            scale: Vec3::ONE,
+            color: [1.0, 0.3, 0.2, 1.0],
+            homing_target: None,
+        });
+        sim.step(1.0 / 60.0, &idle);
+        assert!(
+            sim.damage_flash > 0.2,
+            "hit on player tank must trigger damage_flash"
+        );
+        assert!(
+            !sim.damage_sources.is_empty(),
+            "hit on player tank must push directional indicator"
+        );
+
+        // 7. Disembark anytime with E -> safe beside tank, parks tank cleanly
+        let pre_exit_pos = sim.world.hover_tanks[tank_idx].position;
+        sim.step(1.0 / 60.0, &press_e);
+        assert!(sim.world.player().in_tank_id.is_none());
+        assert_eq!(sim.world.hover_tanks[tank_idx].pilot, PilotKind::Parked);
+        let exit_dist = (sim.world.player().position.xz() - pre_exit_pos.xz()).length();
+        assert!(
+            (3.4..=8.0).contains(&exit_dist),
+            "disembark must place player safely beside tank (dist={exit_dist})"
+        );
+
+        // 8. Respawn lifecycle: destroyed former-AI tank returns to PilotKind::Ai; destroyed home-parked tank respawns parked restoring faction!
+        let ai_idx = sim
+            .world
+            .hover_tanks
+            .iter()
+            .position(|t| t.home_cp.is_none() && t.faction == Faction::Vanguard)
+            .unwrap();
+        // Simulate player taking command, disembarking (so pilot == Parked, home_cp == None), then tank destroyed!
+        sim.world.hover_tanks[ai_idx].pilot = PilotKind::Parked;
+        sim.world.hover_tanks[ai_idx].alive = false;
+        sim.world.hover_tanks[ai_idx].respawn_timer = 0.05;
+        for _ in 0..10 {
+            sim.step(1.0 / 60.0, &idle);
+        }
+        assert_eq!(
+            sim.world.hover_tanks[ai_idx].pilot,
+            PilotKind::Ai,
+            "destroyed former-AI tank must return to PilotKind::Ai"
+        );
+        assert!(
+            sim.world.hover_tanks[ai_idx].alive,
+            "former-AI tank must respawn alive on its patrol lane"
+        );
+
+        // Home-parked hijacked Dominion tank destroyed -> respawns parked at CP4 with faction == Dominion!
+        sim.world.hover_tanks[dom_tank_idx].faction = Faction::Vanguard;
+        sim.world.hover_tanks[dom_tank_idx].pilot = PilotKind::Parked;
+        sim.world.hover_tanks[dom_tank_idx].alive = false;
+        sim.world.hover_tanks[dom_tank_idx].respawn_timer = 0.05;
+        for _ in 0..10 {
+            sim.step(1.0 / 60.0, &idle);
+        }
+        assert!(sim.world.hover_tanks[dom_tank_idx].alive);
+        assert_eq!(sim.world.hover_tanks[dom_tank_idx].pilot, PilotKind::Parked);
+        assert_eq!(
+            sim.world.hover_tanks[dom_tank_idx].faction,
+            Faction::Dominion
+        );
+        assert_eq!(
+            sim.world.hover_tanks[dom_tank_idx].chassis_faction,
+            Faction::Dominion
+        );
+
+        // 9. Tank destroyed while player inside -> kills player cleanly into GamePhase::Respawn!
+        let tpos_kill = sim.world.hover_tanks[tank_idx].position;
+        sim.world.player_mut().position = tpos_kill + Vec3::new(3.0, 0.0, 0.0);
+        sim.step(1.0 / 60.0, &press_e);
+        assert_eq!(sim.world.player().in_tank_id, Some(tank_id));
+        sim.world.hover_tanks[tank_idx].health = 10.0;
+        sim.world.hover_tanks[tank_idx].shield = 0.0;
+        let kill_pos = sim.world.hover_tanks[tank_idx].position;
+        sim.world.spawn_projectile(Projectile {
+            position: kill_pos + Vec3::new(0.0, 1.4, -2.5),
+            origin: kill_pos + Vec3::new(0.0, 1.4, -15.0),
+            velocity: Vec3::new(0.0, 0.0, 260.0),
+            faction: Faction::Dominion,
+            kind: ProjectileKind::TankShell,
+            owner_is_player: false,
+            damage: 95.0,
+            splash_radius: 0.0,
+            ttl: 1.0,
+            max_ttl: 1.0,
+            scale: Vec3::ONE,
+            color: [1.0, 0.3, 0.2, 1.0],
+            homing_target: None,
+        });
+        sim.step(1.0 / 60.0, &idle);
+        assert_eq!(
+            sim.game_phase,
+            GamePhase::Respawn,
+            "destroying player-driven Hover Tank must transition cleanly to GamePhase::Respawn"
+        );
+        assert!(!sim.world.player().alive);
+        assert!(sim.world.player().in_tank_id.is_none());
     }
 }
