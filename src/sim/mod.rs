@@ -21,8 +21,8 @@ use crate::world::{
     Projectile, ProjectileKind, Trooper, World, push_explosion,
 };
 
-pub use combat::spatialize_cue;
 use combat::{MatchState, step_conquest, step_projectiles_and_explosions, trooper_ground_pos};
+pub use combat::{hit_confirm_pitch, spatialize_cue};
 use flight::{
     AimAssistQuery, FlightControlParams, build_target_info, compute_locked_target_info,
     compute_target_screen_pips, damp, damp_vec3, evaluate_aim_assist, locked_target_pos,
@@ -630,13 +630,13 @@ impl Simulation {
                 self.game_phase = GamePhase::Victory;
                 if !self.match_end_sound_played {
                     self.match_end_sound_played = true;
-                    sounds.push(AudioCue::ui(SoundEvent::Victory));
+                    AudioCue::push_ui(&mut sounds, SoundEvent::Victory);
                 }
             } else if self.vanguard_tickets <= 0 {
                 self.game_phase = GamePhase::Defeat;
                 if !self.match_end_sound_played {
                     self.match_end_sound_played = true;
-                    sounds.push(AudioCue::ui(SoundEvent::Defeat));
+                    AudioCue::push_ui(&mut sounds, SoundEvent::Defeat);
                 }
             }
         }
@@ -1087,7 +1087,7 @@ impl Simulation {
                 };
                 spawn_weapon_proj(&mut self.world, muzzle, d * spec.speed, faction, spec);
             }
-            sounds.push(AudioCue::ui(spec.sound));
+            AudioCue::push_ui(sounds, spec.sound);
         }
 
         if fire_secondary {
@@ -1119,7 +1119,7 @@ impl Simulation {
                     [0.25, 1.0, 0.72, 1.0],
                     0.45,
                 );
-                sounds.push(AudioCue::ui(SoundEvent::CaptureTick));
+                AudioCue::push_ui(sounds, SoundEvent::CaptureTick);
             } else {
                 if class == InfantryClass::Marksman {
                     let pm = self.world.player_mut();
@@ -1135,7 +1135,7 @@ impl Simulation {
                         Vec3::ZERO
                     };
                 spawn_weapon_proj(&mut self.world, muzzle, vel, faction, spec);
-                sounds.push(AudioCue::ui(spec.sound));
+                AudioCue::push_ui(sounds, spec.sound);
             }
         }
     }

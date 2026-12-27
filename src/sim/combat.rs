@@ -5,6 +5,29 @@ use crate::world::{PilotKind, ProjectileKind, World, push_explosion as push_exp}
 use super::flight::locked_target_pos;
 use super::{DAMAGE_INDICATOR_DURATION, DamageSource};
 
+/// Computes a rising hit-confirmation pitch multiplier driven by target remaining vitality.
+///
+/// Rises smoothly from `0.92x` (full vitality) to `1.55x` (near-death), bumps `+0.12` on
+/// non-lethal headshots (clamped `<= 1.72`), and jumps to `1.75x` on kill (`1.85x` on
+/// headshot kill).
+#[inline(never)]
+pub fn hit_confirm_pitch(remaining_frac: f32, killed: bool, headshot: bool) -> f32 {
+    if killed {
+        return if headshot { 1.85 } else { 1.75 };
+    }
+    let rem = if remaining_frac.is_finite() {
+        clamp(remaining_frac, 0.0, 1.0)
+    } else {
+        1.0
+    };
+    let base = 1.55 - 0.63 * rem;
+    if headshot {
+        (base + 0.12).min(1.72)
+    } else {
+        base
+    }
+}
+
 /// Spatializes a world-space sound event using 3D Euclidean quadratic rolloff and stereo panning.
 #[inline(never)]
 pub fn spatialize_cue(
@@ -125,7 +148,7 @@ impl MatchState<'_> {
 
     #[inline]
     pub fn push_ui_sound(&mut self, event: SoundEvent) {
-        self.sounds.push(AudioCue::ui(event));
+        AudioCue::push_ui(self.sounds, event);
     }
 
     #[inline]
@@ -159,13 +182,28 @@ impl MatchState<'_> {
     }
 
     #[inline(never)]
-    fn on_player_hit(&mut self, shield_hit: bool, marker: f32) {
-        *self.hit_marker = marker;
-        self.push_ui_sound(if shield_hit {
+    fn on_player_hit(
+        &mut self,
+        shield_hit: bool,
+        marker: f32,
+        cur_vitality: f32,
+        max_vitality: f32,
+        killed: bool,
+        headshot: bool,
+    ) {
+        *self.hit_marker = (*self.hit_marker).max(marker);
+        let rem = if max_vitality > 0.0 {
+            cur_vitality / max_vitality
+        } else {
+            0.0
+        };
+        let pitch = hit_confirm_pitch(rem, killed, headshot);
+        let event = if shield_hit && !killed {
             SoundEvent::ShieldHit
         } else {
             SoundEvent::HitConfirm
-        });
+        };
+        AudioCue::push_ui_pitched(self.sounds, event, pitch);
     }
 
     #[inline(never)]
@@ -186,6 +224,7 @@ impl MatchState<'_> {
 }
 
 /// Integrates all active projectiles, resolves hits, splash damage, explosions, and subsystem kills.
+#[inline(never)]
 pub fn step_projectiles_and_explosions(dt: f32, world: &mut World, state: &mut MatchState<'_>) {
     const ORANGE: [f32; 4] = [1.0, 0.52, 0.14, 1.0];
     // Advance and expire explosions
@@ -203,24 +242,16 @@ pub fn step_projectiles_and_explosions(dt: f32, world: &mut World, state: &mut M
             if proj.splash_radius > 0.0
                 && matches!(proj.kind, ProjectileKind::Grenade | ProjectileKind::Missile)
             {
-                apply_splash_damage(
+                detonate_splash(
                     world,
+                    &proj,
                     proj.position,
-                    proj.splash_radius,
-                    proj.damage,
-                    proj.armor_multiplier_tank(),
-                    proj.faction,
-                    proj.owner_is_player,
+                    1.0,
+                    proj.splash_radius * 1.15,
+                    0.75,
+                    true,
                     state,
                 );
-                push_exp(
-                    &mut world.explosions,
-                    &proj.position,
-                    proj.splash_radius * 1.15,
-                    &ORANGE,
-                    0.75,
-                );
-                state.push_splash_explosion(proj.position, proj.owner_is_player);
             }
             continue;
         }
@@ -266,26 +297,16 @@ pub fn step_projectiles_and_explosions(dt: f32, world: &mut World, state: &mut M
                 });
                 if !solid_earlier {
                     if proj.splash_radius > 0.0 {
-                        apply_splash_damage(
+                        detonate_splash(
                             world,
+                            &proj,
                             hit_pos,
-                            proj.splash_radius,
-                            proj.damage,
-                            proj.armor_multiplier_tank(),
-                            proj.faction,
-                            proj.owner_is_player,
+                            1.0,
+                            proj.splash_radius.max(4.5),
+                            0.65,
+                            proj.owner_is_player || proj.splash_radius >= 6.0,
                             state,
                         );
-                        push_exp(
-                            &mut world.explosions,
-                            &hit_pos,
-                            proj.splash_radius.max(4.5),
-                            &ORANGE,
-                            0.65,
-                        );
-                        if proj.owner_is_player || proj.splash_radius >= 6.0 {
-                            state.push_splash_explosion(hit_pos, proj.owner_is_player);
-                        }
                     } else {
                         push_exp(&mut world.explosions, &hit_pos, 1.1, &proj.color, 0.22);
                     }
@@ -338,15 +359,30 @@ pub fn step_projectiles_and_explosions(dt: f32, world: &mut World, state: &mut M
                     let fc = ship.faction.color();
                     push_exp(&mut world.explosions, &next_pos, 10.0, &fc, 0.42);
                     if proj.owner_is_player {
-                        state.on_player_hit(true, 0.25);
+                        state.on_player_hit(
+                            true,
+                            0.25,
+                            ship.shield,
+                            ship.max_shield,
+                            ship.shield <= 0.0,
+                            false,
+                        );
                     }
                     hit_cruiser = true;
                     break;
                 } else if in_hull {
+                    let was_alive = ship.hull > 0.0;
                     ship.hull = (ship.hull - proj.damage * 0.5).max(0.0);
                     push_exp(&mut world.explosions, &next_pos, 12.0, &ORANGE, 0.55);
                     if proj.owner_is_player {
-                        state.on_player_hit(false, 0.25);
+                        state.on_player_hit(
+                            false,
+                            0.25,
+                            ship.hull,
+                            ship.max_hull,
+                            was_alive && ship.hull <= 0.0,
+                            false,
+                        );
                     }
                     hit_cruiser = true;
                     break;
@@ -386,7 +422,14 @@ pub fn step_projectiles_and_explosions(dt: f32, world: &mut World, state: &mut M
                     state.on_player_damaged(0.42, -proj.velocity, shield_hit);
                 }
                 if proj.owner_is_player {
-                    state.on_player_hit(shield_hit, 0.25);
+                    state.on_player_hit(
+                        shield_hit,
+                        0.25,
+                        ship.health + ship.shield,
+                        ship.max_health + ship.max_shield,
+                        killed,
+                        false,
+                    );
                 }
 
                 if killed {
@@ -439,24 +482,25 @@ pub fn step_projectiles_and_explosions(dt: f32, world: &mut World, state: &mut M
                     state.on_player_damaged(0.42, -proj.velocity, shield_hit);
                 }
                 if proj.owner_is_player {
-                    state.on_player_hit(shield_hit, 0.25);
+                    state.on_player_hit(
+                        shield_hit,
+                        0.25,
+                        tank.health + tank.shield,
+                        tank.max_health + tank.max_shield,
+                        killed,
+                        false,
+                    );
                 }
                 if killed {
-                    push_exp(&mut world.explosions, &center, 14.0, &ORANGE, 0.9);
-                    state.push_spatial_sound(SoundEvent::Explosion, center, 50.0, 320.0);
-                    state.penalize_faction(victim_fac, 3);
-                    if proj.owner_is_player {
-                        state.on_player_kill(0.45, "ARMOR DESTROYED", 175, proj.faction);
-                        state.push_feed_parts(
-                            &["PLAYER DESTROYED ", victim_fac.name(), " HOVER TANK"],
-                            proj.faction,
-                        );
-                    } else if is_player_tank {
-                        state.push_feed_parts(
-                            &[proj.faction.name(), " DESTROYED PLAYER HOVER TANK"],
-                            proj.faction,
-                        );
-                    }
+                    on_tank_destroyed(
+                        &mut world.explosions,
+                        center,
+                        victim_fac,
+                        proj.faction,
+                        proj.owner_is_player,
+                        is_player_tank,
+                        state,
+                    );
                 } else {
                     push_exp(&mut world.explosions, &next_pos, 2.8, &proj.color, 0.25);
                 }
@@ -501,7 +545,14 @@ pub fn step_projectiles_and_explosions(dt: f32, world: &mut World, state: &mut M
                             );
                         }
                         if proj.owner_is_player {
-                            state.on_player_hit(shield_hit, if headshot { 0.36 } else { 0.22 });
+                            state.on_player_hit(
+                                shield_hit,
+                                if headshot { 0.36 } else { 0.22 },
+                                t.health + t.shield,
+                                t.max_health + t.max_shield,
+                                killed,
+                                headshot,
+                            );
                         }
                     }
 
@@ -543,24 +594,16 @@ pub fn step_projectiles_and_explosions(dt: f32, world: &mut World, state: &mut M
                 }
             }
             if let Some(chest) = splash_center {
-                apply_splash_damage(
+                detonate_splash(
                     world,
+                    &proj,
                     chest,
+                    0.65,
                     proj.splash_radius,
-                    proj.damage * 0.65,
-                    proj.armor_multiplier_tank(),
-                    proj.faction,
-                    proj.owner_is_player,
+                    0.55,
+                    true,
                     state,
                 );
-                push_exp(
-                    &mut world.explosions,
-                    &chest,
-                    proj.splash_radius,
-                    &ORANGE,
-                    0.55,
-                );
-                state.push_splash_explosion(chest, proj.owner_is_player);
             }
             if hit_entity {
                 continue;
@@ -578,26 +621,16 @@ pub fn step_projectiles_and_explosions(dt: f32, world: &mut World, state: &mut M
             }
             if proj.splash_radius > 0.0 {
                 let blast_pt = hit_point + hit_normal * 0.12;
-                apply_splash_damage(
+                detonate_splash(
                     world,
+                    &proj,
                     blast_pt,
+                    1.0,
                     proj.splash_radius,
-                    proj.damage,
-                    proj.armor_multiplier_tank(),
-                    proj.faction,
-                    proj.owner_is_player,
+                    0.55,
+                    proj.owner_is_player || proj.splash_radius >= 6.0,
                     state,
                 );
-                push_exp(
-                    &mut world.explosions,
-                    &blast_pt,
-                    proj.splash_radius,
-                    &ORANGE,
-                    0.55,
-                );
-                if proj.owner_is_player || proj.splash_radius >= 6.0 {
-                    state.push_splash_explosion(blast_pt, proj.owner_is_player);
-                }
             } else {
                 push_exp(&mut world.explosions, &hit_point, 1.0, &proj.color, 0.18);
             }
@@ -610,6 +643,35 @@ pub fn step_projectiles_and_explosions(dt: f32, world: &mut World, state: &mut M
     world.projectiles = survivors;
 }
 
+#[inline(never)]
+fn on_tank_destroyed(
+    explosions: &mut Vec<crate::world::Explosion>,
+    pos: Vec3,
+    victim_fac: Faction,
+    attacker_fac: Faction,
+    by_player: bool,
+    is_player_tank: bool,
+    state: &mut MatchState<'_>,
+) {
+    const ORANGE: [f32; 4] = [1.0, 0.52, 0.14, 1.0];
+    push_exp(explosions, &pos, 14.0, &ORANGE, 0.9);
+    state.push_spatial_sound(SoundEvent::Explosion, pos, 50.0, 320.0);
+    state.penalize_faction(victim_fac, 3);
+    if by_player {
+        state.on_player_kill(0.45, "ARMOR DESTROYED", 175, attacker_fac);
+        state.push_feed_parts(
+            &["PLAYER DESTROYED ", victim_fac.name(), " HOVER TANK"],
+            attacker_fac,
+        );
+    } else if is_player_tank {
+        state.push_feed_parts(
+            &[attacker_fac.name(), " DESTROYED PLAYER HOVER TANK"],
+            attacker_fac,
+        );
+    }
+}
+
+#[inline(never)]
 pub fn damage_cruiser_subsystem(
     world: &mut World,
     cruiser_idx: usize,
@@ -619,36 +681,47 @@ pub fn damage_cruiser_subsystem(
     state: &mut MatchState<'_>,
 ) {
     const SUB_ORANGE: [f32; 4] = [1.0, 0.56, 0.14, 1.0];
-    let sub_pos = world.capital_ships[cruiser_idx].subsystem_world_pos(sub_idx);
-    let ship_name = world.capital_ships[cruiser_idx].name;
-    let ship_faction = world.capital_ships[cruiser_idx].faction;
-    let sub_label = world.capital_ships[cruiser_idx].subsystems[sub_idx]
-        .kind
-        .label();
+    let Some(ship) = world.capital_ships.get_mut(cruiser_idx) else {
+        return;
+    };
+    let sub_pos = ship.subsystem_world_pos(sub_idx);
+    let ship_name = ship.name;
+    let ship_faction = ship.faction;
+    let ship_center = ship.position;
 
-    let mut just_destroyed = false;
-    {
-        let ship = &mut world.capital_ships[cruiser_idx];
-        let sub = &mut ship.subsystems[sub_idx];
-        if sub.destroyed {
-            return;
+    let Some(sub) = ship.subsystems.get_mut(sub_idx) else {
+        return;
+    };
+    if sub.destroyed {
+        return;
+    }
+    let sub_label = sub.kind.label();
+    sub.health = (sub.health - damage).max(0.0);
+    sub.hit_flash = 0.28;
+    let sub_hp = sub.health;
+    let sub_max = sub.max_health;
+    let just_destroyed = sub_hp <= 0.0;
+    if just_destroyed {
+        sub.destroyed = true;
+    }
+
+    ship.hull = (ship.hull - damage * 0.65).max(0.0);
+    let mut crippled_now = false;
+    if just_destroyed {
+        ship.hull = (ship.hull - 320.0).max(0.0);
+        if sub_idx == 0 {
+            // Shield generator destroyed -> drop cruiser shields completely!
+            ship.shield = 0.0;
         }
-        sub.health = (sub.health - damage).max(0.0);
-        sub.hit_flash = 0.28;
-        ship.hull = (ship.hull - damage * 0.65).max(0.0);
-        if sub.health <= 0.0 {
-            sub.destroyed = true;
-            just_destroyed = true;
-            ship.hull = (ship.hull - 320.0).max(0.0);
-            if sub_idx == 0 {
-                // Shield generator destroyed -> drop cruiser shields completely!
-                ship.shield = 0.0;
-            }
+        if ship.all_subsystems_destroyed() && !ship.destroyed_notified {
+            ship.destroyed_notified = true;
+            ship.hull = 0.0;
+            crippled_now = true;
         }
     }
 
     if by_player {
-        state.on_player_hit(false, 0.28);
+        state.on_player_hit(false, 0.28, sub_hp, sub_max, just_destroyed, false);
     }
 
     if just_destroyed {
@@ -682,14 +755,9 @@ pub fn damage_cruiser_subsystem(
         );
 
         // If all 4 subsystems are destroyed, trigger massive catastrophic cruiser shock penalty!
-        if world.capital_ships[cruiser_idx].all_subsystems_destroyed()
-            && !world.capital_ships[cruiser_idx].destroyed_notified
-        {
-            world.capital_ships[cruiser_idx].destroyed_notified = true;
-            world.capital_ships[cruiser_idx].hull = 0.0;
+        if crippled_now {
             state.penalize_faction(ship_faction, 40);
-            let center = world.capital_ships[cruiser_idx].position;
-            push_exp(&mut world.explosions, &center, 88.0, &SUB_ORANGE, 2.2);
+            push_exp(&mut world.explosions, &ship_center, 88.0, &SUB_ORANGE, 2.2);
             if by_player {
                 state.push_score("CRUISER CRIPPLED", 500, ship_faction.enemy());
             }
@@ -707,17 +775,38 @@ pub fn damage_cruiser_subsystem(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn apply_splash_damage(
+#[inline(never)]
+fn detonate_splash(
     world: &mut World,
+    proj: &crate::world::Projectile,
     center: Vec3,
-    radius: f32,
-    max_damage: f32,
-    tank_mul: f32,
-    attacker_faction: Faction,
-    by_player: bool,
+    dmg_scale: f32,
+    exp_radius: f32,
+    exp_dur: f32,
+    emit_sound: bool,
     state: &mut MatchState<'_>,
 ) {
+    const ORANGE: [f32; 4] = [1.0, 0.52, 0.14, 1.0];
+    let radius = proj.splash_radius;
+    let max_damage = proj.damage * dmg_scale;
+    let tank_mul = proj.armor_multiplier_tank();
+    let attacker_faction = proj.faction;
+    let by_player = proj.owner_is_player;
     let arch = &world.arch;
+
+    let mut best_pitch = 0.0f32;
+    let mut best_event = SoundEvent::HitConfirm;
+    let mut best_hit = |shield_hit: bool, cur: f32, max: f32, killed: bool| {
+        let p = hit_confirm_pitch(if max > 0.0 { cur / max } else { 0.0 }, killed, false);
+        if p > best_pitch {
+            best_pitch = p;
+            best_event = if shield_hit && !killed {
+                SoundEvent::ShieldHit
+            } else {
+                SoundEvent::HitConfirm
+            };
+        }
+    };
     for t in &mut world.troopers {
         if !t.alive || t.in_vehicle() || t.faction == attacker_faction {
             continue;
@@ -740,13 +829,18 @@ fn apply_splash_damage(
             let victim_pos = t.position;
             let victim_fac = t.faction;
             let was_protected = t.spawn_invuln_timer > 0.0;
-            let (_, killed) = t.take_damage(dmg);
+            let (shield_hit, killed) = t.take_damage(dmg);
             if !was_protected {
                 if is_player_victim {
-                    state.on_player_damaged(0.35, center - victim_pos, false);
+                    state.on_player_damaged(0.35, center - victim_pos, shield_hit);
                 }
                 if by_player {
-                    *state.hit_marker = 0.25;
+                    best_hit(
+                        shield_hit,
+                        t.health + t.shield,
+                        t.max_health + t.max_shield,
+                        killed,
+                    );
                     if killed {
                         state.on_player_kill(0.42, "ELIMINATION", 100, attacker_faction);
                         state.push_feed_parts(
@@ -759,7 +853,6 @@ fn apply_splash_damage(
         }
     }
 
-    const ORANGE: [f32; 4] = [1.0, 0.52, 0.14, 1.0];
     for tank in &mut world.hover_tanks {
         if !tank.alive
             || tank.faction == attacker_faction
@@ -778,39 +871,63 @@ fn apply_splash_damage(
                 state.on_player_damaged(0.36, center - tank_pos, shield_hit);
             }
             if by_player {
-                *state.hit_marker = 0.25;
+                best_hit(
+                    shield_hit,
+                    tank.health + tank.shield,
+                    tank.max_health + tank.max_shield,
+                    killed,
+                );
                 if killed {
-                    push_exp(&mut world.explosions, &tank_pos, 14.0, &ORANGE, 0.9);
-                    state.push_spatial_sound(SoundEvent::Explosion, tank_pos, 50.0, 320.0);
-                    state.penalize_faction(victim_fac, 3);
-                    state.on_player_kill(0.45, "ARMOR DESTROYED", 175, attacker_faction);
-                    state.push_feed_parts(
-                        &["PLAYER DESTROYED ", victim_fac.name(), " HOVER TANK"],
+                    on_tank_destroyed(
+                        &mut world.explosions,
+                        tank_pos,
+                        victim_fac,
                         attacker_faction,
+                        true,
+                        is_player_tank,
+                        state,
                     );
                 }
             }
         }
     }
+
+    if best_pitch > 0.0 {
+        *state.hit_marker = (*state.hit_marker).max(0.25);
+        AudioCue::push_ui_pitched(state.sounds, best_event, best_pitch);
+    }
+    push_exp(&mut world.explosions, &center, exp_radius, &ORANGE, exp_dur);
+    if emit_sound {
+        state.push_splash_explosion(center, by_player);
+    }
 }
 
-/// Resolves ground capture position for a living trooper (on foot OR driving a Hover Tank).
 #[inline]
-pub(crate) fn trooper_ground_pos(world: &World, t: &crate::world::Trooper) -> Option<Vec3> {
+fn trooper_ground_pos_in(
+    tanks: &[crate::world::HoverTank],
+    t: &crate::world::Trooper,
+) -> Option<Vec3> {
     if !t.alive || t.in_ship_id.is_some() {
         return None;
     }
     if let Some(tid) = t.in_tank_id {
-        world
-            .tank_by_id(tid)
-            .filter(|k| k.alive)
+        tanks
+            .iter()
+            .find(|k| k.id == tid && k.alive)
             .map(|k| k.position)
     } else {
         Some(t.position)
     }
 }
 
+/// Resolves ground capture position for a living trooper (on foot OR driving a Hover Tank).
+#[inline]
+pub(crate) fn trooper_ground_pos(world: &World, t: &crate::world::Trooper) -> Option<Vec3> {
+    trooper_ground_pos_in(&world.hover_tanks, t)
+}
+
 /// Updates Conquest Command Post capture progress and majority ticket bleed.
+#[inline(never)]
 pub fn step_conquest(
     dt: f32,
     world: &mut World,
@@ -819,14 +936,14 @@ pub fn step_conquest(
 ) {
     let capture_radius = 28.0;
 
-    for cp_idx in 0..world.command_posts.len() {
-        let cp_pos = world.command_posts[cp_idx].position;
+    for cp in &mut world.command_posts {
+        let cp_pos = cp.position;
         let mut van_count = 0i32;
         let mut dom_count = 0i32;
         let mut player_inside = false;
 
         for t in &world.troopers {
-            let Some(pos) = trooper_ground_pos(world, t) else {
+            let Some(pos) = trooper_ground_pos_in(&world.hover_tanks, t) else {
                 continue;
             };
             let dx = pos.x - cp_pos.x;
@@ -845,8 +962,6 @@ pub fn step_conquest(
                 }
             }
         }
-
-        let cp = &mut world.command_posts[cp_idx];
 
         cp.contested = van_count > 0 && dom_count > 0;
         let net = van_count - dom_count;
@@ -891,16 +1006,14 @@ pub fn step_conquest(
     }
 
     // Majority Command Post ticket bleed + destroyed Bridge Conquest pressure (+25% bleed / pressure)
-    let van_posts = world
-        .command_posts
-        .iter()
-        .filter(|cp| cp.owner == Faction::Vanguard)
-        .count() as i32;
-    let dom_posts = world
-        .command_posts
-        .iter()
-        .filter(|cp| cp.owner == Faction::Dominion)
-        .count() as i32;
+    let (mut van_posts, mut dom_posts) = (0i32, 0i32);
+    for cp in &world.command_posts {
+        match cp.owner {
+            Faction::Vanguard => van_posts += 1,
+            Faction::Dominion => dom_posts += 1,
+            Faction::Neutral => {}
+        }
+    }
     let van_bridge_down = world
         .capital_ships
         .first()
@@ -910,21 +1023,17 @@ pub fn step_conquest(
         .get(1)
         .is_some_and(|c| !c.bridge_alive());
 
-    let dom_bleed = if van_posts >= 3 && van_posts > dom_posts {
-        ((van_posts - dom_posts) as f32 / 3.0) * if dom_bridge_down { 1.25 } else { 1.0 }
-    } else if dom_bridge_down && !van_bridge_down {
-        0.20
-    } else {
-        0.0
+    let side_bleed = |ours: i32, theirs: i32, enemy_bridge_down: bool, own_bridge_down: bool| {
+        if ours >= 3 && ours > theirs {
+            ((ours - theirs) as f32 / 3.0) * if enemy_bridge_down { 1.25 } else { 1.0 }
+        } else if enemy_bridge_down && !own_bridge_down {
+            0.20
+        } else {
+            0.0
+        }
     };
-    let van_bleed = if dom_posts >= 3 && dom_posts > van_posts {
-        ((dom_posts - van_posts) as f32 / 3.0) * if van_bridge_down { 1.25 } else { 1.0 }
-    } else if van_bridge_down && !dom_bridge_down {
-        0.20
-    } else {
-        0.0
-    };
-    let net_bleed = dom_bleed - van_bleed;
+    let net_bleed = side_bleed(van_posts, dom_posts, dom_bridge_down, van_bridge_down)
+        - side_bleed(dom_posts, van_posts, van_bridge_down, dom_bridge_down);
     if net_bleed > 0.0 {
         *ticket_bleed_accum = (*ticket_bleed_accum).max(0.0) + dt * net_bleed;
         while *ticket_bleed_accum >= 1.0 {
@@ -952,4 +1061,381 @@ pub fn segment_sphere_hit(a: Vec3, b: Vec3, center: Vec3, radius: f32) -> bool {
         a
     };
     closest.distance_sq(center) <= radius * radius
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::sim::Simulation;
+    use crate::types::{GamePhase, InputState};
+    use crate::world::Projectile;
+
+    fn make_player_bolt(pos: Vec3, vel: Vec3, kind: ProjectileKind, damage: f32) -> Projectile {
+        Projectile {
+            position: pos,
+            origin: pos,
+            velocity: vel,
+            faction: Faction::Vanguard,
+            kind,
+            owner_is_player: true,
+            damage,
+            splash_radius: if matches!(kind, ProjectileKind::Grenade | ProjectileKind::Rocket) {
+                7.0
+            } else {
+                0.0
+            },
+            ttl: 2.0,
+            max_ttl: 2.0,
+            scale: Vec3::splat(0.3),
+            color: [0.3, 0.85, 1.0, 1.0],
+            homing_target: None,
+        }
+    }
+
+    #[test]
+    fn hit_confirm_pitch_is_monotonic_with_vitality_headshot_and_kill_peaks() {
+        let p_full = hit_confirm_pitch(1.0, false, false);
+        let p_mid = hit_confirm_pitch(0.5, false, false);
+        let p_low = hit_confirm_pitch(0.1, false, false);
+        let p_sliver = hit_confirm_pitch(0.0, false, false);
+        let p_kill = hit_confirm_pitch(0.0, true, false);
+        let p_hs_kill = hit_confirm_pitch(0.0, true, true);
+
+        assert!((p_full - 0.92).abs() < 1e-5, "full HP={p_full}");
+        assert!((p_mid - 1.235).abs() < 1e-5, "half HP={p_mid}");
+        assert!((p_low - 1.487).abs() < 1e-5, "low HP={p_low}");
+        assert!((p_sliver - 1.55).abs() < 1e-5, "sliver HP={p_sliver}");
+        assert!((p_kill - 1.75).abs() < 1e-5, "kill={p_kill}");
+        assert!((p_hs_kill - 1.85).abs() < 1e-5, "headshot kill={p_hs_kill}");
+
+        assert!(p_full < p_mid && p_mid < p_low && p_low < p_sliver && p_sliver < p_kill);
+        assert!(p_kill < p_hs_kill);
+
+        // Non-lethal headshots receive +0.12 upward bump clamped <= 1.72 (< 1.75 kill)
+        for &rem in &[1.0f32, 0.5, 0.1, 0.0] {
+            let body = hit_confirm_pitch(rem, false, false);
+            let head = hit_confirm_pitch(rem, false, true);
+            assert!(
+                head > body && head <= 1.72 && head < p_kill,
+                "headshot at rem={rem}: body={body}, head={head}"
+            );
+        }
+
+        // Out-of-range and NaN inputs stay safely bounded and finite
+        assert!((hit_confirm_pitch(2.5, false, false) - 0.92).abs() < 1e-5);
+        assert!((hit_confirm_pitch(-0.5, false, false) - 1.55).abs() < 1e-5);
+        assert!((hit_confirm_pitch(f32::NAN, false, false) - 0.92).abs() < 1e-5);
+    }
+
+    #[test]
+    fn live_simulation_hits_emit_strictly_rising_pitch_from_full_hp_to_kill() {
+        let mut sim = Simulation::new(42);
+        sim.game_phase = GamePhase::Playing;
+
+        // Isolate a single Dominion trooper directly in front of the player
+        let target_idx = sim
+            .world
+            .troopers
+            .iter()
+            .position(|t| t.alive && !t.is_player && t.faction == Faction::Dominion)
+            .expect("expected Dominion trooper");
+        for (i, t) in sim.world.troopers.iter_mut().enumerate() {
+            if !t.is_player && i != target_idx {
+                t.alive = false;
+            }
+        }
+        sim.world.projectiles.clear();
+
+        let anchor = sim.world.player().position + Vec3::new(0.0, 0.0, -25.0);
+        let gy = sim.world.ground_support_y(anchor.x, anchor.z);
+        let tpos = Vec3::new(anchor.x, gy, anchor.z);
+        {
+            let target = &mut sim.world.troopers[target_idx];
+            target.position = tpos;
+            target.velocity = Vec3::ZERO;
+            target.spawn_invuln_timer = 0.0;
+            target.health = target.max_health;
+            target.shield = target.max_shield;
+        }
+
+        // Fire 6 sequential 25-dmg player bolts across full shield -> half HP -> near death -> kill
+        let input = InputState::default();
+        let mut hit_cues: Vec<AudioCue> = Vec::new();
+        for _ in 0..6 {
+            let target = &mut sim.world.troopers[target_idx];
+            if !target.alive {
+                break;
+            }
+            target.position = tpos;
+            target.velocity = Vec3::ZERO;
+            target.shield_regen_delay = 5.0;
+            let chest = tpos + Vec3::new(0.0, 1.05, 0.0);
+            sim.world.projectiles.clear();
+            sim.world.projectiles.push(make_player_bolt(
+                chest + Vec3::new(0.0, 0.0, 1.5),
+                Vec3::new(0.0, 0.0, -240.0),
+                ProjectileKind::InfantryBlaster,
+                25.0,
+            ));
+            let (cues, _) = sim.step(1.0 / 60.0, &input);
+            for cue in cues {
+                if matches!(cue.event, SoundEvent::HitConfirm | SoundEvent::ShieldHit) {
+                    hit_cues.push(cue);
+                }
+            }
+        }
+
+        assert!(
+            !sim.world.troopers[target_idx].alive,
+            "trooper should be eliminated after 6 x 25 dmg"
+        );
+        assert!(
+            hit_cues.len() >= 5,
+            "expected >=5 progressive hit cues, got {hit_cues:?}"
+        );
+        // Verify strictly increasing pitch_mul on every consecutive hit through kill
+        for w in hit_cues.windows(2) {
+            assert!(
+                w[1].pitch_mul > w[0].pitch_mul,
+                "hit pitch must strictly increase: {:?} -> {:?}",
+                w[0],
+                w[1]
+            );
+        }
+        assert_eq!(hit_cues[0].event, SoundEvent::ShieldHit);
+        let last = hit_cues.last().unwrap();
+        assert_eq!(last.event, SoundEvent::HitConfirm);
+        assert!(
+            (last.pitch_mul - 1.75).abs() < 1e-4,
+            "finishing blow must emit 1.75x HitConfirm, got {last:?}"
+        );
+    }
+
+    #[test]
+    fn headshot_splash_vehicle_and_cruiser_hits_emit_vitality_pitched_cues() {
+        let mut sim = Simulation::new(42);
+        sim.game_phase = GamePhase::Playing;
+        let input = InputState::default();
+
+        // 1. Direct non-lethal headshot emits bumped pitch, then headshot kill emits 1.85x HitConfirm
+        let target_idx = sim
+            .world
+            .troopers
+            .iter()
+            .position(|t| t.alive && !t.is_player && t.faction == Faction::Dominion)
+            .expect("expected Dominion trooper");
+        let tpos = sim.world.troopers[target_idx].position;
+        sim.world.troopers[target_idx].spawn_invuln_timer = 0.0;
+        sim.world.troopers[target_idx].shield = 0.0;
+        sim.world.troopers[target_idx].shield_regen_delay = 5.0;
+        sim.world.troopers[target_idx].health = 100.0;
+        sim.world.troopers[target_idx].max_health = 100.0;
+        sim.world.troopers[target_idx].max_shield = 0.0;
+        let head = tpos + Vec3::new(0.0, 1.62, 0.0);
+        sim.world.projectiles.clear();
+        sim.world.projectiles.push(make_player_bolt(
+            head + Vec3::new(0.0, 0.0, 1.0),
+            Vec3::new(0.0, 0.0, -240.0),
+            ProjectileKind::InfantryBlaster,
+            25.0, // 25 * 1.4 = 35 dmg -> 65/100 rem -> base 1.1405 + 0.12 = 1.2605
+        ));
+        let (cues_hs_hit, _) = sim.step(1.0 / 60.0, &input);
+        let p_hs_hit = cues_hs_hit
+            .iter()
+            .find(|c| c.event == SoundEvent::HitConfirm)
+            .expect("expected non-lethal headshot hit confirm")
+            .pitch_mul;
+        assert!(
+            p_hs_hit > hit_confirm_pitch(0.65, false, false) + 0.10,
+            "non-lethal headshot must include +0.12 upward bump: {p_hs_hit:.3}"
+        );
+
+        let head2 = sim.world.troopers[target_idx].position + Vec3::new(0.0, 1.62, 0.0);
+        sim.world.projectiles.clear();
+        sim.world.projectiles.push(make_player_bolt(
+            head2 + Vec3::new(0.0, 0.0, 1.0),
+            Vec3::new(0.0, 0.0, -240.0),
+            ProjectileKind::SniperBolt,
+            200.0,
+        ));
+        let (cues, _) = sim.step(1.0 / 60.0, &input);
+        assert!(
+            cues.iter()
+                .any(|c| c.event == SoundEvent::HitConfirm && (c.pitch_mul - 1.85).abs() < 1e-4),
+            "headshot kill must emit 1.85x HitConfirm: {cues:?}"
+        );
+
+        // 2. Direct & splash hits against enemy Hover Tank emit rising pitched cues through kill
+        let tank_idx = sim
+            .world
+            .hover_tanks
+            .iter()
+            .position(|k| k.alive && k.faction == Faction::Dominion)
+            .expect("expected Dominion tank");
+        let tank_pos = sim.world.hover_tanks[tank_idx].position;
+        sim.world.hover_tanks[tank_idx].shield = 0.0;
+        sim.world.hover_tanks[tank_idx].shield_regen_delay = 5.0;
+        sim.world.hover_tanks[tank_idx].health = 240.0;
+        sim.world.projectiles.clear();
+        sim.world.projectiles.push(make_player_bolt(
+            tank_pos + Vec3::new(0.0, 1.4, 2.0),
+            Vec3::new(0.0, 0.0, -240.0),
+            ProjectileKind::TankShell,
+            80.0, // 80 * 1.5 = 120 dmg -> 120 / 660 rem
+        ));
+        let (cues_tk_hit, _) = sim.step(1.0 / 60.0, &input);
+        let p_tk_hit = cues_tk_hit
+            .iter()
+            .find(|c| c.event == SoundEvent::HitConfirm)
+            .expect("expected direct hover tank hit confirm")
+            .pitch_mul;
+        assert!(
+            p_tk_hit > 1.30 && p_tk_hit < 1.55,
+            "direct hover tank hit pitch={p_tk_hit:.3}"
+        );
+
+        let tank_pos2 = sim.world.hover_tanks[tank_idx].position;
+        sim.world.hover_tanks[tank_idx].shield = 0.0;
+        sim.world.hover_tanks[tank_idx].shield_regen_delay = 5.0;
+        sim.world.hover_tanks[tank_idx].health = 80.0;
+        sim.world.projectiles.clear();
+        let mut grenade = make_player_bolt(
+            tank_pos2 + Vec3::new(0.0, 2.0, 0.0),
+            Vec3::ZERO,
+            ProjectileKind::Grenade,
+            150.0,
+        );
+        grenade.ttl = 0.001; // detonate immediately this tick
+        sim.world.projectiles.push(grenade);
+        let (cues, _) = sim.step(1.0 / 60.0, &input);
+        assert!(
+            cues.iter()
+                .any(|c| c.event == SoundEvent::HitConfirm && (c.pitch_mul - 1.75).abs() < 1e-4),
+            "lethal splash kill on Hover Tank must emit 1.75x HitConfirm: {cues:?}"
+        );
+
+        // 3. Capital Cruiser Subsystem, Shield, and Hull hits scale with remaining vitality
+        let sub_pos = sim.world.capital_ships[1].subsystem_world_pos(1);
+        sim.world.capital_ships[1].subsystems[1].health = 400.0;
+        sim.world.capital_ships[1].subsystems[1].max_health = 800.0;
+        sim.world.projectiles.clear();
+        sim.world.projectiles.push(make_player_bolt(
+            sub_pos + Vec3::new(0.0, 0.0, 2.0),
+            Vec3::new(0.0, 0.0, -300.0),
+            ProjectileKind::FighterLaser,
+            100.0,
+        ));
+        let (cues_mid, _) = sim.step(1.0 / 60.0, &input);
+        let p_sub_mid = cues_mid
+            .iter()
+            .find(|c| c.event == SoundEvent::HitConfirm)
+            .expect("expected subsystem hit confirm")
+            .pitch_mul;
+        sim.world.projectiles.clear();
+        sim.world.projectiles.push(make_player_bolt(
+            sub_pos + Vec3::new(0.0, 0.0, 2.0),
+            Vec3::new(0.0, 0.0, -300.0),
+            ProjectileKind::FighterLaser,
+            500.0,
+        ));
+        let (cues_kill, _) = sim.step(1.0 / 60.0, &input);
+        let p_sub_kill = cues_kill
+            .iter()
+            .find(|c| c.event == SoundEvent::HitConfirm)
+            .expect("expected subsystem destroy confirm")
+            .pitch_mul;
+        assert!(
+            p_sub_mid > 1.25 && p_sub_mid < 1.55 && (p_sub_kill - 1.75).abs() < 1e-4,
+            "subsystem pitch mid={p_sub_mid:.3}, destroy={p_sub_kill:.3}"
+        );
+
+        // Cruiser Shield hit -> ShieldHit pitched by remaining shield, then Hull hit when shield == 0
+        let hull_pt = sim.world.capital_ships[1].local_to_world(Vec3::new(0.0, -10.0, -140.0));
+        sim.world.capital_ships[1].shield = 200.0;
+        sim.world.capital_ships[1].max_shield = 800.0;
+        sim.world.capital_ships[1].shield_regen_delay = 5.0;
+        sim.world.projectiles.clear();
+        sim.world.projectiles.push(make_player_bolt(
+            hull_pt + Vec3::new(0.0, 0.0, 1.0),
+            Vec3::new(0.0, 0.0, -60.0),
+            ProjectileKind::FighterLaser,
+            100.0,
+        ));
+        let (cues_csh, _) = sim.step(1.0 / 60.0, &input);
+        let p_csh = cues_csh
+            .iter()
+            .find(|c| c.event == SoundEvent::ShieldHit)
+            .expect("expected cruiser shield hit")
+            .pitch_mul;
+        assert!(
+            p_csh > 1.40 && p_csh < 1.55,
+            "cruiser shield pitch={p_csh:.3}"
+        );
+
+        sim.world.capital_ships[1].shield = 0.0;
+        sim.world.capital_ships[1].shield_regen_delay = 5.0;
+        sim.world.capital_ships[1].hull = 400.0;
+        sim.world.capital_ships[1].max_hull = 2000.0;
+        sim.world.projectiles.clear();
+        sim.world.projectiles.push(make_player_bolt(
+            hull_pt + Vec3::new(0.0, 0.0, 1.0),
+            Vec3::new(0.0, 0.0, -60.0),
+            ProjectileKind::FighterLaser,
+            100.0,
+        ));
+        let (cues_chull, _) = sim.step(1.0 / 60.0, &input);
+        let p_chull = cues_chull
+            .iter()
+            .find(|c| c.event == SoundEvent::HitConfirm)
+            .expect("expected cruiser hull hit")
+            .pitch_mul;
+        assert!(
+            p_chull > 1.40 && p_chull < 1.55,
+            "cruiser hull pitch={p_chull:.3}"
+        );
+
+        // 4. Starfighter hits rise smoothly with remaining vitality
+        let ship_idx = sim
+            .world
+            .starfighters
+            .iter()
+            .position(|s| s.alive && s.faction == Faction::Dominion)
+            .expect("expected Dominion starfighter");
+        let ship_pos = sim.world.starfighters[ship_idx].position;
+        sim.world.starfighters[ship_idx].velocity = Vec3::ZERO;
+        sim.world.starfighters[ship_idx].shield = 0.0;
+        sim.world.starfighters[ship_idx].shield_regen_delay = 5.0;
+        sim.world.starfighters[ship_idx].health = 220.0;
+        sim.world.projectiles.clear();
+        sim.world.projectiles.push(make_player_bolt(
+            ship_pos + Vec3::new(0.0, 0.0, 2.0),
+            Vec3::new(0.0, 0.0, -320.0),
+            ProjectileKind::FighterLaser,
+            60.0,
+        ));
+        let (cues_sf1, _) = sim.step(1.0 / 60.0, &input);
+        let p_sf1 = cues_sf1
+            .iter()
+            .find(|c| c.event == SoundEvent::HitConfirm)
+            .expect("expected starfighter hit 1")
+            .pitch_mul;
+        let ship_pos2 = sim.world.starfighters[ship_idx].position;
+        sim.world.projectiles.clear();
+        sim.world.projectiles.push(make_player_bolt(
+            ship_pos2 + Vec3::new(0.0, 0.0, 2.0),
+            Vec3::new(0.0, 0.0, -320.0),
+            ProjectileKind::FighterLaser,
+            200.0,
+        ));
+        let (cues_sf2, _) = sim.step(1.0 / 60.0, &input);
+        let p_sf2 = cues_sf2
+            .iter()
+            .find(|c| c.event == SoundEvent::HitConfirm)
+            .expect("expected starfighter kill")
+            .pitch_mul;
+        assert!(
+            p_sf1 > 1.0 && p_sf1 < 1.55 && (p_sf2 - 1.75).abs() < 1e-4,
+            "starfighter pitch hit={p_sf1:.3}, kill={p_sf2:.3}"
+        );
+    }
 }
