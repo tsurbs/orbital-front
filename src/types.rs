@@ -1,5 +1,8 @@
 use crate::math::{Mat4, Vec2, Vec3};
 
+/// Virtual spawn-zone ID representing friendly `VCS RESOLUTE`'s orbital hangar deck.
+pub const ORBITAL_SPAWN_ID: usize = 5;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub enum Faction {
     #[default]
@@ -374,6 +377,174 @@ pub struct RadarBlip {
     pub kind: RadarBlipKind,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct RespawnMapDot {
+    pub map_pos: Vec2,
+    pub faction: Faction,
+    pub kind: RadarBlipKind,
+}
+
+/// Shared pure-math logical layout and pixel-accurate hit-testing for `GamePhase::Respawn`.
+pub mod respawn_layout {
+    use super::ORBITAL_SPAWN_ID;
+    use crate::math::{Vec2, clamp};
+
+    #[derive(Debug, Clone, Copy, PartialEq)]
+    pub struct UiRect {
+        pub x: f32,
+        pub y: f32,
+        pub w: f32,
+        pub h: f32,
+    }
+
+    impl UiRect {
+        #[inline]
+        pub const fn new(x: f32, y: f32, w: f32, h: f32) -> Self {
+            Self { x, y, w, h }
+        }
+
+        #[inline]
+        pub fn contains(self, p: Vec2) -> bool {
+            p.x >= self.x && p.x <= self.x + self.w && p.y >= self.y && p.y <= self.y + self.h
+        }
+
+        #[inline]
+        pub fn center(self) -> Vec2 {
+            Vec2::new(self.x + self.w * 0.5, self.y + self.h * 0.5)
+        }
+    }
+
+    #[derive(Debug, Clone, Copy)]
+    pub struct RespawnLayout {
+        pub scale: f32,
+        pub modal: UiRect,
+        pub map_panel: UiRect,
+        pub map_canvas: UiRect,
+        pub orbital_badge: UiRect,
+        pub zone_info: UiRect,
+        pub class_cards: [UiRect; 4],
+        pub deploy_btn: UiRect,
+    }
+
+    impl RespawnLayout {
+        /// Computes exact logical 720p coordinates matching `HudBuilder`'s scaling.
+        #[inline(never)]
+        pub fn from_logical(vw: f32, vh: f32, scale: f32) -> Self {
+            let mw = 760.0;
+            let mh = 476.0;
+            let mx = (vw - mw) * 0.5;
+            let my = ((vh + 104.0 - mh) * 0.5).max(110.0);
+
+            let col_y = my + 50.0;
+            let map_panel = UiRect::new(mx + 16.0, col_y, 420.0, 410.0);
+            let map_canvas = UiRect::new(map_panel.x + 8.0, map_panel.y + 24.0, 404.0, 360.0);
+            let orbital_badge = UiRect::new(
+                map_canvas.x + map_canvas.w - 150.0,
+                map_canvas.y + 6.0,
+                144.0,
+                34.0,
+            );
+
+            let rx = mx + 450.0;
+            let rw = 294.0;
+            let zone_info = UiRect::new(rx, col_y, rw, 74.0);
+            let card_y0 = col_y + 98.0;
+            let class_cards = [
+                UiRect::new(rx, card_y0, rw, 56.0),
+                UiRect::new(rx, card_y0 + 64.0, rw, 56.0),
+                UiRect::new(rx, card_y0 + 128.0, rw, 56.0),
+                UiRect::new(rx, card_y0 + 192.0, rw, 56.0),
+            ];
+            let deploy_btn = UiRect::new(rx, col_y + 362.0, rw, 48.0);
+
+            Self {
+                scale,
+                modal: UiRect::new(mx, my, mw, mh),
+                map_panel,
+                map_canvas,
+                orbital_badge,
+                zone_info,
+                class_cards,
+                deploy_btn,
+            }
+        }
+
+        /// Builds the layout directly from drawable device-pixel dimensions.
+        #[inline(never)]
+        pub fn from_screen(width_px: f32, height_px: f32) -> Self {
+            let w = if width_px > 64.0 { width_px } else { 1280.0 };
+            let h = if height_px > 64.0 { height_px } else { 720.0 };
+            let s = clamp(h / 720.0, 0.75, 2.5);
+            Self::from_logical(w / s, h / s, s)
+        }
+
+        #[inline]
+        pub fn to_logical(&self, mouse_px: Vec2) -> Vec2 {
+            mouse_px / self.scale.max(0.01)
+        }
+
+        /// Projects a normalized `[0..1] x [0..1]` map point into logical coordinates inside `map_canvas`.
+        #[inline]
+        pub fn map_point(&self, norm: Vec2) -> Vec2 {
+            Vec2::new(
+                self.map_canvas.x + norm.x * self.map_canvas.w,
+                self.map_canvas.y + norm.y * self.map_canvas.h,
+            )
+        }
+
+        /// Returns a CP node's center in device pixels.
+        #[inline]
+        pub fn cp_center_px(&self, norm: Vec2) -> Vec2 {
+            self.map_point(norm) * self.scale
+        }
+
+        /// Returns the `VCS RESOLUTE` orbital badge center in device pixels.
+        #[inline]
+        pub fn orbital_center_px(&self) -> Vec2 {
+            self.orbital_badge.center() * self.scale
+        }
+
+        /// Hit-tests `mp_logical` against the orbital hangar badge and all 5 CP map nodes.
+        #[inline(never)]
+        pub fn hit_test_spawn(
+            &self,
+            mp_logical: Vec2,
+            cp_map_pos: &[Vec2; 5],
+            orbital_available: bool,
+        ) -> Option<usize> {
+            if orbital_available && self.orbital_badge.contains(mp_logical) {
+                return Some(ORBITAL_SPAWN_ID);
+            }
+            const HIT_R_SQ: f32 = 22.0 * 22.0;
+            let mut best: Option<(usize, f32)> = None;
+            for (i, &norm) in cp_map_pos.iter().enumerate() {
+                let d2 = (self.map_point(norm) - mp_logical).length_sq();
+                if d2 <= HIT_R_SQ && best.is_none_or(|(_, bd)| d2 < bd) {
+                    best = Some((i, d2));
+                }
+            }
+            best.map(|(i, _)| i)
+        }
+
+        /// Hit-tests `mp_logical` against the 4 infantry class cards.
+        #[inline(never)]
+        pub fn hit_test_class(&self, mp_logical: Vec2) -> Option<usize> {
+            for (i, rect) in self.class_cards.iter().enumerate() {
+                if rect.contains(mp_logical) {
+                    return Some(i);
+                }
+            }
+            None
+        }
+
+        /// Hit-tests `mp_logical` against the bottom `[DEPLOY]` button.
+        #[inline]
+        pub fn hit_test_deploy(&self, mp_logical: Vec2) -> bool {
+            self.deploy_btn.contains(mp_logical)
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, Default)]
 pub struct TelemetrySnapshot {
     pub fps: f32,
@@ -609,6 +780,12 @@ pub struct HudState {
     pub sector_num: u8,
     pub biome_label: &'static str,
     pub archetype_label: &'static str,
+    // Interactive Tactical Respawn Map state (PRD 017, populated only during GamePhase::Respawn)
+    pub respawn_cp_map_pos: [Vec2; 5],
+    pub respawn_corridors: [(Vec2, Vec2); 6],
+    pub respawn_dots: Vec<RespawnMapDot>,
+    pub hovered_spawn_id: Option<usize>,
+    pub orbital_spawn_available: bool,
 }
 
 impl Default for HudState {
@@ -691,6 +868,11 @@ impl Default for HudState {
             sector_num: 42,
             biome_label: "RED CANYON",
             archetype_label: "CANYON CITADEL",
+            respawn_cp_map_pos: [Vec2::ZERO; 5],
+            respawn_corridors: [(Vec2::ZERO, Vec2::ZERO); 6],
+            respawn_dots: Vec::new(),
+            hovered_spawn_id: None,
+            orbital_spawn_available: false,
         }
     }
 }
@@ -1133,6 +1315,54 @@ mod tests {
         for cls in InfantryClass::ALL {
             assert!(!cls.secondary_name().is_empty());
             assert!(cls.secondary_name().is_ascii());
+        }
+        assert!(hud.respawn_dots.is_empty());
+        assert!(hud.hovered_spawn_id.is_none());
+        assert!(!hud.orbital_spawn_available);
+    }
+
+    #[test]
+    fn respawn_layout_hit_testing_matches_across_resolutions_and_retina_scales() {
+        let cp_norm = [
+            Vec2::new(0.50, 0.18),
+            Vec2::new(0.22, 0.42),
+            Vec2::new(0.50, 0.50),
+            Vec2::new(0.78, 0.58),
+            Vec2::new(0.50, 0.82),
+        ];
+        for &(w, h) in &[
+            (1280.0f32, 720.0f32),
+            (1920.0, 1080.0),
+            (2560.0, 1440.0),
+            (3024.0, 1964.0),
+        ] {
+            let layout = respawn_layout::RespawnLayout::from_screen(w, h);
+            assert!(
+                layout.modal.y >= 110.0,
+                "modal must sit cleanly below top Conquest bar at {w}x{h}"
+            );
+            assert!(layout.map_panel.x + layout.map_panel.w < layout.zone_info.x);
+            assert!(layout.zone_info.y + layout.zone_info.h < layout.class_cards[0].y);
+            assert!(layout.class_cards[3].y + layout.class_cards[3].h < layout.deploy_btn.y);
+
+            for (i, &n) in cp_norm.iter().enumerate() {
+                let px = layout.cp_center_px(n);
+                let mp = layout.to_logical(px);
+                assert_eq!(layout.hit_test_spawn(mp, &cp_norm, true), Some(i));
+            }
+            let orb_mp = layout.to_logical(layout.orbital_center_px());
+            assert_eq!(
+                layout.hit_test_spawn(orb_mp, &cp_norm, true),
+                Some(ORBITAL_SPAWN_ID)
+            );
+            assert_eq!(layout.hit_test_spawn(orb_mp, &cp_norm, false), None);
+
+            for (i, rect) in layout.class_cards.iter().enumerate() {
+                let mp = layout.to_logical(rect.center() * layout.scale);
+                assert_eq!(layout.hit_test_class(mp), Some(i));
+            }
+            let dep_mp = layout.to_logical(layout.deploy_btn.center() * layout.scale);
+            assert!(layout.hit_test_deploy(dep_mp));
         }
     }
 }

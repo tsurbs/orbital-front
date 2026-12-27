@@ -11,9 +11,10 @@ use crate::terrain_math::{MapOverrides, MapSpec};
 use crate::types::{
     ActiveCaptureHud, AlertSeverity, AltitudeRegime, AudioCue, CapitalShipHud, CaptureShot,
     CombatAlert, CommandPostHud, DamageIndicator, EngineAudioState, Faction, GamePhase, IffMarker,
-    InfantryClass, InputState, Key, KillFeedEntry, MeshId, OffscreenMarker, OffscreenMarkerKind,
-    PointLight, RadarBlip, RadarBlipKind, RenderInstance, SceneSnapshot, ScorePopup, SoundEvent,
-    SubsystemHud, TargetInfoHud, TelemetrySnapshot,
+    InfantryClass, InputState, Key, KillFeedEntry, MeshId, ORBITAL_SPAWN_ID, OffscreenMarker,
+    OffscreenMarkerKind, PointLight, RadarBlip, RadarBlipKind, RenderInstance, RespawnMapDot,
+    SceneSnapshot, ScorePopup, SoundEvent, SubsystemHud, TargetInfoHud, TelemetrySnapshot,
+    respawn_layout,
 };
 use crate::world::{
     BoardingKind, HoverTank, MAX_SECONDARY_AMMO, PLANET_CENTER, PLANET_RADIUS, PilotKind,
@@ -117,6 +118,7 @@ pub struct Simulation {
     pub dominion_tickets: i32,
     pub selected_class: InfantryClass,
     pub selected_spawn_cp: usize,
+    pub hovered_spawn_id: Option<usize>,
     pub first_person: bool,
     pub interact_prompt: Option<String>,
     pub hit_marker: f32,
@@ -169,6 +171,7 @@ impl Simulation {
             dominion_tickets: INITIAL_TICKETS,
             selected_class: InfantryClass::Trooper,
             selected_spawn_cp: 0,
+            hovered_spawn_id: None,
             first_person: false,
             interact_prompt: None,
             hit_marker: 0.0,
@@ -432,11 +435,23 @@ impl Simulation {
             }
             GamePhase::Respawn => {
                 self.interact_prompt = None;
+                self.ensure_valid_spawn_cp();
                 let timer = {
                     let p = self.world.player_mut();
                     p.respawn_timer = (p.respawn_timer - dt).max(0.0);
                     p.respawn_timer
                 };
+                let layout = respawn_layout::RespawnLayout::from_screen(
+                    input.window_width as f32,
+                    input.window_height as f32,
+                );
+                let cp_pos = self.compute_respawn_cp_map_pos();
+                let orbital_ok = self.orbital_spawn_available();
+                let mp = layout.to_logical(input.mouse_pos);
+                self.hovered_spawn_id = layout
+                    .hit_test_spawn(mp, &cp_pos, orbital_ok)
+                    .filter(|&id| self.is_valid_spawn_id(id));
+
                 if input.just_pressed(Key::Tab)
                     || input.just_pressed(Key::Right)
                     || input.just_pressed(Key::D)
@@ -445,12 +460,32 @@ impl Simulation {
                 } else if input.just_pressed(Key::Left) || input.just_pressed(Key::A) {
                     self.cycle_spawn_cp(-1);
                 }
-                if timer <= 0.0
-                    && (input.just_pressed(Key::Enter)
-                        || input.just_pressed(Key::Space)
-                        || input.primary_fire_pressed())
-                {
+
+                let mut trigger_deploy = timer <= 0.0
+                    && (input.just_pressed(Key::Enter) || input.just_pressed(Key::Space));
+                if input.mouse_left_pressed {
+                    if let Some(id) = self.hovered_spawn_id {
+                        if self.selected_spawn_cp == id && timer <= 0.0 {
+                            trigger_deploy = true;
+                        } else {
+                            self.selected_spawn_cp = id;
+                        }
+                    } else if let Some(cls_idx) = layout.hit_test_class(mp) {
+                        if let Some(&cls) = InfantryClass::ALL.get(cls_idx) {
+                            self.selected_class = cls;
+                        }
+                    } else if layout.hit_test_deploy(mp) && timer <= 0.0 {
+                        trigger_deploy = true;
+                    }
+                }
+
+                if trigger_deploy {
+                    self.hovered_spawn_id = None;
                     self.respawn_player();
+                    if input.mouse_left_pressed {
+                        self.suppress_lmb_until_release = input.mouse_left_down;
+                        self.apply_resume_fire_guard(0.15);
+                    }
                 }
             }
             GamePhase::Playing => {
@@ -1301,6 +1336,57 @@ impl Simulation {
         }
     }
 
+    /// Deterministic world-to-map half-extent derived from the 5 Command Posts (`>= 420.0 m`).
+    #[inline(never)]
+    pub fn respawn_map_extent(&self) -> f32 {
+        let mut max_abs = 0.0f32;
+        for cp in &self.world.map.command_posts {
+            max_abs = max_abs.max(cp.x.abs()).max(cp.z.abs());
+        }
+        (max_abs * 1.30).max(420.0)
+    }
+
+    #[inline]
+    fn project_world_to_map(x: f32, z: f32, extent: f32) -> Vec2 {
+        let inv = 0.5 / extent.max(1.0);
+        Vec2::new(
+            clamp(0.5 + x * inv, 0.04, 0.96),
+            clamp(0.5 + z * inv, 0.04, 0.96),
+        )
+    }
+
+    /// Projects all 5 Command Posts into normalized `[0..1] x [0..1]` tactical map coordinates
+    /// (North `-Z` = up `y = 0`, East `+X` = right `x = 1`, matching the HUD compass).
+    #[inline(never)]
+    pub fn compute_respawn_cp_map_pos(&self) -> [Vec2; 5] {
+        let ext = self.respawn_map_extent();
+        let mut out = [Vec2::new(0.5, 0.5); 5];
+        for (slot, cp) in out.iter_mut().zip(self.world.map.command_posts.iter()) {
+            *slot = Self::project_world_to_map(cp.x, cp.z, ext);
+        }
+        out
+    }
+
+    #[inline]
+    pub fn orbital_spawn_available(&self) -> bool {
+        self.world
+            .capital_ships
+            .first()
+            .is_some_and(|c| c.hull > 0.0)
+    }
+
+    #[inline]
+    fn is_valid_spawn_id(&self, id: usize) -> bool {
+        if id == ORBITAL_SPAWN_ID {
+            self.orbital_spawn_available()
+        } else {
+            self.world
+                .command_posts
+                .get(id)
+                .is_some_and(|cp| cp.owner == Faction::Vanguard)
+        }
+    }
+
     #[inline(never)]
     fn closest_friendly_cp_to_center(&self) -> usize {
         let center = self
@@ -1318,29 +1404,34 @@ impl Simulation {
                 best = Some((i, d));
             }
         }
-        best.map_or(0, |(i, _)| i)
+        best.map(|(i, _)| i).unwrap_or_else(|| {
+            if self.orbital_spawn_available() {
+                ORBITAL_SPAWN_ID
+            } else {
+                0
+            }
+        })
     }
 
     fn ensure_valid_spawn_cp(&mut self) {
-        if self
-            .world
-            .command_posts
-            .get(self.selected_spawn_cp)
-            .is_some_and(|cp| cp.owner == Faction::Vanguard)
-        {
+        if self.is_valid_spawn_id(self.selected_spawn_cp) {
             return;
         }
         self.selected_spawn_cp = self.closest_friendly_cp_to_center();
     }
 
     fn cycle_spawn_cp(&mut self, dir: i32) {
-        let mut owned = [0usize; 5];
+        let mut owned = [0usize; 6];
         let mut count = 0usize;
         for (i, cp) in self.world.command_posts.iter().enumerate() {
-            if cp.owner == Faction::Vanguard && count < owned.len() {
+            if cp.owner == Faction::Vanguard && count < 5 {
                 owned[count] = i;
                 count += 1;
             }
+        }
+        if self.orbital_spawn_available() && count < 6 {
+            owned[count] = ORBITAL_SPAWN_ID;
+            count += 1;
         }
         if count == 0 {
             self.selected_spawn_cp = 0;
@@ -1356,20 +1447,39 @@ impl Simulation {
 
     fn respawn_player(&mut self) {
         self.ensure_valid_spawn_cp();
-        let (spawn, to_c) =
-            self.world
-                .frontline_spawn_for_cp(self.selected_spawn_cp, Faction::Vanguard, self.time);
-        let spawn_yaw = if to_c.length_sq() > 1e-4 {
-            (-to_c.x).atan2(-to_c.z)
+        let (spawn, spawn_yaw, on_hangar) = if self.selected_spawn_cp == ORBITAL_SPAWN_ID
+            && let Some(ship) = self.world.capital_ships.first()
+            && ship.hull > 0.0
+        {
+            let pos = ship.local_to_world(Vec3::new(-10.5, ship.hangar_deck_local_y, 26.0));
+            let fighter_pos = ship.hangar_center_world();
+            let to_ship =
+                Vec3::new(fighter_pos.x - pos.x, 0.0, fighter_pos.z - pos.z).normalize_or_zero();
+            let yaw = if to_ship.length_sq() > 1e-4 {
+                (-to_ship.x).atan2(-to_ship.z)
+            } else {
+                0.0
+            };
+            (pos, yaw, Some(0usize))
         } else {
-            PI
+            let (pos, to_c) = self.world.frontline_spawn_for_cp(
+                self.selected_spawn_cp,
+                Faction::Vanguard,
+                self.time,
+            );
+            let yaw = if to_c.length_sq() > 1e-4 {
+                (-to_c.x).atan2(-to_c.z)
+            } else {
+                PI
+            };
+            (pos, yaw, None)
         };
         let class = self.selected_class;
         let p = self.world.player_mut();
         p.alive = true;
         p.in_ship_id = None;
         p.in_tank_id = None;
-        p.on_cruiser_hangar = None;
+        p.on_cruiser_hangar = on_hangar;
         p.position = spawn;
         p.velocity = Vec3::ZERO;
         p.yaw = spawn_yaw;
@@ -1930,6 +2040,9 @@ impl Simulation {
     }
 
     fn player_camera_mode(&self) -> u8 {
+        if self.game_phase == GamePhase::Respawn {
+            return 3;
+        }
         let p = self.world.player();
         if p.in_ship_id.is_some() {
             1
@@ -1984,11 +2097,26 @@ impl Simulation {
         }
 
         let want = self.compute_instant_camera();
-        if mode_changed {
+        if mode_changed || (cam_mode == 3 && self.cam_rig.eye.distance_sq(want.eye) > 810_000.0) {
             self.cam_rig.eye = want.eye;
             self.cam_rig.target = want.target;
             self.cam_rig.up = want.up;
             self.cam_rig.fov_deg = want.fov_deg;
+        } else if cam_mode == 3 {
+            self.cam_rig.eye = damp_vec3(self.cam_rig.eye, want.eye, 5.5, dt);
+            if want.eye.y < 1000.0 {
+                let min_y = self
+                    .world
+                    .map
+                    .terrain_height(self.cam_rig.eye.x, self.cam_rig.eye.z)
+                    + 28.0;
+                if self.cam_rig.eye.y < min_y {
+                    self.cam_rig.eye.y = min_y;
+                }
+            }
+            self.cam_rig.target = damp_vec3(self.cam_rig.target, want.target, 6.5, dt);
+            self.cam_rig.up = Vec3::UP;
+            self.cam_rig.fov_deg = damp(self.cam_rig.fov_deg, want.fov_deg, 8.0, dt);
         } else if cam_mode == 1 {
             let eye_rate = if self.first_person { 40.0 } else { 14.0 };
             self.cam_rig.eye = damp_vec3(self.cam_rig.eye, want.eye, eye_rate, dt);
@@ -2055,6 +2183,48 @@ impl Simulation {
                 target: Vec3::new(cp2.x, cp2.y + 28.0, cp2.z),
                 up: Vec3::UP,
                 fov_deg: 68.0,
+                reentry_intensity: 0.0,
+                speed_factor: 0.0,
+                damage_flash: 0.0,
+            };
+        }
+
+        // Cinematic Live Respawn Preview Camera orbiting the selected spawn CP or VCS RESOLUTE
+        if self.game_phase == GamePhase::Respawn {
+            let a = self.time * 0.22;
+            if self.selected_spawn_cp == ORBITAL_SPAWN_ID
+                && let Some(ship) = self.world.capital_ships.first()
+            {
+                let c = ship.position;
+                return CameraOverride {
+                    eye: Vec3::new(
+                        c.x + a.cos() * 230.0,
+                        c.y + 72.0 + (self.time * 0.35).sin() * 14.0,
+                        c.z + a.sin() * 230.0,
+                    ),
+                    target: c + Vec3::new(0.0, 6.0, 0.0),
+                    up: Vec3::UP,
+                    fov_deg: 64.0,
+                    reentry_intensity: 0.0,
+                    speed_factor: 0.0,
+                    damage_flash: 0.0,
+                };
+            }
+            let cp = self
+                .world
+                .command_posts
+                .get(self.selected_spawn_cp)
+                .or_else(|| self.world.command_posts.first())
+                .map_or(Vec3::ZERO, |c| c.position);
+            let ex = cp.x + a.cos() * 135.0;
+            let ez = cp.z + a.sin() * 135.0;
+            let clear_y = self.world.map.terrain_height(ex, ez) + 38.0;
+            let ey = (cp.y + 68.0 + (self.time * 0.35).sin() * 8.0).max(clear_y);
+            return CameraOverride {
+                eye: Vec3::new(ex, ey, ez),
+                target: cp + Vec3::new(0.0, 14.0, 0.0),
+                up: Vec3::UP,
+                fov_deg: 64.0,
                 reentry_intensity: 0.0,
                 speed_factor: 0.0,
                 damage_flash: 0.0,
@@ -2190,7 +2360,19 @@ impl Simulation {
             return inst;
         }
         let cam_mode = self.player_camera_mode();
-        if self.cam_rig.cam_mode != cam_mode || self.cam_rig.was_first_person != self.first_person {
+        if self.cam_rig.cam_mode != cam_mode {
+            return inst;
+        }
+        if cam_mode == 3 {
+            if self.cam_rig.eye.distance_sq(inst.eye) < 810_000.0 {
+                inst.eye = self.cam_rig.eye;
+                inst.target = self.cam_rig.target;
+                inst.up = self.cam_rig.up;
+                inst.fov_deg = self.cam_rig.fov_deg;
+            }
+            return inst;
+        }
+        if self.cam_rig.was_first_person != self.first_person {
             return inst;
         }
         let (anchor_pos, anchor_yaw, anchor_pitch) = self.player_camera_anchor();
@@ -2261,6 +2443,57 @@ impl Simulation {
         hud.sector_num = self.world.map.sector_num;
         hud.biome_label = self.world.map.biome.label();
         hud.archetype_label = self.world.map.archetype.label();
+
+        // Interactive Tactical Respawn Map state (populated strictly during GamePhase::Respawn)
+        hud.respawn_dots.clear();
+        hud.hovered_spawn_id = None;
+        hud.orbital_spawn_available = false;
+        if self.game_phase == GamePhase::Respawn {
+            let ext = self.respawn_map_extent();
+            hud.respawn_cp_map_pos = self.compute_respawn_cp_map_pos();
+            for (slot, corr) in hud
+                .respawn_corridors
+                .iter_mut()
+                .zip(self.world.map.corridors.iter())
+            {
+                *slot = (
+                    Self::project_world_to_map(corr.a.x, corr.a.y, ext),
+                    Self::project_world_to_map(corr.b.x, corr.b.y, ext),
+                );
+            }
+            for pad in &self.world.landing_pads {
+                let owner = self
+                    .world
+                    .command_posts
+                    .get(pad.spec.owner_cp)
+                    .map_or(Faction::Neutral, |cp| cp.owner);
+                hud.respawn_dots.push(RespawnMapDot {
+                    map_pos: Self::project_world_to_map(pad.position.x, pad.position.z, ext),
+                    faction: owner,
+                    kind: RadarBlipKind::Starfighter,
+                });
+            }
+            for t in &self.world.troopers {
+                if t.alive && !t.in_vehicle() && t.position.y < 1200.0 {
+                    hud.respawn_dots.push(RespawnMapDot {
+                        map_pos: Self::project_world_to_map(t.position.x, t.position.z, ext),
+                        faction: t.faction,
+                        kind: RadarBlipKind::Infantry,
+                    });
+                }
+            }
+            for tank in &self.world.hover_tanks {
+                if tank.alive {
+                    hud.respawn_dots.push(RespawnMapDot {
+                        map_pos: Self::project_world_to_map(tank.position.x, tank.position.z, ext),
+                        faction: tank.faction,
+                        kind: RadarBlipKind::HoverTank,
+                    });
+                }
+            }
+            hud.hovered_spawn_id = self.hovered_spawn_id;
+            hud.orbital_spawn_available = self.orbital_spawn_available();
+        }
 
         // Command Post markers (normalized [0..1] top-left screen coords) & ticket bleed flags
         hud.command_posts.clear();
@@ -8190,5 +8423,295 @@ mod tests {
         );
         assert!(!sim.world.player().alive);
         assert!(sim.world.player().in_tank_id.is_none());
+    }
+
+    #[test]
+    fn respawn_map_projection_keeps_all_cps_inside_bounds_across_all_five_archetypes() {
+        use crate::terrain_math::{MapArchetype, MapOverrides, SymmetryMode};
+
+        let tel = TelemetrySnapshot::default();
+        for (ai, &arch) in MapArchetype::ALL.iter().enumerate() {
+            for &sym in &[
+                SymmetryMode::Rotational180,
+                SymmetryMode::MirrorAxis,
+                SymmetryMode::Asymmetric,
+            ] {
+                let ovr = MapOverrides {
+                    archetype: Some(arch),
+                    symmetry: Some(sym),
+                    ..MapOverrides::default()
+                };
+                let mut sim = Simulation::new_with_overrides(700 + ai as u64 * 17, ovr);
+                let cp_pos = sim.compute_respawn_cp_map_pos();
+                for (i, p) in cp_pos.iter().enumerate() {
+                    assert!(
+                        (0.10..=0.90).contains(&p.x) && (0.10..=0.90).contains(&p.y),
+                        "archetype {arch:?} sym {sym:?} CP{i} projected out of [0.10..0.90]: {p:?}"
+                    );
+                }
+
+                // North (-Z) maps toward top (y < 0.5) and East (+X) maps toward right (x > 0.5)
+                let ext = sim.respawn_map_extent();
+                let north = Simulation::project_world_to_map(0.0, -300.0, ext);
+                let east = Simulation::project_world_to_map(300.0, 0.0, ext);
+                assert!(north.y < 0.4 && (north.x - 0.5).abs() < 1e-4);
+                assert!(east.x > 0.6 && (east.y - 0.5).abs() < 1e-4);
+
+                // Populated strictly during GamePhase::Respawn (empty in Playing)
+                sim.game_phase = GamePhase::Playing;
+                let snap_play = sim.build_snapshot(&tel, 16.0 / 9.0);
+                assert!(snap_play.hud.respawn_dots.is_empty());
+
+                sim.game_phase = GamePhase::Respawn;
+                let snap_resp = sim.build_snapshot(&tel, 16.0 / 9.0);
+                assert_eq!(snap_resp.hud.respawn_cp_map_pos, cp_pos);
+                assert!(snap_resp.hud.orbital_spawn_available);
+                assert!(
+                    snap_resp
+                        .hud
+                        .respawn_corridors
+                        .iter()
+                        .all(|(a, b)| (*b - *a).length_sq() > 1e-4),
+                    "all 6 corridors must project as non-degenerate segments"
+                );
+                assert!(
+                    snap_resp
+                        .hud
+                        .respawn_dots
+                        .iter()
+                        .any(|d| d.kind == RadarBlipKind::Infantry)
+                        && snap_resp
+                            .hud
+                            .respawn_dots
+                            .iter()
+                            .any(|d| d.kind == RadarBlipKind::HoverTank)
+                        && snap_resp
+                            .hud
+                            .respawn_dots
+                            .iter()
+                            .any(|d| d.kind == RadarBlipKind::Starfighter),
+                    "respawn map dots must include infantry, hover tanks, and landing pads"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn respawn_map_mouse_hover_click_select_double_click_class_and_cycle_work() {
+        let mut sim = Simulation::new(42);
+        sim.game_phase = GamePhase::Respawn;
+        sim.world.player_mut().alive = false;
+        sim.world.player_mut().respawn_timer = 1.2;
+        sim.world.command_posts[0].owner = Faction::Vanguard;
+        sim.world.command_posts[0].capture_progress = 1.0;
+        sim.world.command_posts[1].owner = Faction::Vanguard;
+        sim.world.command_posts[1].capture_progress = 1.0;
+        sim.world.command_posts[2].owner = Faction::Vanguard;
+        sim.world.command_posts[2].capture_progress = 1.0;
+        sim.world.command_posts[3].owner = Faction::Neutral;
+        sim.world.command_posts[3].capture_progress = 0.0;
+        sim.world.command_posts[4].owner = Faction::Dominion;
+        sim.world.command_posts[4].capture_progress = -1.0;
+        for t in sim.world.troopers.iter_mut().skip(1) {
+            t.alive = false;
+        }
+        sim.selected_spawn_cp = 0;
+        sim.selected_class = InfantryClass::Trooper;
+
+        let layout = respawn_layout::RespawnLayout::from_screen(1280.0, 720.0);
+        let cp_pos = sim.compute_respawn_cp_map_pos();
+
+        // 1. Hovering friendly CP1 sets hovered_spawn_id; clicking selects CP1 without premature deploy
+        let mut click_cp1 = InputState {
+            window_width: 1280,
+            window_height: 720,
+            mouse_pos: layout.cp_center_px(cp_pos[1]),
+            ..InputState::default()
+        };
+        sim.step(1.0 / 60.0, &click_cp1);
+        assert_eq!(sim.hovered_spawn_id, Some(1));
+        assert_eq!(sim.selected_spawn_cp, 0);
+
+        click_cp1.set_mouse_left(true);
+        sim.step(1.0 / 60.0, &click_cp1);
+        assert_eq!(sim.selected_spawn_cp, 1);
+        assert_eq!(
+            sim.game_phase,
+            GamePhase::Respawn,
+            "clicking friendly CP must select without deploying while timer > 0"
+        );
+
+        // 2. Even with respawn_timer == 0: clicking a DIFFERENT friendly CP selects it without deploying!
+        sim.world.player_mut().respawn_timer = 0.0;
+        let mut click_cp2 = InputState {
+            window_width: 1280,
+            window_height: 720,
+            mouse_pos: layout.cp_center_px(cp_pos[2]),
+            ..InputState::default()
+        };
+        click_cp2.set_mouse_left(true);
+        sim.step(1.0 / 60.0, &click_cp2);
+        assert_eq!(sim.selected_spawn_cp, 2);
+        assert_eq!(
+            sim.game_phase,
+            GamePhase::Respawn,
+            "first click on a new friendly CP must select it, not deploy immediately"
+        );
+
+        // 3. Clicking enemy (CP4) or neutral (CP3) or blank canvas is safely ignored (no accidental deploy!)
+        for &bad_pos in &[
+            layout.cp_center_px(cp_pos[3]),
+            layout.cp_center_px(cp_pos[4]),
+            Vec2::new(20.0, 20.0),
+        ] {
+            let mut bad_click = InputState {
+                window_width: 1280,
+                window_height: 720,
+                mouse_pos: bad_pos,
+                ..InputState::default()
+            };
+            bad_click.set_mouse_left(true);
+            sim.step(1.0 / 60.0, &bad_click);
+            assert_eq!(sim.hovered_spawn_id, None);
+            assert_eq!(sim.selected_spawn_cp, 2);
+            assert_eq!(sim.game_phase, GamePhase::Respawn);
+        }
+
+        // 4. Clicking class cards switches selected_class without deploying
+        let mut click_heavy = InputState {
+            window_width: 1280,
+            window_height: 720,
+            mouse_pos: layout.class_cards[1].center() * layout.scale,
+            ..InputState::default()
+        };
+        click_heavy.set_mouse_left(true);
+        sim.step(1.0 / 60.0, &click_heavy);
+        assert_eq!(sim.selected_class, InfantryClass::Heavy);
+        assert_eq!(sim.game_phase, GamePhase::Respawn);
+
+        // 5. Quick double-click (clicking ALREADY selected CP2 when timer == 0) deploys immediately!
+        sim.step(1.0 / 60.0, &click_cp2);
+        assert_eq!(sim.game_phase, GamePhase::Playing);
+        assert!(sim.world.player().alive);
+        assert_eq!(sim.world.player().class, InfantryClass::Heavy);
+
+        // 6. Clicking [DEPLOY] button deploys when timer == 0 (and does nothing while timer > 0)
+        sim.game_phase = GamePhase::Respawn;
+        sim.world.player_mut().alive = false;
+        sim.world.player_mut().respawn_timer = 1.0;
+        let mut click_deploy = InputState {
+            window_width: 1280,
+            window_height: 720,
+            mouse_pos: layout.deploy_btn.center() * layout.scale,
+            ..InputState::default()
+        };
+        click_deploy.set_mouse_left(true);
+        sim.step(1.0 / 60.0, &click_deploy);
+        assert_eq!(sim.game_phase, GamePhase::Respawn);
+
+        sim.world.player_mut().respawn_timer = 0.0;
+        sim.step(1.0 / 60.0, &click_deploy);
+        assert_eq!(sim.game_phase, GamePhase::Playing);
+
+        // 7. Keyboard Left/Right/Tab cycles across owned friendly CPs (0, 1, 2) + ORBITAL_SPAWN_ID (5)
+        sim.game_phase = GamePhase::Respawn;
+        sim.world.player_mut().alive = false;
+        sim.world.player_mut().respawn_timer = 0.5;
+        sim.selected_spawn_cp = 0;
+
+        let mut press_right = InputState::default();
+        press_right.set_key(Key::Right, true);
+        let mut press_tab = InputState::default();
+        press_tab.set_key(Key::Tab, true);
+        let mut press_left = InputState::default();
+        press_left.set_key(Key::Left, true);
+
+        sim.step(1.0 / 60.0, &press_right);
+        assert_eq!(sim.selected_spawn_cp, 1);
+        sim.step(1.0 / 60.0, &press_tab);
+        assert_eq!(sim.selected_spawn_cp, 2);
+        sim.step(1.0 / 60.0, &press_right);
+        assert_eq!(sim.selected_spawn_cp, ORBITAL_SPAWN_ID);
+        sim.step(1.0 / 60.0, &press_right);
+        assert_eq!(sim.selected_spawn_cp, 0);
+        sim.step(1.0 / 60.0, &press_left);
+        assert_eq!(sim.selected_spawn_cp, ORBITAL_SPAWN_ID);
+
+        // Destroying VCS RESOLUTE removes orbital spawn and auto-shifts selection back to friendly CP
+        sim.world.capital_ships[0].hull = 0.0;
+        sim.step(1.0 / 60.0, &InputState::default());
+        assert_ne!(sim.selected_spawn_cp, ORBITAL_SPAWN_ID);
+        assert!(!sim.orbital_spawn_available());
+    }
+
+    #[test]
+    fn respawn_orbital_hangar_deploy_and_live_preview_camera_work() {
+        let mut sim = Simulation::new(88);
+        let tel = TelemetrySnapshot::default();
+        sim.game_phase = GamePhase::Respawn;
+        sim.world.player_mut().alive = false;
+        sim.world.player_mut().respawn_timer = 0.0;
+        sim.selected_spawn_cp = 1;
+
+        // 1. Live preview camera orbits elevated above selected ground CP1
+        let cp1_pos = sim.world.command_posts[1].position;
+        let snap_ground = sim.build_snapshot(&tel, 16.0 / 9.0);
+        assert!(
+            snap_ground.camera_target.distance(cp1_pos) < 25.0,
+            "respawn preview camera must target selected CP1"
+        );
+        assert!(
+            snap_ground.camera_eye.y > cp1_pos.y + 30.0 && snap_ground.camera_eye.y < 500.0,
+            "ground preview camera must orbit at elevated tactical altitude"
+        );
+
+        // 2. Click VCS RESOLUTE orbital badge -> selects ORBITAL_SPAWN_ID & camera snaps to orbit cruiser
+        let layout = respawn_layout::RespawnLayout::from_screen(1280.0, 720.0);
+        let mut click_orb = InputState {
+            window_width: 1280,
+            window_height: 720,
+            mouse_pos: layout.orbital_center_px(),
+            ..InputState::default()
+        };
+        click_orb.set_mouse_left(true);
+        sim.step(1.0 / 60.0, &click_orb);
+        assert_eq!(sim.selected_spawn_cp, ORBITAL_SPAWN_ID);
+        assert_eq!(sim.game_phase, GamePhase::Respawn);
+
+        let cruiser_pos = sim.world.capital_ships[0].position;
+        let snap_orb = sim.build_snapshot(&tel, 16.0 / 9.0);
+        assert!(
+            snap_orb.camera_target.distance(cruiser_pos) < 30.0 && snap_orb.camera_eye.y > 3200.0,
+            "orbital preview camera must orbit VCS RESOLUTE (eye={:?}, cruiser={:?})",
+            snap_orb.camera_eye,
+            cruiser_pos
+        );
+
+        // 3. Deploy to Orbital Hangar -> spawns safely inside VCS RESOLUTE hangar deck beside Starfighter!
+        let mut deploy_key = InputState::default();
+        deploy_key.set_key(Key::Enter, true);
+        sim.step(1.0 / 60.0, &deploy_key);
+        assert_eq!(sim.game_phase, GamePhase::Playing);
+        let p = sim.world.player();
+        assert!(p.alive);
+        assert_eq!(p.on_cruiser_hangar, Some(0));
+        assert!((p.spawn_invuln_timer - 1.5).abs() < 0.05);
+        assert!(
+            sim.world.capital_ships[0].is_in_hangar(p.position),
+            "orbital respawn must place player strictly inside VCS RESOLUTE hangar"
+        );
+        let fighter_pos = sim.world.capital_ships[0].hangar_center_world();
+        let dist_to_fighter = p.position.distance(fighter_pos);
+        assert!(
+            (4.0..=20.0).contains(&dist_to_fighter),
+            "player must spawn right beside parked hangar Starfighter (dist={dist_to_fighter})"
+        );
+        let cand = sim
+            .world
+            .find_boarding_candidate(p.position, p.aim_dir(), p.faction);
+        assert!(
+            cand.is_some(),
+            "player spawning in orbital hangar must immediately be able to board the Starfighter"
+        );
     }
 }
