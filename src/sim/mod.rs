@@ -11129,4 +11129,428 @@ mod tests {
             "escalated AI must field 1..=2 bonus classes per side, got van={van_bonus} dom={dom_bonus}"
         );
     }
+
+    #[test]
+    fn cruiser_internal_core_damage_bypasses_shields_honors_multipliers_and_scores() {
+        let mut sim = Simulation::new(42);
+        sim.game_phase = GamePhase::Playing;
+        // Disable other AI interference for deterministic combat verification
+        for t in sim.world.troopers.iter_mut().skip(1) {
+            t.alive = false;
+            t.respawn_timer = 999.0;
+        }
+        sim.world.projectiles.clear();
+
+        let ship = sim.world.capital_ships[1].clone();
+        assert!(
+            (sim.world.capital_ships[1].shield - crate::world::CAPITAL_SHIELD_MAX).abs() < 1.0,
+            "enemy cruiser starts at 100% external shield"
+        );
+
+        // 1. Place player on foot inside IDS SOVEREIGN hangar -> one-shot boarding alert fires!
+        {
+            let p = sim.world.player_mut();
+            p.position = ship.local_to_world(Vec3::new(0.0, ship.hangar_deck_local_y, 10.0));
+            p.velocity = Vec3::ZERO;
+            p.grounded = true;
+            p.on_cruiser_hangar = Some(1);
+        }
+        let idle = InputState::default();
+        sim.step(1.0 / 60.0, &idle);
+        assert_eq!(
+            sim.control_alert_text, "BOARDED IDS SOVEREIGN // SABOTAGE CORES",
+            "boarding enemy cruiser must trigger one-shot sabotage CombatAlert"
+        );
+
+        // 2. Fire Trooper blaster inside Port Chamber at Internal Shield Core while external shield == 100%
+        let shield_core = ship.internal_subsystem_world_pos_idx(0);
+        let from_inside = ship.local_to_world(Vec3::new(-16.0, -12.0, -55.0));
+        let dir_to_core = (shield_core - from_inside).normalize_or_zero();
+        let hp_before = sim.world.capital_ships[1].subsystems[0].health;
+        let shield_before = sim.world.capital_ships[1].shield;
+        let score_before = sim.player_score;
+        sim.world.projectiles.push(Projectile {
+            position: from_inside,
+            origin: from_inside,
+            velocity: dir_to_core * 265.0,
+            faction: Faction::Vanguard,
+            kind: ProjectileKind::InfantryBlaster,
+            owner_is_player: true,
+            damage: 40.0,
+            splash_radius: 0.0,
+            ttl: 1.0,
+            max_ttl: 1.0,
+            scale: Vec3::splat(0.5),
+            color: [0.3, 0.9, 1.0, 1.0],
+            homing_target: None,
+        });
+        let (cues1, _) = sim.step(1.0 / 60.0, &idle);
+        let hp_after_blaster = sim.world.capital_ships[1].subsystems[0].health;
+        assert!(
+            (sim.world.capital_ships[1].shield - shield_before).abs() < 0.01,
+            "internal core hit must 100% bypass external cruiser shields!"
+        );
+        assert!(
+            (hp_before - hp_after_blaster - 40.0).abs() < 0.5,
+            "internal core must take full 40 dmg directly (before={hp_before}, after={hp_after_blaster})"
+        );
+        assert_eq!(sim.player_score, score_before + 25);
+        assert!(
+            cues1.iter().any(|c| c.event == SoundEvent::HitConfirm),
+            "internal core hit must emit rising HitConfirm cue"
+        );
+
+        // 3. Shot from outside dividing wall (z = -32 -> Shield Core at z = -55) is blocked by bulkhead!
+        let behind_wall = ship.local_to_world(Vec3::new(-23.0, -12.0, -35.0));
+        let dir_wall = (shield_core - behind_wall).normalize_or_zero();
+        sim.world.projectiles.push(Projectile {
+            position: behind_wall,
+            origin: behind_wall,
+            velocity: dir_wall * 180.0,
+            faction: Faction::Vanguard,
+            kind: ProjectileKind::InfantryBlaster,
+            owner_is_player: true,
+            damage: 100.0,
+            splash_radius: 0.0,
+            ttl: 1.0,
+            max_ttl: 1.0,
+            scale: Vec3::splat(0.5),
+            color: [0.3, 0.9, 1.0, 1.0],
+            homing_target: None,
+        });
+        for _ in 0..8 {
+            sim.step(1.0 / 60.0, &idle);
+        }
+        assert!(
+            (sim.world.capital_ships[1].subsystems[0].health - hp_after_blaster).abs() < 0.1,
+            "solid cruiser interior bulkheads must block shots through walls!"
+        );
+
+        // 4. Infiltrator Saboteur (+35% vs subsystems) applies cleanly on internal cores
+        sim.world
+            .player_mut()
+            .apply_class(InfantryClass::Infiltrator);
+        sim.world.projectiles.push(Projectile {
+            position: from_inside,
+            origin: from_inside,
+            velocity: dir_to_core * 290.0,
+            faction: Faction::Vanguard,
+            kind: ProjectileKind::SuppressedBolt,
+            owner_is_player: true,
+            damage: 100.0,
+            splash_radius: 0.0,
+            ttl: 1.0,
+            max_ttl: 1.0,
+            scale: Vec3::splat(0.5),
+            color: [0.3, 0.9, 1.0, 1.0],
+            homing_target: None,
+        });
+        sim.step(1.0 / 60.0, &idle);
+        let hp_after_inf = sim.world.capital_ships[1].subsystems[0].health;
+        assert!(
+            (hp_after_blaster - hp_after_inf - 135.0).abs() < 0.5,
+            "Infiltrator Saboteur must deal 1.35x (135 dmg) to internal core, dealt {}",
+            hp_after_blaster - hp_after_inf
+        );
+
+        // 5. Jet EMP Micro-Rocket (1.5x vs shields/subsystems) applies cleanly on internal cores
+        sim.world.player_mut().apply_class(InfantryClass::Jet);
+        sim.world.projectiles.push(Projectile {
+            position: from_inside,
+            origin: from_inside,
+            velocity: dir_to_core * 235.0,
+            faction: Faction::Vanguard,
+            kind: ProjectileKind::EmpRocket,
+            owner_is_player: true,
+            damage: 100.0,
+            splash_radius: 0.0,
+            ttl: 1.0,
+            max_ttl: 1.0,
+            scale: Vec3::splat(0.5),
+            color: [0.3, 0.9, 1.0, 1.0],
+            homing_target: None,
+        });
+        sim.step(1.0 / 60.0, &idle);
+        let hp_after_emp = sim.world.capital_ships[1].subsystems[0].health;
+        assert!(
+            (hp_after_inf - hp_after_emp - 150.0).abs() < 0.5,
+            "EMP Micro-Rocket must deal 1.5x (150 dmg) to internal core, dealt {}",
+            hp_after_inf - hp_after_emp
+        );
+
+        // 6. Destroy Shield Generator Core from inside -> drops external shield to 0, awards +250 & 1.75x pitch!
+        sim.world.capital_ships[1].subsystems[0].health = 30.0;
+        let score_pre_kill = sim.player_score;
+        sim.world.projectiles.push(Projectile {
+            position: from_inside,
+            origin: from_inside,
+            velocity: dir_to_core * 265.0,
+            faction: Faction::Vanguard,
+            kind: ProjectileKind::InfantryBlaster,
+            owner_is_player: true,
+            damage: 50.0,
+            splash_radius: 0.0,
+            ttl: 1.0,
+            max_ttl: 1.0,
+            scale: Vec3::splat(0.5),
+            color: [0.3, 0.9, 1.0, 1.0],
+            homing_target: None,
+        });
+        let (cues_kill, _) = sim.step(1.0 / 60.0, &idle);
+        assert!(sim.world.capital_ships[1].subsystems[0].destroyed);
+        assert_eq!(sim.world.capital_ships[1].shield, 0.0);
+        assert_eq!(sim.player_subsystems_destroyed, 1);
+        assert_eq!(sim.player_score, score_pre_kill + 250);
+        assert!(
+            cues_kill
+                .iter()
+                .any(|c| c.event == SoundEvent::HitConfirm && (c.pitch_mul - 1.75).abs() < 1e-4),
+            "destroying internal core must emit 1.75x finishing HitConfirm pitch: {cues_kill:?}"
+        );
+    }
+
+    #[test]
+    fn engineer_repair_burst_restores_and_revives_friendly_cruiser_cores() {
+        let mut sim = Simulation::new(42);
+        sim.game_phase = GamePhase::Playing;
+        sim.selected_class = InfantryClass::Engineer;
+        sim.world.player_mut().apply_class(InfantryClass::Engineer);
+
+        let ship = sim.world.capital_ships[0].clone();
+        // Damage VCS RESOLUTE Shield Core to 300 HP
+        sim.world.capital_ships[0].subsystems[0].health = 300.0;
+        {
+            let p = sim.world.player_mut();
+            p.position = ship.local_to_world(Vec3::new(-16.0, ship.hangar_deck_local_y, -55.0));
+            p.velocity = Vec3::ZERO;
+            p.grounded = true;
+            p.on_cruiser_hangar = Some(0);
+            p.secondary_cooldown = 0.0;
+            p.ammo = 4;
+        }
+        let mut repair_in = InputState::default();
+        repair_in.keys_pressed[Key::Q as usize] = true;
+        let score_before = sim.player_score;
+        sim.step(1.0 / 60.0, &repair_in);
+        assert!(
+            (sim.world.capital_ships[0].subsystems[0].health - 520.0).abs() < 0.5,
+            "Engineer Repair Burst must restore +220 HP to damaged friendly core (got {})",
+            sim.world.capital_ships[0].subsystems[0].health
+        );
+        assert_eq!(sim.player_score, score_before + 50);
+        assert!(
+            sim.score_popups.iter().any(|p| p.text == "CORE REPAIRED"),
+            "Engineer core repair must emit CORE REPAIRED popup"
+        );
+
+        // Destroy Bridge Core and revive it to 35% max HP via Engineer Repair Burst!
+        let max_bridge = sim.world.capital_ships[0].subsystems[1].max_health;
+        sim.world.capital_ships[0].subsystems[1].destroyed = true;
+        sim.world.capital_ships[0].subsystems[1].health = 0.0;
+        {
+            let p = sim.world.player_mut();
+            p.position = ship.local_to_world(Vec3::new(0.0, ship.hangar_deck_local_y, -92.0));
+            p.velocity = Vec3::ZERO;
+            p.on_cruiser_hangar = Some(0);
+            p.secondary_cooldown = 0.0;
+        }
+        sim.step(1.0 / 60.0, &repair_in);
+        assert!(
+            !sim.world.capital_ships[0].subsystems[1].destroyed,
+            "Engineer Repair Burst must revive destroyed friendly core"
+        );
+        assert!(
+            (sim.world.capital_ships[0].subsystems[1].health - max_bridge * 0.35).abs() < 0.5,
+            "revived core must restore to 35% max HP"
+        );
+    }
+
+    #[test]
+    fn cruiser_marine_defenders_patrol_engage_respect_optical_camo_and_respawn() {
+        let mut sim = Simulation::new(42);
+        sim.game_phase = GamePhase::Playing;
+
+        let van_marines = sim
+            .world
+            .troopers
+            .iter()
+            .filter(|t| t.cruiser_home == Some(0) && t.faction == Faction::Vanguard)
+            .count();
+        let dom_marines = sim
+            .world
+            .troopers
+            .iter()
+            .filter(|t| t.cruiser_home == Some(1) && t.faction == Faction::Dominion)
+            .count();
+        assert_eq!(van_marines, 3, "VCS RESOLUTE must spawn 3 Marine Defenders");
+        assert_eq!(
+            dom_marines, 3,
+            "IDS SOVEREIGN must spawn 3 Marine Defenders"
+        );
+
+        // Isolate the Fore Corridor Dominion Marine Defender on IDS SOVEREIGN
+        let marine_idx = sim
+            .world
+            .troopers
+            .iter()
+            .position(|t| t.cruiser_home == Some(1) && t.target_cp == 1)
+            .expect("Dominion Fore Corridor Marine Defender");
+        let ship = sim.world.capital_ships[1].clone();
+        let marine_pos = ship.local_to_world(Vec3::new(0.0, ship.hangar_deck_local_y, -55.0));
+        {
+            let m = &mut sim.world.troopers[marine_idx];
+            m.position = marine_pos;
+            m.velocity = Vec3::ZERO;
+            m.fire_cooldown = 0.0;
+            m.on_cruiser_hangar = Some(1);
+        }
+
+        // 1. Cloaked Infiltrator at 16m (> 8m detect range) inside Fore Corridor -> Marine holds fire!
+        let far_pos = ship.local_to_world(Vec3::new(0.0, ship.hangar_deck_local_y, -39.0));
+        {
+            let p = sim.world.player_mut();
+            p.apply_class(InfantryClass::Infiltrator);
+            p.position = far_pos;
+            p.velocity = Vec3::ZERO;
+            p.grounded = true;
+            p.on_cruiser_hangar = Some(1);
+            p.cloak_timer = 6.0;
+        }
+        sim.world.projectiles.clear();
+        let idle = InputState::default();
+        let is_marine_bolt = |pr: &Projectile| {
+            pr.faction == Faction::Dominion
+                && matches!(
+                    pr.kind,
+                    ProjectileKind::InfantryBlaster | ProjectileKind::HeavyBolt
+                )
+                && ship.is_in_interior(pr.position)
+        };
+        let mut fired_cloaked = false;
+        for _ in 0..10 {
+            sim.step(1.0 / 60.0, &idle);
+            fired_cloaked |= sim.world.projectiles.iter().any(is_marine_bolt);
+        }
+        assert!(
+            !fired_cloaked,
+            "Marine Defenders must respect Infiltrator Optical Camo at > 8m!"
+        );
+
+        // 2. Uncloak player at 16m in clear corridor LOS -> Marine Defender engages and fires!
+        sim.world.player_mut().cloak_timer = 0.0;
+        sim.world.troopers[marine_idx].position = marine_pos;
+        sim.world.troopers[marine_idx].fire_cooldown = 0.0;
+        sim.world.projectiles.clear();
+        let mut fired_visible = false;
+        for _ in 0..8 {
+            sim.step(1.0 / 60.0, &idle);
+            fired_visible |= sim.world.projectiles.iter().any(is_marine_bolt);
+        }
+        assert!(
+            fired_visible,
+            "Marine Defender must fire on visible enemy boarder in corridor!"
+        );
+
+        // 3. Cloaked Infiltrator closing to 5.5m (<= 8m) is detected and engaged!
+        let close_pos = ship.local_to_world(Vec3::new(0.0, ship.hangar_deck_local_y, -49.5));
+        sim.world.troopers[marine_idx].position = marine_pos;
+        sim.world.troopers[marine_idx].fire_cooldown = 0.0;
+        {
+            let p = sim.world.player_mut();
+            p.position = close_pos;
+            p.cloak_timer = 6.0;
+            p.on_cruiser_hangar = Some(1);
+        }
+        sim.world.projectiles.clear();
+        let mut fired_close = false;
+        for _ in 0..6 {
+            sim.step(1.0 / 60.0, &idle);
+            fired_close |= sim.world.projectiles.iter().any(is_marine_bolt);
+        }
+        assert!(
+            fired_close,
+            "Marine Defender must detect cloaked intruder at <= 8m!"
+        );
+
+        // 4. Eliminated Marine respawns back on IDS SOVEREIGN deck while ship hull > 0
+        {
+            let m = &mut sim.world.troopers[marine_idx];
+            m.alive = false;
+            m.respawn_timer = 0.01;
+        }
+        sim.step(1.0 / 60.0, &idle);
+        let m = &sim.world.troopers[marine_idx];
+        assert!(m.alive && m.on_cruiser_hangar == Some(1));
+        assert!(ship.is_in_interior(m.position));
+    }
+
+    #[test]
+    fn cruiser_interior_rendering_distance_gating_budget_and_hud_waypoints() {
+        let mut sim = Simulation::new(42);
+        sim.game_phase = GamePhase::Playing;
+
+        // 1. On ground (> 3000m from cruisers): interior instances are distance-gated off
+        let tel = TelemetrySnapshot::default();
+        let snap_ground = sim.build_snapshot(&tel, 16.0 / 9.0);
+        let ground_total = snap_ground.opaque.len() + snap_ground.additive.len();
+
+        // 2. On foot inside IDS SOVEREIGN Fore Corridor looking toward Bridge Core
+        let ship = sim.world.capital_ships[1].clone();
+        {
+            let p = sim.world.player_mut();
+            p.position = ship.local_to_world(Vec3::new(0.0, ship.hangar_deck_local_y, -52.0));
+            p.velocity = Vec3::ZERO;
+            p.grounded = true;
+            p.on_cruiser_hangar = Some(1);
+            let to_bridge =
+                (ship.internal_subsystem_world_pos_idx(1) - p.eye_pos()).normalize_or_zero();
+            p.yaw = (-to_bridge.x).atan2(-to_bridge.z);
+            p.pitch = 0.0;
+        }
+        sim.cam_rig = CameraRig::default();
+        let snap_inside = sim.build_snapshot(&tel, 16.0 / 9.0);
+        let inside_total = snap_inside.opaque.len() + snap_inside.additive.len();
+        assert!(
+            inside_total > ground_total + 40 && inside_total < 1500,
+            "interior instances must emit when boarded & stay well within GPU budget (ground={ground_total}, inside={inside_total})"
+        );
+        // Verify HUD subsystem waypoints anchor to internal cores!
+        for (si, sub_hud) in snap_inside
+            .hud
+            .dominion_cruiser
+            .subsystems
+            .iter()
+            .enumerate()
+        {
+            let expected = ship.internal_subsystem_world_pos_idx(si);
+            assert!(
+                sub_hud.world_pos.distance(expected) < 0.01,
+                "in-ship HUD subsystem {si} must anchor to internal core pos"
+            );
+            assert!(
+                sub_hud
+                    .kind
+                    .core_label()
+                    .bytes()
+                    .all(|b| (32..=95).contains(&b)),
+                "core HUD label must be pure uppercase ASCII"
+            );
+        }
+        // Verify HUD builds cleanly at both 1280x720 and 1920x1080
+        let mut quads = Vec::new();
+        for &(w, h) in &[(1280.0f32, 720.0f32), (1920.0, 1080.0)] {
+            crate::render::hud::build_hud_quads(
+                &snap_inside.hud,
+                snap_inside.camera_eye,
+                w,
+                h,
+                sim.time,
+                &mut quads,
+            );
+            assert!(
+                !quads.is_empty(),
+                "in-ship HUD must emit quads cleanly at {w}x{h}"
+            );
+        }
+    }
 }

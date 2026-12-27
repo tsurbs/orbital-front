@@ -1349,3 +1349,226 @@ fn sustained_combined_arms_physics_stress_zero_nan_inf() {
         }
     }
 }
+
+#[test]
+fn cruiser_interior_walkthrough_reaches_all_four_cores_on_both_ships() {
+    let world = World::new(42);
+    // Walk seamlessly from Hangar Bay -> Fore Doorway -> Shield Core -> Turret Core -> Bridge Core
+    // -> back through Hangar -> Aft Doorway -> Engine Reactor Core on BOTH cruisers!
+    let waypoints: &[[f32; 3]] = &[
+        [0.0, -15.5, -10.0],   // Hangar fore staging
+        [0.0, -15.5, -26.0],   // Through Fore Hangar Doorway (z = -22)
+        [0.0, -15.5, -55.0],   // Fore Corridor central junction
+        [-17.5, -15.5, -55.0], // Port Fore Chamber (right beside Shield Generator Core!)
+        [0.0, -15.5, -55.0],   // Back to Fore Corridor
+        [17.5, -15.5, -55.0],  // Starboard Fore Chamber (right beside Turret Mainframe Core!)
+        [0.0, -15.5, -55.0],   // Back to Fore Corridor
+        [0.0, -15.5, -92.0],   // Forward Command Vault (right beside Bridge Core!)
+        [0.0, -15.5, -55.0],   // Return down Fore Corridor
+        [0.0, -15.5, -10.0],   // Re-enter Hangar Bay
+        [14.0, -15.5, 22.0],   // Clear parked fighter on starboard hangar deck
+        [0.0, -15.5, 58.0],    // Approach Aft Hangar Doorway
+        [0.0, -15.5, 76.0],    // Through Aft Hangar Doorway (z = +66) into Aft Corridor
+        [0.0, -15.5, 104.0],   // Stern Engine Reactor Bay (right beside Engine Core!)
+    ];
+
+    for ci in 0..world.capital_ships.len() {
+        let ship = &world.capital_ships[ci];
+        let deck_y = ship.position.y + ship.hangar_deck_local_y;
+        let mut pos = ship.local_to_world(Vec3::from_array(waypoints[0]));
+        let mut grounded = true;
+
+        for (wi, &wp_local) in waypoints.iter().enumerate().skip(1) {
+            let target = ship.local_to_world(Vec3::from_array(wp_local));
+            for _ in 0..240 {
+                let delta = target - pos;
+                let flat = Vec3::new(delta.x, 0.0, delta.z);
+                if flat.length() < 1.2 {
+                    break;
+                }
+                let dir = flat.normalize_or_zero();
+                let vel = Vec3::new(dir.x * 13.0, -4.0, dir.z * 13.0);
+                let mv = move_and_slide_infantry(
+                    &world,
+                    pos,
+                    vel,
+                    1.0 / 60.0,
+                    0.65,
+                    1.85,
+                    grounded,
+                    1150.0,
+                );
+                pos = mv.position;
+                grounded = mv.grounded;
+                assert_eq!(
+                    mv.on_cruiser_hangar,
+                    Some(ci),
+                    "{}: lost cruiser deck grounding walking to waypoint {wi} (local={:?})",
+                    ship.name,
+                    ship.world_to_local(pos)
+                );
+                assert!(
+                    (pos.y - deck_y).abs() < 0.15,
+                    "{}: fell off deck at waypoint {wi} (y={}, deck_y={deck_y})",
+                    ship.name,
+                    pos.y
+                );
+                assert!(
+                    ship.is_in_interior(pos),
+                    "{}: clipped outside interior at waypoint {wi} (local={:?})",
+                    ship.name,
+                    ship.world_to_local(pos)
+                );
+            }
+            let dist_rem = Vec3::new(target.x - pos.x, 0.0, target.z - pos.z).length();
+            assert!(
+                dist_rem < 1.8,
+                "{}: failed to reach waypoint {wi} ({wp_local:?}), stuck at local={:?} (rem={dist_rem:.2}m)",
+                ship.name,
+                ship.world_to_local(pos)
+            );
+        }
+    }
+}
+
+#[test]
+fn cruiser_interior_wall_ceiling_core_3p_camera_and_starfighter_hull_invariants() {
+    let mut world = World::new(42);
+    let ship = world.capital_ships[1].clone();
+    let deck_y = ship.position.y + ship.hangar_deck_local_y;
+
+    // 1. Interior wall containment: running hard into corridor, chamber, vault, stern walls & core housing
+    type WallProbe<'a> = ([f32; 3], [f32; 3], fn(Vec3) -> bool, &'a str);
+    let wall_tests: [WallProbe<'_>; 5] = [
+        (
+            [0.0, -15.5, -40.0],
+            [18.0, 0.0, 0.0],
+            |l| l.x <= 10.0,
+            "fore corridor starboard wall",
+        ),
+        (
+            [-28.0, -15.5, -55.0],
+            [-18.0, 0.0, 0.0],
+            |l| l.x >= -32.0,
+            "port shield chamber outer wall",
+        ),
+        (
+            [0.0, -15.5, -108.0],
+            [0.0, 0.0, -18.0],
+            |l| l.z >= -112.0,
+            "bridge vault back wall",
+        ),
+        (
+            [0.0, -15.5, 128.0],
+            [0.0, 0.0, 18.0],
+            |l| l.z <= 132.0,
+            "stern engine bay back wall",
+        ),
+        (
+            [-17.0, -15.5, -55.0],
+            [-18.0, 0.0, 0.0],
+            |l| l.x >= -20.6,
+            "shield core solid pylon housing",
+        ),
+    ];
+    for &(start_l, vel_l, pred, label) in &wall_tests {
+        let mut pos = ship.local_to_world(Vec3::from_array(start_l));
+        let vel = ship.rotation.mul_vec3(Vec3::from_array(vel_l));
+        let mut hit = false;
+        for _ in 0..45 {
+            let mv =
+                move_and_slide_infantry(&world, pos, vel, 1.0 / 60.0, 0.65, 1.85, true, 1150.0);
+            pos = mv.position;
+            hit |= mv.hit_wall;
+            let loc = ship.world_to_local(pos);
+            assert!(
+                pred(loc),
+                "{label}: trooper clipped through solid interior barrier (local={loc:?})"
+            );
+        }
+        assert!(hit, "{label}: expected solid interior wall contact");
+    }
+
+    // 2. Interior ceiling containment: jumping/jetpacking straight upward hits y = -7.5 ceiling cleanly
+    let mut pos = ship.local_to_world(Vec3::new(0.0, -15.5, -42.0));
+    let mut hit_ceil = false;
+    for _ in 0..40 {
+        let mv = move_and_slide_infantry(
+            &world,
+            pos,
+            Vec3::new(0.0, 18.0, 0.0),
+            1.0 / 60.0,
+            0.65,
+            1.85,
+            false,
+            1150.0,
+        );
+        pos = mv.position;
+        hit_ceil |= mv.hit_ceiling;
+        let loc = ship.world_to_local(pos);
+        assert!(
+            loc.y + 1.80 <= -7.40 && pos.y >= deck_y - 0.05,
+            "trooper clipped above interior ceiling (local_y={})",
+            loc.y
+        );
+    }
+    assert!(hit_ceil, "expected interior ceiling contact at y = -7.5");
+
+    // 3. 3P camera raycast stays inside interior corridor walls & below ceiling
+    let pivot = ship.local_to_world(Vec3::new(0.0, -13.9, -45.0));
+    let out_wall = ship.local_to_world(Vec3::new(15.0, -13.5, -45.0));
+    let frac_w = raycast_camera_fraction(&world, pivot, out_wall);
+    let cam_w = ship.world_to_local(pivot.lerp(out_wall, frac_w));
+    assert!(
+        frac_w < 0.8 && cam_w.x < 10.0,
+        "3P camera must pull inside corridor wall (frac={frac_w}, local_x={})",
+        cam_w.x
+    );
+    let out_ceil = ship.local_to_world(Vec3::new(0.0, -3.0, -45.0));
+    let frac_c = raycast_camera_fraction(&world, pivot, out_ceil);
+    let cam_c = ship.world_to_local(pivot.lerp(out_ceil, frac_c));
+    assert!(
+        frac_c < 0.8 && cam_c.y < -7.5,
+        "3P camera must pull below interior ceiling (frac={frac_c}, local_y={})",
+        cam_c.y
+    );
+
+    // 4. Starfighter exterior hull & infantry doorways STAY SOLID for Starfighters, while Hangar stays OPEN!
+    let sf_idx = 0usize;
+    let sf_start = ship.local_to_world(Vec3::new(0.0, -12.0, -14.0));
+    let sf_vel = ship.rotation.mul_vec3(Vec3::new(0.0, 0.0, -90.0));
+    let mv_sf = move_and_slide_starfighter(
+        &mut world,
+        sf_idx,
+        sf_start,
+        sf_vel,
+        ship.rotation,
+        0.18,
+        1400.0,
+        4200.0,
+    );
+    let sf_loc = ship.world_to_local(mv_sf.position);
+    assert!(
+        mv_sf.hit_wall && sf_loc.z > -22.0,
+        "Starfighters must stay blocked from entering narrow Fore infantry doorway (local={sf_loc:?})"
+    );
+    // Starfighter flying across Hangar Bay along +X exits freely with zero hits
+    let hb_start = ship.local_to_world(Vec3::new(-18.0, -8.0, 22.0));
+    let hb_vel = ship.rotation.mul_vec3(Vec3::new(120.0, 0.0, 0.0));
+    let mv_hb = move_and_slide_starfighter(
+        &mut world,
+        sf_idx,
+        hb_start,
+        hb_vel,
+        ship.rotation,
+        0.65,
+        1400.0,
+        4200.0,
+    );
+    assert!(
+        !mv_hb.hit_wall && ship.world_to_local(mv_hb.position).x > 50.0,
+        "Starfighter Hangar Bay must remain 100% open & flyable! hit={}, local={:?}",
+        mv_hb.hit_wall,
+        ship.world_to_local(mv_hb.position)
+    );
+}
