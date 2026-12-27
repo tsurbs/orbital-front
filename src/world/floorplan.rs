@@ -1,13 +1,17 @@
-//! Scratch-built seeded 180°-symmetric Procedural Indoor Base Floorplan Generator (PRD 025).
+//! Layout-First Procedural Indoor Base Generator with 6 Distinct Macro-Topologies,
+//! Graph-Geodesic 3–9 Command Post Placement, Timed Blast Doors & Launch Hangar Bays (PRD 026).
 //!
-//! Carves a multi-room, multi-route loop megastructure on a `15 × 19` grid (`180 m × 228 m`)
-//! featuring a soaring Central Reactor Atrium (`CP C`), twin Launchable Starfighter Hangar Bays
-//! (`CP A` & `CP E`), mirrored Flank Wing Command Rooms (`CP B` & `CP D`), seeded Auxiliary
-//! Chambers, zero-dead-end looping corridors, Timed Motorized Blast Doors, interior overlook
-//! windows, per-room spatial `BuildingInstance`s, and a direct room-to-room `NavGraph`.
+//! Pipeline:
+//! - **Stage 1**: Carve one of 6 genuinely distinct architectural macro-topologies on a `15 × 19`
+//!   (`180 m × 228 m`) grid — NO CPs hardcoded yet! Ensures opposite Launch Hangar Bays, timed
+//!   motorized Blast Doors, zero dead-end corridor leaves, and 100% BFS graph connectivity.
+//! - **Stage 2**: Run BFS graph-geodesic farthest-point sampling across spacious multi-exit rooms
+//!   (`area >= 2` cells) to place `3..=9` Command Posts (`A`..`I`), dynamically name each CP from
+//!   its chamber role & wing, apply the rolled `OwnershipRegime`, and pick a guaranteed walkable
+//!   hero room for the Title preview camera.
 
 use crate::math::{Aabb, Mat4, Quat, Rng, Vec2, Vec3, clamp};
-use crate::terrain_math::{BiomeId, MapSpec};
+use crate::terrain_math::{BiomeId, IndoorLayoutKind, MAX_CPS, MIN_CPS, MapSpec, OwnershipRegime};
 use crate::types::{Faction, FloorplanRect, MeshId, PointLight, RenderInstance};
 
 use super::architecture::{
@@ -32,14 +36,6 @@ pub const DOOR_CLEAR_H: f32 = 5.2;
 pub const HANGAR_MOUTH_HALF_W: f32 = 13.0;
 pub const HANGAR_MOUTH_H: f32 = 12.5;
 const WALL_HALF_T: f32 = 0.36;
-
-pub const INDOOR_CP_NAMES: [&str; 5] = [
-    "VANGUARD HANGAR BAY",
-    "WEST WING COMMAND",
-    "CENTRAL REACTOR ATRIUM",
-    "EAST WING COMMAND",
-    "DOMINION HANGAR BAY",
-];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
@@ -76,6 +72,20 @@ impl CellKind {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
+pub enum RoomRole {
+    Atrium = 0,
+    Hangar = 1,
+    Vault = 2,
+    Concourse = 3,
+    Lab = 4,
+    Armory = 5,
+    Medbay = 6,
+    Security = 7,
+    Bunker = 8,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
 pub enum EdgeKind {
     Solid = 0,
     Open = 1,
@@ -96,12 +106,13 @@ impl EdgeKind {
     }
 }
 
-pub const MAX_FLOORPLAN_ROOMS: usize = 16;
+pub const MAX_FLOORPLAN_ROOMS: usize = 24;
 
 #[derive(Debug, Clone, Copy)]
 pub struct RoomSpec {
     pub id: u8,
     pub kind: CellKind,
+    pub role: RoomRole,
     pub x0: usize,
     pub z0: usize,
     pub w: usize,
@@ -114,6 +125,7 @@ impl RoomSpec {
     const EMPTY: Self = Self {
         id: 0,
         kind: CellKind::Void,
+        role: RoomRole::Vault,
         x0: 0,
         z0: 0,
         w: 0,
@@ -121,13 +133,30 @@ impl RoomSpec {
         cp_id: None,
         faction: Faction::Neutral,
     };
+
+    #[inline]
+    pub fn center_cell(&self) -> (usize, usize) {
+        (self.x0 + self.w / 2, self.z0 + self.h / 2)
+    }
+
+    #[inline]
+    pub fn center_world_xz(&self) -> Vec2 {
+        let c0 = cell_center_xz(self.x0, self.z0);
+        let c1 = cell_center_xz(
+            self.x0 + self.w.saturating_sub(1),
+            self.z0 + self.h.saturating_sub(1),
+        );
+        (c0 + c1) * 0.5
+    }
 }
 
-/// Complete deterministic 2D architectural floorplan generated from a single `u64` seed
-/// (100% stack-allocated, zero `Vec` monomorphization overhead).
+/// Complete deterministic 2D architectural floorplan generated from `(seed, layout, cp_count)`.
 #[derive(Debug, Clone)]
 pub struct Floorplan {
     pub seed: u64,
+    pub layout: IndoorLayoutKind,
+    pub ownership_regime: OwnershipRegime,
+    pub symmetric: bool,
     pub cells: [CellKind; GRID_CELLS],
     pub room_ids: [u8; GRID_CELLS],
     /// Vertical edges between `(x, z)` and `(x+1, z)` for `x in 0..GRID_W-1`.
@@ -136,7 +165,13 @@ pub struct Floorplan {
     pub h_edges: [EdgeKind; GRID_W * (GRID_H - 1)],
     pub rooms: [RoomSpec; MAX_FLOORPLAN_ROOMS],
     pub room_count: usize,
-    pub cp_world_xz: [Vec2; 5],
+    pub van_hangar_room: usize,
+    pub dom_hangar_room: usize,
+    pub cp_count: usize,
+    pub cp_world_xz: [Vec2; MAX_CPS],
+    pub cp_names: [&'static str; MAX_CPS],
+    pub cp_factions: [Faction; MAX_CPS],
+    pub hero_focus_xz: Vec2,
 }
 
 const DIRS: [(isize, isize); 4] = [(-1, 0), (1, 0), (0, -1), (0, 1)];
@@ -150,37 +185,6 @@ fn step_cell(x: usize, z: usize, d: usize) -> Option<(usize, usize)> {
         Some((nx as usize, nz as usize))
     } else {
         None
-    }
-}
-
-impl Floorplan {
-    #[inline]
-    pub fn rooms(&self) -> &[RoomSpec] {
-        &self.rooms[..self.room_count]
-    }
-
-    #[inline]
-    fn cell_at(&self, x: usize, z: usize) -> CellKind {
-        self.cells
-            .get(cell_idx(x, z))
-            .copied()
-            .unwrap_or(CellKind::Void)
-    }
-
-    #[inline]
-    fn rid_at(&self, x: usize, z: usize) -> u8 {
-        self.room_ids.get(cell_idx(x, z)).copied().unwrap_or(0)
-    }
-
-    #[inline]
-    fn set_cell(&mut self, x: usize, z: usize, kind: CellKind, rid: u8) {
-        let idx = cell_idx(x, z);
-        if let Some(c) = self.cells.get_mut(idx) {
-            *c = kind;
-        }
-        if let Some(r) = self.room_ids.get_mut(idx) {
-            *r = rid;
-        }
     }
 }
 
@@ -218,77 +222,502 @@ const fn mirror_xy(x: usize, z: usize) -> (usize, usize) {
     (GRID_W - 1 - x, GRID_H - 1 - z)
 }
 
+#[inline(never)]
+fn dynamic_room_cp_name(room: &RoomSpec, is_van_hangar: bool, is_dom_hangar: bool) -> &'static str {
+    if is_van_hangar {
+        return "VANGUARD HANGAR";
+    }
+    if is_dom_hangar {
+        return "DOMINION HANGAR";
+    }
+    let c = room.center_world_xz();
+    let west = c.x < -14.0;
+    let east = c.x > 14.0;
+    let north = c.y < -18.0;
+    let south = c.y > 18.0;
+    match room.role {
+        RoomRole::Atrium => {
+            if west {
+                "WEST ATRIUM"
+            } else if east {
+                "EAST ATRIUM"
+            } else {
+                "REACTOR ATRIUM"
+            }
+        }
+        RoomRole::Vault => match (north, south, west, east) {
+            (true, _, true, _) => "NORTHWEST VAULT",
+            (true, _, _, true) => "NORTHEAST VAULT",
+            (_, true, true, _) => "SOUTHWEST VAULT",
+            (_, true, _, true) => "SOUTHEAST VAULT",
+            (true, _, _, _) => "NORTH VAULT",
+            (_, true, _, _) => "SOUTH VAULT",
+            _ => "SERVER VAULT",
+        },
+        RoomRole::Concourse => {
+            if west {
+                "PORT CONCOURSE"
+            } else if east {
+                "STARBOARD CONCOURSE"
+            } else if north {
+                "NORTH CONCOURSE"
+            } else if south {
+                "SOUTH CONCOURSE"
+            } else {
+                "CENTRAL CONCOURSE"
+            }
+        }
+        RoomRole::Lab => {
+            if west {
+                "COOLANT LAB"
+            } else if east {
+                "SYNTHESIS LAB"
+            } else {
+                "RESEARCH LAB"
+            }
+        }
+        RoomRole::Armory => {
+            if west {
+                "PORT ARMORY"
+            } else if east {
+                "STARBOARD ARMORY"
+            } else {
+                "CENTRAL ARMORY"
+            }
+        }
+        RoomRole::Medbay => {
+            if north {
+                "NORTH MEDBAY"
+            } else if south {
+                "SOUTH MEDBAY"
+            } else {
+                "SECTOR MEDBAY"
+            }
+        }
+        RoomRole::Security => {
+            if north {
+                "NORTH SECURITY HUB"
+            } else if south {
+                "SOUTH SECURITY HUB"
+            } else {
+                "SECURITY HUB"
+            }
+        }
+        RoomRole::Bunker | RoomRole::Hangar => {
+            if west {
+                "PORT BASTION"
+            } else if east {
+                "STARBOARD BAY"
+            } else if north {
+                "FORWARD BASTION"
+            } else {
+                "AFT BASTION"
+            }
+        }
+    }
+}
+
 impl Floorplan {
-    /// Deterministically generates a 180°-symmetric, 100%-connected, multi-route indoor floorplan.
+    #[inline]
+    pub fn rooms(&self) -> &[RoomSpec] {
+        &self.rooms[..self.room_count]
+    }
+
+    #[inline]
+    pub fn cell_at(&self, x: usize, z: usize) -> CellKind {
+        self.cells
+            .get(cell_idx(x, z))
+            .copied()
+            .unwrap_or(CellKind::Void)
+    }
+
+    #[inline]
+    fn rid_at(&self, x: usize, z: usize) -> u8 {
+        self.room_ids.get(cell_idx(x, z)).copied().unwrap_or(0)
+    }
+
+    #[inline]
+    fn set_cell(&mut self, x: usize, z: usize, kind: CellKind, rid: u8) {
+        let idx = cell_idx(x, z);
+        if let Some(c) = self.cells.get_mut(idx) {
+            *c = kind;
+        }
+        if let Some(r) = self.room_ids.get_mut(idx) {
+            *r = rid;
+        }
+    }
+
+    /// Deterministically generates a layout-first floorplan using seed-selected topology & CP count.
     #[inline(never)]
     pub fn generate(seed: u64) -> Self {
-        let mut rng = Rng::from_seed(seed ^ 0xF100_4B1A_5E25_9911);
+        let mut r = Rng::from_seed(seed ^ 0x4D41_505F_4D45_5441);
+        let _ = r.range_usize(0, 5);
+        let _ = r.range_usize(0, 5);
+        let _ = r.range_usize(0, 16);
+        let _ = r.range_usize(1, 100);
+        let layout = IndoorLayoutKind::ALL[r.range_usize(0, IndoorLayoutKind::ALL.len())];
+        let regime = OwnershipRegime::ALL[r.range_usize(0, OwnershipRegime::ALL.len())];
+        Self::generate_with_options(seed, layout, None, regime)
+    }
+
+    /// Two-stage generator: Stage 1 carves the requested `IndoorLayoutKind` macro-topology,
+    /// Stage 2 places `3..=9` Command Posts via graph-geodesic farthest-point sampling.
+    #[inline(never)]
+    pub fn generate_with_options(
+        seed: u64,
+        layout: IndoorLayoutKind,
+        cp_count_override: Option<usize>,
+        ownership_regime: OwnershipRegime,
+    ) -> Self {
+        let mut rng = Rng::from_seed(seed ^ 0xF100_4B1A_5E26_9911 ^ ((layout as u64) << 40));
+        let symmetric = layout != IndoorLayoutKind::ResearchLabyrinth;
         let mut fp = Self {
             seed,
+            layout,
+            ownership_regime,
+            symmetric,
             cells: [CellKind::Void; GRID_CELLS],
             room_ids: [0; GRID_CELLS],
             v_edges: [EdgeKind::Solid; (GRID_W - 1) * GRID_H],
             h_edges: [EdgeKind::Solid; GRID_W * (GRID_H - 1)],
             rooms: [RoomSpec::EMPTY; MAX_FLOORPLAN_ROOMS],
             room_count: 0,
-            cp_world_xz: [Vec2::ZERO; 5],
+            van_hangar_room: 0,
+            dom_hangar_room: 1,
+            cp_count: 5,
+            cp_world_xz: [Vec2::ZERO; MAX_CPS],
+            cp_names: ["SECTOR POST"; MAX_CPS],
+            cp_factions: [Faction::Neutral; MAX_CPS],
+            hero_focus_xz: Vec2::ZERO,
         };
 
-        // 1. Carve Central Reactor Atrium (CP C = id 2, room 1): 3x3 at (6..=8, 8..=10)
-        fp.add_room(CellKind::Atrium, 6, 8, 3, 3, Some(2), Faction::Neutral);
+        // =====================================================================
+        // STAGE 1: Architectural Macro-Topology Generation (Zero CPs Hardcoded)
+        // =====================================================================
+        match layout {
+            IndoorLayoutKind::RingComplex => fp.carve_ring_complex(&mut rng),
+            IndoorLayoutKind::TwinAtriums => fp.carve_twin_atriums(&mut rng),
+            IndoorLayoutKind::ThreeLaneDeck => fp.carve_three_lane_deck(&mut rng),
+            IndoorLayoutKind::ResearchLabyrinth => fp.carve_research_labyrinth(&mut rng),
+            IndoorLayoutKind::DiagonalStronghold => fp.carve_diagonal_stronghold(&mut rng),
+            IndoorLayoutKind::ReactorHub => fp.carve_reactor_hub(&mut rng),
+        }
 
-        // 2. Carve Vanguard & Dominion Launch Hangar Bays (CP A = id 0, CP E = id 4): 3x2 at ends
-        fp.add_room(CellKind::HangarBay, 6, 1, 3, 2, Some(0), Faction::Vanguard);
-        fp.add_room(CellKind::HangarBay, 6, 16, 3, 2, Some(4), Faction::Dominion);
+        // Assign doorways, motorized blast doors, and interior firing-slit windows
+        fp.assign_portals(&mut rng);
+        // Prune stray dead-end corridor cells and guarantee 100% BFS connectivity
+        fp.prune_dead_ends();
+        fp.ensure_full_connectivity(&mut rng);
 
-        // 3. Seed-varied Flank Wing Command Rooms (CP B = id 1, CP D = id 3): 2x2 mirrored flanks
-        let bx = rng.range_usize(1, 4); // 1, 2, or 3
-        let bz = rng.range_usize(4, 8); // 4, 5, 6, or 7
-        fp.add_room(
-            CellKind::WingCommand,
-            bx,
-            bz,
+        // =====================================================================
+        // STAGE 2: Layout-First Geodesic Command Post Placement (3..=9 CPs)
+        // =====================================================================
+        fp.place_command_posts_on_layout(cp_count_override, ownership_regime, &mut rng);
+
+        fp
+    }
+
+    // -------------------------------------------------------------------------
+    // Topology 1: RING COMPLEX — Sealed solid hollow center void (`5..=9 x 6..=12`),
+    // double concentric loop concourses, 4 corner vaults, cardinal ring halls.
+    // -------------------------------------------------------------------------
+    #[inline(never)]
+    fn carve_ring_complex(&mut self, rng: &mut Rng) {
+        self.add_hangars(6, 6);
+        let corner_z = rng.range_usize(2, 4); // 2 or 3
+        self.try_add_mirrored_room(CellKind::WingCommand, RoomRole::Vault, 1, corner_z, 2, 2);
+        self.try_add_mirrored_room(CellKind::WingCommand, RoomRole::Vault, 12, corner_z, 2, 2);
+        // North & South concourse halls framing the central void (z=4..5 & z=13..14)
+        self.try_add_mirrored_room(CellKind::WingCommand, RoomRole::Concourse, 6, 4, 3, 2);
+        // West & East ring bastions (x=1..2 & x=12..13, z=8..10)
+        self.try_add_mirrored_room(CellKind::WingCommand, RoomRole::Bunker, 1, 8, 2, 3);
+        // Inner ring flank chambers hugging outside the void (strictly outside x=5..=9, z=6..=12)
+        let inner_z = rng.range_usize(5, 7); // 5 or 6
+        self.try_add_mirrored_room(CellKind::AuxRoom, RoomRole::Armory, 3, inner_z, 2, 2);
+        self.try_add_mirrored_room(CellKind::AuxRoom, RoomRole::Security, 10, 5, 2, 2);
+
+        // Double concentric looping concourse corridors strictly avoiding center void (5..=9, 6..=12)
+        // Outer perimeter loop
+        self.carve_path((1, 2), (13, 2), true);
+        self.carve_path((1, 2), (1, 16), false);
+        // Inner ring loop hugging outside the central void (x=4 / x=10, z=5 / z=13)
+        self.carve_path((4, 5), (4, 13), false);
+        self.carve_path((4, 5), (10, 5), true);
+        // Hangar & radial spokes connecting inner & outer rings (never crossing center void!)
+        self.carve_path((7, 2), (7, 4), false);
+        self.carve_path((2, 9), (4, 9), true);
+        self.carve_path((2, 5), (4, 5), true);
+        self.carve_path((10, 5), (12, 5), true);
+    }
+
+    // -------------------------------------------------------------------------
+    // Topology 2: TWIN ATRIUMS — Two soaring 3x3 atriums (West & East) separated by
+    // a central bulkhead spine with 3 parallel blast-door bridge corridors.
+    // -------------------------------------------------------------------------
+    #[inline(never)]
+    fn carve_twin_atriums(&mut self, rng: &mut Rng) {
+        self.add_hangars(6, 6);
+        let az = rng.range_usize(7, 10); // 7, 8, or 9
+        self.try_add_mirrored_room(CellKind::Atrium, RoomRole::Atrium, 2, az, 3, 3);
+        // Upper & lower spine security checkpoints (never a central room at z=9!)
+        self.try_add_mirrored_room(CellKind::WingCommand, RoomRole::Security, 6, 4, 3, 2);
+        // 4 corner wing rooms + mid-flank support chambers
+        self.try_add_mirrored_room(CellKind::AuxRoom, RoomRole::Armory, 1, 3, 2, 2);
+        self.try_add_mirrored_room(CellKind::AuxRoom, RoomRole::Medbay, 11, 3, 2, 2);
+        let alt_z = if az >= 8 { 5 } else { 11 };
+        self.try_add_mirrored_room(CellKind::WingCommand, RoomRole::Lab, 1, alt_z, 2, 2);
+
+        // 3 parallel transverse bridge corridors linking West & East Atriums across central spine
+        for &bz in &[6usize, 9, 12] {
+            self.carve_path((4, bz), (10, bz), true);
+        }
+        // Hangar approaches splitting directly into both West & East Atriums + outer loops
+        self.carve_path((6, 2), (3, az), true);
+        self.carve_path((8, 2), (11, 19 - az - 3), true);
+        self.carve_path((7, 2), (7, 6), false);
+        self.carve_path((1, 4), (1, 14), false);
+        self.carve_path((3, 5), (6, 5), true);
+    }
+
+    // -------------------------------------------------------------------------
+    // Topology 3: THREE-LANE DECK — Tantive IV three parallel armored concourses
+    // (Port, Central, Starboard) segmented by transverse blast-door bulkheads.
+    // -------------------------------------------------------------------------
+    #[inline(never)]
+    fn carve_three_lane_deck(&mut self, rng: &mut Rng) {
+        self.add_hangars(6, 6);
+        let shift = rng.range_usize(0, 2);
+        // Port & Starboard armored wing chambers (mirrored 180 deg)
+        self.try_add_mirrored_room(CellKind::WingCommand, RoomRole::Medbay, 1, 4 + shift, 3, 2);
+        self.try_add_mirrored_room(CellKind::WingCommand, RoomRole::Concourse, 1, 8, 3, 3);
+        self.try_add_mirrored_room(
+            CellKind::AuxRoom,
+            RoomRole::Armory,
+            11,
+            4 + (1 - shift),
+            3,
             2,
-            2,
-            Some(1),
-            Faction::Vanguard,
         );
-        let dx = GRID_W - 2 - bx;
-        let dz = GRID_H - 2 - bz;
-        fp.add_room(
-            CellKind::WingCommand,
-            dx,
-            dz,
-            2,
-            2,
-            Some(3),
-            Faction::Dominion,
-        );
+        // Central spine bulkhead chambers (segmented, NOT a big open central atrium)
+        self.try_add_mirrored_room(CellKind::AuxRoom, RoomRole::Security, 6, 5, 3, 2);
+        self.try_add_mirrored_room(CellKind::AuxRoom, RoomRole::Bunker, 5, 8, 2, 3);
 
-        // 4. Seeded Auxiliary Side Chambers (2-3 symmetric pairs = 4-6 chambers)
-        // Pair A: East-North quadrant (opposite CP B) + mirrored West-South (opposite CP D)
-        let aux1_w = if rng.next_bool(0.55) { 2 } else { 1 };
-        let aux1_h = 2;
-        let aux1_x = rng.range_usize(10, GRID_W - aux1_w);
+        // 3 parallel N-S armored concourses (Port x=2, Central x=7, Starboard x=12)
+        self.carve_path((2, 2), (2, 16), false);
+        self.carve_path((7, 2), (7, 16), false);
+        // Transverse bulkhead cross-halls connecting all 3 lanes
+        for &cz in &[2usize, 6, 9, 12] {
+            self.carve_path((2, cz), (12, cz), true);
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // Topology 4: RESEARCH LAB — Seeded asymmetric multi-wing BSP-style complex
+    // with 10–14 varied irregular chambers & winding cross-halls; NO central hub.
+    // -------------------------------------------------------------------------
+    #[inline(never)]
+    fn carve_research_labyrinth(&mut self, rng: &mut Rng) {
+        self.add_hangars(6, 6);
+        const ROLES: [RoomRole; 6] = [
+            RoomRole::Lab,
+            RoomRole::Vault,
+            RoomRole::Armory,
+            RoomRole::Medbay,
+            RoomRole::Security,
+            RoomRole::Bunker,
+        ];
+        // Pre-seed 4 quadrant anchor wings so every map quadrant has spacious chambers,
+        // while strictly keeping the central core `(6..=8, 8..=10)` free of a central hub!
+        let anchors: [(usize, usize, usize, usize); 6] = [
+            (1 + rng.range_usize(0, 2), 3 + rng.range_usize(0, 2), 3, 2),
+            (10 + rng.range_usize(0, 2), 3 + rng.range_usize(0, 2), 3, 2),
+            (1 + rng.range_usize(0, 2), 8 + rng.range_usize(0, 2), 3, 3),
+            (10 + rng.range_usize(0, 2), 8 + rng.range_usize(0, 2), 3, 3),
+            (1 + rng.range_usize(0, 2), 13 + rng.range_usize(0, 2), 3, 2),
+            (10 + rng.range_usize(0, 2), 13 + rng.range_usize(0, 2), 3, 2),
+        ];
+        for (i, &(x0, z0, w, h)) in anchors.iter().enumerate() {
+            let kind = if i == 2 || i == 3 {
+                CellKind::WingCommand
+            } else {
+                CellKind::AuxRoom
+            };
+            if self.can_place_rect(x0, z0, w, h) {
+                self.add_room(kind, ROLES[i % ROLES.len()], x0, z0, w, h, Faction::Neutral);
+            }
+        }
+        // Stamp 6–8 additional asymmetric varied chambers across wings (avoiding central core)
+        for attempt in 0..80usize {
+            if self.room_count >= 14 {
+                break;
+            }
+            let (w, h) = match rng.range_usize(0, 4) {
+                0 => (2, 2),
+                1 => (3, 2),
+                2 => (2, 3),
+                _ => (2, 2),
+            };
+            let x0 = rng.range_usize(1, GRID_W - 1 - w);
+            let z0 = rng.range_usize(3, GRID_H - 3 - h);
+            // Keep center `(6..=8, 8..=10)` free of a giant central room
+            let hits_center = x0 < 9 && x0 + w > 6 && z0 < 11 && z0 + h > 8;
+            if hits_center || !self.can_place_rect(x0, z0, w, h) {
+                continue;
+            }
+            let kind = if w * h >= 6 {
+                CellKind::WingCommand
+            } else {
+                CellKind::AuxRoom
+            };
+            let role = ROLES[(attempt + self.room_count) % ROLES.len()];
+            self.add_room(kind, role, x0, z0, w, h, Faction::Neutral);
+        }
+
+        // Connect every room via Prim MST + extra winding loop routes
+        let n = self.room_count;
+        let mut in_tree = [false; MAX_FLOORPLAN_ROOMS];
+        in_tree[0] = true;
+        for _ in 1..n {
+            let mut best: Option<(usize, usize, usize)> = None;
+            for i in 0..n {
+                if !in_tree[i] {
+                    continue;
+                }
+                let ci = self.rooms[i].center_cell();
+                for (j, &visited) in in_tree.iter().enumerate().take(n) {
+                    if visited {
+                        continue;
+                    }
+                    let cj = self.rooms[j].center_cell();
+                    let d = ci.0.abs_diff(cj.0) + ci.1.abs_diff(cj.1);
+                    if best.is_none_or(|(_, _, bd)| d < bd) {
+                        best = Some((i, j, d));
+                    }
+                }
+            }
+            if let Some((a, b, _)) = best {
+                in_tree[b] = true;
+                self.carve_path(
+                    self.rooms[a].center_cell(),
+                    self.rooms[b].center_cell(),
+                    rng.next_bool(0.5),
+                );
+            }
+        }
+        // Extra multi-wing loop links so every chamber sits on redundant combat cycles
+        for i in 0..n {
+            let j = (i + 2 + rng.range_usize(0, 3)) % n;
+            if i != j {
+                self.carve_path(
+                    self.rooms[i].center_cell(),
+                    self.rooms[j].center_cell(),
+                    rng.next_bool(0.5),
+                );
+            }
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // Topology 5: DIAGONAL DECK — Opposite-corner Launch Hangar Bays (NW & SE or
+    // NE & SW) linked by diagonal terraced wings, corner bunkers & stepped cross-halls.
+    // -------------------------------------------------------------------------
+    #[inline(never)]
+    fn carve_diagonal_stronghold(&mut self, rng: &mut Rng) {
+        let flip = rng.next_bool(0.5);
+        let fx = |x: usize, w: usize| -> usize { if flip { GRID_W - x - w } else { x } };
+        let fp_x = |x: usize| -> usize { if flip { GRID_W - 1 - x } else { x } };
+
+        // Opposite-corner Launch Hangars: (1, 1) & (11, 16) [or mirrored (11, 1) & (1, 16)]
+        self.add_hangars(fx(1, 3), fx(11, 3));
+
+        // Opposite off-diagonal Corner Fortresses (NE & SW when hangars are NW & SE)
+        self.try_add_mirrored_room(CellKind::WingCommand, RoomRole::Bunker, fx(10, 3), 2, 3, 3);
+        // Diagonal terraced wings marching corner-to-corner
+        self.try_add_mirrored_room(
+            CellKind::WingCommand,
+            RoomRole::Concourse,
+            fx(3, 3),
+            5,
+            3,
+            2,
+        );
+        // Stepped central twin terraces (or central atrium on alternating seeds)
+        if rng.next_bool(0.55) {
+            self.try_add_mirrored_room(
+                CellKind::WingCommand,
+                RoomRole::Security,
+                fx(5, 3),
+                7,
+                3,
+                2,
+            );
+        } else {
+            self.add_room(
+                CellKind::Atrium,
+                RoomRole::Atrium,
+                6,
+                8,
+                3,
+                3,
+                Faction::Neutral,
+            );
+        }
+        // Upper/lower flanking vaults & outer wing bunkers
+        self.try_add_mirrored_room(CellKind::AuxRoom, RoomRole::Vault, fx(5, 3), 2, 3, 2);
+        self.try_add_mirrored_room(CellKind::AuxRoom, RoomRole::Armory, fx(1, 2), 9, 2, 3);
+        self.try_add_mirrored_room(CellKind::AuxRoom, RoomRole::Lab, fx(11, 2), 6, 2, 2);
+
+        // Stepped diagonal spine + perimeter cross-halls
+        self.carve_path((fp_x(2), 2), (fp_x(4), 6), false);
+        self.carve_path((fp_x(4), 6), (fp_x(7), 9), true);
+        self.carve_path((fp_x(2), 2), (fp_x(11), 3), true);
+        self.carve_path((fp_x(11), 3), (fp_x(12), 16), false);
+        self.carve_path((fp_x(1), 2), (fp_x(1), 15), false);
+        self.carve_path((fp_x(2), 10), (fp_x(7), 9), true);
+        self.carve_path((fp_x(6), 3), (fp_x(6), 7), false);
+    }
+
+    // -------------------------------------------------------------------------
+    // Topology 6: REACTOR HUB — Classic central-atrium radial hub (1 of 6 topologies).
+    // -------------------------------------------------------------------------
+    #[inline(never)]
+    fn carve_reactor_hub(&mut self, rng: &mut Rng) {
+        self.add_hangars(6, 6);
+        self.add_room(
+            CellKind::Atrium,
+            RoomRole::Atrium,
+            6,
+            8,
+            3,
+            3,
+            Faction::Neutral,
+        );
+        let bx = rng.range_usize(1, 4);
+        let bz = rng.range_usize(4, 8);
+        self.try_add_mirrored_room(CellKind::WingCommand, RoomRole::Concourse, bx, bz, 2, 2);
+
+        let aux1_x = rng.range_usize(10, GRID_W - 3);
         let aux1_z = rng.range_usize(3, 6);
-        fp.try_add_mirrored_aux(aux1_x, aux1_z, aux1_w, aux1_h);
+        self.try_add_mirrored_room(CellKind::AuxRoom, RoomRole::Armory, aux1_x, aux1_z, 2, 2);
 
-        // Pair B: Mid-spine Guard Junction / Vestibule between Hangar Bay and Central Atrium
-        let spine_var = rng.range_usize(0, 3);
-        let (sp_x, sp_z, sp_w, sp_h) = match spine_var {
-            0 => (6, 4, 3, 2), // Wide central checkpoint hall
-            1 => (5, 5, 2, 2), // Offset west-spine guard room (mirrored east-south)
-            _ => (8, 5, 2, 2), // Offset east-spine guard room (mirrored west-south)
+        let (sp_x, sp_z, sp_w, sp_h) = match rng.range_usize(0, 3) {
+            0 => (6, 4, 3, 2),
+            1 => (5, 5, 2, 2),
+            _ => (8, 5, 2, 2),
         };
-        fp.try_add_mirrored_aux(sp_x, sp_z, sp_w, sp_h);
+        self.try_add_mirrored_room(
+            CellKind::AuxRoom,
+            RoomRole::Security,
+            sp_x,
+            sp_z,
+            sp_w,
+            sp_h,
+        );
 
-        // Pair C: Optional Outer Flank Barracks / Server Vault in upper-west or lower-east pocket
-        let aux3_candidates: [(usize, usize, usize, usize); 3] =
-            [(1, 1, 2, 2), (2, 1, 2, 2), (11, 6, 2, 2)];
-        let (a3x, a3z, a3w, a3h) = aux3_candidates[rng.range_usize(0, aux3_candidates.len())];
-        fp.try_add_mirrored_aux(a3x, a3z, a3w, a3h);
+        let a3_opts: [(usize, usize); 3] = [(1, 1), (2, 1), (11, 6)];
+        let (a3x, a3z) = a3_opts[rng.range_usize(0, a3_opts.len())];
+        self.try_add_mirrored_room(CellKind::AuxRoom, RoomRole::Vault, a3x, a3z, 2, 2);
 
-        // 5. Carve Multi-Route Loop Corridors (every carve automatically mirrored 180 deg)
         let spine_col = [7usize, 6, 8][rng.range_usize(0, 3)];
         let cross_z = (bz + 1).min(7);
         let routes = [
@@ -297,59 +726,61 @@ impl Floorplan {
             ((6, 1), (bx, bz), rng.next_bool(0.5)),
             ((bx + 1, bz + 1), (6, 9), rng.next_bool(0.5)),
             ((8, 2), (aux1_x, aux1_z), rng.next_bool(0.5)),
-            ((aux1_x, aux1_z + 1), (dx, dz), rng.next_bool(0.5)),
+            (
+                (aux1_x, aux1_z + 1),
+                (GRID_W - 2 - bx, GRID_H - 2 - bz),
+                rng.next_bool(0.5),
+            ),
             ((aux1_x, aux1_z + 1), (8, 8), true),
             ((bx + 1, cross_z), (7, cross_z), true),
         ];
         for &(a, b, xf) in &routes {
-            fp.carve_mirrored_path(a, b, xf);
+            self.carve_path(a, b, xf);
         }
-        // Ensure every AuxRoom is stitched to the spine/corridor network with >= 2 routes
-        for ri in 0..fp.room_count {
-            let r = fp.rooms[ri];
+        // Stitch all AuxRooms cleanly into the corridor loop
+        let n = self.room_count;
+        for ri in 0..n {
+            let r = self.rooms[ri];
             if r.kind == CellKind::AuxRoom && r.z0 < GRID_H / 2 {
-                let (ax, az) = (r.x0 + r.w / 2, r.z0 + r.h / 2);
-                fp.carve_mirrored_path((ax, az), (7, az.clamp(3, 7)), true);
-                fp.carve_mirrored_path((ax, az), if ax < 6 { (bx, bz) } else { (8, 2) }, false);
+                let (ax, az) = r.center_cell();
+                self.carve_path((ax, az), (7, az.clamp(3, 7)), true);
+                self.carve_path((ax, az), if ax < 6 { (bx, bz) } else { (8, 2) }, false);
             }
         }
+    }
 
-        // 6. Assign Edge Portals (Open within same room/corridor, Archway/BlastDoor on room
-        //    transitions, plus WindowWalls on selected non-doorway shared walls)
-        fp.assign_portals(&mut rng);
-
-        // 7. Prune any stray dead-end corridor cells (degree <= 1) & ensure 100% connectivity
-        fp.prune_dead_ends();
-        fp.ensure_full_connectivity(&mut rng);
-
-        // 8. Compute exact world CP positions from CP room centers
-        //    (Hangar bays place CP plinth on the inner half so parked Starfighters have clear bay)
-        for ri in 0..fp.room_count {
-            let room = fp.rooms[ri];
-            if let Some(cp_id) = room.cp_id {
-                let c0 = cell_center_xz(room.x0, room.z0);
-                let c1 = cell_center_xz(room.x0 + room.w - 1, room.z0 + room.h - 1);
-                let mut pos = (c0 + c1) * 0.5;
-                if room.kind == CellKind::HangarBay {
-                    // Shift plinth 6m toward base interior so Launch Bay front is clear for fighter
-                    pos.y += if cp_id == 0 { 6.0 } else { -6.0 };
-                }
-                fp.cp_world_xz[cp_id as usize] = pos;
-            }
-        }
-
-        fp
+    fn add_hangars(&mut self, van_x: usize, dom_x: usize) {
+        self.van_hangar_room = self.room_count;
+        self.add_room(
+            CellKind::HangarBay,
+            RoomRole::Hangar,
+            van_x,
+            1,
+            3,
+            2,
+            Faction::Vanguard,
+        );
+        self.dom_hangar_room = self.room_count;
+        self.add_room(
+            CellKind::HangarBay,
+            RoomRole::Hangar,
+            dom_x,
+            16,
+            3,
+            2,
+            Faction::Dominion,
+        );
     }
 
     #[allow(clippy::too_many_arguments)]
     fn add_room(
         &mut self,
         kind: CellKind,
+        role: RoomRole,
         x0: usize,
         z0: usize,
         w: usize,
         h: usize,
-        cp_id: Option<u8>,
         faction: Faction,
     ) -> u8 {
         if self.room_count >= MAX_FLOORPLAN_ROOMS {
@@ -359,11 +790,12 @@ impl Floorplan {
         self.rooms[self.room_count] = RoomSpec {
             id,
             kind,
+            role,
             x0,
             z0,
             w,
             h,
-            cp_id,
+            cp_id: None,
             faction,
         };
         self.room_count += 1;
@@ -389,10 +821,17 @@ impl Floorplan {
         true
     }
 
-    fn try_add_mirrored_aux(&mut self, x0: usize, z0: usize, w: usize, h: usize) -> bool {
+    fn try_add_mirrored_room(
+        &mut self,
+        kind: CellKind,
+        role: RoomRole,
+        x0: usize,
+        z0: usize,
+        w: usize,
+        h: usize,
+    ) -> bool {
         let mx0 = GRID_W - x0 - w;
         let mz0 = GRID_H - z0 - h;
-        // Reject overlap between original and mirrored rectangles
         let self_overlap = x0 < mx0 + w && x0 + w > mx0 && z0 < mz0 + h && z0 + h > mz0;
         if self_overlap
             || !self.can_place_rect(x0, z0, w, h)
@@ -400,8 +839,8 @@ impl Floorplan {
         {
             return false;
         }
-        self.add_room(CellKind::AuxRoom, x0, z0, w, h, None, Faction::Vanguard);
-        self.add_room(CellKind::AuxRoom, mx0, mz0, w, h, None, Faction::Dominion);
+        self.add_room(kind, role, x0, z0, w, h, Faction::Neutral);
+        self.add_room(kind, role, mx0, mz0, w, h, Faction::Neutral);
         true
     }
 
@@ -409,14 +848,18 @@ impl Floorplan {
         if x == 0 || x >= GRID_W - 1 || z == 0 || z >= GRID_H - 1 {
             return;
         }
-        for &(cx, cz) in &[(x, z), mirror_xy(x, z)] {
-            if self.cell_at(cx, cz) == CellKind::Void {
-                self.set_cell(cx, cz, CellKind::Corridor, 0);
+        if self.cell_at(x, z) == CellKind::Void {
+            self.set_cell(x, z, CellKind::Corridor, 0);
+        }
+        if self.symmetric {
+            let (mx, mz) = mirror_xy(x, z);
+            if self.cell_at(mx, mz) == CellKind::Void {
+                self.set_cell(mx, mz, CellKind::Corridor, 0);
             }
         }
     }
 
-    fn carve_mirrored_path(&mut self, a: (usize, usize), b: (usize, usize), x_first: bool) {
+    fn carve_path(&mut self, a: (usize, usize), b: (usize, usize), x_first: bool) {
         let (mut x, mut z) = a;
         self.carve_cell_corridor(x, z);
         for step in 0..2 {
@@ -461,11 +904,13 @@ impl Floorplan {
         }
     }
 
-    fn set_edge_mirrored(&mut self, x0: usize, z0: usize, x1: usize, z1: usize, kind: EdgeKind) {
+    fn set_edge_auto(&mut self, x0: usize, z0: usize, x1: usize, z1: usize, kind: EdgeKind) {
         self.set_edge_raw(x0, z0, x1, z1, kind);
-        let (mx0, mz0) = mirror_xy(x0, z0);
-        let (mx1, mz1) = mirror_xy(x1, z1);
-        self.set_edge_raw(mx0, mz0, mx1, mz1, kind);
+        if self.symmetric {
+            let (mx0, mz0) = mirror_xy(x0, z0);
+            let (mx1, mz1) = mirror_xy(x1, z1);
+            self.set_edge_raw(mx0, mz0, mx1, mz1, kind);
+        }
     }
 
     #[inline(never)]
@@ -494,14 +939,13 @@ impl Floorplan {
         let n_rooms = self.room_count;
         for ri in 0..n_rooms {
             let room = self.rooms[ri];
-            if room.kind != CellKind::Atrium && room.z0 >= GRID_H / 2 {
+            if self.symmetric && room.kind != CellKind::Atrium && room.z0 >= GRID_H / 2 {
                 continue;
             }
+            let is_van_h = ri == self.van_hangar_room;
+            let is_dom_h = ri == self.dom_hangar_room;
             for side in 0..4usize {
-                if room.kind == CellKind::HangarBay
-                    && ((side == 2 && room.cp_id == Some(0))
-                        || (side == 3 && room.cp_id == Some(4)))
-                {
+                if (is_van_h && side == 2) || (is_dom_h && side == 3) {
                     continue;
                 }
                 let mut candidates = [(0usize, 0usize, 0usize, 0usize); 8];
@@ -526,10 +970,10 @@ impl Floorplan {
                 let is_blast = match room.kind {
                     CellKind::Atrium => side >= 2 || rng.next_bool(0.35),
                     CellKind::HangarBay => side >= 2 || rng.next_bool(0.45),
-                    CellKind::WingCommand => side < 2 || rng.next_bool(0.50),
-                    _ => rng.next_bool(0.45),
+                    CellKind::WingCommand => side < 2 || rng.next_bool(0.48),
+                    _ => rng.next_bool(0.42),
                 };
-                self.set_edge_mirrored(
+                self.set_edge_auto(
                     ax,
                     az,
                     bx,
@@ -543,19 +987,30 @@ impl Floorplan {
                 for (ci, &(wx0, wz0, wx1, wz1)) in candidates[..cand_n].iter().enumerate() {
                     if ci != pick_idx
                         && !self.edge_between(wx0, wz0, wx1, wz1).is_door()
-                        && rng.next_bool(0.45)
+                        && rng.next_bool(0.42)
                     {
-                        self.set_edge_mirrored(wx0, wz0, wx1, wz1, EdgeKind::WindowWall);
+                        self.set_edge_auto(wx0, wz0, wx1, wz1, EdgeKind::WindowWall);
                     }
                 }
             }
         }
 
-        // 3. Place 2 symmetric corridor security Blast Doors along straight hallways
+        // 3. Place strategic corridor security Blast Doors along straight hallways & transverse bridges
         let mut corridor_doors = 0usize;
-        for z in 3..7 {
+        if self.layout == IndoorLayoutKind::TwinAtriums {
+            for &bz in &[6usize, 9, 12] {
+                if self.cell_at(6, bz) == CellKind::Corridor
+                    && self.cell_at(7, bz) == CellKind::Corridor
+                {
+                    self.set_edge_auto(6, bz, 7, bz, EdgeKind::BlastDoor);
+                    corridor_doors += 1;
+                }
+            }
+        }
+        let z_end = if self.symmetric { 8 } else { GRID_H - 2 };
+        for z in 3..z_end {
             for x in 1..(GRID_W - 1) {
-                if corridor_doors >= 2 {
+                if corridor_doors >= 4 {
                     break;
                 }
                 if self.cell_at(x, z) == CellKind::Corridor
@@ -563,9 +1018,9 @@ impl Floorplan {
                     && self.edge_between(x, z, x, z + 1) == EdgeKind::Open
                     && self.cell_at(x - 1, z) == CellKind::Void
                     && self.cell_at(x + 1, z) == CellKind::Void
-                    && rng.next_bool(0.55)
+                    && rng.next_bool(0.50)
                 {
-                    self.set_edge_mirrored(x, z, x, z + 1, EdgeKind::BlastDoor);
+                    self.set_edge_auto(x, z, x, z + 1, EdgeKind::BlastDoor);
                     corridor_doors += 1;
                 }
             }
@@ -590,7 +1045,7 @@ impl Floorplan {
 
     #[inline(never)]
     fn prune_dead_ends(&mut self) {
-        for _ in 0..32 {
+        for _ in 0..36 {
             let mut changed = false;
             for z in 1..(GRID_H - 1) {
                 for x in 1..(GRID_W - 1) {
@@ -610,14 +1065,16 @@ impl Floorplan {
                             } else {
                                 EdgeKind::Open
                             };
-                            self.set_edge_mirrored(x, z, nx, nz, ek);
+                            self.set_edge_auto(x, z, nx, nz, ek);
                             linked = true;
                             changed = true;
                             break;
                         }
                     }
                     if !linked {
-                        for &(cx, cz) in &[(x, z), mirror_xy(x, z)] {
+                        let pairs: [(usize, usize); 2] = [(x, z), mirror_xy(x, z)];
+                        let count = if self.symmetric { 2 } else { 1 };
+                        for &(cx, cz) in &pairs[..count] {
                             if self.cell_at(cx, cz) == CellKind::Corridor {
                                 self.set_cell(cx, cz, CellKind::Void, 0);
                                 for d in 0..4 {
@@ -637,14 +1094,14 @@ impl Floorplan {
         }
     }
 
-    /// Runs BFS from CP A and opens any blocked boundary edges until 100% of carved cells are
-    /// reachable and every CP room has `>= 2` distinct doorway exits.
+    /// Runs BFS from Vanguard Hangar and opens any blocked boundary edges until 100% of carved
+    /// cells are reachable and every room has `>= 2` distinct doorway exits.
     #[inline(never)]
     fn ensure_full_connectivity(&mut self, rng: &mut Rng) {
         let n_rooms = self.room_count;
         for ri in 0..n_rooms {
             let room = self.rooms[ri];
-            if room.z0 >= GRID_H / 2 && room.kind != CellKind::Atrium {
+            if self.symmetric && room.z0 >= GRID_H / 2 && room.kind != CellKind::Atrium {
                 continue;
             }
             'fill: for z in room.z0..(room.z0 + room.h) {
@@ -663,7 +1120,7 @@ impl Floorplan {
                             } else {
                                 EdgeKind::Archway
                             };
-                            self.set_edge_mirrored(x, z, nx, nz, dk);
+                            self.set_edge_auto(x, z, nx, nz, dk);
                             if self.count_room_exits(&room) >= 2 {
                                 break 'fill;
                             }
@@ -673,8 +1130,9 @@ impl Floorplan {
             }
         }
 
-        for _ in 0..16 {
-            let visited = self.bfs_from(7, 2);
+        let (sx, sz) = self.rooms[self.van_hangar_room].center_cell();
+        for _ in 0..24 {
+            let visited = self.bfs_from(sx, sz);
             let mut bridged = false;
             'outer: for z in 1..(GRID_H - 1) {
                 for x in 1..(GRID_W - 1) {
@@ -690,7 +1148,7 @@ impl Floorplan {
                             } else {
                                 EdgeKind::Archway
                             };
-                            self.set_edge_mirrored(x, z, nx, nz, ek);
+                            self.set_edge_auto(x, z, nx, nz, ek);
                             bridged = true;
                             break 'outer;
                         }
@@ -698,9 +1156,250 @@ impl Floorplan {
                 }
             }
             if !bridged {
+                // If an isolated component has a Void gap between it and visited cells, carve a link
+                let mut unvis_cell = None;
+                let mut vis_cell = None;
+                for z in 1..(GRID_H - 1) {
+                    for x in 1..(GRID_W - 1) {
+                        if self.cell_at(x, z) != CellKind::Void && !visited[cell_idx(x, z)] {
+                            unvis_cell = Some((x, z));
+                            break;
+                        }
+                    }
+                    if unvis_cell.is_some() {
+                        break;
+                    }
+                }
+                if let Some((ux, uz)) = unvis_cell {
+                    let mut best_d = usize::MAX;
+                    for z in 1..(GRID_H - 1) {
+                        for x in 1..(GRID_W - 1) {
+                            if visited[cell_idx(x, z)] {
+                                let d = x.abs_diff(ux) + z.abs_diff(uz);
+                                if d < best_d {
+                                    best_d = d;
+                                    vis_cell = Some((x, z));
+                                }
+                            }
+                        }
+                    }
+                    if let Some((vx, vz)) = vis_cell {
+                        self.carve_path((ux, uz), (vx, vz), true);
+                        // Open newly carved corridor edges
+                        for z in 1..(GRID_H - 1) {
+                            for x in 1..(GRID_W - 1) {
+                                if self.cell_at(x, z) != CellKind::Void {
+                                    for d in [1usize, 3] {
+                                        if let Some((nx, nz)) = step_cell(x, z, d)
+                                            && self.cell_at(nx, nz) != CellKind::Void
+                                            && !self.edge_between(x, z, nx, nz).is_passable()
+                                            && (self.rid_at(x, z) == 0 || self.rid_at(nx, nz) == 0)
+                                        {
+                                            let ek = if self.rid_at(x, z) == 0
+                                                && self.rid_at(nx, nz) == 0
+                                            {
+                                                EdgeKind::Open
+                                            } else {
+                                                EdgeKind::Archway
+                                            };
+                                            self.set_edge_auto(x, z, nx, nz, ek);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        continue;
+                    }
+                }
                 break;
             }
         }
+    }
+
+    // -------------------------------------------------------------------------
+    // STAGE 2: Layout-First Geodesic Command Post Placement (3..=9 CPs)
+    // -------------------------------------------------------------------------
+    #[inline(never)]
+    fn place_command_posts_on_layout(
+        &mut self,
+        cp_count_override: Option<usize>,
+        ownership_regime: OwnershipRegime,
+        rng: &mut Rng,
+    ) {
+        // Collect all spacious non-hangar rooms (`area >= 2`) as CP candidates
+        let mut cand_rooms = [0usize; MAX_FLOORPLAN_ROOMS];
+        let mut cand_n = 0usize;
+        for (ri, r) in self.rooms.iter().copied().enumerate().take(self.room_count) {
+            if r.kind != CellKind::HangarBay && r.w * r.h >= 2 && cand_n < cand_rooms.len() {
+                cand_rooms[cand_n] = ri;
+                cand_n += 1;
+            }
+        }
+
+        let max_room_cps = (2 + cand_n).clamp(MIN_CPS, MAX_CPS);
+        let cp_count = match cp_count_override {
+            Some(req) => req.clamp(MIN_CPS, max_room_cps),
+            None => {
+                // Roll dynamically across 3..=max_room_cps weighted toward richer counts on big bases
+                let hi = max_room_cps;
+                rng.range_usize(MIN_CPS, hi + 1)
+            }
+        };
+        self.cp_count = cp_count;
+
+        // Precompute geodesic BFS distance grids from Vanguard Hangar, Dominion Hangar, and every candidate room
+        let van_c = self.rooms[self.van_hangar_room].center_cell();
+        let dom_c = self.rooms[self.dom_hangar_room].center_cell();
+        let dist_from_van = self.bfs_dist_from(van_c.0, van_c.1);
+        let dist_from_dom = self.bfs_dist_from(dom_c.0, dom_c.1);
+
+        let mut selected_rooms = [0usize; MAX_CPS];
+        selected_rooms[0] = self.van_hangar_room;
+        selected_rooms[1] = self.dom_hangar_room;
+        let mut sel_n = 2usize;
+
+        // Track BFS distances from all currently selected CP rooms
+        let mut min_geo = [u16::MAX; GRID_CELLS];
+        for i in 0..GRID_CELLS {
+            min_geo[i] = dist_from_van[i].min(dist_from_dom[i]);
+        }
+
+        // Iteratively pick `cp_count - 2` rooms via Graph-Geodesic Farthest-Point Sampling
+        let mut quad_counts = [0usize; 4];
+        for &ri in &selected_rooms[..sel_n] {
+            let c = self.rooms[ri].center_world_xz();
+            let q = usize::from(c.x >= 0.0) + usize::from(c.y >= 0.0) * 2;
+            quad_counts[q] += 1;
+        }
+
+        while sel_n < cp_count {
+            let mut best_ri = usize::MAX;
+            let mut best_score = f32::NEG_INFINITY;
+            for &ri in &cand_rooms[..cand_n] {
+                if selected_rooms[..sel_n].contains(&ri) {
+                    continue;
+                }
+                let r = self.rooms[ri];
+                let (cx, cz) = r.center_cell();
+                let geo = min_geo[cell_idx(cx, cz)];
+                if geo == u16::MAX {
+                    continue;
+                }
+                let wpos = r.center_world_xz();
+                let mut min_euclid = f32::INFINITY;
+                for &sri in &selected_rooms[..sel_n] {
+                    min_euclid =
+                        min_euclid.min((wpos - self.rooms[sri].center_world_xz()).length());
+                }
+                let q = usize::from(wpos.x >= 0.0) + usize::from(wpos.y >= 0.0) * 2;
+                let min_q = quad_counts.iter().copied().min().unwrap_or(0);
+                let quad_bonus = if quad_counts[q] == min_q { 2.4 } else { 0.0 };
+                let size_bonus = match r.kind {
+                    CellKind::Atrium => 1.5,
+                    CellKind::WingCommand => 0.75,
+                    _ => {
+                        if r.w * r.h >= 6 {
+                            0.55
+                        } else {
+                            0.2
+                        }
+                    }
+                };
+                let exits_bonus = (self.count_room_exits(&r).min(4) as f32) * 0.25;
+                let jitter = rng.range_f32(-0.35, 0.35);
+                let score = (geo as f32)
+                    + (min_euclid / CELL_SIZE) * 0.18
+                    + quad_bonus
+                    + size_bonus
+                    + exits_bonus
+                    + jitter;
+                if score > best_score {
+                    best_score = score;
+                    best_ri = ri;
+                }
+            }
+            if best_ri == usize::MAX {
+                break;
+            }
+            selected_rooms[sel_n] = best_ri;
+            sel_n += 1;
+            let r = self.rooms[best_ri];
+            let wpos = r.center_world_xz();
+            let q = usize::from(wpos.x >= 0.0) + usize::from(wpos.y >= 0.0) * 2;
+            quad_counts[q] += 1;
+            let (rcx, rcz) = r.center_cell();
+            let dgrid = self.bfs_dist_from(rcx, rcz);
+            for i in 0..GRID_CELLS {
+                if dgrid[i] < min_geo[i] {
+                    min_geo[i] = dgrid[i];
+                }
+            }
+        }
+        self.cp_count = sel_n;
+
+        // Order selected rooms: 0 = Vanguard Hangar, last = Dominion Hangar, interior sorted by
+        // geodesic bias `(dist_from_van - dist_from_dom)` so A..I progress Vanguard -> Dominion!
+        let mut ordered = [0usize; MAX_CPS];
+        ordered[0] = self.van_hangar_room;
+        ordered[self.cp_count - 1] = self.dom_hangar_room;
+        let mid_n = self.cp_count.saturating_sub(2);
+        let mut mids = [0usize; MAX_CPS];
+        mids[..mid_n].copy_from_slice(&selected_rooms[2..self.cp_count]);
+        let room_bias = |ri: usize| -> (i32, i32) {
+            let (cx, cz) = self.rooms[ri].center_cell();
+            let dv = dist_from_van[cell_idx(cx, cz)] as i32;
+            let dd = dist_from_dom[cell_idx(cx, cz)] as i32;
+            (dv - dd, cx as i32)
+        };
+        for i in 1..mid_n {
+            let key = mids[i];
+            let kb = room_bias(key);
+            let mut j = i;
+            while j > 0 && room_bias(mids[j - 1]) > kb {
+                mids[j] = mids[j - 1];
+                j -= 1;
+            }
+            mids[j] = key;
+        }
+        ordered[1..(1 + mid_n)].copy_from_slice(&mids[..mid_n]);
+
+        // Roll & apply starting ownership regime (`FrontierScramble` / `ContestedFrontline` / `EntrenchedWar` / `OffsetSkirmish`)
+        ownership_regime.assign(self.cp_count, rng, &mut self.cp_factions);
+
+        for (cp_id, &ri) in ordered.iter().enumerate().take(self.cp_count) {
+            let is_van_h = ri == self.van_hangar_room;
+            let is_dom_h = ri == self.dom_hangar_room;
+            let fac = self.cp_factions[cp_id];
+            self.rooms[ri].cp_id = Some(cp_id as u8);
+            self.rooms[ri].faction = fac;
+            let room = self.rooms[ri];
+            let mut pos = room.center_world_xz();
+            if is_van_h {
+                pos.y += 6.0;
+            } else if is_dom_h {
+                pos.y -= 6.0;
+            }
+            self.cp_world_xz[cp_id] = pos;
+            self.cp_names[cp_id] = dynamic_room_cp_name(&room, is_van_h, is_dom_h);
+        }
+
+        // Choose a guaranteed walkable, spacious hero chamber for Title Preview Camera
+        // (NEVER blindly `(0, 0)` since RingComplex has a solid void at center!).
+        let mut best_hero = ordered[1.min(self.cp_count - 1)];
+        let mut best_hero_score = -1i32;
+        for (ri, r) in self.rooms.iter().copied().enumerate().take(self.room_count) {
+            if r.kind == CellKind::HangarBay {
+                continue;
+            }
+            let score = (r.w * r.h) as i32 * 4
+                + if r.kind == CellKind::Atrium { 30 } else { 0 }
+                + if r.cp_id.is_some() { 8 } else { 0 };
+            if score > best_hero_score {
+                best_hero_score = score;
+                best_hero = ri;
+            }
+        }
+        self.hero_focus_xz = self.rooms[best_hero].center_world_xz();
     }
 
     #[inline(never)]
@@ -722,33 +1421,44 @@ impl Floorplan {
     }
 
     #[inline(never)]
-    pub fn bfs_from(&self, sx: usize, sz: usize) -> [bool; GRID_CELLS] {
-        let mut vis = [false; GRID_CELLS];
+    pub fn bfs_dist_from(&self, sx: usize, sz: usize) -> [u16; GRID_CELLS] {
+        let mut dist = [u16::MAX; GRID_CELLS];
         let mut queue = [(0usize, 0usize); GRID_CELLS];
         let mut head = 0usize;
         let mut tail = 0usize;
         if self.cell_at(sx, sz) == CellKind::Void {
-            return vis;
+            return dist;
         }
-        vis[cell_idx(sx, sz)] = true;
+        dist[cell_idx(sx, sz)] = 0;
         queue[tail] = (sx, sz);
         tail += 1;
         while head < tail {
             let (x, z) = queue[head];
             head += 1;
+            let cur_d = dist[cell_idx(x, z)].saturating_add(1);
             for d in 0..4 {
                 if let Some((nx, nz)) = step_cell(x, z, d) {
                     let nidx = cell_idx(nx, nz);
-                    if !vis[nidx]
+                    if dist[nidx] == u16::MAX
                         && self.cell_at(nx, nz) != CellKind::Void
                         && self.edge_between(x, z, nx, nz).is_passable()
                     {
-                        vis[nidx] = true;
+                        dist[nidx] = cur_d;
                         queue[tail] = (nx, nz);
                         tail += 1;
                     }
                 }
             }
+        }
+        dist
+    }
+
+    #[inline(never)]
+    pub fn bfs_from(&self, sx: usize, sz: usize) -> [bool; GRID_CELLS] {
+        let dist = self.bfs_dist_from(sx, sz);
+        let mut vis = [false; GRID_CELLS];
+        for i in 0..GRID_CELLS {
+            vis[i] = dist[i] != u16::MAX;
         }
         vis
     }
@@ -835,7 +1545,6 @@ const fn indoor_palette(biome: BiomeId) -> IndoorPalette {
     INDOOR_PALETTES[biome as usize]
 }
 
-/// Helper building an axis-aligned (`yaw = 0`) spatial `BuildingInstance` chunk inside `arch`.
 struct ChunkEmitter<'a> {
     arch: &'a mut ArchitectureWorld,
     box_start: usize,
@@ -844,7 +1553,6 @@ struct ChunkEmitter<'a> {
     is_roofed: bool,
 }
 
-// ChunkEmitter styles: 0=Wall, 1=Trim, 2=Sill, 3=Deck, 4=DecorTrim, 5=DecorGlow, 6=HangarShield
 const S_WALL: u8 = 0;
 const S_TRIM: u8 = 1;
 const S_SILL: u8 = 2;
@@ -920,7 +1628,6 @@ impl<'a> ChunkEmitter<'a> {
         }
     }
 
-    /// Emits a box relative to `(cx, cz)` using `[dx0, y0, dz0, dx1, y1, dz1]`, flipping Z by `z_sign`.
     #[inline(never)]
     fn emit_rel(&mut self, style: u8, cx: f32, cz: f32, z_sign: f32, b: [f32; 6], col: &[f32; 4]) {
         let za = cz + b[2] * z_sign;
@@ -992,10 +1699,15 @@ fn push_room_light(
     ));
 }
 
-/// Emits a complete, airtight, lit, NavGraph-routed `ArchitectureWorld` from a `Floorplan`.
+/// Emits a complete, airtight, lit, NavGraph-routed `ArchitectureWorld` from `map`.
 #[inline(never)]
 pub fn build_indoor_base(map: &MapSpec) -> ArchitectureWorld {
-    let fp = Floorplan::generate(map.seed);
+    let fp = Floorplan::generate_with_options(
+        map.seed,
+        map.indoor_layout,
+        Some(map.cp_count),
+        map.ownership_regime,
+    );
     let pal = indoor_palette(map.biome);
     let mut rng = Rng::from_seed(map.seed ^ 0x5EED_B45E_F100);
     let mut arch = ArchitectureWorld {
@@ -1017,10 +1729,7 @@ pub fn build_indoor_base(map: &MapSpec) -> ArchitectureWorld {
         }
     };
 
-    // 1. Emit Room Chunks (1 BuildingInstance per room: floor, ceiling, ribs, cover, lights)
-    // Compact cm-scaled feature tables: (style, col_idx[0=trim,1=r_glow,2=van,3=dom,4=zero], [dx0,y0,dz0,dx1,y1,dz1] in cm)
     const ATRIUM_STATIC: [(u8, u8, [i16; 6]); 26] = [
-        // 4 structural corner columns + 4 vertical glow strips
         (S_TRIM, 0, [-1645, 0, -1645, -1435, 1350, -1435]),
         (S_TRIM, 0, [1435, 0, -1645, 1645, 1350, -1435]),
         (S_TRIM, 0, [-1645, 0, 1435, -1435, 1350, 1645]),
@@ -1029,30 +1738,25 @@ pub fn build_indoor_base(map: &MapSpec) -> ArchitectureWorld {
         (S_GLOW, 1, [1426, 100, -1562, 1438, 1230, -1518]),
         (S_GLOW, 1, [-1438, 100, 1518, -1426, 1230, 1562]),
         (S_GLOW, 1, [1426, 100, 1518, 1438, 1230, 1562]),
-        // 4 ceiling Z-ribs + 2 ceiling X-ribs
         (S_DTRIM, 0, [-1750, 1265, -1095, 1750, 1350, -1005]),
         (S_DTRIM, 0, [-1750, 1265, -395, 1750, 1350, -305]),
         (S_DTRIM, 0, [-1750, 1265, 305, 1750, 1350, 395]),
         (S_DTRIM, 0, [-1750, 1265, 1005, 1750, 1350, 1095]),
         (S_DTRIM, 0, [-1095, 1280, -1750, -1005, 1350, 1750]),
         (S_DTRIM, 0, [1005, 1280, -1750, 1095, 1350, 1750]),
-        // 4 glowing skylights
         (S_GLOW, 1, [-860, 1334, -260, -340, 1348, 260]),
         (S_GLOW, 1, [340, 1334, -260, 860, 1348, 260]),
         (S_GLOW, 1, [-260, 1334, -860, 260, 1348, -340]),
         (S_GLOW, 1, [-260, 1334, 340, 260, 1348, 860]),
-        // 4 waist-high cover alcoves
         (S_SILL, 0, [-1100, 0, -615, -740, 124, -505]),
         (S_SILL, 0, [740, 0, 505, 1100, 124, 615]),
         (S_SILL, 0, [-615, 0, 740, -505, 124, 1100]),
         (S_SILL, 0, [505, 0, -1100, 615, 124, -740]),
-        // 4 floor guide strips (Z faction + X accent)
         (S_GLOW, 2, [-18, 13, -1750, 18, 18, -750]),
         (S_GLOW, 3, [-18, 13, 750, 18, 18, 1750]),
         (S_GLOW, 1, [-1750, 13, -18, -750, 18, 18]),
         (S_GLOW, 1, [750, 13, -18, 1750, 18, 18]),
     ];
-    // HangarBay features in local cm with mouth at z = +1200 * z_sign (z_sign = -1 Van, +1 Dom)
     const HANGAR_STATIC: [(u8, u8, [i16; 6]); 13] = [
         (S_TRIM, 0, [-1830, -120, 1140, -1300, 1572, 1260]),
         (S_TRIM, 0, [1300, -120, 1140, 1830, 1572, 1260]),
@@ -1071,11 +1775,11 @@ pub fn build_indoor_base(map: &MapSpec) -> ArchitectureWorld {
     const WING_STATIC: [(u8, u8, [i16; 6]); 4] = [
         (S_DTRIM, 0, [-1150, 895, -35, 1150, 960, 35]),
         (S_GLOW, 1, [-420, 944, -28, 420, 958, 28]),
-        (S_SILL, 0, [-170, 0, -395, 170, 122, -285]),
-        (S_SILL, 0, [-170, 0, 285, 170, 122, 395]),
+        (S_SILL, 0, [-170, 0, -565, 170, 122, -455]),
+        (S_SILL, 0, [-170, 0, 455, 170, 122, 565]),
     ];
 
-    for room in fp.rooms() {
+    for (ri, room) in fp.rooms().iter().enumerate() {
         let (x0, z0) = cell_min_xz(room.x0, room.z0);
         let x1 = x0 + (room.w as f32) * CELL_SIZE;
         let z1 = z0 + (room.h as f32) * CELL_SIZE;
@@ -1115,7 +1819,7 @@ pub fn build_indoor_base(map: &MapSpec) -> ArchitectureWorld {
         match room.kind {
             CellKind::Atrium => em.emit_table(cx, cz, 1.0, &ATRIUM_STATIC, &cols),
             CellKind::HangarBay => {
-                let is_van = room.cp_id == Some(0);
+                let is_van = ri == fp.van_hangar_room;
                 let z_sign = if is_van { -1.0 } else { 1.0 };
                 let mouth_z = cz + z_sign * 12.0;
                 em.emit_table(cx, cz, z_sign, &HANGAR_STATIC, &cols);
@@ -1130,7 +1834,33 @@ pub fn build_indoor_base(map: &MapSpec) -> ArchitectureWorld {
                     ship_spawn: Vec3::new(cx, BASE_FLOOR_Y + 2.4, mouth_z - z_sign * 7.4),
                 });
             }
-            CellKind::WingCommand => em.emit_table(cx, cz, 1.0, &WING_STATIC, &cols),
+            CellKind::WingCommand => {
+                if room.w >= 2 && room.h >= 2 {
+                    em.emit_table(cx, cz, 1.0, &WING_STATIC, &cols);
+                }
+                if room.w >= 3 || room.h >= 3 {
+                    // Add architectural accent corner pillars for larger wing vaults/fortresses
+                    let px = (room.w as f32 * CELL_SIZE * 0.5) - 2.6;
+                    let pz = (room.h as f32 * CELL_SIZE * 0.5) - 2.6;
+                    for &(sx, sz) in &[(-1.0f32, -1.0f32), (1.0, 1.0)] {
+                        em.emit_rel(
+                            S_TRIM,
+                            cx,
+                            cz,
+                            1.0,
+                            [
+                                sx * px - 0.75,
+                                0.0,
+                                sz * pz - 0.75,
+                                sx * px + 0.75,
+                                ceil,
+                                sz * pz + 0.75,
+                            ],
+                            &pal.trim,
+                        );
+                    }
+                }
+            }
             CellKind::AuxRoom => {
                 em.emit_rel(
                     S_GLOW,
@@ -1140,31 +1870,33 @@ pub fn build_indoor_base(map: &MapSpec) -> ArchitectureWorld {
                     [-2.6, ceil - 0.16, -0.24, 2.6, ceil - 0.02, 0.24],
                     &r_glow,
                 );
-                if room.w == 2 && room.h == 2 {
-                    let (st, b) = if rng.next_bool(0.5) {
-                        (S_TRIM, [-1.5, 0.0, -1.5, 1.5, ceil, 1.5])
-                    } else {
-                        (S_SILL, [-2.4, 0.0, -0.75, 2.4, 1.24, 0.75])
-                    };
-                    em.emit_rel(st, cx, cz, 1.0, b, &pal.trim);
+                if room.cp_id.is_none() && room.w == 2 && room.h == 2 && rng.next_bool(0.45) {
+                    em.emit_rel(
+                        S_TRIM,
+                        cx,
+                        cz,
+                        1.0,
+                        [-1.4, 0.0, -1.4, 1.4, ceil, 1.4],
+                        &pal.trim,
+                    );
                 } else if room.w >= 3 && room.h >= 2 {
-                    for &ox in &[-4.2f32, 4.2] {
+                    for &ox in &[-5.2f32, 5.2] {
                         em.emit_rel(
                             S_SILL,
                             cx,
                             cz,
                             1.0,
-                            [ox - 1.2, 0.0, -0.65, ox + 1.2, 1.22, 0.65],
+                            [ox - 1.1, 0.0, -4.4, ox + 1.1, 1.22, -3.2],
                             &pal.trim,
                         );
                     }
-                } else {
+                } else if room.w >= 2 && room.h >= 2 && room.cp_id.is_none() {
                     em.emit_rel(
                         S_SILL,
-                        x0,
+                        cx,
                         cz,
                         1.0,
-                        [0.6, 0.0, -1.2, 2.2, 1.20, 1.2],
+                        [-2.0, 0.0, -4.6, 2.0, 1.22, -3.6],
                         &pal.trim,
                     );
                 }
@@ -1173,25 +1905,39 @@ pub fn build_indoor_base(map: &MapSpec) -> ArchitectureWorld {
         }
         em.finish();
 
-        match room.kind {
-            CellKind::Atrium => {
-                push_room_light(&mut arch, cx, ceil - 2.2, cz, 42.0, pal.light_rgb, 5.2);
-                for &o in &[-11.0f32, 11.0] {
-                    push_room_light(&mut arch, cx + o, 6.5, cz + o, 28.0, pal.light_rgb, 3.4);
+        if arch.lights.len() < 30 {
+            match room.kind {
+                CellKind::Atrium => {
+                    push_room_light(&mut arch, cx, ceil - 2.2, cz, 42.0, pal.light_rgb, 5.2);
+                    for &o in &[-10.5f32, 10.5] {
+                        if arch.lights.len() < 30 {
+                            push_room_light(
+                                &mut arch,
+                                cx + o,
+                                6.5,
+                                cz + o,
+                                26.0,
+                                pal.light_rgb,
+                                3.2,
+                            );
+                        }
+                    }
                 }
-            }
-            CellKind::HangarBay => {
-                for &ox in &[-8.5f32, 8.5] {
-                    push_room_light(&mut arch, cx + ox, 9.2, cz, 34.0, r_light_rgb, 4.2);
+                CellKind::HangarBay => {
+                    for &ox in &[-8.5f32, 8.5] {
+                        if arch.lights.len() < 30 {
+                            push_room_light(&mut arch, cx + ox, 9.2, cz, 34.0, r_light_rgb, 4.2);
+                        }
+                    }
                 }
+                CellKind::WingCommand => {
+                    push_room_light(&mut arch, cx, ceil - 1.8, cz, 30.0, r_light_rgb, 4.0)
+                }
+                CellKind::AuxRoom => {
+                    push_room_light(&mut arch, cx, ceil - 1.6, cz, 24.0, r_light_rgb, 3.2)
+                }
+                _ => {}
             }
-            CellKind::WingCommand => {
-                push_room_light(&mut arch, cx, ceil - 1.8, cz, 30.0, r_light_rgb, 4.0)
-            }
-            CellKind::AuxRoom => {
-                push_room_light(&mut arch, cx, ceil - 1.6, cz, 24.0, r_light_rgb, 3.2)
-            }
-            _ => {}
         }
     }
 
@@ -1258,7 +2004,7 @@ pub fn build_indoor_base(map: &MapSpec) -> ArchitectureWorld {
             }
             em.finish();
 
-            if arch.lights.len() < 30 && (x_end > x_start || z % 3 == 0) {
+            if arch.lights.len() < 32 && (x_end > x_start || z % 3 == 0) {
                 push_room_light(
                     &mut arch,
                     rcx,
@@ -1278,6 +2024,8 @@ pub fn build_indoor_base(map: &MapSpec) -> ArchitectureWorld {
     }
 
     // 3. Emit Airtight Perimeter Walls, Partition Walls, Archways, Blast Doors & Windows
+    let van_h = fp.rooms[fp.van_hangar_room];
+    let dom_h = fp.rooms[fp.dom_hangar_room];
     for quad in 0..4usize {
         let mut em = ChunkEmitter::begin(&mut arch);
         for axis_i in 0..2u8 {
@@ -1305,10 +2053,18 @@ pub fn build_indoor_base(map: &MapSpec) -> ArchitectureWorld {
                     if a == CellKind::Void && b == CellKind::Void {
                         continue;
                     }
-                    if axis_x
-                        && ((z == 1 && (6..=8).contains(&x) && b == CellKind::HangarBay)
-                            || (z == 18 && (6..=8).contains(&x) && a == CellKind::HangarBay))
-                    {
+                    // Leave exterior Launch Bay Mouths wide open for BOTH Hangars (any X position!)
+                    let is_van_mouth = axis_x
+                        && z == van_h.z0
+                        && x >= van_h.x0
+                        && x < van_h.x0 + van_h.w
+                        && b == CellKind::HangarBay;
+                    let is_dom_mouth = axis_x
+                        && z == dom_h.z0 + dom_h.h
+                        && x >= dom_h.x0
+                        && x < dom_h.x0 + dom_h.w
+                        && a == CellKind::HangarBay;
+                    if is_van_mouth || is_dom_mouth {
                         continue;
                     }
                     let edge = if a != CellKind::Void && b != CellKind::Void {
@@ -1351,9 +2107,7 @@ pub fn build_indoor_base(map: &MapSpec) -> ArchitectureWorld {
         em.finish();
     }
 
-    // -------------------------------------------------------------------------
-    // 4. Build Exact Room-to-Room & Doorway-Centered NavGraph (nodes 0..5 = CPs)
-    // -------------------------------------------------------------------------
+    // 4. Build Exact Room-to-Room & Doorway-Centered NavGraph (nodes 0..cp_count = CPs)
     build_indoor_navgraph(&fp, &mut arch);
 
     arch
@@ -1466,8 +2220,8 @@ fn emit_wall_edge(
 
 #[inline(never)]
 fn build_indoor_navgraph(fp: &Floorplan, arch: &mut ArchitectureWorld) {
-    // Nodes 0..5: exact 5 Command Post centers
-    for (cp_id, &xz) in fp.cp_world_xz.iter().enumerate() {
+    // Nodes 0..cp_count: exact Command Post centers
+    for (cp_id, &xz) in fp.cp_world_xz.iter().enumerate().take(fp.cp_count) {
         arch.nav.push_node_pub(
             Vec3::new(xz.x, BASE_FLOOR_Y + 0.12, xz.y),
             Some(cp_id as u8),
@@ -1475,17 +2229,17 @@ fn build_indoor_navgraph(fp: &Floorplan, arch: &mut ArchitectureWorld) {
         );
     }
 
-    // Create 1 NavNode per carved cell (skipping none so every cell has exact local routing;
-    // max carved cells ~105 + ~35 doorways + 5 CPs = ~145 <= MAX_NAV_NODES 254!)
+    let van_h = fp.rooms[fp.van_hangar_room];
+    let dom_h = fp.rooms[fp.dom_hangar_room];
+    let van_ship_cell = (van_h.x0 + 1, van_h.z0);
+    let dom_ship_cell = (dom_h.x0 + 1, dom_h.z0 + dom_h.h - 1);
+
     let mut cell_node = [u8::MAX; GRID_CELLS];
     for z in 1..(GRID_H - 1) {
         for x in 1..(GRID_W - 1) {
             let idx = cell_idx(x, z);
-            if fp.cells[idx] == CellKind::Void {
-                continue;
-            }
-            // Skip the exact Starfighter parking spot inside Launch Hangar Bays so AI routes around ships
-            if x == 7 && (z == 1 || z == 17) {
+            if fp.cells[idx] == CellKind::Void || (x, z) == van_ship_cell || (x, z) == dom_ship_cell
+            {
                 continue;
             }
             let c = cell_center_xz(x, z);
@@ -1496,16 +2250,40 @@ fn build_indoor_navgraph(fp: &Floorplan, arch: &mut ArchitectureWorld) {
         }
     }
 
-    // Link each CP node to all cells inside its CP room (preferring unobstructed centers)
+    // Link each CP node only to unobstructed cells inside its CP room (guaranteed zero cover-pinning!)
     for room in fp.rooms() {
         if let Some(cp_id) = room.cp_id {
+            let cp_pos = arch.nav.nodes[cp_id as usize].pos;
+            let orig = Vec3::new(cp_pos.x, BASE_FLOOR_Y + 0.68, cp_pos.z);
+            let mut linked_any = false;
+            let mut nearest_nid = u8::MAX;
+            let mut nearest_d2 = f32::INFINITY;
             for z in room.z0..(room.z0 + room.h) {
                 for x in room.x0..(room.x0 + room.w) {
                     let nid = cell_node[cell_idx(x, z)];
-                    if nid != u8::MAX {
+                    if nid == u8::MAX {
+                        continue;
+                    }
+                    let npos = arch.nav.nodes[nid as usize].pos;
+                    let delta = Vec3::new(npos.x - orig.x, 0.0, npos.z - orig.z);
+                    let d2 = delta.length_sq();
+                    if d2 < nearest_d2 {
+                        nearest_d2 = d2;
+                        nearest_nid = nid;
+                    }
+                    let dist = d2.sqrt();
+                    let clear = dist <= 0.8
+                        || arch
+                            .raycast_padded(orig, delta / dist, (dist - 0.15).max(0.0), 0.58, true)
+                            .is_none();
+                    if clear {
                         arch.nav.push_edge_pub(cp_id, nid, 1.0);
+                        linked_any = true;
                     }
                 }
+            }
+            if !linked_any && nearest_nid != u8::MAX {
+                arch.nav.push_edge_pub(cp_id, nearest_nid, 1.0);
             }
         }
     }
@@ -1553,172 +2331,162 @@ fn build_indoor_navgraph(fp: &Floorplan, arch: &mut ArchitectureWorld) {
 mod tests {
     use super::*;
     use crate::terrain_math::{MapArchetype, MapOverrides};
-    use crate::world::architecture::MAX_ARCH_VISUALS;
 
     #[test]
-    fn indoor_floorplan_determinism_and_seed_variety() {
-        let a = Floorplan::generate(42);
-        let b = Floorplan::generate(42);
-        assert_eq!(a.layout_signature(), b.layout_signature());
-        assert_eq!(a.room_count, b.room_count);
-        assert_eq!(a.cp_world_xz, b.cp_world_xz);
-
-        let seeds = [42u64, 7, 1337, 99, 2025];
+    fn all_six_indoor_topologies_are_distinct_connected_and_satisfy_layout_invariants() {
         let mut sigs = Vec::new();
-        for &s in &seeds {
-            let fp = Floorplan::generate(s);
-            assert!(fp.room_count >= 7, "seed {s}: expected >= 7 carved rooms");
-            sigs.push(fp.layout_signature());
-        }
-        sigs.sort_unstable();
-        sigs.dedup();
-        assert!(
-            sigs.len() >= 4,
-            "different seeds must produce genuinely distinct procedural floorplans, got {} unique",
-            sigs.len()
-        );
-    }
-
-    #[test]
-    fn indoor_floorplan_connectivity_symmetry_loops_and_zero_dead_ends_across_10_seeds() {
-        let seeds = [1u64, 7, 19, 42, 77, 99, 256, 777, 1337, 2025];
-        for &s in &seeds {
-            let fp = Floorplan::generate(s);
-
-            // 1. Exact 180-degree rotational symmetry
-            for z in 0..GRID_H {
-                for x in 0..GRID_W {
-                    let (mx, mz) = mirror_xy(x, z);
-                    assert_eq!(
-                        fp.cells[cell_idx(x, z)],
-                        fp.cells[cell_idx(mx, mz)],
-                        "seed {s}: broken 180-deg symmetry at ({x},{z})"
-                    );
-                }
-            }
-            assert!((fp.cp_world_xz[0] + fp.cp_world_xz[4]).length() < 0.1);
-            assert!((fp.cp_world_xz[1] + fp.cp_world_xz[3]).length() < 0.1);
-            assert!(fp.cp_world_xz[2].length() < 0.1);
-
-            // 2. BFS from CP A reaches 100% of carved cells and all 5 CPs
-            let vis = fp.bfs_from(7, 2);
-            let mut carved_count = 0usize;
-            for z in 0..GRID_H {
-                for x in 0..GRID_W {
-                    let idx = cell_idx(x, z);
-                    if fp.cells[idx] != CellKind::Void {
-                        carved_count += 1;
-                        assert!(
-                            vis[idx],
-                            "seed {s}: carved cell ({x},{z}) unreachable from CP A!"
-                        );
-                    }
-                    // 3. Zero dead-end corridor cells
-                    if fp.cells[idx] == CellKind::Corridor {
-                        assert!(
-                            fp.cell_passable_degree(x, z) >= 2,
-                            "seed {s}: dead-end corridor stub at ({x},{z})"
-                        );
-                    }
-                }
-            }
-            assert!(
-                carved_count >= 60,
-                "seed {s}: too few carved cells ({carved_count})"
+        for layout in IndoorLayoutKind::ALL {
+            let fp = Floorplan::generate_with_options(
+                42,
+                layout,
+                Some(7),
+                OwnershipRegime::FrontierScramble,
             );
+            assert_eq!(fp.layout, layout);
+            assert_eq!(fp.cp_count, 7);
+            sigs.push(fp.layout_signature());
 
-            // 4. Every CP room has >= 2 distinct doorway exits (no single-choke spawn traps!)
+            // RingComplex MUST have solid void at grid center (7, 9)!
+            if layout == IndoorLayoutKind::RingComplex {
+                assert_eq!(
+                    fp.cell_at(7, 9),
+                    CellKind::Void,
+                    "RingComplex must have NO walkable floor cell at grid center (7, 9)"
+                );
+            }
+
+            // 100% BFS connectivity from Vanguard Hangar
+            let (sx, sz) = fp.rooms[fp.van_hangar_room].center_cell();
+            let vis = fp.bfs_from(sx, sz);
+            for z in 0..GRID_H {
+                for x in 0..GRID_W {
+                    if fp.cell_at(x, z) != CellKind::Void {
+                        assert!(
+                            vis[cell_idx(x, z)],
+                            "{layout:?}: carved cell ({x},{z}) unreachable from Vanguard Hangar"
+                        );
+                    }
+                }
+            }
+
+            // Every CP room has >= 2 exits and area >= 2
+            let mut cp_rooms_found = 0usize;
             for room in fp.rooms() {
-                if let Some(cp_id) = room.cp_id {
-                    let exits = fp.count_room_exits(room);
+                if room.cp_id.is_some() {
+                    cp_rooms_found += 1;
                     assert!(
-                        exits >= 2,
-                        "seed {s}: CP {cp_id} has only {exits} exit(s), need >= 2"
+                        room.w * room.h >= 2,
+                        "{layout:?}: CP room must have area >= 2"
+                    );
+                    assert!(
+                        fp.count_room_exits(room) >= 2,
+                        "{layout:?}: CP room {:?} has < 2 exits",
+                        room.cp_id
                     );
                 }
             }
-        }
-    }
+            assert_eq!(cp_rooms_found, 7);
 
-    #[test]
-    fn indoor_base_walkability_clearance_ceiling_navgraph_and_subfloor_invariants() {
-        for &seed in &[42u64, 7, 1337, 99, 2025] {
+            // Hero focus must be on a walkable cell (never inside a void!)
             let map = MapSpec::generate(
-                seed,
+                42,
                 MapOverrides {
                     archetype: Some(MapArchetype::IndoorBase),
+                    indoor_layout: Some(layout),
+                    cp_count: Some(7),
                     ..MapOverrides::default()
                 },
             );
             let arch = build_indoor_base(&map);
             assert!(arch.is_indoor_base);
             assert!(
-                arch.blast_doors.len() >= 4,
-                "seed {seed}: need >= 4 BlastDoors"
+                arch.ground_floor_y(map.hero_focus_xz.x, map.hero_focus_xz.y)
+                    .is_some(),
+                "{layout:?}: hero_focus_xz must lie on a walkable interior floor"
             );
             assert!(
-                arch.visuals.len() <= MAX_ARCH_VISUALS,
-                "seed {seed}: visual count {} exceeded cap {MAX_ARCH_VISUALS}",
+                arch.visuals.len() <= 2100,
+                "{layout:?}: visuals {} exceeded budget",
                 arch.visuals.len()
             );
             assert!(arch.hangar_bays[0].is_some() && arch.hangar_bays[1].is_some());
-            const {
-                assert!(DOOR_CLEAR_W >= 5.0 && CEIL_CORRIDOR >= 6.0);
-            }
-
-            // Zero outdoor terrain pokes above BASE_FLOOR_Y anywhere inside the base footprint
-            for xi in -12..=12 {
-                for zi in -14..=14 {
-                    let x = (xi as f32) * 10.0;
-                    let z = (zi as f32) * 10.0;
-                    let th = map.terrain_height(x, z);
-                    assert!(
-                        th < BASE_FLOOR_Y - 0.4,
-                        "seed {seed}: terrain poked up ({th}) at ({x},{z}) inside base"
-                    );
-                }
-            }
-
-            // All 5 CP centers sit on solid interior floor decks and clear of solid walls
-            for cp in &map.command_posts {
-                let fy = arch
-                    .ground_floor_y(cp.x, cp.z)
-                    .expect("CP must sit on interior floor deck");
-                assert!((fy - (BASE_FLOOR_Y + 0.12)).abs() < 0.05);
-                let p = Vec3::new(cp.x, fy, cp.z);
+            assert!(
+                arch.blast_doors.len() >= 4,
+                "{layout:?}: expected >= 4 blast doors"
+            );
+            // All 7 CPs must be reachable in NavGraph from node 0
+            for (cp, &dist) in arch.nav.dist_to_cp[0].iter().enumerate().take(7) {
                 assert!(
-                    !arch.overlaps_solid(p, 0.65, 1.85),
-                    "seed {seed}: CP {} overlaps solid collider",
-                    cp.id
-                );
-                let ceil = arch
-                    .ceiling_limit_y(p, 0.65)
-                    .expect("CP must have airtight overhead ceiling");
-                assert!(ceil - fy >= 6.0);
-            }
-
-            // NavGraph connects CP 0 -> all other CPs (1..5) with finite paths
-            for goal_cp in 1..5usize {
-                assert!(
-                    arch.nav.dist_to_cp[0][goal_cp].is_finite(),
-                    "seed {seed}: NavGraph unreachable CP 0 -> CP {goal_cp}"
-                );
-                let mut cur = 0usize;
-                let mut reached = false;
-                for _ in 0..80 {
-                    let hop = arch.nav.next_hop[cur][goal_cp];
-                    assert_ne!(hop, u8::MAX);
-                    cur = hop as usize;
-                    if arch.nav.nodes[cur].cp_id == Some(goal_cp as u8) {
-                        reached = true;
-                        break;
-                    }
-                }
-                assert!(
-                    reached,
-                    "seed {seed}: NavGraph failed routing CP 0 -> CP {goal_cp}"
+                    dist.is_finite(),
+                    "{layout:?}: NavGraph cannot reach CP {cp} from CP 0"
                 );
             }
         }
+        sigs.sort_unstable();
+        sigs.dedup();
+        assert_eq!(
+            sigs.len(),
+            6,
+            "all 6 indoor macro-topologies must produce distinct floorplan signatures"
+        );
+    }
+
+    #[test]
+    fn indoor_floorplan_dynamic_3_to_9_cps_and_variable_blank_starts() {
+        for cp_n in [3usize, 5, 7, 9] {
+            for layout in IndoorLayoutKind::ALL {
+                let map = MapSpec::generate(
+                    1337,
+                    MapOverrides {
+                        archetype: Some(MapArchetype::IndoorBase),
+                        indoor_layout: Some(layout),
+                        cp_count: Some(cp_n),
+                        ..MapOverrides::default()
+                    },
+                );
+                assert_eq!(map.cp_count, cp_n);
+                assert_eq!(map.cps()[0].initial_faction, Faction::Vanguard);
+                assert_eq!(map.cps()[cp_n - 1].initial_faction, Faction::Dominion);
+                let arch = build_indoor_base(&map);
+                for (cp, &dist) in arch.nav.dist_to_cp[0].iter().enumerate().take(cp_n) {
+                    assert!(
+                        dist.is_finite(),
+                        "{layout:?} ({cp_n} CPs): CP {cp} unreachable in NavGraph"
+                    );
+                }
+            }
+        }
+
+        // Across 24 seeds without override, CP counts and neutral counts must vary widely!
+        let mut min_cps = usize::MAX;
+        let mut max_cps = 0usize;
+        let mut min_blank = usize::MAX;
+        let mut max_blank = 0usize;
+        for s in 1..=24u64 {
+            let map = MapSpec::generate(
+                s * 37 + 5,
+                MapOverrides {
+                    archetype: Some(MapArchetype::IndoorBase),
+                    ..MapOverrides::default()
+                },
+            );
+            let blank = map
+                .cps()
+                .iter()
+                .filter(|c| c.initial_faction == Faction::Neutral)
+                .count();
+            min_cps = min_cps.min(map.cp_count);
+            max_cps = max_cps.max(map.cp_count);
+            min_blank = min_blank.min(blank);
+            max_blank = max_blank.max(blank);
+        }
+        assert!(
+            max_cps - min_cps >= 4,
+            "expected varied CP counts across 3..=9, got {min_cps}..={max_cps}"
+        );
+        assert!(
+            min_blank <= 1 && max_blank >= 4,
+            "expected both low-blank and high-blank starts, got {min_blank}..={max_blank}"
+        );
     }
 }

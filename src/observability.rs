@@ -4,7 +4,8 @@ use std::path::PathBuf;
 
 use crate::math::Vec3;
 use crate::terrain_math::{
-    BiomeId, BuildingDensity, MapArchetype, MapOverrides, SymmetryMode, WeatherKind, parse_seed_str,
+    BiomeId, BuildingDensity, IndoorLayoutKind, MAX_CPS, MIN_CPS, MapArchetype, MapOverrides,
+    SymmetryMode, WeatherKind, parse_seed_str,
 };
 use crate::types::{AltitudeRegime, TelemetrySnapshot};
 
@@ -51,6 +52,8 @@ impl Config {
            --biome <name>          Override biome: canyon|cryo|volcanic|highland|dusk\n\
            --archetype <name>      Override terrain: canyon|caldera|ridges|archipelago|pass|indoor\n\
            --indoor-base           Launch procedural building-only Indoor Base mode\n\
+           --indoor-layout <name>  Override indoor layout: auto|ring|twins|lanes|labyrinth|diagonal|hub\n\
+           --cps <3..=9>           Override Command Post count (3 to 9, labeled A..I)\n\
            --weather <name>          Override weather: clear|rain|snow|sand|ash\n\
            --building-density <mode> Override building density: sparse|normal|dense|urban\n\
            --symmetry <mode>         Override symmetry: rotational|mirror|asymmetric\n\
@@ -154,6 +157,27 @@ fn parse_args_slice(args: &[String]) -> Result<Config, String> {
             }
             "--indoor-base" => {
                 cfg.map_overrides.archetype = Some(MapArchetype::IndoorBase);
+            }
+            "--indoor-layout" => {
+                let val = next_val(&mut i, arg)?;
+                if val.eq_ignore_ascii_case("auto") {
+                    cfg.map_overrides.indoor_layout = None;
+                } else {
+                    cfg.map_overrides.indoor_layout = Some(
+                        IndoorLayoutKind::from_cli_str(val)
+                            .ok_or_else(|| err_msg("invalid --indoor-layout value: ", val))?,
+                    );
+                }
+            }
+            "--cps" => {
+                let val = next_val(&mut i, arg)?;
+                let n = parse_u64_decimal(val)
+                    .and_then(|v| usize::try_from(v).ok())
+                    .ok_or_else(|| err_msg("invalid --cps value: ", val))?;
+                if !(MIN_CPS..=MAX_CPS).contains(&n) {
+                    return Err(err_msg("--cps out of range (3..=9): ", val));
+                }
+                cfg.map_overrides.cp_count = Some(n);
             }
             "--weather" => {
                 let val = next_val(&mut i, arg)?;
@@ -694,5 +718,34 @@ mod tests {
             let c = Config::from_args(["--archetype", alias]).expect("indoor alias");
             assert_eq!(c.map_overrides.archetype, Some(MapArchetype::IndoorBase));
         }
+    }
+
+    #[test]
+    fn cli_parser_supports_cps_and_indoor_layout_overrides() {
+        for n in 3..=9usize {
+            let ns = n.to_string();
+            let cfg = Config::from_args(["--cps", &ns]).expect("valid --cps");
+            assert_eq!(cfg.map_overrides.cp_count, Some(n));
+        }
+        assert!(Config::from_args(["--cps", "2"]).is_err());
+        assert!(Config::from_args(["--cps", "10"]).is_err());
+        assert!(Config::from_args(["--cps", "abc"]).is_err());
+
+        let auto_cfg = Config::from_args(["--indoor-layout", "auto"]).expect("auto layout");
+        assert_eq!(auto_cfg.map_overrides.indoor_layout, None);
+        for (cli, expected) in [
+            ("ring", IndoorLayoutKind::RingComplex),
+            ("twins", IndoorLayoutKind::TwinAtriums),
+            ("lanes", IndoorLayoutKind::ThreeLaneDeck),
+            ("labyrinth", IndoorLayoutKind::ResearchLabyrinth),
+            ("diagonal", IndoorLayoutKind::DiagonalStronghold),
+            ("hub", IndoorLayoutKind::ReactorHub),
+        ] {
+            let cfg = Config::from_args(["--indoor-layout", cli]).expect("valid layout");
+            assert_eq!(cfg.map_overrides.indoor_layout, Some(expected));
+        }
+        assert!(Config::from_args(["--indoor-layout", "spiral"]).is_err());
+        assert!(Config::usage().contains("--cps"));
+        assert!(Config::usage().contains("--indoor-layout"));
     }
 }

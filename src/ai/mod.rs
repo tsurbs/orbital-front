@@ -1,5 +1,6 @@
 use crate::math::{PI, Quat, Rng, TAU, Vec3, clamp, lerp};
 use crate::physics::{INFANTRY_MAX_SLOPE_COS, TANK_MAX_SLOPE_COS, probe_ground_obstacle};
+use crate::terrain_math::MAX_CPS;
 use crate::types::{AudioCue, Faction, InfantryClass, MeshId};
 use crate::world::{
     FighterAiRole, InfantryAiState, LockTarget, PilotKind, Projectile, ProjectileKind, World,
@@ -87,11 +88,22 @@ impl AiController {
             .map(|t| (t.faction, t.position))
             .collect();
 
-        let cp_info: Vec<(Vec3, Faction, bool)> = world
-            .command_posts
-            .iter()
-            .map(|cp| (cp.position, cp.owner, cp.contested))
-            .collect();
+        let cp_count = world.command_posts.len().min(MAX_CPS);
+        let mut cp_info = [(Vec3::ZERO, Faction::Neutral, false); MAX_CPS];
+        for (i, cp) in world.command_posts.iter().take(cp_count).enumerate() {
+            cp_info[i] = (cp.position, cp.owner, cp.contested);
+        }
+        let cp_slice = &cp_info[..cp_count];
+        let is_indoor = world.arch.is_indoor_base;
+
+        // Track live allied squad load per CP so troopers organically disperse across ALL fronts!
+        let mut ally_load = [[0u8; MAX_CPS]; 2];
+        for t in world.troopers.iter().skip(1) {
+            if t.alive && !t.in_vehicle() && t.cruiser_home.is_none() && t.target_cp < cp_count {
+                let fi = usize::from(t.faction != Faction::Vanguard);
+                ally_load[fi][t.target_cp] = ally_load[fi][t.target_cp].saturating_add(1);
+            }
+        }
 
         let mut spawned_projectiles: Vec<Projectile> = Vec::new();
         let count = world.troopers.len();
@@ -112,7 +124,7 @@ impl AiController {
                         Faction::Neutral => false,
                     };
                     if can_spawn {
-                        let cp_idx = self.pick_spawn_cp(&cp_info, faction);
+                        let cp_idx = self.pick_spawn_cp(cp_slice, faction);
                         let (spawn_pos, _) = world.frontline_spawn_for_cp(
                             cp_idx,
                             faction,
@@ -151,6 +163,17 @@ impl AiController {
                         } else {
                             cur_class
                         };
+                        let fi = usize::from(faction != Faction::Vanguard);
+                        let tid = world.troopers[idx].id;
+                        let new_tgt = self.pick_objective_cp(
+                            cp_slice,
+                            &mut ally_load[fi],
+                            tid,
+                            faction,
+                            spawn_pos,
+                            None,
+                            is_indoor,
+                        );
                         let t = &mut world.troopers[idx];
                         t.apply_class(next_class);
                         t.alive = true;
@@ -158,7 +181,7 @@ impl AiController {
                         t.velocity = Vec3::ZERO;
                         t.spawn_invuln_timer = 1.2;
                         t.on_cruiser_hangar = None;
-                        t.target_cp = self.pick_objective_cp(&cp_info, faction, spawn_pos);
+                        t.target_cp = new_tgt;
                         t.detour_side = 0;
                         t.detour_timer = 0.0;
                         t.stuck_timer = 0.0;
@@ -205,9 +228,19 @@ impl AiController {
                     t.shield = (t.shield + 9.0 * dt).min(t.max_shield);
                 }
                 if t.decision_timer <= 0.0 {
-                    t.target_cp = self.pick_objective_cp(&cp_info, t.faction, t.position);
+                    let fi = usize::from(t.faction != Faction::Vanguard);
+                    let prev_cp = t.target_cp;
+                    t.target_cp = self.pick_objective_cp(
+                        cp_slice,
+                        &mut ally_load[fi],
+                        t.id,
+                        t.faction,
+                        t.position,
+                        Some(prev_cp),
+                        is_indoor,
+                    );
                     t.strafe_sign = if self.rng.next_bool(0.5) { 1.0 } else { -1.0 };
-                    t.decision_timer = self.rng.range_f32(1.4, 2.8);
+                    t.decision_timer = self.rng.range_f32(2.6, 4.4);
                     if t.class == InfantryClass::Infiltrator
                         && t.ai_state == InfantryAiState::AdvanceToObjective
                         && t.cloak_timer <= 0.0
@@ -220,7 +253,7 @@ impl AiController {
                     t.faction,
                     t.class,
                     t.position,
-                    t.target_cp,
+                    t.target_cp.min(cp_count.saturating_sub(1)),
                     t.patrol_offset,
                     t.strafe_sign,
                     t.yaw,
@@ -333,11 +366,13 @@ impl AiController {
                     let cp_dir = Vec3::new(to_cp.x, 0.0, to_cp.z).normalize_or_zero();
                     desired_move = (desired_move + cp_dir * 0.45).normalize_or_zero();
                 }
-            } else if cp_dist_xz > 10.0 || world.arch.is_indoors(pos) {
+            } else if cp_dist_xz > if is_indoor { 7.5 } else { 10.0 }
+                || (!is_indoor && world.arch.is_indoors(pos))
+            {
                 // Use doorway-safe NavGraph portals when advancing or exiting indoor buildings
                 // (while actively detouring outdoors around a local obstacle, keep goal steady on
                 // the CP so waypoint visibility flickers never cancel our detour commitment!).
-                let indoors = world.arch.is_indoors(pos);
+                let indoors = is_indoor || world.arch.is_indoors(pos);
                 if (indoors || detour_timer <= 0.0)
                     && let Some(wp) = world.arch.next_waypoint(pos, target_cp)
                 {
@@ -556,7 +591,7 @@ impl AiController {
                         } else {
                             1
                         };
-                        detour_timer = 1.85;
+                        detour_timer = 2.35;
                         strafe_sign = -strafe_sign;
                         stuck_anchor = next_pos;
                         stuck_timer = 0.0;
@@ -1192,7 +1227,8 @@ impl AiController {
                     }
                 }
                 FighterAiRole::GroundStrafe => {
-                    let cp_pos = cp_positions[strafe_cp].0;
+                    let cp_pos =
+                        cp_positions[strafe_cp.min(cp_positions.len().saturating_sub(1))].0;
                     let sweep = Vec3::new(
                         cp_pos.x + (orbit_a * 0.9).cos() * 290.0,
                         cp_pos.y + 135.0 + (orbit_a * 1.8).sin() * 55.0,
@@ -1528,47 +1564,119 @@ impl AiController {
     }
 
     fn pick_spawn_cp(&mut self, cp_info: &[(Vec3, Faction, bool)], faction: Faction) -> usize {
-        let mut owned: Vec<usize> = cp_info
-            .iter()
-            .enumerate()
-            .filter(|(_, (_, owner, _))| *owner == faction)
-            .map(|(i, _)| i)
-            .collect();
-        if owned.is_empty() {
-            return if faction == Faction::Vanguard { 0 } else { 4 };
+        let n = cp_info.len();
+        if n == 0 {
+            return 0;
         }
-        // Favor forward Command Posts closer to Central Citadel (index 2)
-        owned.sort_by_key(|&i| i.abs_diff(2));
-        let pick = self.rng.range_usize(0, owned.len().min(2));
-        owned[pick]
+        let mut owned = [(0usize, f32::INFINITY); MAX_CPS];
+        let mut owned_n = 0usize;
+        for (i, &(pos, owner, _)) in cp_info.iter().enumerate() {
+            if owner != faction {
+                continue;
+            }
+            // Distance to nearest non-owned (neutral/enemy) CP = frontline proximity!
+            let mut min_front_d = f32::INFINITY;
+            for (j, &(opos, oowner, _)) in cp_info.iter().enumerate() {
+                if i != j && oowner != faction {
+                    min_front_d = min_front_d.min(pos.distance(opos));
+                }
+            }
+            owned[owned_n] = (i, min_front_d);
+            owned_n += 1;
+        }
+        if owned_n == 0 {
+            return if faction == Faction::Vanguard {
+                0
+            } else {
+                n - 1
+            };
+        }
+        // Sort owned CPs by proximity to active fronts and rotate across top 3 frontline bases
+        for i in 1..owned_n {
+            let key = owned[i];
+            let mut j = i;
+            while j > 0 && owned[j - 1].1 > key.1 {
+                owned[j] = owned[j - 1];
+                j -= 1;
+            }
+            owned[j] = key;
+        }
+        let pick = self.rng.range_usize(0, owned_n.min(3));
+        owned[pick].0
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn pick_objective_cp(
         &mut self,
         cp_info: &[(Vec3, Faction, bool)],
+        ally_load: &mut [u8; MAX_CPS],
+        trooper_id: u32,
         faction: Faction,
         from: Vec3,
+        prev_cp: Option<usize>,
+        is_indoor: bool,
     ) -> usize {
-        let mut best_idx = 2;
+        let n = cp_info.len();
+        if n == 0 {
+            return 0;
+        }
+        if let Some(prev) = prev_cp
+            && prev < n
+        {
+            ally_load[prev] = ally_load[prev].saturating_sub(1);
+        }
+
+        // Collect all active fronts (neutral, enemy, or contested CPs) for deterministic squad dispersion
+        let mut fronts = [0usize; MAX_CPS];
+        let mut front_n = 0usize;
+        for (i, &(_, owner, contested)) in cp_info.iter().enumerate() {
+            if owner != faction || contested {
+                fronts[front_n] = i;
+                front_n += 1;
+            }
+        }
+        let preferred_front = if front_n > 0 {
+            Some(fronts[(trooper_id as usize) % front_n])
+        } else {
+            None
+        };
+
+        // Objective commitment hysteresis: avoid mid-corridor ping-ponging between equidistant fronts!
+        let keep_prev = prev_cp.filter(|&p| p < n && (cp_info[p].1 != faction || cp_info[p].2));
+
+        let dist_weight = if is_indoor { 0.0085 } else { 0.0022 };
+        let mut best_idx = 0usize;
         let mut best_score = f32::NEG_INFINITY;
         for (i, &(pos, owner, contested)) in cp_info.iter().enumerate() {
             let dist = from.distance(pos);
-            let mut score = -dist * 0.002;
-            if owner != faction {
-                score += 2.2;
+            let mut score = -dist * dist_weight;
+            if owner == Faction::Neutral {
+                score += 2.6;
+            } else if owner != faction {
+                score += 2.3;
+            } else if contested {
+                score += 2.1; // Defend friendly CP under attack!
             }
             if contested {
-                score += 1.4;
+                score += 1.3;
             }
-            if i == 2 && owner != faction {
-                score += 1.1; // Central Citadel high tactical priority!
+            // Commitment bonus keeps advancing squads steady on their active front (prevents oscillation)
+            if keep_prev == Some(i) {
+                score += 1.45;
             }
-            score += self.rng.range_f32(-0.55, 0.55);
+            // Deterministic squad-to-front affinity spreads 32 troopers across 3-4+ wings!
+            if preferred_front == Some(i) {
+                score += 1.95;
+            }
+            // Anti-dogpile load balancing penalizes overcrowding a single CP!
+            score -= (ally_load[i] as f32) * 0.72;
+            score += self.rng.range_f32(-0.30, 0.30);
             if score > best_score {
                 best_score = score;
                 best_idx = i;
             }
         }
+        ally_load[best_idx] = ally_load[best_idx].saturating_add(1);
         best_idx
     }
 }
@@ -1685,8 +1793,10 @@ fn steer_around_obstacles(
             p.ignore_tank,
         );
         if corner_clear.is_none() {
-            *detour_timer = 0.0;
-            *detour_side = 0;
+            if *detour_timer <= p.commit_secs {
+                *detour_timer = 0.0;
+                *detour_side = 0;
+            }
             return goal;
         }
         let s = if *detour_side != 0 {

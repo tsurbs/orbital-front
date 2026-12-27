@@ -1,7 +1,9 @@
 use crate::math::{Mat4, Vec2, Vec3};
 
+use crate::terrain_math::{MAX_CORRIDORS, MAX_CPS};
+
 /// Virtual spawn-zone ID representing friendly `VCS RESOLUTE`'s orbital hangar deck.
-pub const ORBITAL_SPAWN_ID: usize = 5;
+pub const ORBITAL_SPAWN_ID: usize = MAX_CPS;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub enum Faction {
@@ -552,12 +554,12 @@ pub mod respawn_layout {
             self.orbital_badge.center() * self.scale
         }
 
-        /// Hit-tests `mp_logical` against the orbital hangar badge and all 5 CP map nodes.
+        /// Hit-tests `mp_logical` against the orbital hangar badge and all active CP map nodes (`3..=9`).
         #[inline(never)]
         pub fn hit_test_spawn(
             &self,
             mp_logical: Vec2,
-            cp_map_pos: &[Vec2; 5],
+            cp_map_pos: &[Vec2],
             orbital_available: bool,
         ) -> Option<usize> {
             if orbital_available && self.orbital_badge.contains(mp_logical) {
@@ -822,15 +824,18 @@ pub struct HudState {
     pub nearest_pad_angle_rad: f32,
     pub secondary_name: &'static str,
     pub cursor_locked: bool,
-    // Seeded Procedural Maps metadata (PRD 011)
+    // Seeded Procedural Maps metadata (PRD 011 & PRD 026)
     pub map_seed: u64,
     pub sector_code: &'static str,
     pub sector_num: u8,
     pub biome_label: &'static str,
     pub archetype_label: &'static str,
-    // Interactive Tactical Respawn Map state (PRD 017, populated only during GamePhase::Respawn)
-    pub respawn_cp_map_pos: [Vec2; 5],
-    pub respawn_corridors: [(Vec2, Vec2); 6],
+    pub layout_label: &'static str,
+    // Interactive Tactical Respawn Map state (PRD 017 & PRD 026, populated only during GamePhase::Respawn)
+    pub respawn_cp_map_pos: [Vec2; MAX_CPS],
+    pub respawn_cp_count: usize,
+    pub respawn_corridors: [(Vec2, Vec2); MAX_CORRIDORS],
+    pub respawn_corridor_count: usize,
     pub respawn_dots: Vec<RespawnMapDot>,
     pub respawn_floorplan: Vec<FloorplanRect>,
     pub is_indoor_base: bool,
@@ -926,8 +931,11 @@ impl Default for HudState {
             sector_num: 42,
             biome_label: "RED CANYON",
             archetype_label: "CANYON CITADEL",
-            respawn_cp_map_pos: [Vec2::ZERO; 5],
-            respawn_corridors: [(Vec2::ZERO, Vec2::ZERO); 6],
+            layout_label: "",
+            respawn_cp_map_pos: [Vec2::ZERO; MAX_CPS],
+            respawn_cp_count: 5,
+            respawn_corridors: [(Vec2::ZERO, Vec2::ZERO); MAX_CORRIDORS],
+            respawn_corridor_count: 6,
             respawn_dots: Vec::new(),
             respawn_floorplan: Vec::new(),
             is_indoor_base: false,
@@ -1039,10 +1047,11 @@ pub enum Key {
     M = 38,
     Num5 = 39,
     Num6 = 40,
+    H = 41,
 }
 
 impl Key {
-    pub const COUNT: usize = 41;
+    pub const COUNT: usize = 42;
 
     #[inline]
     pub const fn index(self) -> usize {
@@ -1344,7 +1353,7 @@ mod tests {
     #[test]
     fn input_state_trackpad_helpers_scroll_reset_and_focus_clear_work() {
         let mut input = InputState::default();
-        assert_eq!(Key::Num6.index() + 1, Key::COUNT);
+        assert_eq!(Key::H.index() + 1, Key::COUNT);
         assert!(!input.has_precise_scroll);
         assert_eq!(input.scroll_delta_x, 0.0);
 

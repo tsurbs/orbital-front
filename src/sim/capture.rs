@@ -50,7 +50,8 @@ pub fn build_capture_tour(sim: &mut Simulation, aspect: f32) -> Vec<CaptureShot>
     inject_cinematic_combat_fx(sim);
 
     let mut shots = Vec::with_capacity(7);
-    let cp2 = sim.world.command_posts[2].position;
+    let center_id = sim.world.map.center_cp_idx();
+    let cp2 = sim.world.command_posts[center_id].position;
     let cp2_off = |map: &crate::terrain_math::MapSpec, u: f32, v: f32| -> Vec2 {
         let off = map.local_to_world_xz(u, v);
         Vec2::new(cp2.x + off.x, cp2.z + off.y)
@@ -111,12 +112,19 @@ pub fn build_capture_tour(sim: &mut Simulation, aspect: f32) -> Vec<CaptureShot>
         sim.ads_factor = 0.0;
         sim.fire_bloom = 0.34;
 
-        // Keep Central CP contested Neutral at 64% Vanguard capture for the live capture widget
+        // Keep focal CP contested Neutral at 64% Vanguard capture; give Vanguard `majority - 1`
+        // other CPs so flipping `center_id` in Shot 3 immediately triggers majority ticket bleed!
+        let n_cps = sim.world.command_posts.len();
+        let van_target = n_cps / 2;
+        let mut van_given = 0usize;
         for (i, cp) in sim.world.command_posts.iter_mut().enumerate() {
-            let (owner, prog, contested) = match i {
-                0 | 1 => (Faction::Vanguard, 1.0, false),
-                2 => (Faction::Neutral, 0.64, true),
-                _ => (Faction::Dominion, -1.0, false),
+            let (owner, prog, contested) = if i == center_id {
+                (Faction::Neutral, 0.64, true)
+            } else if van_given < van_target {
+                van_given += 1;
+                (Faction::Vanguard, 1.0, false)
+            } else {
+                (Faction::Dominion, -1.0, false)
             };
             cp.owner = owner;
             cp.capture_progress = prog;
@@ -265,9 +273,9 @@ pub fn build_capture_tour(sim: &mut Simulation, aspect: f32) -> Vec<CaptureShot>
         sim.damage_sources.clear();
         sim.score_popups.clear();
 
-        sim.world.command_posts[2].owner = Faction::Vanguard;
-        sim.world.command_posts[2].capture_progress = 1.0;
-        sim.world.command_posts[2].contested = false;
+        sim.world.command_posts[center_id].owner = Faction::Vanguard;
+        sim.world.command_posts[center_id].capture_progress = 1.0;
+        sim.world.command_posts[center_id].contested = false;
 
         let s_xz = cp2_off(&sim.world.map, -215.0, -370.0);
         let e_xz = cp2_off(&sim.world.map, -45.0, -110.0);
@@ -922,8 +930,9 @@ fn spawn_fx_bolt(sim: &mut Simulation, position: Vec3, velocity: Vec3, is_van: b
 }
 
 fn inject_cinematic_combat_fx(sim: &mut Simulation) {
-    // Ensure Central CP has dynamic active blaster trails & explosions
-    let cp2 = sim.world.command_posts[2].position;
+    // Ensure focal CP has dynamic active blaster trails & explosions
+    let center_id = sim.world.map.center_cp_idx();
+    let cp2 = sim.world.command_posts[center_id].position;
     for k in 0..6 {
         let a = (k as f32) * (PI / 3.0) + 0.25;
         let origin = Vec3::new(cp2.x + a.cos() * 26.0, cp2.y + 2.2, cp2.z + a.sin() * 26.0);
@@ -952,11 +961,17 @@ fn build_indoor_capture_tour(sim: &mut Simulation, aspect: f32) -> Vec<CaptureSh
     sim.player_score = 450;
     sim.unlocked_jet = true;
 
-    let cp2 = sim.world.command_posts[2].position;
+    let hero = sim.world.map.hero_focus_xz;
+    let hero_y = sim
+        .world
+        .arch
+        .ground_floor_y(hero.x, hero.y)
+        .unwrap_or(crate::world::floorplan::BASE_FLOOR_Y);
+    let hero_pos = Vec3::new(hero.x, hero_y, hero.y);
     let mut shots = Vec::with_capacity(5);
     let mut cam = CameraOverride {
-        eye: cp2 + Vec3::new(-10.2, 6.6, -9.8),
-        target: cp2 + Vec3::new(2.0, 2.6, 2.0),
+        eye: hero_pos + Vec3::new(-7.5, 5.4, -7.2),
+        target: hero_pos + Vec3::new(2.0, 2.2, 2.0),
         up: Vec3::UP,
         fov_deg: 72.0,
         reentry_intensity: 0.0,
@@ -964,7 +979,7 @@ fn build_indoor_capture_tour(sim: &mut Simulation, aspect: f32) -> Vec<CaptureSh
         damage_flash: 0.0,
     };
 
-    // Shot 1: Title Screen inside Central Reactor Atrium
+    // Shot 1: Title Screen inside Hero Chamber (never in a solid central void!)
     sim.game_phase = GamePhase::Title;
     sim.show_telemetry = false;
     push_shot(
@@ -977,14 +992,16 @@ fn build_indoor_capture_tour(sim: &mut Simulation, aspect: f32) -> Vec<CaptureSh
         Some(&cam),
     );
 
-    // Shot 2: 3rd-person infantry firefight inside Central Reactor Atrium
+    // Shot 2: 3rd-person infantry firefight inside Hero Chamber
     sim.game_phase = GamePhase::Playing;
     sim.first_person = false;
     sim.cursor_locked = true;
     sim.interact_prompt = None;
     sim.hit_marker = 0.55;
-    let p_pos = cp2 + Vec3::new(-9.0, 0.0, -8.0);
-    let aim_pt = cp2 + Vec3::new(8.0, 1.4, 6.0);
+    let p_pos =
+        sim.world
+            .resolve_structure_collision(hero_pos + Vec3::new(-5.5, 0.0, -5.0), 0.9, 1.85);
+    let aim_pt = hero_pos + Vec3::new(6.0, 1.4, 5.0);
     let look = (aim_pt - (p_pos + Vec3::new(0.0, 1.5, 0.0))).normalize_or_zero();
     let yaw = (-look.x).atan2(-look.z);
     {
@@ -1061,7 +1078,7 @@ fn build_indoor_capture_tour(sim: &mut Simulation, aspect: f32) -> Vec<CaptureSh
         &mut shots,
         sim,
         "05_indoor_respawn_floorplan",
-        cp2,
+        hero_pos,
         920,
         aspect,
         None,

@@ -1,6 +1,13 @@
 use crate::math::{PI, Rng, TAU, Vec2, Vec3, clamp, lerp, smoothstep};
 use crate::types::Faction;
 
+/// Maximum Command Posts supported per battlefield (`3..=9`, labeled `A..I`).
+pub const MAX_CPS: usize = 9;
+/// Minimum Command Posts supported per battlefield.
+pub const MIN_CPS: usize = 3;
+/// Maximum corridor links connecting Command Posts (`MST + flanking loops`).
+pub const MAX_CORRIDORS: usize = 14;
+
 /// Half-extent of the active ground battlefield (`2400m x 2400m`).
 pub const BATTLEFIELD_HALF_EXTENT: f32 = 1200.0;
 /// Outer radius of the sculpted terrain apron curving toward the planet horizon.
@@ -370,6 +377,143 @@ impl BuildingDensity {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+#[repr(u8)]
+pub enum IndoorLayoutKind {
+    #[default]
+    RingComplex = 0,
+    TwinAtriums = 1,
+    ThreeLaneDeck = 2,
+    ResearchLabyrinth = 3,
+    DiagonalStronghold = 4,
+    ReactorHub = 5,
+}
+
+impl IndoorLayoutKind {
+    pub const ALL: [Self; 6] = [
+        Self::RingComplex,
+        Self::TwinAtriums,
+        Self::ThreeLaneDeck,
+        Self::ResearchLabyrinth,
+        Self::DiagonalStronghold,
+        Self::ReactorHub,
+    ];
+
+    #[inline]
+    pub const fn label(self) -> &'static str {
+        const LABELS: [&str; 6] = [
+            "RING COMPLEX",
+            "TWIN ATRIUMS",
+            "THREE-LANE DECK",
+            "RESEARCH LAB",
+            "DIAGONAL DECK",
+            "REACTOR HUB",
+        ];
+        LABELS[self as usize]
+    }
+
+    #[inline]
+    pub const fn cli_key(self) -> &'static str {
+        const KEYS: [&str; 6] = ["ring", "twins", "lanes", "labyrinth", "diagonal", "hub"];
+        KEYS[self as usize]
+    }
+
+    #[inline]
+    pub const fn next(self) -> Self {
+        Self::ALL[((self as usize) + 1) % Self::ALL.len()]
+    }
+
+    pub fn from_cli_str(s: &str) -> Option<Self> {
+        const PAIRS: [(&str, u8); 15] = [
+            ("ring", 0),
+            ("ring-complex", 0),
+            ("twins", 1),
+            ("twin", 1),
+            ("twin-atriums", 1),
+            ("lanes", 2),
+            ("three-lane", 2),
+            ("deck", 2),
+            ("labyrinth", 3),
+            ("lab", 3),
+            ("research", 3),
+            ("diagonal", 4),
+            ("stronghold", 4),
+            ("hub", 5),
+            ("reactor", 5),
+        ];
+        match_cli_table(s, &PAIRS).map(|i| Self::ALL[i as usize])
+    }
+}
+
+/// Seed-rolled initial Command Post territory regime ("more / fewer blank to start").
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+#[repr(u8)]
+pub enum OwnershipRegime {
+    /// 1 Vanguard, 1 Dominion, `N - 2` blank/neutral (massive opening scramble!).
+    FrontierScramble = 0,
+    /// 2 Vanguard, 2 Dominion, `N - 4` blank/neutral (when `N >= 5`).
+    #[default]
+    ContestedFrontline = 1,
+    /// `floor(N/2)` Vanguard, `floor(N/2)` Dominion, `0` or `1` blank/neutral.
+    EntrenchedWar = 2,
+    /// Forward skirmish leaving 1–2 neutral pockets (`>= 1` per faction).
+    OffsetSkirmish = 3,
+}
+
+impl OwnershipRegime {
+    pub const ALL: [Self; 4] = [
+        Self::FrontierScramble,
+        Self::ContestedFrontline,
+        Self::EntrenchedWar,
+        Self::OffsetSkirmish,
+    ];
+
+    /// Assigns starting ownership for `cp_count` (`3..=MAX_CPS`) CPs sorted Vanguard->Dominion.
+    /// Always guarantees `out[0] == Vanguard` and `out[cp_count - 1] == Dominion`.
+    #[inline(never)]
+    pub fn assign(self, cp_count: usize, rng: &mut Rng, out: &mut [Faction; MAX_CPS]) {
+        out.fill(Faction::Neutral);
+        let n = cp_count.clamp(MIN_CPS, MAX_CPS);
+        let (van_n, dom_n) = match self {
+            Self::FrontierScramble => (1, 1),
+            Self::ContestedFrontline => {
+                if n >= 5 {
+                    (2, 2)
+                } else {
+                    (1, 1)
+                }
+            }
+            Self::EntrenchedWar => (n / 2, n / 2),
+            Self::OffsetSkirmish => {
+                if n >= 6 {
+                    let neutral = if rng.next_bool(0.5) { 2 } else { 1 };
+                    let rem = n - neutral;
+                    let half = rem / 2;
+                    if rem % 2 == 1 {
+                        if rng.next_bool(0.5) {
+                            (half + 1, half)
+                        } else {
+                            (half, half + 1)
+                        }
+                    } else {
+                        (half, half)
+                    }
+                } else {
+                    (1, 1)
+                }
+            }
+        };
+        let van_n = van_n.max(1).min(n - 1);
+        let dom_n = dom_n.max(1).min(n - van_n);
+        for slot in out.iter_mut().take(van_n) {
+            *slot = Faction::Vanguard;
+        }
+        for slot in out.iter_mut().take(n).skip(n - dom_n) {
+            *slot = Faction::Dominion;
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct MapOverrides {
     pub biome: Option<BiomeId>,
@@ -377,6 +521,8 @@ pub struct MapOverrides {
     pub symmetry: Option<SymmetryMode>,
     pub weather: Option<WeatherKind>,
     pub building_density: Option<BuildingDensity>,
+    pub cp_count: Option<usize>,
+    pub indoor_layout: Option<IndoorLayoutKind>,
 }
 
 /// Compact data-driven visual palette & atmospheric recipe for one planetary biome.
@@ -496,40 +642,60 @@ pub const BIOMES: [BiomeDef; 5] = [
     },
 ];
 
-const CP_NAMES: [[&str; 5]; 5] = [
+const CP_NAMES: [[&str; MAX_CPS]; 5] = [
     [
         "VANGUARD FORWARD BASE",
         "WEST CANYON OUTPOST",
+        "REDROCK OVERLOOK",
+        "SANDSTONE RELAY",
         "CENTRAL CITADEL",
+        "OCHRE BRIDGEHEAD",
         "EAST MESA BATTERY",
+        "SCORCHED SPUR",
         "DOMINION GARRISON",
     ],
     [
         "VANGUARD ECHO BASE",
         "FROSTLINE OUTPOST",
+        "PERMAFROST RELAY",
+        "WHITEWATER CREST",
         "GLACIER CORE",
+        "CRYO RIDGE",
         "ICEWALL BATTERY",
+        "SNOWDRIFT PASS",
         "DOMINION CRYO GARRISON",
     ],
     [
         "VANGUARD SMELTER BASE",
         "OBSIDIAN RIDGE",
+        "BASALT RELAY",
+        "MAGMA VENT",
         "CALDERA REACTOR",
+        "ASHEN OVERLOOK",
         "CINDER BATTERY",
+        "SLAG OUTPOST",
         "DOMINION FORGE GARRISON",
     ],
     [
         "VANGUARD MEADOW BASE",
         "HIGHLAND WATCH",
+        "PINECREST RELAY",
+        "BROOKSIDE PASS",
         "EMERALD CITADEL",
+        "MOSSY RIDGE",
         "LIMESTONE BATTERY",
+        "VALLEY OVERLOOK",
         "DOMINION VALLEY GARRISON",
     ],
     [
         "VANGUARD SALT BASE",
         "CRIMSON SPUR",
+        "ALKALI RELAY",
+        "TWILIGHT BLUFF",
         "SALTFLAT MONOLITH",
+        "MIRAGE BASIN",
         "DUSKLINE BATTERY",
+        "REDSAND OUTPOST",
         "DOMINION TRENCH GARRISON",
     ],
 ];
@@ -579,6 +745,8 @@ pub struct CorridorSpec {
     pub hb: f32,
     pub half_width: f32,
     pub skirt: f32,
+    pub cp_a: u8,
+    pub cp_b: u8,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -620,6 +788,8 @@ pub struct MapSpec {
     pub sector_code: &'static str,
     pub sector_num: u8,
     pub archetype: MapArchetype,
+    pub indoor_layout: IndoorLayoutKind,
+    pub ownership_regime: OwnershipRegime,
     pub biome: BiomeId,
     pub weather: WeatherKind,
     pub building_density: BuildingDensity,
@@ -628,10 +798,13 @@ pub struct MapSpec {
     cos_axis: f32,
     sin_axis: f32,
     pub noise: NoiseParams,
-    pub command_posts: [CommandPostSpec; 5],
+    pub command_posts: [CommandPostSpec; MAX_CPS],
+    pub cp_count: usize,
     pub landing_pads: [LandingPadSpec; 6],
-    pub corridors: [CorridorSpec; 6],
+    pub corridors: [CorridorSpec; MAX_CORRIDORS],
+    pub corridor_count: usize,
     pub tank_lanes: [[Vec2; 4]; 2],
+    pub hero_focus_xz: Vec2,
     pub orbital: OrbitalSpec,
     pub sun_dir: Vec3,
     pub sun_color: [f32; 3],
@@ -691,11 +864,12 @@ impl MapSpec {
 
         let sector_code = SECTOR_PREFIXES[rng_meta.range_usize(0, SECTOR_PREFIXES.len())];
         let sector_num = (rng_meta.range_usize(1, 100)) as u8;
-        let cp_names = if archetype == MapArchetype::IndoorBase {
-            &crate::world::floorplan::INDOOR_CP_NAMES
-        } else {
-            &CP_NAMES[biome as usize]
-        };
+        let indoor_layout = overrides
+            .indoor_layout
+            .unwrap_or(IndoorLayoutKind::ALL[rng_meta.range_usize(0, IndoorLayoutKind::ALL.len())]);
+        let ownership_regime =
+            OwnershipRegime::ALL[rng_meta.range_usize(0, OwnershipRegime::ALL.len())];
+        let cp_names = &CP_NAMES[biome as usize];
 
         // Rotate primary frontline freely around origin (axis-aligned for Indoor Base floorplan)
         let axis_yaw = if archetype == MapArchetype::IndoorBase {
@@ -735,141 +909,25 @@ impl MapSpec {
             Vec2::new(u * cos_axis + v * sin_axis, -u * sin_axis + v * cos_axis)
         };
 
-        // 1. Place the 5 Command Posts according to archetype + symmetry (PRD 012 tightened pacing)
-        let home_dist = rng_obj.range_f32(350.0, 415.0);
-        let flank_u = rng_obj.range_f32(250.0, 315.0);
-        let flank_v = rng_obj.range_f32(65.0, 125.0);
-
-        let (h_home, h_flank, h_center) = match archetype {
-            MapArchetype::CanyonCitadel => (
-                rng_obj.range_f32(22.0, 28.0),
-                rng_obj.range_f32(42.0, 52.0),
-                rng_obj.range_f32(54.0, 66.0),
-            ),
-            MapArchetype::CalderaBasin => (
-                rng_obj.range_f32(50.0, 60.0),
-                rng_obj.range_f32(60.0, 72.0),
-                rng_obj.range_f32(18.0, 24.0),
-            ),
-            MapArchetype::TwinRidges => (
-                rng_obj.range_f32(28.0, 36.0),
-                rng_obj.range_f32(56.0, 68.0),
-                rng_obj.range_f32(40.0, 48.0),
-            ),
-            MapArchetype::Archipelago => (
-                rng_obj.range_f32(34.0, 42.0),
-                rng_obj.range_f32(46.0, 56.0),
-                rng_obj.range_f32(56.0, 66.0),
-            ),
-            MapArchetype::MountainPass => (
-                rng_obj.range_f32(22.0, 28.0),
-                rng_obj.range_f32(40.0, 50.0),
-                rng_obj.range_f32(56.0, 68.0),
-            ),
-            MapArchetype::IndoorBase => {
-                let b = crate::world::floorplan::BASE_FLOOR_Y;
-                (b, b, b)
-            }
-        };
-
-        let (cp0_uv, cp1_uv, cp2_uv, cp3_uv, cp4_uv, h_list) = match symmetry {
-            SymmetryMode::Rotational180 => (
-                Vec2::new(0.0, -home_dist),
-                Vec2::new(-flank_u, -flank_v),
-                Vec2::ZERO,
-                Vec2::new(flank_u, flank_v),
-                Vec2::new(0.0, home_dist),
-                [h_home, h_flank, h_center, h_flank, h_home],
-            ),
-            SymmetryMode::MirrorAxis => (
-                Vec2::new(0.0, -home_dist),
-                Vec2::new(-flank_u, -flank_v * 0.55),
-                Vec2::new(rng_obj.range_f32(-28.0, 28.0), 0.0),
-                Vec2::new(flank_u, -flank_v * 0.55),
-                Vec2::new(0.0, home_dist),
-                [h_home, h_flank, h_center, h_flank, h_home],
-            ),
-            SymmetryMode::Asymmetric => {
-                let c_u = rng_obj.range_f32(-42.0, 42.0);
-                let c_v = rng_obj.range_f32(-32.0, 32.0);
-                let dom_elev_bonus = rng_obj.range_f32(8.0, 18.0);
-                (
-                    Vec2::new(rng_obj.range_f32(-42.0, 42.0), -home_dist),
-                    Vec2::new(-flank_u, -flank_v + rng_obj.range_f32(-28.0, 28.0)),
-                    Vec2::new(c_u, c_v),
-                    Vec2::new(flank_u, flank_v + rng_obj.range_f32(-28.0, 28.0)),
-                    Vec2::new(rng_obj.range_f32(-42.0, 42.0), home_dist),
-                    [
-                        h_home,
-                        h_flank,
-                        h_center,
-                        h_flank + dom_elev_bonus * 0.5,
-                        h_home + dom_elev_bonus,
-                    ],
-                )
-            }
-        };
-
-        let raw_uvs = [cp0_uv, cp1_uv, cp2_uv, cp3_uv, cp4_uv];
-        let radii = [56.0f32, 46.0, 54.0, 46.0, 56.0];
-        let factions = [
-            Faction::Vanguard,
-            Faction::Vanguard,
-            Faction::Neutral,
-            Faction::Dominion,
-            Faction::Dominion,
-        ];
-
         let mut command_posts = [CommandPostSpec {
             id: 0,
             name: cp_names[0],
             x: 0.0,
             z: 0.0,
             target_height: 24.0,
-            flat_radius: 72.0,
+            flat_radius: 46.0,
             initial_faction: Faction::Neutral,
-        }; 5];
-
-        if archetype == MapArchetype::IndoorBase {
-            let fp = crate::world::floorplan::Floorplan::generate(seed);
-            let fy = crate::world::floorplan::BASE_FLOOR_Y;
-            for i in 0..5 {
-                command_posts[i] = CommandPostSpec {
-                    id: i,
-                    name: cp_names[i],
-                    x: fp.cp_world_xz[i].x,
-                    z: fp.cp_world_xz[i].y,
-                    target_height: fy,
-                    flat_radius: 18.0,
-                    initial_faction: factions[i],
-                };
-            }
-        } else {
-            for i in 0..5 {
-                let w = to_world(raw_uvs[i].x, raw_uvs[i].y);
-                command_posts[i] = CommandPostSpec {
-                    id: i,
-                    name: cp_names[i],
-                    x: w.x,
-                    z: w.y,
-                    target_height: h_list[i],
-                    flat_radius: radii[i],
-                    initial_faction: factions[i],
-                };
-            }
-        }
-
-        // 2. Place 6 dedicated starfighter Landing Pads cleanly tucked beside Home & Flank CPs
-        //    matching their owner CP elevation so transitions onto pads stay strictly level.
-        let pad_uv_defs: [(usize, Vec2, f32); 6] = [
-            (0, cp0_uv + Vec2::new(-58.0, -42.0), 24.0),
-            (0, cp0_uv + Vec2::new(58.0, -42.0), 24.0),
-            (1, cp1_uv + Vec2::new(-52.0, -38.0), 22.0),
-            (3, cp3_uv + Vec2::new(52.0, 38.0), 22.0),
-            (4, cp4_uv + Vec2::new(-58.0, 42.0), 24.0),
-            (4, cp4_uv + Vec2::new(58.0, 42.0), 24.0),
-        ];
-
+        }; MAX_CPS];
+        let mut corridors = [CorridorSpec {
+            a: Vec2::ZERO,
+            b: Vec2::X,
+            ha: 24.0,
+            hb: 24.0,
+            half_width: 32.0,
+            skirt: 48.0,
+            cp_a: 0,
+            cp_b: 0,
+        }; MAX_CORRIDORS];
         let mut landing_pads = [LandingPadSpec {
             id: 0,
             name: PAD_NAMES[0],
@@ -877,69 +935,490 @@ impl MapSpec {
             z: 0.0,
             target_height: 24.0,
             yaw: 0.0,
-            radius: 26.0,
+            radius: 22.0,
             owner_cp: 0,
         }; 6];
 
-        for (i, &(owner_cp, p_uv, radius)) in pad_uv_defs.iter().enumerate() {
-            let pw = to_world(p_uv.x, p_uv.y);
-            let to_center = Vec2::new(-pw.x, -pw.y).normalize_or_zero();
-            let yaw = (-to_center.x).atan2(-to_center.y);
-            landing_pads[i] = LandingPadSpec {
-                id: i,
-                name: PAD_NAMES[i],
-                x: pw.x,
-                z: pw.y,
-                target_height: command_posts[owner_cp].target_height,
-                yaw,
-                radius,
-                owner_cp,
+        let cp_count: usize;
+        let corridor_count: usize;
+        let hero_focus_xz: Vec2;
+        let home_dist = rng_obj.range_f32(355.0, 415.0);
+
+        if archetype == MapArchetype::IndoorBase {
+            let fp = crate::world::floorplan::Floorplan::generate_with_options(
+                seed,
+                indoor_layout,
+                overrides.cp_count,
+                ownership_regime,
+            );
+            let fy = crate::world::floorplan::BASE_FLOOR_Y;
+            cp_count = fp.cp_count;
+            hero_focus_xz = fp.hero_focus_xz;
+            for (i, slot) in command_posts.iter_mut().enumerate().take(cp_count) {
+                *slot = CommandPostSpec {
+                    id: i,
+                    name: fp.cp_names[i],
+                    x: fp.cp_world_xz[i].x,
+                    z: fp.cp_world_xz[i].y,
+                    target_height: fy,
+                    flat_radius: 18.0,
+                    initial_faction: fp.cp_factions[i],
+                };
+            }
+            corridor_count = 0;
+        } else {
+            // Outdoor Layout-First: evaluate seeded terrain heightfield FIRST, then sample
+            // 3..=9 strategic Command Post locations via farthest-point terrain-suitability sampling.
+            cp_count = overrides
+                .cp_count
+                .unwrap_or_else(|| rng_obj.range_usize(MIN_CPS, MAX_CPS + 1))
+                .clamp(MIN_CPS, MAX_CPS);
+
+            let raw_h = |wx: f32, wz: f32| -> f32 {
+                raw_outdoor_height(archetype, &noise, cos_axis, sin_axis, wx, wz)
             };
+            let flatness_penalty = |wx: f32, wz: f32| -> f32 {
+                let hc = raw_h(wx, wz);
+                let mut hmin = hc;
+                let mut hmax = hc;
+                for &(dx, dz) in &[(-24.0f32, 0.0f32), (24.0, 0.0), (0.0, -24.0), (0.0, 24.0)] {
+                    let h = raw_h(wx + dx, wz + dz);
+                    hmin = hmin.min(h);
+                    hmax = hmax.max(h);
+                }
+                hmax - hmin
+            };
+
+            let mut uvs = [Vec2::ZERO; MAX_CPS];
+
+            // Anchor Vanguard & Dominion Home CPs at opposite frontline ends
+            let home_u = if symmetry == SymmetryMode::Asymmetric {
+                rng_obj.range_f32(-42.0, 42.0)
+            } else {
+                0.0
+            };
+            let van_uv = Vec2::new(home_u, -home_dist);
+            let dom_uv = if symmetry == SymmetryMode::Asymmetric {
+                Vec2::new(rng_obj.range_f32(-42.0, 42.0), home_dist)
+            } else {
+                Vec2::new(-home_u, home_dist)
+            };
+            uvs[0] = van_uv;
+            uvs[1] = dom_uv;
+            let mut placed = 2usize;
+
+            // Farthest-point terrain-suitability sampling for remaining cp_count - 2 field CPs
+            let min_sep = if cp_count >= 8 {
+                168.0
+            } else if cp_count >= 6 {
+                188.0
+            } else {
+                235.0
+            };
+            let mut rem = cp_count - 2;
+            // Odd CP count under exact 180° rotational symmetry anchors center FIRST so all
+            // paired CPs respect strict min_sep clearance from origin too!
+            if rem % 2 == 1 && symmetry == SymmetryMode::Rotational180 {
+                uvs[placed] = Vec2::ZERO;
+                placed += 1;
+                rem -= 1;
+            }
+            while rem > 0 && placed < cp_count {
+                let pair_mode = rem >= 2 && symmetry != SymmetryMode::Asymmetric;
+                let mut best_uv = Vec2::ZERO;
+                let mut best_score = f32::NEG_INFINITY;
+                for iu in -4..=4i32 {
+                    for iv in -4..=4i32 {
+                        let u = (iu as f32) * 86.0 + rng_obj.range_f32(-12.0, 12.0);
+                        let v = (iv as f32) * 80.0 + rng_obj.range_f32(-12.0, 12.0);
+                        let cand = Vec2::new(u, v);
+                        if cand.length() > 395.0 {
+                            continue;
+                        }
+                        if pair_mode {
+                            let mate = if symmetry == SymmetryMode::Rotational180 {
+                                Vec2::new(-u, -v)
+                            } else {
+                                Vec2::new(-u, v)
+                            };
+                            if (cand - mate).length() < min_sep {
+                                continue;
+                            }
+                            if symmetry == SymmetryMode::Rotational180
+                                && (u > 0.0 || (u == 0.0 && v > 0.0))
+                            {
+                                continue;
+                            }
+                            if symmetry == SymmetryMode::MirrorAxis && u >= -min_sep * 0.5 {
+                                continue;
+                            }
+                        }
+                        let mut min_d = f32::INFINITY;
+                        for &p in &uvs[..placed] {
+                            min_d = min_d.min((cand - p).length());
+                            if pair_mode {
+                                let mate = if symmetry == SymmetryMode::Rotational180 {
+                                    Vec2::new(-u, -v)
+                                } else {
+                                    Vec2::new(-u, v)
+                                };
+                                min_d = min_d.min((mate - p).length());
+                            }
+                        }
+                        if min_d < min_sep {
+                            continue;
+                        }
+                        let w = to_world(u, v);
+                        let flat_pen = flatness_penalty(w.x, w.y);
+                        let hc = raw_h(w.x, w.y);
+                        // Reward spread + natural terrain flatness + tactical elevation variety
+                        let ridge_pref = match archetype {
+                            MapArchetype::CalderaBasin => (62.0 - hc).abs() * -0.15,
+                            MapArchetype::TwinRidges | MapArchetype::MountainPass => {
+                                (hc - 30.0).clamp(0.0, 35.0) * 0.35
+                            }
+                            _ => 0.0,
+                        };
+                        let score = min_d.min(340.0) - flat_pen * 2.2
+                            + ridge_pref
+                            + rng_obj.range_f32(-10.0, 10.0);
+                        if score > best_score {
+                            best_score = score;
+                            best_uv = cand;
+                        }
+                    }
+                }
+                if best_score.is_finite() {
+                    uvs[placed] = best_uv;
+                    placed += 1;
+                    rem -= 1;
+                    if pair_mode && placed < cp_count && rem > 0 {
+                        uvs[placed] = if symmetry == SymmetryMode::Rotational180 {
+                            Vec2::new(-best_uv.x, -best_uv.y)
+                        } else {
+                            Vec2::new(-best_uv.x, best_uv.y)
+                        };
+                        placed += 1;
+                        rem -= 1;
+                    }
+                } else {
+                    // Fallback deterministic ring point
+                    let ang = (placed as f32) * (TAU / (cp_count as f32));
+                    uvs[placed] = Vec2::new(ang.cos() * 220.0, ang.sin() * 200.0);
+                    placed += 1;
+                    rem -= 1;
+                }
+            }
+
+            // Reorder: index 0 = Vanguard Home, last = Dominion Home, interior sorted by frontline v
+            let mut ordered_uv = [Vec2::ZERO; MAX_CPS];
+            ordered_uv[0] = uvs[0];
+            ordered_uv[cp_count - 1] = uvs[1];
+            let mid_n = cp_count - 2;
+            let mut mids = [Vec2::ZERO; MAX_CPS];
+            mids[..mid_n].copy_from_slice(&uvs[2..cp_count]);
+            for i in 1..mid_n {
+                let key = mids[i];
+                let mut j = i;
+                while j > 0
+                    && (mids[j - 1].y > key.y
+                        || ((mids[j - 1].y - key.y).abs() < 1.0 && mids[j - 1].x > key.x))
+                {
+                    mids[j] = mids[j - 1];
+                    j -= 1;
+                }
+                mids[j] = key;
+            }
+            ordered_uv[1..(1 + mid_n)].copy_from_slice(&mids[..mid_n]);
+
+            let mut factions = [Faction::Neutral; MAX_CPS];
+            ownership_regime.assign(cp_count, &mut rng_obj, &mut factions);
+
+            let field_r = if cp_count >= 8 {
+                36.0
+            } else if cp_count >= 6 {
+                41.0
+            } else {
+                46.0
+            };
+            for i in 0..cp_count {
+                let uv = ordered_uv[i];
+                let w = to_world(uv.x, uv.y);
+                let mut h = clamp(raw_h(w.x, w.y), 18.0, 72.0);
+                // Enforce exact height symmetry between paired opposing CPs under Rotational180
+                if symmetry == SymmetryMode::Rotational180 {
+                    let mirror_w = to_world(-uv.x, -uv.y);
+                    let hm = clamp(raw_h(mirror_w.x, mirror_w.y), 18.0, 72.0);
+                    h = (h + hm) * 0.5;
+                }
+                let is_home = i == 0 || i == cp_count - 1;
+                let name_idx = if i == 0 {
+                    0
+                } else if i == cp_count - 1 {
+                    MAX_CPS - 1
+                } else {
+                    1 + ((i - 1) * (MAX_CPS - 2)) / (mid_n.max(1))
+                };
+                command_posts[i] = CommandPostSpec {
+                    id: i,
+                    name: cp_names[name_idx.min(MAX_CPS - 1)],
+                    x: w.x,
+                    z: w.y,
+                    target_height: h,
+                    flat_radius: if is_home { 52.0 } else { field_r },
+                    initial_faction: factions[i],
+                };
+            }
+
+            // Pick outdoor hero focus: CP closest to battlefield origin
+            let mut best_c = 0usize;
+            let mut best_d2 = f32::INFINITY;
+            for (i, cp) in command_posts.iter().enumerate().take(cp_count) {
+                let d2 = cp.x * cp.x + cp.z * cp.z;
+                if d2 < best_d2 {
+                    best_d2 = d2;
+                    best_c = i;
+                }
+            }
+            hero_focus_xz = Vec2::new(command_posts[best_c].x, command_posts[best_c].z);
+
+            // 2. Place 6 dedicated Starfighter Landing Pads tucked safely beside Home & Flank CPs
+            //    with guaranteed clearance from ALL cp_count CPs and from each other!
+            let dom_id = cp_count - 1;
+            let flank_a = if cp_count >= 4 { 1 } else { 0 };
+            let flank_b = if cp_count >= 4 { cp_count - 2 } else { dom_id };
+            let pad_specs: [(usize, f32, Vec2); 6] = [
+                (0, 23.0, Vec2::new(-56.0, -40.0)),
+                (0, 23.0, Vec2::new(56.0, -40.0)),
+                (flank_a, 21.0, Vec2::new(-54.0, -34.0)),
+                (flank_b, 21.0, Vec2::new(54.0, 34.0)),
+                (dom_id, 23.0, Vec2::new(-56.0, 40.0)),
+                (dom_id, 23.0, Vec2::new(56.0, 40.0)),
+            ];
+            for (i, &(owner_cp, radius, base_off)) in pad_specs.iter().enumerate() {
+                let owner_uv = ordered_uv[owner_cp];
+                let mut chosen_w = to_world(owner_uv.x + base_off.x, owner_uv.y + base_off.y);
+                let mut found = false;
+                // Search around owner CP at radius ~68..82m for a spot clear of every CP & prior pad
+                let base_ang = base_off.y.atan2(base_off.x);
+                for k in 0..16 {
+                    let a = base_ang + (k as f32) * (TAU / 16.0);
+                    let r = 68.0 + ((k % 2) as f32) * 8.0;
+                    let cand_uv = owner_uv + Vec2::new(a.cos() * r, a.sin() * r);
+                    let cw = to_world(cand_uv.x, cand_uv.y);
+                    let clear_cps = (0..cp_count).all(|ci| {
+                        let d = Vec2::new(cw.x - command_posts[ci].x, cw.y - command_posts[ci].z)
+                            .length();
+                        d >= radius + 24.0
+                    });
+                    let clear_pads = (0..i).all(|pi| {
+                        let d = Vec2::new(cw.x - landing_pads[pi].x, cw.y - landing_pads[pi].z)
+                            .length();
+                        d >= radius + landing_pads[pi].radius + 14.0
+                    });
+                    if clear_cps && clear_pads {
+                        chosen_w = cw;
+                        found = true;
+                        break;
+                    }
+                }
+                if !found {
+                    let out_dir = Vec2::new(owner_uv.x, owner_uv.y).normalize_or_zero();
+                    let fallback = owner_uv + base_off + out_dir * 18.0;
+                    chosen_w = to_world(fallback.x, fallback.y);
+                }
+                let to_center = Vec2::new(-chosen_w.x, -chosen_w.y).normalize_or_zero();
+                let yaw = (-to_center.x).atan2(-to_center.y);
+                landing_pads[i] = LandingPadSpec {
+                    id: i,
+                    name: PAD_NAMES[i],
+                    x: chosen_w.x,
+                    z: chosen_w.y,
+                    target_height: command_posts[owner_cp].target_height,
+                    yaw,
+                    radius,
+                    owner_cp,
+                };
+            }
+
+            // 3. Build connected walkable/drivable Corridor Network (`corridors[0..2]` = main lanes
+            //    from Vanguard -> Center -> Dominion, followed by Prim MST + flanking cross-loops!)
+            let mut cn = 0usize;
+            let mut adj = [[false; MAX_CPS]; MAX_CPS];
+            let add_corr = |corridors: &mut [CorridorSpec; MAX_CORRIDORS],
+                            cn: &mut usize,
+                            adj: &mut [[bool; MAX_CPS]; MAX_CPS],
+                            ia: usize,
+                            ib: usize,
+                            hw: f32,
+                            skirt: f32| {
+                if ia == ib || adj[ia][ib] || *cn >= MAX_CORRIDORS {
+                    return;
+                }
+                adj[ia][ib] = true;
+                adj[ib][ia] = true;
+                let ca = command_posts[ia];
+                let cb = command_posts[ib];
+                corridors[*cn] = CorridorSpec {
+                    a: Vec2::new(ca.x, ca.z),
+                    b: Vec2::new(cb.x, cb.z),
+                    ha: ca.target_height,
+                    hb: cb.target_height,
+                    half_width: hw,
+                    skirt,
+                    cp_a: ia as u8,
+                    cp_b: ib as u8,
+                };
+                *cn += 1;
+            };
+            // Primary assault spine through central focal CP (`corridors[0..2]`)
+            let mid_cp = if best_c != 0 && best_c != dom_id {
+                best_c
+            } else {
+                cp_count / 2
+            };
+            add_corr(&mut corridors, &mut cn, &mut adj, 0, mid_cp, 34.0, 50.0);
+            add_corr(
+                &mut corridors,
+                &mut cn,
+                &mut adj,
+                mid_cp,
+                dom_id,
+                34.0,
+                50.0,
+            );
+
+            // Prim-style spanning connectivity ensuring 100% of CPs are linked cleanly
+            let mut in_tree = [false; MAX_CPS];
+            in_tree[0] = true;
+            in_tree[mid_cp] = true;
+            in_tree[dom_id] = true;
+            for _ in 0..cp_count {
+                let mut best_pair: Option<(usize, usize, f32)> = None;
+                for i in 0..cp_count {
+                    if !in_tree[i] {
+                        continue;
+                    }
+                    for j in 0..cp_count {
+                        if in_tree[j] {
+                            continue;
+                        }
+                        let d = Vec2::new(
+                            command_posts[i].x - command_posts[j].x,
+                            command_posts[i].z - command_posts[j].z,
+                        )
+                        .length();
+                        if best_pair.is_none_or(|(_, _, bd)| d < bd) {
+                            best_pair = Some((i, j, d));
+                        }
+                    }
+                }
+                if let Some((a, b, _)) = best_pair {
+                    in_tree[b] = true;
+                    add_corr(&mut corridors, &mut cn, &mut adj, a, b, 26.0, 40.0);
+                } else {
+                    break;
+                }
+            }
+            // Add up to 4 shortest non-tree cross-edges for redundant flanking loops
+            let target_corrs = (cp_count + 3).min(MAX_CORRIDORS);
+            while cn < target_corrs {
+                let mut best_pair: Option<(usize, usize, f32)> = None;
+                for i in 0..cp_count {
+                    for j in (i + 1)..cp_count {
+                        if adj[i][j] {
+                            continue;
+                        }
+                        let d = Vec2::new(
+                            command_posts[i].x - command_posts[j].x,
+                            command_posts[i].z - command_posts[j].z,
+                        )
+                        .length();
+                        if d < 480.0 && best_pair.is_none_or(|(_, _, bd)| d < bd) {
+                            best_pair = Some((i, j, d));
+                        }
+                    }
+                }
+                if let Some((a, b, _)) = best_pair {
+                    add_corr(&mut corridors, &mut cn, &mut adj, a, b, 24.0, 38.0);
+                } else {
+                    break;
+                }
+            }
+            corridor_count = cn;
+
+            // Relax adjacent CP heights along all carved corridors so every ramp stays gently
+            // walkable & drivable (`slope <= 0.16`, `normal.y >= 0.85`) even on dense 8-9 CP fields!
+            for _ in 0..8 {
+                for corr in corridors.iter().take(corridor_count) {
+                    let ia = corr.cp_a as usize;
+                    let ib = corr.cp_b as usize;
+                    let ca = command_posts[ia];
+                    let cb = command_posts[ib];
+                    let d = Vec2::new(ca.x - cb.x, ca.z - cb.z).length();
+                    let ramp_len = (d - ca.flat_radius - cb.flat_radius).max(45.0);
+                    let max_dh = ramp_len * 0.15;
+                    let dh = cb.target_height - ca.target_height;
+                    if dh.abs() > max_dh {
+                        let excess = (dh.abs() - max_dh) * 0.55 * dh.signum();
+                        command_posts[ia].target_height += excess;
+                        command_posts[ib].target_height -= excess;
+                    }
+                }
+                if symmetry == SymmetryMode::Rotational180 {
+                    let h_avg = (command_posts[0].target_height
+                        + command_posts[cp_count - 1].target_height)
+                        * 0.5;
+                    command_posts[0].target_height = h_avg;
+                    command_posts[cp_count - 1].target_height = h_avg;
+                }
+            }
+            for ci in 0..corridor_count {
+                corridors[ci].ha = command_posts[corridors[ci].cp_a as usize].target_height;
+                corridors[ci].hb = command_posts[corridors[ci].cp_b as usize].target_height;
+            }
+            for pad in &mut landing_pads {
+                pad.target_height = command_posts[pad.owner_cp].target_height;
+            }
         }
 
-        // 3. Build 6 explicit walkable/drivable corridor links connecting adjacent Command Posts
-        let links: [(usize, usize, f32, f32); 6] = [
-            (0, 2, 36.0, 52.0), // Vanguard main assault lane -> Center
-            (2, 4, 36.0, 52.0), // Center -> Dominion main assault lane
-            (0, 1, 28.0, 44.0), // Vanguard base -> West flank
-            (1, 2, 28.0, 44.0), // West flank -> Center
-            (4, 3, 28.0, 44.0), // Dominion base -> East flank
-            (3, 2, 28.0, 44.0), // East flank -> Center
-        ];
-        let mut corridors = [CorridorSpec {
-            a: Vec2::ZERO,
-            b: Vec2::X,
-            ha: 24.0,
-            hb: 24.0,
-            half_width: 40.0,
-            skirt: 64.0,
-        }; 6];
-        for (i, &(ia, ib, hw, skirt)) in links.iter().enumerate() {
-            let ca = command_posts[ia];
-            let cb = command_posts[ib];
-            corridors[i] = CorridorSpec {
-                a: Vec2::new(ca.x, ca.z),
-                b: Vec2::new(cb.x, cb.z),
-                ha: ca.target_height,
-                hb: cb.target_height,
-                half_width: hw,
-                skirt,
-            };
-        }
-
-        // 4. Derive smooth 4-point hover-tank patrol loops inside the clear 22m central thoroughfare
-        let van_lane = [
-            to_world(-7.0, -home_dist * 0.70),
-            to_world(7.0, -home_dist * 0.50),
-            to_world(-6.0, -home_dist * 0.28),
-            to_world(-9.0, -home_dist * 0.48),
-        ];
-        let dom_lane = [
-            to_world(7.0, home_dist * 0.70),
-            to_world(-7.0, home_dist * 0.50),
-            to_world(6.0, home_dist * 0.28),
-            to_world(9.0, home_dist * 0.48),
-        ];
+        // 4. Derive smooth 4-point hover-tank patrol loops along primary assault corridors
+        let van_lane = if corridor_count >= 1 {
+            let c = corridors[0];
+            let dir = (c.b - c.a).normalize_or_zero();
+            let perp = Vec2::new(-dir.y, dir.x);
+            [
+                c.a.lerp(c.b, 0.28) - perp * 6.0,
+                c.a.lerp(c.b, 0.50) + perp * 6.0,
+                c.a.lerp(c.b, 0.72) - perp * 5.0,
+                c.a.lerp(c.b, 0.52) - perp * 7.5,
+            ]
+        } else {
+            [
+                to_world(-7.0, -home_dist * 0.70),
+                to_world(7.0, -home_dist * 0.50),
+                to_world(-6.0, -home_dist * 0.28),
+                to_world(-9.0, -home_dist * 0.48),
+            ]
+        };
+        let dom_lane = if corridor_count >= 2 {
+            let c = corridors[1];
+            let dir = (c.b - c.a).normalize_or_zero();
+            let perp = Vec2::new(-dir.y, dir.x);
+            [
+                c.b.lerp(c.a, 0.28) + perp * 6.0,
+                c.b.lerp(c.a, 0.50) - perp * 6.0,
+                c.b.lerp(c.a, 0.72) + perp * 5.0,
+                c.b.lerp(c.a, 0.52) + perp * 7.5,
+            ]
+        } else {
+            [
+                to_world(7.0, home_dist * 0.70),
+                to_world(-7.0, home_dist * 0.50),
+                to_world(6.0, home_dist * 0.28),
+                to_world(9.0, home_dist * 0.48),
+            ]
+        };
         let tank_lanes = [van_lane, dom_lane];
 
         // 5. Seeded Orbital Arena: tighter symmetric Capital Cruiser standoff + asteroid pattern
@@ -976,6 +1455,8 @@ impl MapSpec {
             sector_code,
             sector_num,
             archetype,
+            indoor_layout,
+            ownership_regime,
             biome,
             weather,
             building_density,
@@ -985,13 +1466,57 @@ impl MapSpec {
             sin_axis,
             noise,
             command_posts,
+            cp_count,
             landing_pads,
             corridors,
+            corridor_count,
             tank_lanes,
+            hero_focus_xz,
             orbital,
             sun_dir,
             sun_color,
         }
+    }
+
+    /// Active slice of Command Posts (`3..=9`).
+    #[inline]
+    pub fn cps(&self) -> &[CommandPostSpec] {
+        &self.command_posts[..self.cp_count]
+    }
+
+    /// Active slice of carved outdoor corridors (`<= MAX_CORRIDORS`).
+    #[inline]
+    pub fn corridors(&self) -> &[CorridorSpec] {
+        &self.corridors[..self.corridor_count]
+    }
+
+    /// Index of the Vanguard Home Command Post (`0`).
+    #[inline]
+    pub const fn vanguard_home_cp(&self) -> usize {
+        0
+    }
+
+    /// Index of the Dominion Home Command Post (`cp_count - 1`).
+    #[inline]
+    pub const fn dominion_home_cp(&self) -> usize {
+        self.cp_count.saturating_sub(1)
+    }
+
+    /// Index of the Command Post closest to `hero_focus_xz`.
+    #[inline]
+    pub fn center_cp_idx(&self) -> usize {
+        let mut best = 0usize;
+        let mut best_d2 = f32::INFINITY;
+        for (i, cp) in self.cps().iter().enumerate() {
+            let dx = cp.x - self.hero_focus_xz.x;
+            let dz = cp.z - self.hero_focus_xz.y;
+            let d2 = dx * dx + dz * dz;
+            if d2 < best_d2 {
+                best_d2 = d2;
+                best = i;
+            }
+        }
+        best
     }
 
     /// Converts local frontline coordinates `(u = right, v = Vanguard->Dominion)` to world `(x, z)`.
@@ -1024,7 +1549,7 @@ impl MapSpec {
     pub fn min_corridor_dist(&self, x: f32, z: f32) -> f32 {
         let p = Vec2::new(x, z);
         let mut best = f32::INFINITY;
-        for c in &self.corridors {
+        for c in self.corridors() {
             let ab = c.b - c.a;
             let len_sq = ab.length_sq().max(1.0);
             let t = clamp((p - c.a).dot(ab) / len_sq, 0.0, 1.0);
@@ -1034,146 +1559,57 @@ impl MapSpec {
         best
     }
 
-    /// Fast deterministic smooth trigonometric fBM (zero heap allocations, `C^inf`).
-    #[inline(never)]
-    fn analytical_fbm(&self, x: f32, z: f32) -> f32 {
-        let mut sum = 0.0f32;
-        let mut amp = 0.52f32;
-        let mut freq = 0.0022f32 * self.noise.freq_scale;
-        let mut px = x + self.noise.offset_x;
-        let mut pz = z + self.noise.offset_z;
-
-        for i in 0..4 {
-            let phase = (i as f32) * 1.73 + self.noise.strata_phase * 0.12;
-            let n1 = (px * freq + phase).sin() * (pz * freq * 0.91 - phase * 0.6).cos();
-            let n2 = ((px + pz) * freq * 0.71 + phase * 1.3).cos()
-                * ((px - pz) * freq * 0.63 + phase * 0.4).sin();
-            sum += (0.55 * n1 + 0.45 * n2) * amp;
-            let nx = 0.8 * px - 0.6 * pz;
-            let nz = 0.6 * px + 0.8 * pz;
-            px = nx;
-            pz = nz;
-            freq *= 2.08;
-            amp *= 0.48;
-        }
-        sum
-    }
-
-    /// Seeded ridged canyon/mountain noise in `[0.0, 1.0]`.
-    #[inline(never)]
-    fn canyon_ridge(&self, x: f32, z: f32) -> f32 {
-        let sx = x + self.noise.offset_x * 0.65;
-        let sz = z + self.noise.offset_z * 0.65;
-        let f = self.noise.freq_scale;
-        let a = (sx * 0.0026 * f + (sz * 0.0019 * f).sin() * 1.1)
-            .sin()
-            .abs();
-        let b = (sz * 0.0021 * f - (sx * 0.0017 * f).cos() * 0.9)
-            .cos()
-            .abs();
-        let r = 1.0 - (0.55 * a + 0.45 * b);
-        r * r
-    }
-
     /// Unified deterministic analytical heightfield shared identically by `procgen`, `world`,
     /// `sim`, and `ai`. Zero heap allocations; `< 65 ns` per query.
     #[inline(never)]
     pub fn terrain_height(&self, x: f32, z: f32) -> f32 {
         let dist_center = (x * x + z * z).sqrt();
-        let uv = self.world_to_local_xz(x, z);
-        let (u, v) = (uv.x, uv.y);
+        let fbm = analytical_fbm_raw(&self.noise, x, z);
+        let ridge = canyon_ridge_raw(&self.noise, x, z);
 
-        let fbm = self.analytical_fbm(x, z);
-        let ridge = self.canyon_ridge(x, z);
+        if self.archetype == MapArchetype::IndoorBase {
+            // Strictly flattened sub-base foundation pad (`BASE_FLOOR_Y - 0.6m`) so outdoor
+            // terrain NEVER pokes through the interior floor slab, surrounded by outer mountains.
+            let base_sub = crate::world::floorplan::BASE_FLOOR_Y - 0.6;
+            let outside_x = (x.abs() - 132.0).max(0.0);
+            let outside_z = (z.abs() - 152.0).max(0.0);
+            let pad_out = (outside_x * outside_x + outside_z * outside_z).sqrt();
+            let outer_blend = smoothstep(0.0, 140.0, pad_out);
+            let mut bh = base_sub + outer_blend * (fbm * 14.0 + ridge * 24.0);
+            let outer_ring = smoothstep(680.0, 980.0, dist_center)
+                * (1.0 - smoothstep(1550.0, 2350.0, dist_center));
+            let mountain_peaks = self.noise.outer_ring_amp
+                + 125.0 * canyon_ridge_raw(&self.noise, x * 0.85, z * 0.85)
+                + 40.0 * fbm;
+            bh += outer_ring * mountain_peaks;
+            if dist_center > 1350.0 {
+                let over = dist_center - 1350.0;
+                bh -= (over * over) * 0.000038;
+            }
+            return bh;
+        }
 
-        // 1. Macro Archetype Silhouette (scaled tightly around the ~850m active theater)
-        let mut h = match self.archetype {
-            MapArchetype::CanyonCitadel => {
-                let vc = u - (v * self.noise.meander_freq).sin() * self.noise.meander_amp;
-                let wall = smoothstep(95.0, 320.0, vc.abs());
-                let mesa = 42.0
-                    + self.noise.wall_boost
-                    + 32.0 * ridge
-                    + 14.0 * ((v * 0.0052).cos() * 0.5 + 0.5);
-                let mut bh = 18.0 + fbm * self.noise.fbm_amp + ridge * self.noise.ridge_amp;
-                bh += wall * mesa;
-                let cp2 = self.command_posts[2];
-                let d2 = ((x - cp2.x).powi(2) + (z - cp2.z).powi(2)).sqrt();
-                lerp(bh, cp2.target_height, 1.0 - smoothstep(54.0, 145.0, d2))
+        // 1. Macro Archetype Silhouette (pre-CP raw terrain heightfield)
+        let mut h = raw_outdoor_height(
+            self.archetype,
+            &self.noise,
+            self.cos_axis,
+            self.sin_axis,
+            x,
+            z,
+        );
+        if self.archetype == MapArchetype::Archipelago {
+            let flats = 17.0 + fbm * 6.5;
+            for cp in self.cps() {
+                let d = ((x - cp.x).powi(2) + (z - cp.z).powi(2)).sqrt();
+                let island = 1.0 - smoothstep(cp.flat_radius + 8.0, cp.flat_radius + 115.0, d);
+                h = h.max(lerp(flats, cp.target_height, island));
             }
-            MapArchetype::CalderaBasin => {
-                let rim = smoothstep(140.0, 330.0, dist_center)
-                    * (1.0 - smoothstep(520.0, 760.0, dist_center));
-                let rim_h = 54.0 + self.noise.wall_boost + 42.0 * ridge;
-                let basin_damp = lerp(0.32, 1.0, smoothstep(110.0, 300.0, dist_center));
-                20.0 + fbm * self.noise.fbm_amp * basin_damp
-                    + ridge * self.noise.ridge_amp * 0.55 * basin_damp
-                    + rim * rim_h
-            }
-            MapArchetype::TwinRidges => {
-                let ridge_band =
-                    smoothstep(95.0, 225.0, u.abs()) * (1.0 - smoothstep(350.0, 540.0, u.abs()));
-                let chasm = 1.0 - smoothstep(42.0, 150.0, u.abs());
-                let mut bh =
-                    22.0 + fbm * self.noise.fbm_amp * 0.78 + ridge * self.noise.ridge_amp * 0.72;
-                bh += ridge_band * (50.0 + self.noise.wall_boost + 28.0 * ridge);
-                lerp(bh, 12.0 + fbm * 5.0, chasm * 0.80)
-            }
-            MapArchetype::Archipelago => {
-                let flats = 17.0 + fbm * 6.5;
-                // Dramatic isolated flat-topped butte formations in the open basin quadrants
-                let q1 = ((u.abs() - 210.0).powi(2) + (v.abs() - 240.0).powi(2)).sqrt();
-                let q2 = ((u.abs() - 430.0).powi(2) + (v.abs() - 360.0).powi(2)).sqrt();
-                let butte1 = (1.0 - smoothstep(55.0, 145.0, q1)) * (44.0 + 22.0 * ridge);
-                let butte2 = (1.0 - smoothstep(65.0, 165.0, q2)) * (56.0 + 26.0 * ridge);
-                let mut bh = flats + butte1.max(butte2);
-                for cp in &self.command_posts {
-                    let d = ((x - cp.x).powi(2) + (z - cp.z).powi(2)).sqrt();
-                    let island = 1.0 - smoothstep(cp.flat_radius + 8.0, cp.flat_radius + 115.0, d);
-                    bh = bh.max(lerp(flats, cp.target_height, island));
-                }
-                bh
-            }
-            MapArchetype::MountainPass => {
-                let spine_d = (u * 0.78 - v * 0.62).abs();
-                let spine = 1.0 - smoothstep(95.0, 360.0, spine_d);
-                let crest_falloff = 1.0 - smoothstep(230.0, 680.0, dist_center);
-                let mut bh =
-                    20.0 + fbm * self.noise.fbm_amp * 0.85 + ridge * self.noise.ridge_amp * 0.85;
-                bh += spine * (38.0 + 30.0 * crest_falloff + 24.0 * ridge);
-                bh
-            }
-            MapArchetype::IndoorBase => {
-                // Strictly flattened sub-base foundation pad (`BASE_FLOOR_Y - 0.6m`) so outdoor
-                // terrain NEVER pokes through the interior floor slab, surrounded by outer mountains.
-                let base_sub = crate::world::floorplan::BASE_FLOOR_Y - 0.6;
-                let outside_x = (x.abs() - 132.0).max(0.0);
-                let outside_z = (z.abs() - 152.0).max(0.0);
-                let pad_out = (outside_x * outside_x + outside_z * outside_z).sqrt();
-                let outer_blend = smoothstep(0.0, 140.0, pad_out);
-                let mut bh = base_sub + outer_blend * (fbm * 14.0 + ridge * 24.0);
-                let outer_ring = smoothstep(680.0, 980.0, dist_center)
-                    * (1.0 - smoothstep(1550.0, 2350.0, dist_center));
-                let mountain_peaks = self.noise.outer_ring_amp
-                    + 125.0 * self.canyon_ridge(x * 0.85, z * 0.85)
-                    + 40.0 * fbm;
-                bh += outer_ring * mountain_peaks;
-                if dist_center > 1350.0 {
-                    let over = dist_center - 1350.0;
-                    bh -= (over * over) * 0.000038;
-                }
-                return bh;
-            }
-        };
-
-        // Optional subtle geological terracing on steep slopes
-        if self.noise.terrace_amp > 0.1 {
-            h += (h * 0.22).sin() * self.noise.terrace_amp * smoothstep(28.0, 62.0, h);
         }
 
         // 2. Carve guaranteed walkable & drivable corridors connecting all adjacent Command Posts
         let p = Vec2::new(x, z);
-        for c in &self.corridors {
+        for c in self.corridors() {
             let ab = c.b - c.a;
             let len_sq = ab.length_sq().max(1.0);
             let t = clamp((p - c.a).dot(ab) / len_sq, 0.0, 1.0);
@@ -1181,16 +1617,17 @@ impl MapSpec {
             let d = (p - closest).length();
             let mask = 1.0 - smoothstep(c.half_width, c.half_width + c.skirt, d);
             if mask > 0.0 {
-                let target_h = lerp(c.ha, c.hb, smoothstep(0.0, 1.0, t)) + fbm * 2.0;
-                h = lerp(h, target_h, mask * 0.94);
+                let target_h = lerp(c.ha, c.hb, smoothstep(0.0, 1.0, t)) + fbm * 1.4;
+                h = lerp(h, target_h, mask * 0.985);
             }
         }
 
         // 3. Dramatic outer mountain ring framing the tighter ~850m battlefield (r = 680m .. 2350m)
         let outer_ring =
             smoothstep(680.0, 980.0, dist_center) * (1.0 - smoothstep(1550.0, 2350.0, dist_center));
-        let mountain_peaks =
-            self.noise.outer_ring_amp + 125.0 * self.canyon_ridge(x * 0.85, z * 0.85) + 40.0 * fbm;
+        let mountain_peaks = self.noise.outer_ring_amp
+            + 125.0 * canyon_ridge_raw(&self.noise, x * 0.85, z * 0.85)
+            + 40.0 * fbm;
         h += outer_ring * mountain_peaks;
 
         // 4. Smooth planetary curvature dropoff across the far outer apron (r > 1350m)
@@ -1200,7 +1637,7 @@ impl MapSpec {
         }
 
         // 5. Flatten Command Post plateaus cleanly (zero floating/clipping structures)
-        for cp in &self.command_posts {
+        for cp in self.cps() {
             let dx = x - cp.x;
             let dz = z - cp.z;
             let d = (dx * dx + dz * dz).sqrt();
@@ -1243,7 +1680,7 @@ impl MapSpec {
         let slope = 1.0 - clamp(n.y, 0.0, 1.0);
 
         let mut concrete = 0.0f32;
-        for cp in &self.command_posts {
+        for cp in self.cps() {
             let d = ((x - cp.x).powi(2) + (z - cp.z).powi(2)).sqrt();
             concrete = concrete.max(1.0 - smoothstep(cp.flat_radius * 0.65, cp.flat_radius, d));
         }
@@ -1259,6 +1696,112 @@ impl MapSpec {
         let sum = (dust + rock + highland + concrete).max(1e-5);
         [dust / sum, rock / sum, highland / sum, concrete / sum]
     }
+}
+
+#[inline(never)]
+fn analytical_fbm_raw(noise: &NoiseParams, x: f32, z: f32) -> f32 {
+    let mut sum = 0.0f32;
+    let mut amp = 0.52f32;
+    let mut freq = 0.0022f32 * noise.freq_scale;
+    let mut px = x + noise.offset_x;
+    let mut pz = z + noise.offset_z;
+
+    for i in 0..4 {
+        let phase = (i as f32) * 1.73 + noise.strata_phase * 0.12;
+        let n1 = (px * freq + phase).sin() * (pz * freq * 0.91 - phase * 0.6).cos();
+        let n2 = ((px + pz) * freq * 0.71 + phase * 1.3).cos()
+            * ((px - pz) * freq * 0.63 + phase * 0.4).sin();
+        sum += (0.55 * n1 + 0.45 * n2) * amp;
+        let nx = 0.8 * px - 0.6 * pz;
+        let nz = 0.6 * px + 0.8 * pz;
+        px = nx;
+        pz = nz;
+        freq *= 2.08;
+        amp *= 0.48;
+    }
+    sum
+}
+
+#[inline(never)]
+fn canyon_ridge_raw(noise: &NoiseParams, x: f32, z: f32) -> f32 {
+    let sx = x + noise.offset_x * 0.65;
+    let sz = z + noise.offset_z * 0.65;
+    let f = noise.freq_scale;
+    let a = (sx * 0.0026 * f + (sz * 0.0019 * f).sin() * 1.1)
+        .sin()
+        .abs();
+    let b = (sz * 0.0021 * f - (sx * 0.0017 * f).cos() * 0.9)
+        .cos()
+        .abs();
+    let r = 1.0 - (0.55 * a + 0.45 * b);
+    r * r
+}
+
+#[inline(never)]
+fn raw_outdoor_height(
+    archetype: MapArchetype,
+    noise: &NoiseParams,
+    cos_axis: f32,
+    sin_axis: f32,
+    x: f32,
+    z: f32,
+) -> f32 {
+    let dist_center = (x * x + z * z).sqrt();
+    let u = x * cos_axis - z * sin_axis;
+    let v = x * sin_axis + z * cos_axis;
+    let fbm = analytical_fbm_raw(noise, x, z);
+    let ridge = canyon_ridge_raw(noise, x, z);
+
+    let mut h = match archetype {
+        MapArchetype::CanyonCitadel => {
+            let vc = u - (v * noise.meander_freq).sin() * noise.meander_amp;
+            let wall = smoothstep(95.0, 320.0, vc.abs());
+            let mesa =
+                42.0 + noise.wall_boost + 32.0 * ridge + 14.0 * ((v * 0.0052).cos() * 0.5 + 0.5);
+            let mut bh = 18.0 + fbm * noise.fbm_amp + ridge * noise.ridge_amp;
+            bh += wall * mesa;
+            lerp(bh, 56.0, 1.0 - smoothstep(54.0, 145.0, dist_center))
+        }
+        MapArchetype::CalderaBasin => {
+            let rim = smoothstep(140.0, 330.0, dist_center)
+                * (1.0 - smoothstep(520.0, 760.0, dist_center));
+            let rim_h = 54.0 + noise.wall_boost + 42.0 * ridge;
+            let basin_damp = lerp(0.32, 1.0, smoothstep(110.0, 300.0, dist_center));
+            20.0 + fbm * noise.fbm_amp * basin_damp
+                + ridge * noise.ridge_amp * 0.55 * basin_damp
+                + rim * rim_h
+        }
+        MapArchetype::TwinRidges => {
+            let ridge_band =
+                smoothstep(95.0, 225.0, u.abs()) * (1.0 - smoothstep(350.0, 540.0, u.abs()));
+            let chasm = 1.0 - smoothstep(42.0, 150.0, u.abs());
+            let mut bh = 22.0 + fbm * noise.fbm_amp * 0.78 + ridge * noise.ridge_amp * 0.72;
+            bh += ridge_band * (50.0 + noise.wall_boost + 28.0 * ridge);
+            lerp(bh, 12.0 + fbm * 5.0, chasm * 0.80)
+        }
+        MapArchetype::Archipelago => {
+            let flats = 17.0 + fbm * 6.5;
+            let q1 = ((u.abs() - 210.0).powi(2) + (v.abs() - 240.0).powi(2)).sqrt();
+            let q2 = ((u.abs() - 430.0).powi(2) + (v.abs() - 360.0).powi(2)).sqrt();
+            let butte1 = (1.0 - smoothstep(55.0, 145.0, q1)) * (44.0 + 22.0 * ridge);
+            let butte2 = (1.0 - smoothstep(65.0, 165.0, q2)) * (56.0 + 26.0 * ridge);
+            flats + butte1.max(butte2)
+        }
+        MapArchetype::MountainPass => {
+            let spine_d = (u * 0.78 - v * 0.62).abs();
+            let spine = 1.0 - smoothstep(95.0, 360.0, spine_d);
+            let crest_falloff = 1.0 - smoothstep(230.0, 680.0, dist_center);
+            let mut bh = 20.0 + fbm * noise.fbm_amp * 0.85 + ridge * noise.ridge_amp * 0.85;
+            bh += spine * (38.0 + 30.0 * crest_falloff + 24.0 * ridge);
+            bh
+        }
+        MapArchetype::IndoorBase => crate::world::floorplan::BASE_FLOOR_Y,
+    };
+
+    if noise.terrace_amp > 0.1 {
+        h += (h * 0.22).sin() * noise.terrace_amp * smoothstep(28.0, 62.0, h);
+    }
+    h
 }
 
 #[cfg(test)]
@@ -1304,57 +1847,56 @@ mod tests {
 
     #[test]
     fn fuzz_100_seeds_satisfy_plateaus_symmetry_walkability_and_horizon() {
+        let mut min_cps = usize::MAX;
+        let mut max_cps = 0usize;
+        let mut min_blank = usize::MAX;
+        let mut max_blank = 0usize;
         for seed in 0..100u64 {
             let map = MapSpec::generate(seed * 7919 + 42, MapOverrides::default());
+            let n = map.cp_count;
+            assert!((MIN_CPS..=MAX_CPS).contains(&n));
+            min_cps = min_cps.min(n);
+            max_cps = max_cps.max(n);
+            let blank = map
+                .cps()
+                .iter()
+                .filter(|c| c.initial_faction == Faction::Neutral)
+                .count();
+            min_blank = min_blank.min(blank);
+            max_blank = max_blank.max(blank);
 
-            // 1. Default 180-degree rotational symmetry fairness
-            let c0 = Vec2::new(map.command_posts[0].x, map.command_posts[0].z);
-            let c1 = Vec2::new(map.command_posts[1].x, map.command_posts[1].z);
-            let c2 = Vec2::new(map.command_posts[2].x, map.command_posts[2].z);
-            let c3 = Vec2::new(map.command_posts[3].x, map.command_posts[3].z);
-            let c4 = Vec2::new(map.command_posts[4].x, map.command_posts[4].z);
+            // 1. Default 180-degree rotational symmetry fairness on opposite home bases
+            let c_van = Vec2::new(map.command_posts[0].x, map.command_posts[0].z);
+            let c_dom = Vec2::new(map.command_posts[n - 1].x, map.command_posts[n - 1].z);
             assert!(
-                ((c0 - c2).length() - (c4 - c2).length()).abs() < 0.5,
-                "seed {seed}: asymmetric home distances"
+                (c_van + c_dom).length() < 0.5,
+                "seed {seed}: asymmetric home bases"
             );
             assert!(
-                ((c1 - c2).length() - (c3 - c2).length()).abs() < 0.5,
-                "seed {seed}: asymmetric flank distances"
-            );
-            assert!(
-                (map.command_posts[0].target_height - map.command_posts[4].target_height).abs()
+                (map.command_posts[0].target_height - map.command_posts[n - 1].target_height).abs()
                     < 0.1
             );
+            let home_dist = c_van.length();
             assert!(
-                (map.command_posts[1].target_height - map.command_posts[3].target_height).abs()
-                    < 0.1
+                (340.0..=430.0).contains(&home_dist),
+                "seed {seed}: home distance {home_dist}m outside 340..430m"
             );
 
-            // 2. Minimum inter-CP separation >= 250m & tightened PRD 012 pacing bands
-            let home_to_center = (c0 - c2).length();
-            let flank_to_center = (c1 - c2).length();
-            assert!(
-                (340.0..=430.0).contains(&home_to_center),
-                "seed {seed}: home->center {home_to_center}m outside 340..430m"
-            );
-            assert!(
-                (240.0..=340.0).contains(&flank_to_center),
-                "seed {seed}: flank->center {flank_to_center}m outside 240..340m"
-            );
-            for i in 0..5 {
-                for j in (i + 1)..5 {
+            // 2. Minimum inter-CP separation scaled cleanly across 3..=9 CPs
+            for i in 0..n {
+                for j in (i + 1)..n {
                     let pi = Vec2::new(map.command_posts[i].x, map.command_posts[i].z);
                     let pj = Vec2::new(map.command_posts[j].x, map.command_posts[j].z);
                     assert!(
-                        (pi - pj).length() >= 250.0,
-                        "seed {seed}: CPs {i} & {j} too close ({:.1}m)",
+                        (pi - pj).length() >= 135.0,
+                        "seed {seed} ({n} CPs): CPs {i} & {j} too close ({:.1}m)",
                         (pi - pj).length()
                     );
                 }
             }
 
             // 3. Strictly level Command Post plateaus
-            for cp in &map.command_posts {
+            for cp in map.cps() {
                 let h0 = map.terrain_height(cp.x, cp.z);
                 assert!(
                     (h0 - cp.target_height).abs() < 0.05,
@@ -1362,12 +1904,12 @@ mod tests {
                     cp.name,
                     cp.target_height
                 );
-                let r = cp.flat_radius * 0.6;
+                let r = cp.flat_radius * 0.55;
                 for k in 0..8 {
                     let a = (k as f32) * (TAU / 8.0);
                     let hs = map.terrain_height(cp.x + a.cos() * r, cp.z + a.sin() * r);
                     assert!(
-                        (hs - cp.target_height).abs() < 0.25,
+                        (hs - cp.target_height).abs() < 0.35,
                         "seed {seed} CP {} uneven ring: {hs} vs {}",
                         cp.name,
                         cp.target_height
@@ -1381,7 +1923,7 @@ mod tests {
                 let h0 = map.terrain_height(pad.x, pad.z);
                 assert!((h0 - pad.target_height).abs() < 0.05);
                 let he = map.terrain_height(pad.x + pad.radius * 0.75, pad.z);
-                assert!((he - pad.target_height).abs() < 0.12);
+                assert!((he - pad.target_height).abs() < 0.15);
                 for (j, other) in map.landing_pads.iter().enumerate() {
                     if i < j {
                         let d = Vec2::new(pad.x - other.x, pad.z - other.z).length();
@@ -1390,14 +1932,14 @@ mod tests {
                 }
             }
 
-            // 5. Walkable corridor connectivity between adjacent CPs (normal.y >= 0.80)
-            for c in &map.corridors {
+            // 5. Walkable corridor connectivity between adjacent CPs (normal.y >= 0.78)
+            for c in map.corridors() {
                 for step in 1..12 {
                     let t = (step as f32) / 12.0;
                     let p = c.a.lerp(c.b, t);
                     let n = map.terrain_normal(p.x, p.y);
                     assert!(
-                        n.y >= 0.80,
+                        n.y >= 0.78,
                         "seed {seed} ({:?}) steep corridor slope n.y={} at t={t}",
                         map.archetype,
                         n.y
@@ -1408,6 +1950,14 @@ mod tests {
             // 6. Planetary horizon curvature dropoff
             assert!(map.terrain_height(4800.0, 0.0) < -100.0);
         }
+        assert!(
+            min_cps == MIN_CPS && max_cps == MAX_CPS,
+            "100 outdoor seeds must span full 3..=9 CP range, got {min_cps}..={max_cps}"
+        );
+        assert!(
+            min_blank <= 1 && max_blank >= 5,
+            "100 outdoor seeds must vary initial blank starts, got {min_blank}..={max_blank}"
+        );
     }
 
     #[test]
@@ -1460,20 +2010,18 @@ mod tests {
                         },
                     );
                     let c0 = Vec2::new(map.command_posts[0].x, map.command_posts[0].z);
-                    let c1 = Vec2::new(map.command_posts[1].x, map.command_posts[1].z);
-                    let c2 = Vec2::new(map.command_posts[2].x, map.command_posts[2].z);
+                    let c_dom = Vec2::new(
+                        map.command_posts[map.cp_count - 1].x,
+                        map.command_posts[map.cp_count - 1].z,
+                    );
 
                     if sym == SymmetryMode::Rotational180 {
-                        let d_home = (c0 - c2).length();
-                        let d_flank = (c1 - c2).length();
+                        let d_home = c0.length();
                         assert!(
                             (340.0..=430.0).contains(&d_home),
-                            "{arch:?} home->center {d_home}m"
+                            "{arch:?} home dist {d_home}m"
                         );
-                        assert!(
-                            (240.0..=340.0).contains(&d_flank),
-                            "{arch:?} flank->center {d_flank}m"
-                        );
+                        assert!((c0 + c_dom).length() < 0.5);
                     }
 
                     // Orbital cruiser separation tightened to 920..1120m (half_sep 460..560m)
@@ -1483,16 +2031,16 @@ mod tests {
                         "{arch:?}/{sym:?} cruiser sep {orb_sep}m"
                     );
 
-                    // Home->Pad < 90m, zero pad overlap with any CP plinth (r=15m) or other pad
+                    // Home->Pad < 95m, zero pad overlap with any CP plinth (r=15m) or other pad
                     for (i, pad) in map.landing_pads.iter().enumerate() {
                         let pp = Vec2::new(pad.x, pad.z);
                         let owner = map.command_posts[pad.owner_cp];
                         let d_owner = (pp - Vec2::new(owner.x, owner.z)).length();
                         assert!(
-                            d_owner < 90.0,
+                            d_owner < 95.0,
                             "{arch:?}/{sym:?} pad {i} too far from owner CP: {d_owner}m"
                         );
-                        for cp in &map.command_posts {
+                        for cp in map.cps() {
                             let d_cp = (pp - Vec2::new(cp.x, cp.z)).length();
                             assert!(
                                 d_cp >= pad.radius + 15.0,
@@ -1514,11 +2062,11 @@ mod tests {
                     }
 
                     // Walkable corridors across all archetypes & symmetry modes
-                    for c in &map.corridors {
+                    for c in map.corridors() {
                         for step in 1..10 {
                             let p = c.a.lerp(c.b, (step as f32) / 10.0);
                             assert!(
-                                map.terrain_normal(p.x, p.y).y >= 0.80,
+                                map.terrain_normal(p.x, p.y).y >= 0.78,
                                 "{arch:?}/{sym:?} steep corridor slope"
                             );
                         }

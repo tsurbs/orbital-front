@@ -88,6 +88,7 @@ pub const fn map_macos_keycode(code: u16) -> Option<Key> {
         1 => Some(Key::S),
         2 => Some(Key::D),
         3 => Some(Key::F),
+        4 => Some(Key::H),
         5 => Some(Key::G),
         6 => Some(Key::Z),
         8 => Some(Key::C),
