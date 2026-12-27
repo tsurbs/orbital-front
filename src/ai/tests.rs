@@ -767,3 +767,99 @@ fn multi_seed_live_match_stress_test_has_zero_prolonged_wall_pinning() {
         }
     }
 }
+
+#[test]
+fn dense_and_urban_live_match_stress_test_has_zero_prolonged_wall_pinning() {
+    use crate::terrain_math::{BuildingDensity, MapOverrides};
+
+    let dt = 1.0 / 60.0;
+    let idle = InputState::default();
+
+    for &density in &[BuildingDensity::Dense, BuildingDensity::Urban] {
+        for &seed in &[42u64, 1337] {
+            let mut sim = Simulation::new_with_overrides(
+                seed,
+                MapOverrides {
+                    building_density: Some(density),
+                    ..MapOverrides::default()
+                },
+            );
+            sim.game_phase = GamePhase::Playing;
+
+            let n_troopers = sim.world.troopers.len();
+            let n_tanks = sim.world.hover_tanks.len();
+            let mut trooper_anchor = vec![Vec3::ZERO; n_troopers];
+            let mut trooper_stall = vec![0.0f32; n_troopers];
+            let mut trooper_was_alive = vec![false; n_troopers];
+            let mut tank_anchor = vec![Vec3::ZERO; n_tanks];
+            let mut tank_stall = vec![0.0f32; n_tanks];
+            let mut tank_was_alive = vec![false; n_tanks];
+
+            for tick in 0..1200 {
+                sim.step(dt, &idle);
+
+                for i in 1..n_troopers {
+                    let t = &sim.world.troopers[i];
+                    if !t.alive || t.in_vehicle() {
+                        trooper_was_alive[i] = false;
+                        trooper_stall[i] = 0.0;
+                        continue;
+                    }
+                    if t.ai_state != InfantryAiState::AdvanceToObjective {
+                        trooper_anchor[i] = t.position;
+                        trooper_stall[i] = 0.0;
+                        trooper_was_alive[i] = true;
+                        continue;
+                    }
+                    if !trooper_was_alive[i] {
+                        trooper_anchor[i] = t.position;
+                        trooper_stall[i] = 0.0;
+                        trooper_was_alive[i] = true;
+                    } else if xz_dist(t.position, trooper_anchor[i]) >= 2.2 {
+                        trooper_anchor[i] = t.position;
+                        trooper_stall[i] = 0.0;
+                    } else {
+                        trooper_stall[i] += dt;
+                        assert!(
+                            trooper_stall[i] < 3.5,
+                            "{density:?} seed {seed} tick={tick}: AI trooper {i} pinned advancing for {:.2}s at {:?} (cp={}, detour={}/{:.2})",
+                            trooper_stall[i],
+                            t.position,
+                            t.target_cp,
+                            t.detour_side,
+                            t.detour_timer
+                        );
+                    }
+                }
+
+                for i in 0..n_tanks {
+                    let tank = &sim.world.hover_tanks[i];
+                    if !tank.alive || tank.pilot != PilotKind::Ai {
+                        tank_was_alive[i] = false;
+                        tank_stall[i] = 0.0;
+                        continue;
+                    }
+                    if !tank_was_alive[i] {
+                        tank_anchor[i] = tank.position;
+                        tank_stall[i] = 0.0;
+                        tank_was_alive[i] = true;
+                    } else if xz_dist(tank.position, tank_anchor[i]) >= 2.5 {
+                        tank_anchor[i] = tank.position;
+                        tank_stall[i] = 0.0;
+                    } else {
+                        tank_stall[i] += dt;
+                        assert!(
+                            tank_stall[i] < 3.5,
+                            "{density:?} seed {seed} tick={tick}: AI Hover Tank {i} pinned for {:.2}s at {:?} (detour={}/{:.2}, rev={:.2})",
+                            tank_stall[i],
+                            tank.position,
+                            tank.detour_side,
+                            tank.detour_timer,
+                            tank.reverse_timer
+                        );
+                    }
+                }
+            }
+        }
+    }
+}
