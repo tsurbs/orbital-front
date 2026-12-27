@@ -938,9 +938,7 @@ fn inject_cinematic_combat_fx(sim: &mut Simulation) {
     );
 }
 
-/// Dedicated 5-shot Indoor Base visual verification tour:
-/// Title Central Atrium, Atrium Combat, Corridor/Blast Door Firefight, Hangar Bay Launch, and
-/// Tactical Procedural Floorplan Respawn Map.
+/// Dedicated 5-shot Indoor Base visual verification tour.
 #[inline(never)]
 fn build_indoor_capture_tour(sim: &mut Simulation, aspect: f32) -> Vec<CaptureShot> {
     let idle = InputState::default();
@@ -956,11 +954,21 @@ fn build_indoor_capture_tour(sim: &mut Simulation, aspect: f32) -> Vec<CaptureSh
 
     let cp2 = sim.world.command_posts[2].position;
     let mut shots = Vec::with_capacity(5);
+    let mk_cam = |eye: Vec3, target: Vec3, fov_deg: f32| CameraOverride {
+        eye,
+        target,
+        up: Vec3::UP,
+        fov_deg,
+        reentry_intensity: 0.0,
+        speed_factor: 0.0,
+        damage_flash: 0.0,
+    };
 
-    // Shot 1: Title Screen inside the soaring Central Reactor Atrium
+    // Shot 1: Title Screen inside Central Reactor Atrium
     sim.game_phase = GamePhase::Title;
     sim.show_telemetry = false;
-    let title_eye = Vec3::new(cp2.x - 10.2, cp2.y + 6.6, cp2.z - 9.8);
+    let title_eye = cp2 + Vec3::new(-10.2, 6.6, -9.8);
+    let c1 = mk_cam(title_eye, cp2 + Vec3::new(2.0, 2.6, 2.0), 72.0);
     push_shot(
         &mut shots,
         sim,
@@ -968,25 +976,17 @@ fn build_indoor_capture_tour(sim: &mut Simulation, aspect: f32) -> Vec<CaptureSh
         title_eye,
         900,
         aspect,
-        Some(&CameraOverride {
-            eye: title_eye,
-            target: Vec3::new(cp2.x + 2.0, cp2.y + 2.6, cp2.z + 2.0),
-            up: Vec3::UP,
-            fov_deg: 72.0,
-            reentry_intensity: 0.0,
-            speed_factor: 0.0,
-            damage_flash: 0.0,
-        }),
+        Some(&c1),
     );
 
-    // Shot 2: 3rd-person infantry firefight inside the Central Reactor Atrium
+    // Shot 2: 3rd-person infantry firefight inside Central Reactor Atrium
     sim.game_phase = GamePhase::Playing;
     sim.first_person = false;
     sim.cursor_locked = true;
     sim.interact_prompt = None;
     sim.hit_marker = 0.55;
-    let p_pos = Vec3::new(cp2.x - 9.0, cp2.y, cp2.z - 8.0);
-    let aim_pt = Vec3::new(cp2.x + 8.0, cp2.y + 1.4, cp2.z + 6.0);
+    let p_pos = cp2 + Vec3::new(-9.0, 0.0, -8.0);
+    let aim_pt = cp2 + Vec3::new(8.0, 1.4, 6.0);
     let look = (aim_pt - (p_pos + Vec3::new(0.0, 1.5, 0.0))).normalize_or_zero();
     let yaw = (-look.x).atan2(-look.z);
     {
@@ -1017,19 +1017,19 @@ fn build_indoor_capture_tour(sim: &mut Simulation, aspect: f32) -> Vec<CaptureSh
         None,
     );
 
-    // Shot 3: Corridor & Timed Motorized Blast Door showcase (partially opening amber state!)
+    // Shot 3: Corridor & Timed Motorized Blast Door showcase
     if let Some(door) = sim.world.arch.blast_doors.first_mut() {
         door.open_frac = 0.45;
         door.state = crate::world::BlastDoorState::Opening;
     }
     if let Some(door) = sim.world.arch.blast_doors.first().copied() {
-        let off = if door.axis_x {
-            Vec3::new(0.0, 2.4, -7.8)
-        } else {
-            Vec3::new(-7.8, 2.4, 0.0)
-        };
-        let eye = door.center + off;
-        let target = door.center + Vec3::new(0.0, 2.2, 0.0);
+        let eye = door.center
+            + if door.axis_x {
+                Vec3::new(0.0, 2.4, -7.8)
+            } else {
+                Vec3::new(-7.8, 2.4, 0.0)
+            };
+        let c3 = mk_cam(eye, door.center + Vec3::new(0.0, 2.2, 0.0), 68.0);
         push_shot(
             &mut shots,
             sim,
@@ -1037,26 +1037,14 @@ fn build_indoor_capture_tour(sim: &mut Simulation, aspect: f32) -> Vec<CaptureSh
             eye,
             920,
             aspect,
-            Some(&CameraOverride {
-                eye,
-                target,
-                up: Vec3::UP,
-                fov_deg: 68.0,
-                reentry_intensity: 0.0,
-                speed_factor: 0.0,
-                damage_flash: 0.0,
-            }),
+            Some(&c3),
         );
     }
 
-    // Shot 4: Vanguard Launch Hangar Bay showing parked Starfighter & glowing Mag-Con Launch Mouth
+    // Shot 4: Vanguard Launch Hangar Bay
     if let Some(bay) = sim.world.arch.hangar_bays[0] {
-        let eye = Vec3::new(
-            bay.ship_spawn.x - 9.5,
-            bay.ship_spawn.y + 3.2,
-            bay.ship_spawn.z + 11.0,
-        );
-        let target = bay.mouth_center + Vec3::new(0.0, -1.2, 0.0);
+        let eye = bay.ship_spawn + Vec3::new(-9.5, 3.2, 11.0);
+        let c4 = mk_cam(eye, bay.mouth_center - Vec3::new(0.0, 1.2, 0.0), 70.0);
         push_shot(
             &mut shots,
             sim,
@@ -1064,15 +1052,7 @@ fn build_indoor_capture_tour(sim: &mut Simulation, aspect: f32) -> Vec<CaptureSh
             eye,
             920,
             aspect,
-            Some(&CameraOverride {
-                eye,
-                target,
-                up: Vec3::UP,
-                fov_deg: 70.0,
-                reentry_intensity: 0.0,
-                speed_factor: 0.0,
-                damage_flash: 0.0,
-            }),
+            Some(&c4),
         );
     }
 
@@ -1088,6 +1068,5 @@ fn build_indoor_capture_tour(sim: &mut Simulation, aspect: f32) -> Vec<CaptureSh
         aspect,
         None,
     );
-
     shots
 }

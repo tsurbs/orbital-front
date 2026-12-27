@@ -8,9 +8,10 @@ use crate::physics::{self, TerrainCollider};
 use crate::terrain_math::{AsteroidPattern, MapOverrides, MapSpec};
 use crate::types::{Faction, InfantryClass, MeshId};
 
+pub use crate::types::FloorplanRect;
 pub use architecture::{
     ArchBox, ArchBoxKind, ArchitectureWorld, BlastDoor, BlastDoorState, BuildingInstance,
-    FloorplanRect, HangarBaySpec, NavGraph, NavNode,
+    HangarBaySpec, NavGraph, NavNode,
 };
 pub use entities::*;
 pub use weather::WeatherState;

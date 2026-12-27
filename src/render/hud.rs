@@ -2938,8 +2938,8 @@ fn draw_respawn_overlay(b: &mut HudBuilder<'_>, hud: &HudState) {
     // Procedural Indoor Base Floorplan Schematic OR 6 Outdoor Battlefield Corridor Routes
     if hud.is_indoor_base && !hud.respawn_floorplan.is_empty() {
         for r in &hud.respawn_floorplan {
-            let p0 = layout.map_point(r.min);
-            let p1 = layout.map_point(r.max);
+            let p0 = layout.map_point(crate::math::Vec2::new(r.min_x, r.min_z));
+            let p1 = layout.map_point(crate::math::Vec2::new(r.max_x, r.max_z));
             let w = (p1.x - p0.x).max(2.0);
             let h = (p1.y - p0.y).max(2.0);
             let (fill, border) = match r.kind {

@@ -10,7 +10,7 @@ use crate::math::{
 use crate::terrain_math::{MapOverrides, MapSpec};
 use crate::types::{
     ActiveCaptureHud, AlertSeverity, AltitudeRegime, AudioCue, CapitalShipHud, CaptureShot,
-    CombatAlert, CommandPostHud, DamageIndicator, EngineAudioState, Faction, FloorplanMapRect,
+    CombatAlert, CommandPostHud, DamageIndicator, EngineAudioState, Faction, FloorplanRect,
     GamePhase, IffMarker, InfantryClass, InputState, Key, KillFeedEntry, MeshId, ORBITAL_SPAWN_ID,
     OffscreenMarker, OffscreenMarkerKind, PointLight, RadarBlip, RadarBlipKind, RenderInstance,
     RespawnMapDot, SceneSnapshot, ScorePopup, SoundEvent, SubsystemHud, TargetInfoHud,
@@ -2946,9 +2946,13 @@ impl Simulation {
             hud.respawn_cp_map_pos = self.compute_respawn_cp_map_pos();
             if self.world.arch.is_indoor_base {
                 for r in &self.world.arch.floorplan_rects {
-                    hud.respawn_floorplan.push(FloorplanMapRect {
-                        min: Self::project_world_to_map(r.min_x, r.min_z, ext),
-                        max: Self::project_world_to_map(r.max_x, r.max_z, ext),
+                    let p0 = Self::project_world_to_map(r.min_x, r.min_z, ext);
+                    let p1 = Self::project_world_to_map(r.max_x, r.max_z, ext);
+                    hud.respawn_floorplan.push(FloorplanRect {
+                        min_x: p0.x,
+                        min_z: p0.y,
+                        max_x: p1.x,
+                        max_z: p1.y,
                         kind: r.kind,
                     });
                 }
@@ -4345,80 +4349,77 @@ fn emit_blast_door_and_hangar_visuals(
 
     for door in &arch.blast_doors {
         let hw = door.opening_width * 0.5;
-        let retract = smoothstep(0.0, 1.0, door.open_frac);
-        let clear_half = hw * retract;
+        let clear_half = hw * smoothstep(0.0, 1.0, door.open_frac);
         let leaf_w = (hw - clear_half).max(0.0);
         let y_mid = door.center.y + door.door_height * 0.5;
-
-        // Animated left & right armored sliding leaves tucking into jambs + leading-edge status trim
         let pulse = 0.65 + 0.35 * (time * 12.0).sin();
         let status_col = match door.state {
             crate::world::BlastDoorState::Closed => [1.0, 0.18, 0.14, 1.0],
             crate::world::BlastDoorState::Opening | crate::world::BlastDoorState::Closing => {
-                [1.0 * pulse, 0.72 * pulse, 0.12 * pulse, 1.0]
+                [pulse, 0.72 * pulse, 0.12 * pulse, 1.0]
             }
             crate::world::BlastDoorState::Open => [0.20, 0.96, 0.78, 1.0],
         };
+        let mut emit_door_bar = |s_off: f32,
+                                 s_w: f32,
+                                 yc: f32,
+                                 h: f32,
+                                 t: f32,
+                                 col: &[f32; 4],
+                                 mat: &[f32; 4],
+                                 sh: bool| {
+            let (pos, sc) = if door.axis_x {
+                (
+                    Vec3::new(door.center.x + s_off, yc, door.center.z),
+                    [s_w, h, t],
+                )
+            } else {
+                (
+                    Vec3::new(door.center.x, yc, door.center.z + s_off),
+                    [t, h, s_w],
+                )
+            };
+            push_inst(
+                opaque,
+                MeshId::Cube,
+                &pos,
+                &Quat::IDENTITY,
+                &sc,
+                col,
+                mat,
+                sh,
+            );
+        };
         if leaf_w > 0.06 {
             for &side in &[-1.0f32, 1.0] {
-                let offset = side * (clear_half + leaf_w * 0.5);
-                let edge_off = side * (clear_half + 0.09);
-                let (pos, scale, epos, escale) = if door.axis_x {
-                    (
-                        Vec3::new(door.center.x + offset, y_mid, door.center.z),
-                        [leaf_w, door.door_height - 0.08, door.thickness],
-                        Vec3::new(door.center.x + edge_off, y_mid, door.center.z),
-                        [0.14, door.door_height - 0.35, door.thickness + 0.12],
-                    )
-                } else {
-                    (
-                        Vec3::new(door.center.x, y_mid, door.center.z + offset),
-                        [door.thickness, door.door_height - 0.08, leaf_w],
-                        Vec3::new(door.center.x, y_mid, door.center.z + edge_off),
-                        [door.thickness + 0.12, door.door_height - 0.35, 0.14],
-                    )
-                };
-                push_inst(
-                    opaque,
-                    MeshId::Cube,
-                    &pos,
-                    &Quat::IDENTITY,
-                    &scale,
+                emit_door_bar(
+                    side * (clear_half + leaf_w * 0.5),
+                    leaf_w,
+                    y_mid,
+                    door.door_height - 0.08,
+                    door.thickness,
                     &LEAF_COL,
                     &LEAF_MAT,
                     true,
                 );
-                // Glowing leading-edge trim travels smoothly with each sliding armored leaf
-                push_inst(
-                    opaque,
-                    MeshId::Cube,
-                    &epos,
-                    &Quat::IDENTITY,
-                    &escale,
+                emit_door_bar(
+                    side * (clear_half + 0.09),
+                    0.14,
+                    y_mid,
+                    door.door_height - 0.35,
+                    door.thickness + 0.12,
                     &status_col,
                     &GLOW_MAT,
                     false,
                 );
             }
         }
-
-        // Dynamic overhead lintel status bar: Red (closed) -> Pulsing Amber (cycling) -> Cyan/Green (open)
-        let lintel_pos = Vec3::new(
-            door.center.x,
+        emit_door_bar(
+            0.0,
+            door.opening_width - 0.35,
             door.center.y + door.door_height - 0.10,
-            door.center.z,
-        );
-        let lintel_scale = if door.axis_x {
-            [door.opening_width - 0.35, 0.22, door.thickness + 0.32]
-        } else {
-            [door.thickness + 0.32, 0.22, door.opening_width - 0.35]
-        };
-        push_inst(
-            opaque,
-            MeshId::Cube,
-            &lintel_pos,
-            &Quat::IDENTITY,
-            &lintel_scale,
+            0.22,
+            door.thickness + 0.32,
             &status_col,
             &GLOW_MAT,
             false,

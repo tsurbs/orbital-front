@@ -3,7 +3,7 @@
 
 use crate::math::{Aabb, PI, Quat, Rng, Vec2, Vec3, clamp};
 use crate::terrain_math::{BiomeId, BuildingDensity, MapArchetype, MapSpec};
-use crate::types::{Faction, MeshId, PointLight, RenderInstance};
+use crate::types::{Faction, FloorplanRect, MeshId, PointLight, RenderInstance};
 
 pub const MAX_NAV_NODES: usize = 254;
 const MAX_DENSE_BUILDINGS: usize = 48;
@@ -99,7 +99,7 @@ impl BlastDoor {
     /// Returns up to 2 live world-space solid AABB colliders for the sliding armored leaves.
     /// While `open_frac < BLAST_DOOR_CLEAR_FRAC`, seals the full doorway against troopers & shots;
     /// once `>= 0.72`, retracts smoothly into the left & right jambs.
-    #[inline]
+    #[inline(never)]
     pub fn solid_aabbs(&self) -> ([Aabb; 2], usize) {
         let dummy = Aabb::new(Vec3::ZERO, Vec3::ZERO);
         if self.open_frac >= 0.98 {
@@ -203,16 +203,6 @@ impl BlastDoor {
         }
         started
     }
-}
-
-/// Lightweight 2D floorplan room/corridor footprint for Tactical Respawn Map rendering.
-#[derive(Debug, Clone, Copy)]
-pub struct FloorplanRect {
-    pub min_x: f32,
-    pub min_z: f32,
-    pub max_x: f32,
-    pub max_z: f32,
-    pub kind: u8,
 }
 
 /// Metadata for a launchable Indoor Base Starfighter Hangar Bay (CP A / CP E).

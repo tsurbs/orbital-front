@@ -8,11 +8,11 @@
 
 use crate::math::{Aabb, Mat4, Quat, Rng, Vec2, Vec3, clamp};
 use crate::terrain_math::{BiomeId, MapSpec};
-use crate::types::{Faction, MeshId, PointLight, RenderInstance};
+use crate::types::{Faction, FloorplanRect, MeshId, PointLight, RenderInstance};
 
 use super::architecture::{
-    ArchBox, ArchBoxKind, ArchitectureWorld, BlastDoor, BuildingInstance, FloorplanRect,
-    HangarBaySpec, MAX_NAV_NODES,
+    ArchBox, ArchBoxKind, ArchitectureWorld, BlastDoor, BuildingInstance, HangarBaySpec,
+    MAX_NAV_NODES,
 };
 
 pub const GRID_W: usize = 15;
@@ -96,6 +96,8 @@ impl EdgeKind {
     }
 }
 
+pub const MAX_FLOORPLAN_ROOMS: usize = 16;
+
 #[derive(Debug, Clone, Copy)]
 pub struct RoomSpec {
     pub id: u8,
@@ -108,7 +110,21 @@ pub struct RoomSpec {
     pub faction: Faction,
 }
 
-/// Complete deterministic 2D architectural floorplan generated from a single `u64` seed.
+impl RoomSpec {
+    const EMPTY: Self = Self {
+        id: 0,
+        kind: CellKind::Void,
+        x0: 0,
+        z0: 0,
+        w: 0,
+        h: 0,
+        cp_id: None,
+        faction: Faction::Neutral,
+    };
+}
+
+/// Complete deterministic 2D architectural floorplan generated from a single `u64` seed
+/// (100% stack-allocated, zero `Vec` monomorphization overhead).
 #[derive(Debug, Clone)]
 pub struct Floorplan {
     pub seed: u64,
@@ -118,8 +134,16 @@ pub struct Floorplan {
     pub v_edges: [EdgeKind; (GRID_W - 1) * GRID_H],
     /// Horizontal edges between `(x, z)` and `(x, z+1)` for `z in 0..GRID_H-1`.
     pub h_edges: [EdgeKind; GRID_W * (GRID_H - 1)],
-    pub rooms: Vec<RoomSpec>,
+    pub rooms: [RoomSpec; MAX_FLOORPLAN_ROOMS],
+    pub room_count: usize,
     pub cp_world_xz: [Vec2; 5],
+}
+
+impl Floorplan {
+    #[inline]
+    pub fn rooms(&self) -> &[RoomSpec] {
+        &self.rooms[..self.room_count]
+    }
 }
 
 #[inline]
@@ -167,7 +191,8 @@ impl Floorplan {
             room_ids: [0; GRID_CELLS],
             v_edges: [EdgeKind::Solid; (GRID_W - 1) * GRID_H],
             h_edges: [EdgeKind::Solid; GRID_W * (GRID_H - 1)],
-            rooms: Vec::with_capacity(16),
+            rooms: [RoomSpec::EMPTY; MAX_FLOORPLAN_ROOMS],
+            room_count: 0,
             cp_world_xz: [Vec2::ZERO; 5],
         };
 
@@ -252,13 +277,15 @@ impl Floorplan {
         let cross_z = (bz + 1).min(7);
         fp.carve_mirrored_path((bx + 1, cross_z), (7, cross_z), true);
         // Ensure every AuxRoom is stitched to the spine/corridor network with >= 2 routes
-        let aux_anchors: Vec<(usize, usize)> = fp
-            .rooms
-            .iter()
-            .filter(|r| r.kind == CellKind::AuxRoom && r.z0 < GRID_H / 2)
-            .map(|r| (r.x0 + r.w / 2, r.z0 + r.h / 2))
-            .collect();
-        for &(ax, az) in &aux_anchors {
+        let mut aux_anchors = [(0usize, 0usize); MAX_FLOORPLAN_ROOMS];
+        let mut aux_n = 0usize;
+        for r in fp.rooms() {
+            if r.kind == CellKind::AuxRoom && r.z0 < GRID_H / 2 && aux_n < aux_anchors.len() {
+                aux_anchors[aux_n] = (r.x0 + r.w / 2, r.z0 + r.h / 2);
+                aux_n += 1;
+            }
+        }
+        for &(ax, az) in &aux_anchors[..aux_n] {
             fp.carve_mirrored_path((ax, az), (7, az.clamp(3, 7)), true);
             if ax < 6 {
                 fp.carve_mirrored_path((ax, az), (bx, bz), false);
@@ -277,7 +304,8 @@ impl Floorplan {
 
         // 8. Compute exact world CP positions from CP room centers
         //    (Hangar bays place CP plinth on the inner half so parked Starfighters have clear bay)
-        for room in &fp.rooms {
+        for ri in 0..fp.room_count {
+            let room = fp.rooms[ri];
             if let Some(cp_id) = room.cp_id {
                 let c0 = cell_center_xz(room.x0, room.z0);
                 let c1 = cell_center_xz(room.x0 + room.w - 1, room.z0 + room.h - 1);
@@ -304,8 +332,11 @@ impl Floorplan {
         cp_id: Option<u8>,
         faction: Faction,
     ) -> u8 {
-        let id = (self.rooms.len() + 1) as u8;
-        self.rooms.push(RoomSpec {
+        if self.room_count >= MAX_FLOORPLAN_ROOMS {
+            return 0;
+        }
+        let id = (self.room_count + 1) as u8;
+        self.rooms[self.room_count] = RoomSpec {
             id,
             kind,
             x0,
@@ -314,7 +345,8 @@ impl Floorplan {
             h,
             cp_id,
             faction,
-        });
+        };
+        self.room_count += 1;
         for z in z0..(z0 + h) {
             for x in x0..(x0 + w) {
                 let idx = cell_idx(x, z);
@@ -468,14 +500,16 @@ impl Floorplan {
         // 2. For every room pair (room_a, neighbor_room_or_corridor_side), open clean doorways!
         //    Group boundary edges per (room_id, side: 0=N, 1=S, 2=W, 3=E) so each side of a room
         //    touching another carved area gets a well-centered doorway (not 3 side-by-side doors!)
-        let rooms_copy = self.rooms.clone();
-        for room in &rooms_copy {
+        let n_rooms = self.room_count;
+        for ri in 0..n_rooms {
+            let room = self.rooms[ri];
             // Only process Atrium and North-half rooms; mirroring handles South-half symmetrically!
             if room.kind != CellKind::Atrium && room.z0 >= GRID_H / 2 {
                 continue;
             }
             for side in 0..4usize {
-                let mut candidates: Vec<(usize, usize, usize, usize)> = Vec::new();
+                let mut candidates = [(0usize, 0usize, 0usize, 0usize); 8];
+                let mut cand_n = 0usize;
                 match side {
                     0 if room.z0 > 0 => {
                         // North face (skip Launch Bay Mouth on Vanguard Hangar Bay!)
@@ -486,8 +520,10 @@ impl Floorplan {
                             let nz = room.z0 - 1;
                             if self.cells[cell_idx(x, nz)] != CellKind::Void
                                 && self.room_ids[cell_idx(x, nz)] != room.id
+                                && cand_n < candidates.len()
                             {
-                                candidates.push((x, room.z0, x, nz));
+                                candidates[cand_n] = (x, room.z0, x, nz);
+                                cand_n += 1;
                             }
                         }
                     }
@@ -500,8 +536,10 @@ impl Floorplan {
                         for x in room.x0..(room.x0 + room.w) {
                             if self.cells[cell_idx(x, nz)] != CellKind::Void
                                 && self.room_ids[cell_idx(x, nz)] != room.id
+                                && cand_n < candidates.len()
                             {
-                                candidates.push((x, z_in, x, nz));
+                                candidates[cand_n] = (x, z_in, x, nz);
+                                cand_n += 1;
                             }
                         }
                     }
@@ -510,8 +548,10 @@ impl Floorplan {
                         for z in room.z0..(room.z0 + room.h) {
                             if self.cells[cell_idx(nx, z)] != CellKind::Void
                                 && self.room_ids[cell_idx(nx, z)] != room.id
+                                && cand_n < candidates.len()
                             {
-                                candidates.push((room.x0, z, nx, z));
+                                candidates[cand_n] = (room.x0, z, nx, z);
+                                cand_n += 1;
                             }
                         }
                     }
@@ -521,18 +561,20 @@ impl Floorplan {
                         for z in room.z0..(room.z0 + room.h) {
                             if self.cells[cell_idx(nx, z)] != CellKind::Void
                                 && self.room_ids[cell_idx(nx, z)] != room.id
+                                && cand_n < candidates.len()
                             {
-                                candidates.push((x_in, z, nx, z));
+                                candidates[cand_n] = (x_in, z, nx, z);
+                                cand_n += 1;
                             }
                         }
                     }
                     _ => continue,
                 }
-                if candidates.is_empty() {
+                if cand_n == 0 {
                     continue;
                 }
                 // Pick the centered candidate for the doorway on this face
-                let pick_idx = candidates.len() / 2;
+                let pick_idx = cand_n / 2;
                 let (ax, az, bx, bz) = candidates[pick_idx];
                 // Decide BlastDoor vs Archway: Atrium N/S + Hangar spine + ~50% of other doors!
                 let is_blast = match room.kind {
@@ -549,7 +591,7 @@ impl Floorplan {
                 self.set_edge_mirrored(ax, az, bx, bz, door_kind);
 
                 // Upgrade up to 1 non-doorway shared cell on this face to an interior firing-slit WindowWall!
-                for (ci, &(wx0, wz0, wx1, wz1)) in candidates.iter().enumerate() {
+                for (ci, &(wx0, wz0, wx1, wz1)) in candidates[..cand_n].iter().enumerate() {
                     if ci != pick_idx
                         && !self.edge_between(wx0, wz0, wx1, wz1).is_door()
                         && rng.next_bool(0.45)
@@ -669,12 +711,13 @@ impl Floorplan {
     /// reachable and every CP room has `>= 2` distinct doorway exits.
     fn ensure_full_connectivity(&mut self, rng: &mut Rng) {
         // Ensure every room (especially all 5 CP rooms) has >= 2 distinct exits
-        let rooms_copy = self.rooms.clone();
-        for room in &rooms_copy {
+        let n_rooms = self.room_count;
+        for ri in 0..n_rooms {
+            let room = self.rooms[ri];
             if room.z0 >= GRID_H / 2 && room.kind != CellKind::Atrium {
                 continue;
             }
-            let exits = self.count_room_exits(room);
+            let exits = self.count_room_exits(&room);
             if exits < 2 {
                 // Open any solid/window edge bordering a carved cell outside this room
                 for z in room.z0..(room.z0 + room.h) {
@@ -697,16 +740,16 @@ impl Floorplan {
                                     EdgeKind::Archway
                                 };
                                 self.set_edge_mirrored(x, z, nx, nz, dk);
-                                if self.count_room_exits(room) >= 2 {
+                                if self.count_room_exits(&room) >= 2 {
                                     break;
                                 }
                             }
                         }
-                        if self.count_room_exits(room) >= 2 {
+                        if self.count_room_exits(&room) >= 2 {
                             break;
                         }
                     }
-                    if self.count_room_exits(room) >= 2 {
+                    if self.count_room_exits(&room) >= 2 {
                         break;
                     }
                 }
@@ -836,6 +879,7 @@ impl Floorplan {
     }
 }
 
+#[derive(Clone, Copy)]
 struct IndoorPalette {
     wall: [f32; 4],
     trim: [f32; 4],
@@ -845,54 +889,57 @@ struct IndoorPalette {
     light_rgb: [f32; 3],
 }
 
-fn indoor_palette(biome: BiomeId) -> IndoorPalette {
-    match biome {
-        // Desert Garrison
-        BiomeId::RedCanyon => IndoorPalette {
-            wall: [0.64, 0.56, 0.48, 1.0],
-            trim: [0.30, 0.27, 0.26, 1.0],
-            floor: [0.22, 0.21, 0.22, 1.0],
-            ceil: [0.28, 0.26, 0.25, 1.0],
-            accent: [1.0, 0.74, 0.30, 1.0],
-            light_rgb: [1.0, 0.84, 0.58],
-        },
-        // Cryo Vault
-        BiomeId::CryoTundra => IndoorPalette {
-            wall: [0.68, 0.74, 0.80, 1.0],
-            trim: [0.24, 0.30, 0.38, 1.0],
-            floor: [0.20, 0.24, 0.30, 1.0],
-            ceil: [0.26, 0.31, 0.38, 1.0],
-            accent: [0.26, 0.88, 1.0, 1.0],
-            light_rgb: [0.68, 0.92, 1.0],
-        },
-        // Obsidian Stronghold
-        BiomeId::VolcanicAsh => IndoorPalette {
-            wall: [0.28, 0.27, 0.30, 1.0],
-            trim: [0.16, 0.15, 0.18, 1.0],
-            floor: [0.14, 0.14, 0.16, 1.0],
-            ceil: [0.18, 0.17, 0.20, 1.0],
-            accent: [1.0, 0.46, 0.14, 1.0],
-            light_rgb: [1.0, 0.64, 0.36],
-        },
-        // Bio-Dome Facility
-        BiomeId::VerdantHigh => IndoorPalette {
-            wall: [0.72, 0.73, 0.68, 1.0],
-            trim: [0.30, 0.36, 0.34, 1.0],
-            floor: [0.24, 0.27, 0.26, 1.0],
-            ceil: [0.34, 0.38, 0.36, 1.0],
-            accent: [0.40, 0.96, 0.70, 1.0],
-            light_rgb: [0.88, 0.98, 0.88],
-        },
-        // Steel Foundry
-        BiomeId::DuskSaltFlat => IndoorPalette {
-            wall: [0.56, 0.58, 0.62, 1.0],
-            trim: [0.32, 0.22, 0.24, 1.0],
-            floor: [0.20, 0.20, 0.23, 1.0],
-            ceil: [0.26, 0.25, 0.28, 1.0],
-            accent: [1.0, 0.56, 0.28, 1.0],
-            light_rgb: [1.0, 0.78, 0.56],
-        },
-    }
+const INDOOR_PALETTES: [IndoorPalette; 5] = [
+    // Desert Garrison
+    IndoorPalette {
+        wall: [0.64, 0.56, 0.48, 1.0],
+        trim: [0.30, 0.27, 0.26, 1.0],
+        floor: [0.22, 0.21, 0.22, 1.0],
+        ceil: [0.28, 0.26, 0.25, 1.0],
+        accent: [1.0, 0.74, 0.30, 1.0],
+        light_rgb: [1.0, 0.84, 0.58],
+    },
+    // Cryo Vault
+    IndoorPalette {
+        wall: [0.68, 0.74, 0.80, 1.0],
+        trim: [0.24, 0.30, 0.38, 1.0],
+        floor: [0.20, 0.24, 0.30, 1.0],
+        ceil: [0.26, 0.31, 0.38, 1.0],
+        accent: [0.26, 0.88, 1.0, 1.0],
+        light_rgb: [0.68, 0.92, 1.0],
+    },
+    // Obsidian Stronghold
+    IndoorPalette {
+        wall: [0.28, 0.27, 0.30, 1.0],
+        trim: [0.16, 0.15, 0.18, 1.0],
+        floor: [0.14, 0.14, 0.16, 1.0],
+        ceil: [0.18, 0.17, 0.20, 1.0],
+        accent: [1.0, 0.46, 0.14, 1.0],
+        light_rgb: [1.0, 0.64, 0.36],
+    },
+    // Bio-Dome Facility
+    IndoorPalette {
+        wall: [0.72, 0.73, 0.68, 1.0],
+        trim: [0.30, 0.36, 0.34, 1.0],
+        floor: [0.24, 0.27, 0.26, 1.0],
+        ceil: [0.34, 0.38, 0.36, 1.0],
+        accent: [0.40, 0.96, 0.70, 1.0],
+        light_rgb: [0.88, 0.98, 0.88],
+    },
+    // Steel Foundry
+    IndoorPalette {
+        wall: [0.56, 0.58, 0.62, 1.0],
+        trim: [0.32, 0.22, 0.24, 1.0],
+        floor: [0.20, 0.20, 0.23, 1.0],
+        ceil: [0.26, 0.25, 0.28, 1.0],
+        accent: [1.0, 0.56, 0.28, 1.0],
+        light_rgb: [1.0, 0.78, 0.56],
+    },
+];
+
+#[inline]
+const fn indoor_palette(biome: BiomeId) -> IndoorPalette {
+    INDOOR_PALETTES[biome as usize]
 }
 
 /// Helper building an axis-aligned (`yaw = 0`) spatial `BuildingInstance` chunk inside `arch`.
@@ -918,15 +965,15 @@ impl<'a> ChunkEmitter<'a> {
     #[inline(never)]
     fn add_part(
         &mut self,
-        min: [f32; 3],
-        max: [f32; 3],
+        min: &[f32; 3],
+        max: &[f32; 3],
         kind: Option<ArchBoxKind>,
-        color: [f32; 4],
-        material: [f32; 4],
+        color: &[f32; 4],
+        material: &[f32; 4],
         cast_shadow: bool,
     ) {
-        let bmin = Vec3::from_array(min);
-        let bmax = Vec3::from_array(max);
+        let bmin = Vec3::from_array(*min);
+        let bmax = Vec3::from_array(*max);
         let center = (bmin + bmax) * 0.5;
         let scale = bmax - bmin;
         if scale.x <= 1e-4 || scale.y <= 1e-4 || scale.z <= 1e-4 {
@@ -951,59 +998,64 @@ impl<'a> ChunkEmitter<'a> {
             self.arch.visuals.push(RenderInstance::new(
                 MeshId::Cube,
                 Mat4::from_scale_rotation_translation(scale, Quat::IDENTITY, wpos),
-                color,
-                material,
+                *color,
+                *material,
                 cast_shadow,
             ));
         }
     }
 
+    #[inline(never)]
     fn wall(&mut self, min: [f32; 3], max: [f32; 3], col: [f32; 4]) {
         self.add_part(
-            min,
-            max,
+            &min,
+            &max,
             Some(ArchBoxKind::SolidWall),
-            col,
-            [0.36, 0.52, 0.0, 2.0],
+            &col,
+            &[0.36, 0.52, 0.0, 2.0],
             true,
         );
     }
 
+    #[inline(never)]
     fn trim(&mut self, min: [f32; 3], max: [f32; 3], col: [f32; 4]) {
         self.add_part(
-            min,
-            max,
+            &min,
+            &max,
             Some(ArchBoxKind::SolidWall),
-            col,
-            [0.58, 0.36, 0.0, 2.0],
+            &col,
+            &[0.58, 0.36, 0.0, 2.0],
             true,
         );
     }
 
+    #[inline(never)]
     fn sill(&mut self, min: [f32; 3], max: [f32; 3], col: [f32; 4]) {
         self.add_part(
-            min,
-            max,
+            &min,
+            &max,
             Some(ArchBoxKind::WindowSlit),
-            col,
-            [0.44, 0.46, 0.0, 2.0],
+            &col,
+            &[0.44, 0.46, 0.0, 2.0],
             true,
         );
     }
 
+    #[inline(never)]
     fn deck(&mut self, min: [f32; 3], max: [f32; 3], col: [f32; 4]) {
         self.add_part(
-            min,
-            max,
+            &min,
+            &max,
             Some(ArchBoxKind::FloorDeck),
-            col,
-            [0.42, 0.44, 0.0, 2.0],
+            &col,
+            &[0.42, 0.44, 0.0, 2.0],
             true,
         );
     }
 
+    #[inline(never)]
     fn decor(&mut self, min: [f32; 3], max: [f32; 3], col: [f32; 4], mat: [f32; 4]) {
-        self.add_part(min, max, None, col, mat, false);
+        self.add_part(&min, &max, None, &col, &mat, false);
     }
 
     fn finish(self) {
@@ -1052,7 +1104,7 @@ pub fn build_indoor_base(map: &MapSpec) -> ArchitectureWorld {
     // -------------------------------------------------------------------------
     // 1. Emit Room Chunks (1 BuildingInstance per room: floor, ceiling, ribs, cover, lights)
     // -------------------------------------------------------------------------
-    for room in &fp.rooms {
+    for room in fp.rooms() {
         let (x0, z0) = cell_min_xz(room.x0, room.z0);
         let x1 = x0 + (room.w as f32) * CELL_SIZE;
         let z1 = z0 + (room.h as f32) * CELL_SIZE;
@@ -1211,11 +1263,11 @@ pub fn build_indoor_base(map: &MapSpec) -> ArchitectureWorld {
                 );
                 // Infantry-only Mag-Con Containment Shield (blocks troopers, permeable to Starfighters!)
                 em.add_part(
-                    [cx - HANGAR_MOUTH_HALF_W, 0.0, mouth_z - 0.35],
-                    [cx + HANGAR_MOUTH_HALF_W, HANGAR_MOUTH_H, mouth_z + 0.35],
+                    &[cx - HANGAR_MOUTH_HALF_W, 0.0, mouth_z - 0.35],
+                    &[cx + HANGAR_MOUTH_HALF_W, HANGAR_MOUTH_H, mouth_z + 0.35],
                     Some(ArchBoxKind::HangarShield),
-                    [0.0, 0.0, 0.0, 0.0], // Rendered translucent in build_snapshot!
-                    [0.0; 4],
+                    &[0.0, 0.0, 0.0, 0.0], // Rendered translucent in build_snapshot!
+                    &[0.0; 4],
                     false,
                 );
                 // Overhead structural hangar ceiling ribs + glowing deck launch rails
@@ -1456,184 +1508,107 @@ pub fn build_indoor_base(map: &MapSpec) -> ArchitectureWorld {
 
     // -------------------------------------------------------------------------
     // 3. Emit Airtight Perimeter Walls, Partition Walls, Archways, Blast Doors & Windows
-    //    Grouped into 4 spatial quadrant chunks for ultra-fast collision broadphase!
+    //    Streamed directly into 4 spatial quadrant chunks (zero intermediate Vec<WallTask>!)
     // -------------------------------------------------------------------------
-    let mut quad_walls: [Vec<WallTask>; 4] = [Vec::new(), Vec::new(), Vec::new(), Vec::new()];
-    let mut push_wall_task = |wx: f32, wz: f32, task: WallTask| {
-        let q = usize::from(wx >= 0.0) + usize::from(wz >= 0.0) * 2;
-        quad_walls[q].push(task);
-    };
-
-    // Vertical boundaries (between x-1 and x, wall runs along Z)
-    for z in 0..GRID_H {
-        for x in 0..=GRID_W {
-            let left = if x > 0 {
-                fp.cells[cell_idx(x - 1, z)]
-            } else {
-                CellKind::Void
-            };
-            let right = if x < GRID_W {
-                fp.cells[cell_idx(x, z)]
-            } else {
-                CellKind::Void
-            };
-            if left == CellKind::Void && right == CellKind::Void {
-                continue;
-            }
-            let edge = if left != CellKind::Void && right != CellKind::Void {
-                fp.v_edges[v_edge_idx(x - 1, z)]
-            } else {
-                EdgeKind::Solid
-            };
-            if edge == EdgeKind::Open {
-                continue;
-            }
-            let (bx, bz0) = if x < GRID_W {
-                cell_min_xz(x, z)
-            } else {
-                let (lx, lz) = cell_min_xz(x - 1, z);
-                (lx + CELL_SIZE, lz)
-            };
-            let h = left.ceiling_height().max(right.ceiling_height());
-            push_wall_task(
-                bx,
-                bz0 + CELL_SIZE * 0.5,
-                WallTask {
-                    axis_x: false,
-                    pos: bx,
-                    span0: bz0,
-                    span1: bz0 + CELL_SIZE,
-                    ceil: h,
-                    edge,
-                    glow: zone_glow(z),
-                },
-            );
-        }
-    }
-
-    // Horizontal boundaries (between z-1 and z, wall runs along X)
-    for z in 0..=GRID_H {
-        for x in 0..GRID_W {
-            let north = if z > 0 {
-                fp.cells[cell_idx(x, z - 1)]
-            } else {
-                CellKind::Void
-            };
-            let south = if z < GRID_H {
-                fp.cells[cell_idx(x, z)]
-            } else {
-                CellKind::Void
-            };
-            if north == CellKind::Void && south == CellKind::Void {
-                continue;
-            }
-            // Skip Launch Bay Mouth outer edges on Vanguard CP A (z=1, x=6..=8) & Dominion CP E (z=18, x=6..=8)
-            if (z == 1 && (6..=8).contains(&x) && south == CellKind::HangarBay)
-                || (z == 18 && (6..=8).contains(&x) && north == CellKind::HangarBay)
-            {
-                continue;
-            }
-            let edge = if north != CellKind::Void && south != CellKind::Void {
-                fp.h_edges[h_edge_idx(x, z - 1)]
-            } else {
-                EdgeKind::Solid
-            };
-            if edge == EdgeKind::Open {
-                continue;
-            }
-            let (bx0, bz) = if z < GRID_H {
-                cell_min_xz(x, z)
-            } else {
-                let (lx, lz) = cell_min_xz(x, z - 1);
-                (lx, lz + CELL_SIZE)
-            };
-            let h = north.ceiling_height().max(south.ceiling_height());
-            push_wall_task(
-                bx0 + CELL_SIZE * 0.5,
-                bz,
-                WallTask {
-                    axis_x: true,
-                    pos: bz,
-                    span0: bx0,
-                    span1: bx0 + CELL_SIZE,
-                    ceil: h,
-                    edge,
-                    glow: zone_glow(z.min(GRID_H - 1)),
-                },
-            );
-        }
-    }
-
-    for tasks in quad_walls {
+    for quad in 0..4usize {
         let mut em = ChunkEmitter::begin(&mut arch);
-        for t in tasks {
-            let mid = (t.span0 + t.span1) * 0.5;
-            let top = t.ceil + 0.72;
-            let make_box =
-                |s0: f32, s1: f32, y0: f32, y1: f32, half_t: f32| -> ([f32; 3], [f32; 3]) {
-                    if t.axis_x {
-                        ([s0, y0, t.pos - half_t], [s1, y1, t.pos + half_t])
-                    } else {
-                        ([t.pos - half_t, y0, s0], [t.pos + half_t, y1, s1])
-                    }
+        // Vertical boundaries (between x-1 and x, wall runs along Z)
+        for z in 0..GRID_H {
+            for x in 0..=GRID_W {
+                let left = if x > 0 {
+                    fp.cells[cell_idx(x - 1, z)]
+                } else {
+                    CellKind::Void
                 };
-            match t.edge {
-                EdgeKind::Solid => {
-                    let (mn, mx) = make_box(t.span0 - 0.15, t.span1 + 0.15, -1.2, top, WALL_HALF_T);
-                    em.wall(mn, mx, pal.wall);
+                let right = if x < GRID_W {
+                    fp.cells[cell_idx(x, z)]
+                } else {
+                    CellKind::Void
+                };
+                if left == CellKind::Void && right == CellKind::Void {
+                    continue;
                 }
-                EdgeKind::Archway | EdgeKind::BlastDoor => {
-                    let hw = DOOR_CLEAR_W * 0.5;
-                    let (l0, l1) = make_box(t.span0 - 0.15, mid - hw, -1.2, top, WALL_HALF_T);
-                    let (r0, r1) = make_box(mid + hw, t.span1 + 0.15, -1.2, top, WALL_HALF_T);
-                    let (h0, h1) = make_box(
-                        mid - hw - 0.1,
-                        mid + hw + 0.1,
-                        DOOR_CLEAR_H,
-                        top,
-                        WALL_HALF_T + 0.06,
-                    );
-                    em.wall(l0, l1, pal.wall);
-                    em.wall(r0, r1, pal.wall);
-                    em.trim(h0, h1, pal.trim);
-
-                    if t.edge == EdgeKind::BlastDoor {
-                        let world_center = if t.axis_x {
-                            Vec3::new(mid, BASE_FLOOR_Y, t.pos)
-                        } else {
-                            Vec3::new(t.pos, BASE_FLOOR_Y, mid)
-                        };
-                        em.arch.blast_doors.push(BlastDoor::new(
-                            world_center,
-                            t.axis_x,
-                            DOOR_CLEAR_W,
-                            DOOR_CLEAR_H,
-                            WALL_HALF_T * 1.45,
-                        ));
-                    } else {
-                        // Static glowing open archway header strip
-                        let (g0, g1) = make_box(
-                            mid - hw + 0.25,
-                            mid + hw - 0.25,
-                            DOOR_CLEAR_H - 0.18,
-                            DOOR_CLEAR_H + 0.02,
-                            WALL_HALF_T + 0.14,
-                        );
-                        em.decor(g0, g1, t.glow, GLOW_MAT);
-                    }
+                let edge = if left != CellKind::Void && right != CellKind::Void {
+                    fp.v_edges[v_edge_idx(x - 1, z)]
+                } else {
+                    EdgeKind::Solid
+                };
+                if edge == EdgeKind::Open {
+                    continue;
                 }
-                EdgeKind::WindowWall => {
-                    let hw = 3.4;
-                    let (l0, l1) = make_box(t.span0 - 0.15, mid - hw, -1.2, top, WALL_HALF_T);
-                    let (r0, r1) = make_box(mid + hw, t.span1 + 0.15, -1.2, top, WALL_HALF_T);
-                    let (s0, s1) = make_box(mid - hw, mid + hw, 0.0, 1.18, WALL_HALF_T);
-                    let (h0, h1) = make_box(mid - hw - 0.1, mid + hw + 0.1, 3.15, top, WALL_HALF_T);
-                    em.wall(l0, l1, pal.wall);
-                    em.wall(r0, r1, pal.wall);
-                    em.sill(s0, s1, pal.trim);
-                    em.trim(h0, h1, pal.trim);
+                let (bx, bz0) = if x < GRID_W {
+                    cell_min_xz(x, z)
+                } else {
+                    let (lx, lz) = cell_min_xz(x - 1, z);
+                    (lx + CELL_SIZE, lz)
+                };
+                let q = usize::from(bx >= 0.0) + usize::from(bz0 + CELL_SIZE * 0.5 >= 0.0) * 2;
+                if q != quad {
+                    continue;
                 }
-                EdgeKind::Open => {}
+                emit_wall_edge(
+                    &mut em,
+                    false,
+                    bx,
+                    bz0,
+                    bz0 + CELL_SIZE,
+                    left.ceiling_height().max(right.ceiling_height()),
+                    edge,
+                    &pal,
+                    zone_glow(z),
+                );
+            }
+        }
+        // Horizontal boundaries (between z-1 and z, wall runs along X)
+        for z in 0..=GRID_H {
+            for x in 0..GRID_W {
+                let north = if z > 0 {
+                    fp.cells[cell_idx(x, z - 1)]
+                } else {
+                    CellKind::Void
+                };
+                let south = if z < GRID_H {
+                    fp.cells[cell_idx(x, z)]
+                } else {
+                    CellKind::Void
+                };
+                if north == CellKind::Void && south == CellKind::Void {
+                    continue;
+                }
+                if (z == 1 && (6..=8).contains(&x) && south == CellKind::HangarBay)
+                    || (z == 18 && (6..=8).contains(&x) && north == CellKind::HangarBay)
+                {
+                    continue;
+                }
+                let edge = if north != CellKind::Void && south != CellKind::Void {
+                    fp.h_edges[h_edge_idx(x, z - 1)]
+                } else {
+                    EdgeKind::Solid
+                };
+                if edge == EdgeKind::Open {
+                    continue;
+                }
+                let (bx0, bz) = if z < GRID_H {
+                    cell_min_xz(x, z)
+                } else {
+                    let (lx, lz) = cell_min_xz(x, z - 1);
+                    (lx, lz + CELL_SIZE)
+                };
+                let q = usize::from(bx0 + CELL_SIZE * 0.5 >= 0.0) + usize::from(bz >= 0.0) * 2;
+                if q != quad {
+                    continue;
+                }
+                emit_wall_edge(
+                    &mut em,
+                    true,
+                    bz,
+                    bx0,
+                    bx0 + CELL_SIZE,
+                    north.ceiling_height().max(south.ceiling_height()),
+                    edge,
+                    &pal,
+                    zone_glow(z.min(GRID_H - 1)),
+                );
             }
         }
         em.finish();
@@ -1647,14 +1622,86 @@ pub fn build_indoor_base(map: &MapSpec) -> ArchitectureWorld {
     arch
 }
 
-struct WallTask {
+#[allow(clippy::too_many_arguments)]
+#[inline(never)]
+fn emit_wall_edge(
+    em: &mut ChunkEmitter<'_>,
     axis_x: bool,
     pos: f32,
     span0: f32,
     span1: f32,
     ceil: f32,
     edge: EdgeKind,
+    pal: &IndoorPalette,
     glow: [f32; 4],
+) {
+    const GLOW_MAT: [f32; 4] = [0.0, 0.9, 2.4, 3.0];
+    let mid = (span0 + span1) * 0.5;
+    let top = ceil + 0.72;
+    let make_box = |s0: f32, s1: f32, y0: f32, y1: f32, half_t: f32| -> ([f32; 3], [f32; 3]) {
+        if axis_x {
+            ([s0, y0, pos - half_t], [s1, y1, pos + half_t])
+        } else {
+            ([pos - half_t, y0, s0], [pos + half_t, y1, s1])
+        }
+    };
+    match edge {
+        EdgeKind::Solid => {
+            let (mn, mx) = make_box(span0 - 0.15, span1 + 0.15, -1.2, top, WALL_HALF_T);
+            em.wall(mn, mx, pal.wall);
+        }
+        EdgeKind::Archway | EdgeKind::BlastDoor => {
+            let hw = DOOR_CLEAR_W * 0.5;
+            let (l0, l1) = make_box(span0 - 0.15, mid - hw, -1.2, top, WALL_HALF_T);
+            let (r0, r1) = make_box(mid + hw, span1 + 0.15, -1.2, top, WALL_HALF_T);
+            let (h0, h1) = make_box(
+                mid - hw - 0.1,
+                mid + hw + 0.1,
+                DOOR_CLEAR_H,
+                top,
+                WALL_HALF_T + 0.06,
+            );
+            em.wall(l0, l1, pal.wall);
+            em.wall(r0, r1, pal.wall);
+            em.trim(h0, h1, pal.trim);
+
+            if edge == EdgeKind::BlastDoor {
+                let world_center = if axis_x {
+                    Vec3::new(mid, BASE_FLOOR_Y, pos)
+                } else {
+                    Vec3::new(pos, BASE_FLOOR_Y, mid)
+                };
+                em.arch.blast_doors.push(BlastDoor::new(
+                    world_center,
+                    axis_x,
+                    DOOR_CLEAR_W,
+                    DOOR_CLEAR_H,
+                    WALL_HALF_T * 1.45,
+                ));
+            } else {
+                let (g0, g1) = make_box(
+                    mid - hw + 0.25,
+                    mid + hw - 0.25,
+                    DOOR_CLEAR_H - 0.18,
+                    DOOR_CLEAR_H + 0.02,
+                    WALL_HALF_T + 0.14,
+                );
+                em.decor(g0, g1, glow, GLOW_MAT);
+            }
+        }
+        EdgeKind::WindowWall => {
+            let hw = 3.4;
+            let (l0, l1) = make_box(span0 - 0.15, mid - hw, -1.2, top, WALL_HALF_T);
+            let (r0, r1) = make_box(mid + hw, span1 + 0.15, -1.2, top, WALL_HALF_T);
+            let (s0, s1) = make_box(mid - hw, mid + hw, 0.0, 1.18, WALL_HALF_T);
+            let (h0, h1) = make_box(mid - hw - 0.1, mid + hw + 0.1, 3.15, top, WALL_HALF_T);
+            em.wall(l0, l1, pal.wall);
+            em.wall(r0, r1, pal.wall);
+            em.sill(s0, s1, pal.trim);
+            em.trim(h0, h1, pal.trim);
+        }
+        EdgeKind::Open => {}
+    }
 }
 
 #[inline(never)]
@@ -1690,7 +1737,7 @@ fn build_indoor_navgraph(fp: &Floorplan, arch: &mut ArchitectureWorld) {
     }
 
     // Link each CP node to all cells inside its CP room (preferring unobstructed centers)
-    for room in &fp.rooms {
+    for room in fp.rooms() {
         if let Some(cp_id) = room.cp_id {
             for z in room.z0..(room.z0 + room.h) {
                 for x in room.x0..(room.x0 + room.w) {
@@ -1762,14 +1809,14 @@ mod tests {
         let a = Floorplan::generate(42);
         let b = Floorplan::generate(42);
         assert_eq!(a.layout_signature(), b.layout_signature());
-        assert_eq!(a.rooms.len(), b.rooms.len());
+        assert_eq!(a.room_count, b.room_count);
         assert_eq!(a.cp_world_xz, b.cp_world_xz);
 
         let seeds = [42u64, 7, 1337, 99, 2025];
         let mut sigs = Vec::new();
         for &s in &seeds {
             let fp = Floorplan::generate(s);
-            assert!(fp.rooms.len() >= 7, "seed {s}: expected >= 7 carved rooms");
+            assert!(fp.room_count >= 7, "seed {s}: expected >= 7 carved rooms");
             sigs.push(fp.layout_signature());
         }
         sigs.sort_unstable();
@@ -1830,7 +1877,7 @@ mod tests {
             );
 
             // 4. Every CP room has >= 2 distinct doorway exits (no single-choke spawn traps!)
-            for room in &fp.rooms {
+            for room in fp.rooms() {
                 if let Some(cp_id) = room.cp_id {
                     let exits = fp.count_room_exits(room);
                     assert!(

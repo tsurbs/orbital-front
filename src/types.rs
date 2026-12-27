@@ -418,11 +418,14 @@ pub struct RespawnMapDot {
     pub kind: RadarBlipKind,
 }
 
-/// Normalized `[0..1] x [0..1]` procedural floorplan room/corridor footprint for the Respawn map.
+/// Lightweight 2D floorplan room/corridor footprint shared by `ArchitectureWorld` (world XZ)
+/// and `HudState::respawn_floorplan` (normalized `[0..1] x [0..1]` Tactical Map coords).
 #[derive(Debug, Clone, Copy, PartialEq)]
-pub struct FloorplanMapRect {
-    pub min: Vec2,
-    pub max: Vec2,
+pub struct FloorplanRect {
+    pub min_x: f32,
+    pub min_z: f32,
+    pub max_x: f32,
+    pub max_z: f32,
     pub kind: u8,
 }
 
@@ -829,7 +832,7 @@ pub struct HudState {
     pub respawn_cp_map_pos: [Vec2; 5],
     pub respawn_corridors: [(Vec2, Vec2); 6],
     pub respawn_dots: Vec<RespawnMapDot>,
-    pub respawn_floorplan: Vec<FloorplanMapRect>,
+    pub respawn_floorplan: Vec<FloorplanRect>,
     pub is_indoor_base: bool,
     pub hovered_spawn_id: Option<usize>,
     pub orbital_spawn_available: bool,
