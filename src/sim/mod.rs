@@ -9603,4 +9603,797 @@ mod tests {
             "Lightning strike must trigger delayed SoundEvent::Thunder"
         );
     }
+
+    #[test]
+    fn bonus_class_score_economy_unlock_boundaries_gating_and_rematch_reset() {
+        let mut sim = Simulation::new(42);
+        sim.game_phase = GamePhase::Playing;
+        // Isolate AI so background combat does not interfere with exact score checks
+        for t in sim.world.troopers.iter_mut().skip(1) {
+            t.alive = false;
+            t.respawn_timer = 999.0;
+        }
+        for s in &mut sim.world.starfighters {
+            if s.pilot == PilotKind::Ai {
+                s.alive = false;
+                s.respawn_timer = 999.0;
+            }
+        }
+        for k in &mut sim.world.hover_tanks {
+            k.alive = false;
+            k.respawn_timer = 999.0;
+        }
+        assert_eq!(sim.player_score, 0);
+        assert!(!sim.unlocked_jet && !sim.unlocked_infiltrator);
+        assert!(!sim.is_class_unlocked(InfantryClass::Jet));
+        assert!(!sim.is_class_unlocked(InfantryClass::Infiltrator));
+
+        // 1. Pressing [5] and [6] while locked rejects switch & fires brief lock CombatAlert
+        let mut key5 = InputState::default();
+        key5.set_key(Key::Num5, true);
+        sim.step(1.0 / 60.0, &key5);
+        assert_eq!(sim.selected_class, InfantryClass::Trooper);
+        assert_eq!(sim.world.player().class, InfantryClass::Trooper);
+        let snap_l5 = sim.build_snapshot(&TelemetrySnapshot::default(), 16.0 / 9.0);
+        assert!(
+            snap_l5
+                .hud
+                .combat_alerts
+                .iter()
+                .any(|a| a.text == "JET LOCKED // 400 PTS"),
+            "expected JET LOCKED alert, got {:?}",
+            snap_l5.hud.combat_alerts
+        );
+
+        let mut key6 = InputState::default();
+        key6.set_key(Key::Num6, true);
+        sim.step(1.0 / 60.0, &key6);
+        assert_eq!(sim.selected_class, InfantryClass::Trooper);
+        let snap_l6 = sim.build_snapshot(&TelemetrySnapshot::default(), 16.0 / 9.0);
+        assert!(
+            snap_l6
+                .hud
+                .combat_alerts
+                .iter()
+                .any(|a| a.text == "INFILTRATOR LOCKED // 750 PTS"),
+            "expected INFILTRATOR LOCKED alert, got {:?}",
+            snap_l6.hud.combat_alerts
+        );
+
+        // 2. Two-finger scroll-cycling at friendly CP skips locked Jet & Infiltrator
+        let cp0 = sim.world.command_posts[0].position;
+        sim.world.player_mut().position = cp0 + Vec3::new(3.0, 0.0, 0.0);
+        let mut seen = Vec::new();
+        for _ in 0..6 {
+            let scroll = InputState {
+                scroll_delta: 1.5,
+                ..InputState::default()
+            };
+            sim.step(1.0 / 60.0, &scroll);
+            seen.push(sim.selected_class);
+        }
+        assert!(
+            !seen.contains(&InfantryClass::Jet) && !seen.contains(&InfantryClass::Infiltrator),
+            "locked bonus classes must be skipped when scroll-cycling: {seen:?}"
+        );
+
+        // 3. Score accumulates from kills (+100), headshots (+125), hijacks (+75), CP capture (+150),
+        //    and subsystem destruction (+250)
+        // Kill (+100) + Headshot (+125)
+        let target_base = cp0 + Vec3::new(0.0, 0.0, -20.0);
+        let gy = sim.world.ground_support_y(target_base.x, target_base.z);
+        let tpos = Vec3::new(target_base.x, gy, target_base.z);
+        let idle = InputState::default();
+        {
+            let e = &mut sim.world.troopers[15];
+            e.alive = true;
+            e.faction = Faction::Dominion;
+            e.position = tpos;
+            e.spawn_invuln_timer = 0.0;
+            e.shield = 0.0;
+            e.health = 20.0;
+        }
+        sim.world.projectiles.clear();
+        sim.world.spawn_projectile(Projectile {
+            position: tpos + Vec3::new(0.0, 1.05, 1.0),
+            origin: tpos + Vec3::new(0.0, 1.05, 1.0),
+            velocity: Vec3::new(0.0, 0.0, -260.0),
+            faction: Faction::Vanguard,
+            kind: ProjectileKind::InfantryBlaster,
+            owner_is_player: true,
+            damage: 50.0,
+            splash_radius: 0.0,
+            ttl: 1.0,
+            max_ttl: 1.0,
+            scale: Vec3::ONE,
+            color: [0.3, 0.9, 1.0, 1.0],
+            homing_target: None,
+        });
+        sim.step(1.0 / 60.0, &idle);
+        assert_eq!(sim.player_score, 100);
+
+        {
+            let e = &mut sim.world.troopers[16];
+            e.alive = true;
+            e.faction = Faction::Dominion;
+            e.position = tpos;
+            e.spawn_invuln_timer = 0.0;
+            e.shield = 0.0;
+            e.health = 20.0;
+        }
+        sim.world.spawn_projectile(Projectile {
+            position: tpos + Vec3::new(0.0, 1.62, 1.0),
+            origin: tpos + Vec3::new(0.0, 1.62, 1.0),
+            velocity: Vec3::new(0.0, 0.0, -260.0),
+            faction: Faction::Vanguard,
+            kind: ProjectileKind::SniperBolt,
+            owner_is_player: true,
+            damage: 100.0,
+            splash_radius: 0.0,
+            ttl: 1.0,
+            max_ttl: 1.0,
+            scale: Vec3::ONE,
+            color: [0.3, 0.9, 1.0, 1.0],
+            homing_target: None,
+        });
+        sim.step(1.0 / 60.0, &idle);
+        assert_eq!(sim.player_score, 225);
+
+        // Hijack (+75 -> 300)
+        sim.record_vehicle_hijack(Faction::Vanguard, Faction::Dominion, false);
+        assert_eq!(sim.player_score, 300);
+
+        // 4. Exact boundary transition 399 -> 400 fires one-shot JET UNLOCKED [5] + audio cue
+        sim.player_score = 399;
+        let (cues_399, _) = sim.step(1.0 / 60.0, &idle);
+        assert!(!sim.unlocked_jet);
+        assert!(
+            !cues_399
+                .iter()
+                .any(|c| c.event == SoundEvent::CaptureComplete)
+        );
+
+        sim.player_score = 400;
+        let (cues_400, _) = sim.step(1.0 / 60.0, &idle);
+        assert!(sim.unlocked_jet);
+        assert!(!sim.unlocked_infiltrator);
+        assert!(
+            cues_400
+                .iter()
+                .any(|c| c.event == SoundEvent::CaptureComplete)
+        );
+        let snap_u5 = sim.build_snapshot(&TelemetrySnapshot::default(), 16.0 / 9.0);
+        assert!(
+            snap_u5
+                .hud
+                .combat_alerts
+                .iter()
+                .any(|a| a.text == "JET UNLOCKED [5]")
+        );
+        // Must be strictly one-shot (no repeat audio on next tick)
+        let (cues_401, _) = sim.step(1.0 / 60.0, &idle);
+        assert!(
+            !cues_401
+                .iter()
+                .any(|c| c.event == SoundEvent::CaptureComplete)
+        );
+
+        // Pressing [5] now succeeds!
+        sim.step(1.0 / 60.0, &key5);
+        assert_eq!(sim.selected_class, InfantryClass::Jet);
+        assert_eq!(sim.world.player().class, InfantryClass::Jet);
+
+        // 5. Exact boundary transition 749 -> 750 fires one-shot INFILTRATOR UNLOCKED [6]
+        sim.player_score = 749;
+        sim.step(1.0 / 60.0, &idle);
+        assert!(!sim.unlocked_infiltrator);
+
+        sim.player_score = 750;
+        let (cues_750, _) = sim.step(1.0 / 60.0, &idle);
+        assert!(sim.unlocked_infiltrator);
+        assert!(
+            cues_750
+                .iter()
+                .any(|c| c.event == SoundEvent::CaptureComplete)
+        );
+        let snap_u6 = sim.build_snapshot(&TelemetrySnapshot::default(), 16.0 / 9.0);
+        assert!(
+            snap_u6
+                .hud
+                .combat_alerts
+                .iter()
+                .any(|a| a.text == "INFILTRATOR UNLOCKED [6]")
+        );
+        sim.step(1.0 / 60.0, &key6);
+        assert_eq!(sim.selected_class, InfantryClass::Infiltrator);
+        assert_eq!(sim.world.player().class, InfantryClass::Infiltrator);
+
+        // 6. Respawn click gating: locked card rejected, unlocked card selected
+        sim.reset_match();
+        assert_eq!(sim.player_score, 0);
+        assert!(!sim.unlocked_jet && !sim.unlocked_infiltrator);
+        assert_eq!(sim.selected_class, InfantryClass::Trooper);
+
+        sim.game_phase = GamePhase::Respawn;
+        sim.world.player_mut().alive = false;
+        let layout = respawn_layout::RespawnLayout::from_screen(1280.0, 720.0);
+        let mut click_jet = InputState {
+            window_width: 1280,
+            window_height: 720,
+            mouse_pos: layout.class_cards[4].center() * layout.scale,
+            ..InputState::default()
+        };
+        click_jet.set_mouse_left(true);
+        sim.step(1.0 / 60.0, &click_jet);
+        assert_eq!(
+            sim.selected_class,
+            InfantryClass::Trooper,
+            "clicking locked Jet card in Respawn must be rejected"
+        );
+
+        sim.player_score = 400;
+        sim.step(1.0 / 60.0, &click_jet);
+        assert_eq!(
+            sim.selected_class,
+            InfantryClass::Jet,
+            "clicking unlocked Jet card in Respawn must select Jet"
+        );
+    }
+
+    #[test]
+    fn jet_specialist_extended_flight_midair_dash_physics_and_emp_rocket_bonus() {
+        let measure_flight_secs = |class: InfantryClass| -> f32 {
+            let mut sim = Simulation::new(42);
+            sim.game_phase = GamePhase::Playing;
+            sim.player_score = 800;
+            sim.unlocked_jet = true;
+            sim.selected_class = class;
+            sim.world.player_mut().apply_class(class);
+            let p0 = sim.world.command_posts[0].position + Vec3::new(0.0, 0.0, 0.0);
+            let gy = sim.world.ground_support_y(p0.x, p0.z);
+            sim.world.player_mut().position = Vec3::new(p0.x, gy, p0.z);
+            sim.world.player_mut().grounded = true;
+            sim.world.player_mut().jet_fuel = 1.0;
+
+            let mut hold_space = InputState::default();
+            hold_space.set_key(Key::Space, true);
+            sim.step(1.0 / 60.0, &hold_space);
+            hold_space.begin_frame(); // keep Space held down
+
+            let mut active_ticks = 0u32;
+            for _ in 0..300 {
+                sim.step(1.0 / 60.0, &hold_space);
+                if sim.world.player().jet_active {
+                    active_ticks += 1;
+                } else if active_ticks > 0 && sim.world.player().jet_fuel <= 0.06 {
+                    break;
+                }
+            }
+            active_ticks as f32 / 60.0
+        };
+
+        // 1. Jet Specialist delivers >= 2.5x sustained flight time over base Trooper
+        let base_secs = measure_flight_secs(InfantryClass::Trooper);
+        let jet_secs = measure_flight_secs(InfantryClass::Jet);
+        assert!(
+            jet_secs >= base_secs * 2.5,
+            "Jet flight time ({jet_secs:.2}s) must be >= 2.5x base Trooper ({base_secs:.2}s)"
+        );
+
+        // 2. Mid-Air Jet-Dash (C) bursts cleanly & respects thin architectural walls via CCD!
+        let mut sim = Simulation::new(42);
+        sim.game_phase = GamePhase::Playing;
+        sim.player_score = 800;
+        sim.unlocked_jet = true;
+        sim.selected_class = InfantryClass::Jet;
+        sim.world.player_mut().apply_class(InfantryClass::Jet);
+        for t in sim.world.troopers.iter_mut().skip(1) {
+            t.alive = false;
+            t.respawn_timer = 999.0;
+        }
+        // Open-air dash along facing forward
+        let cp0 = sim.world.command_posts[0].position;
+        let gy = sim.world.ground_support_y(cp0.x, cp0.z);
+        {
+            let p = sim.world.player_mut();
+            p.position = Vec3::new(cp0.x, gy + 6.0, cp0.z);
+            p.grounded = false;
+            p.yaw = 0.0;
+            p.velocity = Vec3::ZERO;
+            p.jet_fuel = 1.0;
+        }
+        let fuel_before = sim.world.player().jet_fuel;
+        let z_before = sim.world.player().position.z;
+        let mut dash_in = InputState::default();
+        dash_in.set_key(Key::C, true);
+        let (cues, _) = sim.step(1.0 / 60.0, &dash_in);
+        assert!(cues.iter().any(|c| c.event == SoundEvent::MissileLaunch));
+        assert!(sim.world.player().jet_fuel < fuel_before - 0.15);
+        assert!(sim.world.player().jet_active);
+        // Verify Jet visuals emit dorsal pods + wider exhaust cones while flying/dashing
+        let jet_snap = sim.build_snapshot(&TelemetrySnapshot::default(), 16.0 / 9.0);
+        assert!(
+            jet_snap
+                .opaque
+                .iter()
+                .filter(|i| i.mesh == MeshId::Cylinder)
+                .count()
+                >= 2,
+            "Jet must emit dorsal thruster cylinder pods"
+        );
+        assert!(
+            jet_snap
+                .additive
+                .iter()
+                .filter(|i| i.mesh == MeshId::Cone)
+                .count()
+                >= 2,
+            "Jet must emit twin inverted Cone exhaust plumes"
+        );
+        let idle = InputState::default();
+        for _ in 0..16 {
+            sim.step(1.0 / 60.0, &idle);
+        }
+        assert!(
+            z_before - sim.world.player().position.z > 4.0,
+            "mid-air Jet-Dash must propel forward cleanly"
+        );
+
+        // Physics wall test: dash straight into a thin ArchBox SolidWall -> must NOT tunnel through!
+        let (b, wall) = sim
+            .world
+            .arch
+            .buildings
+            .iter()
+            .find_map(|b| {
+                let s = b.box_start as usize;
+                let e = s + b.box_len as usize;
+                sim.world.arch.boxes[s..e]
+                    .iter()
+                    .find(|bx| {
+                        bx.kind == crate::world::ArchBoxKind::SolidWall
+                            && bx.min.y <= 0.1
+                            && bx.max.y >= 4.0
+                            && (bx.max.x - bx.min.x) <= 1.2
+                            && (bx.max.z - bx.min.z) >= 2.0
+                    })
+                    .map(|w| (b.clone(), *w))
+            })
+            .expect("expected thin architectural wall");
+        let mid_z = 0.5 * (wall.min.z + wall.max.z);
+        let wall_mid_x = 0.5 * (wall.min.x + wall.max.x);
+        let start_side = if wall_mid_x > 0.0 { 1.0f32 } else { -1.0 };
+        let start_lx = if start_side > 0.0 {
+            wall.max.x + 1.35
+        } else {
+            wall.min.x - 1.35
+        };
+        let start_pos = b.origin + b.rot.mul_vec3(Vec3::new(start_lx, 1.4, mid_z));
+        let into_wall = b
+            .rot
+            .mul_vec3(Vec3::new(-start_side, 0.0, 0.0))
+            .normalize_or_zero();
+        let dash_yaw = (-into_wall.x).atan2(-into_wall.z);
+        {
+            let p = sim.world.player_mut();
+            p.position = start_pos;
+            p.grounded = false;
+            p.dodge_timer = 0.0;
+            p.velocity = Vec3::ZERO;
+            p.yaw = dash_yaw;
+            p.jet_fuel = 1.0;
+        }
+        sim.stamina = 1.0;
+        let mut wall_dash = InputState::default();
+        wall_dash.set_key(Key::C, true);
+        sim.step(1.0 / 60.0, &wall_dash);
+        for _ in 0..18 {
+            sim.step(1.0 / 60.0, &idle);
+        }
+        let local_after = b.inv_rot.mul_vec3(sim.world.player().position - b.origin);
+        let stayed_outside = if start_side > 0.0 {
+            local_after.x >= wall.max.x + 0.45
+        } else {
+            local_after.x <= wall.min.x - 0.45
+        };
+        assert!(
+            stayed_outside,
+            "mid-air Jet-Dash must NEVER tunnel through a solid wall (local.x={:.2}, wall=[{:.2}..{:.2}])",
+            local_after.x, wall.min.x, wall.max.x
+        );
+
+        // 3. EMP Micro-Rocket 1.5x bonus vs shields, Hover Tanks, and Starfighters
+        let emp = Projectile {
+            position: Vec3::ZERO,
+            origin: Vec3::ZERO,
+            velocity: Vec3::new(0.0, 0.0, -235.0),
+            faction: Faction::Vanguard,
+            kind: ProjectileKind::EmpRocket,
+            owner_is_player: true,
+            damage: 125.0,
+            splash_radius: 8.5,
+            ttl: 3.0,
+            max_ttl: 3.0,
+            scale: Vec3::ONE,
+            color: [0.24, 0.92, 1.0, 1.0],
+            homing_target: None,
+        };
+        assert!((emp.shield_multiplier() - 1.5).abs() < 1e-5);
+        assert!((emp.armor_multiplier_tank() - 1.5).abs() < 1e-5);
+        assert!((emp.armor_multiplier_ship() - 1.5).abs() < 1e-5);
+
+        // Shielded infantry takes 1.5x damage against shields (100 dmg * 1.5 = 150 shield drained)
+        let mut shielded = Trooper::new(
+            99,
+            false,
+            Faction::Dominion,
+            InfantryClass::Heavy,
+            Vec3::ZERO,
+        );
+        shielded.shield = 200.0;
+        shielded.max_shield = 200.0;
+        shielded.health = 100.0;
+        shielded.take_damage_with_shield_mul(100.0, emp.shield_multiplier());
+        assert!(
+            (shielded.shield - 50.0).abs() < 1e-3 && (shielded.health - 100.0).abs() < 1e-3,
+            "EMP 1.5x shield bonus must drain 150 shield from 100 base dmg, got sh={} hp={}",
+            shielded.shield,
+            shielded.health
+        );
+    }
+
+    #[test]
+    fn infiltrator_cloak_evasion_ambush_saboteur_and_additive_shimmer_rendering() {
+        let mut sim = Simulation::new(42);
+        sim.game_phase = GamePhase::Playing;
+        sim.player_score = 800;
+        sim.unlocked_jet = true;
+        sim.unlocked_infiltrator = true;
+        sim.selected_class = InfantryClass::Infiltrator;
+        sim.world
+            .player_mut()
+            .apply_class(InfantryClass::Infiltrator);
+
+        for t in sim.world.troopers.iter_mut().skip(1) {
+            t.alive = false;
+            t.respawn_timer = 999.0;
+        }
+        for s in &mut sim.world.starfighters {
+            if s.pilot == PilotKind::Ai {
+                s.alive = false;
+                s.respawn_timer = 999.0;
+            }
+        }
+        for k in &mut sim.world.hover_tanks {
+            k.alive = false;
+            k.respawn_timer = 999.0;
+        }
+
+        let base = sim.world.command_posts[0].position;
+        let gy = sim.world.ground_support_y(base.x, base.z);
+        sim.world.player_mut().position = Vec3::new(base.x, gy, base.z);
+        sim.world.player_mut().yaw = 0.0;
+        sim.world.player_mut().pitch = 0.0;
+
+        // 1. Activate Optical Camo via Q -> cloak_timer == 6.0 & shimmering additive render (no shadow)
+        let mut cloak_in = InputState::default();
+        cloak_in.set_key(Key::Q, true);
+        sim.step(1.0 / 60.0, &cloak_in);
+        assert!(
+            sim.world.player().cloak_timer > 5.8,
+            "expected ~6.0s cloak timer, got {}",
+            sim.world.player().cloak_timer
+        );
+
+        let snap_cloaked = sim.build_snapshot(&TelemetrySnapshot::default(), 16.0 / 9.0);
+        assert!(snap_cloaked.hud.cloak_frac > 0.95);
+        let opaque_trooper_parts = snap_cloaked
+            .opaque
+            .iter()
+            .filter(|i| {
+                matches!(
+                    i.mesh,
+                    MeshId::TrooperBody
+                        | MeshId::TrooperHead
+                        | MeshId::TrooperLimb
+                        | MeshId::TrooperRifle
+                )
+            })
+            .count();
+        assert_eq!(
+            opaque_trooper_parts, 0,
+            "cloaked Infiltrator must NOT emit opaque trooper geometry"
+        );
+        let additive_trooper_parts: Vec<&RenderInstance> = snap_cloaked
+            .additive
+            .iter()
+            .filter(|i| {
+                matches!(
+                    i.mesh,
+                    MeshId::TrooperBody
+                        | MeshId::TrooperHead
+                        | MeshId::TrooperLimb
+                        | MeshId::TrooperRifle
+                )
+            })
+            .collect();
+        assert_eq!(
+            additive_trooper_parts.len(),
+            7,
+            "cloaked Infiltrator must emit body+head+4 limbs+rifle into additive pass"
+        );
+        for inst in &additive_trooper_parts {
+            assert!(
+                !inst.cast_shadow,
+                "cloaked parts must set cast_shadow=false"
+            );
+            assert!(
+                (0.13..=0.23).contains(&inst.color[3]),
+                "cloaked shimmer alpha must be ~0.14..0.22, got {}",
+                inst.color[3]
+            );
+        }
+
+        // 2. AI infantry & Hover Tank ignore cloaked player at > 8m, but reveal at <= 8m
+        let foe_idx = 15usize;
+        let far_pos = Vec3::new(
+            base.x,
+            sim.world.ground_support_y(base.x, base.z - 22.0),
+            base.z - 22.0,
+        );
+        {
+            let e = &mut sim.world.troopers[foe_idx];
+            e.alive = true;
+            e.faction = Faction::Dominion;
+            e.apply_class(InfantryClass::Trooper);
+            e.position = far_pos;
+            e.yaw = PI;
+            e.fire_cooldown = 0.0;
+            e.burst_pause = 0.0;
+        }
+        let tank_idx = sim
+            .world
+            .hover_tanks
+            .iter()
+            .position(|k| k.faction == Faction::Dominion && k.pilot == PilotKind::Ai)
+            .expect("AI Dominion tank");
+        {
+            let k = &mut sim.world.hover_tanks[tank_idx];
+            k.alive = true;
+            k.position = Vec3::new(base.x + 28.0, gy + 1.45, base.z - 12.0);
+            k.fire_cooldown = 0.0;
+        }
+        sim.world.projectiles.clear();
+        let idle = InputState::default();
+        for _ in 0..10 {
+            sim.world.player_mut().cloak_timer = 5.0;
+            sim.step(1.0 / 60.0, &idle);
+        }
+        assert!(
+            sim.world.projectiles.is_empty(),
+            "enemy AI infantry & tank must ignore cloaked player at > 8m, fired {:?}",
+            sim.world.projectiles.len()
+        );
+
+        // Cloaked enemy trooper > 8m is omitted from player IFF and radar blips
+        sim.world.troopers[foe_idx].cloak_timer = 5.0;
+        let snap_hidden_foe = sim.build_snapshot(&TelemetrySnapshot::default(), 16.0 / 9.0);
+        assert!(
+            !snap_hidden_foe
+                .hud
+                .radar_blips
+                .iter()
+                .any(|b| b.kind == RadarBlipKind::Infantry && b.faction == Faction::Dominion),
+            "cloaked enemy beyond 8m must be omitted from radar"
+        );
+        assert!(
+            !snap_hidden_foe
+                .hud
+                .iff_markers
+                .iter()
+                .any(|m| m.faction == Faction::Dominion && !m.is_vehicle),
+            "cloaked enemy beyond 8m must be omitted from IFF"
+        );
+        sim.world.troopers[foe_idx].cloak_timer = 0.0;
+
+        // Move enemy infantry within <= 8m (5.5m) -> detects and fires at cloaked player!
+        let close_pos = Vec3::new(
+            base.x,
+            sim.world.ground_support_y(base.x, base.z - 5.5),
+            base.z - 5.5,
+        );
+        sim.world.troopers[foe_idx].position = close_pos;
+        sim.world.troopers[foe_idx].yaw = PI;
+        sim.world.troopers[foe_idx].fire_cooldown = 0.0;
+        sim.world.hover_tanks[tank_idx].alive = false;
+        let mut detected_shot = false;
+        for _ in 0..20 {
+            sim.world.player_mut().cloak_timer = 5.0;
+            sim.step(1.0 / 60.0, &idle);
+            if !sim.world.projectiles.is_empty() {
+                detected_shot = true;
+                break;
+            }
+        }
+        assert!(
+            detected_shot,
+            "enemy AI must reveal and fire on cloaked Infiltrator at dist <= 8m"
+        );
+
+        // 3. Firing while cloaked breaks cloak & grants 1.35x ambush multiplier on opening shot
+        sim.world.troopers[foe_idx].alive = false;
+        sim.world.projectiles.clear();
+        sim.world.player_mut().cloak_timer = 4.0;
+        sim.world.player_mut().fire_cooldown = 0.0;
+        let mut fire_in = InputState::default();
+        fire_in.set_key(Key::F, true);
+        sim.step(1.0 / 60.0, &fire_in);
+        assert_eq!(
+            sim.world.player().cloak_timer,
+            0.0,
+            "firing must immediately break Optical Camo"
+        );
+        let ambush_dmg = sim
+            .world
+            .projectiles
+            .iter()
+            .find(|p| p.kind == ProjectileKind::SuppressedBolt)
+            .expect("expected SuppressedBolt")
+            .damage;
+        assert!(
+            (ambush_dmg - 21.0 * 1.35).abs() < 1e-3,
+            "opening ambush shot must deal 1.35x (28.35), got {ambush_dmg}"
+        );
+
+        // Follow-up uncloaked shot deals normal 21.0 dmg
+        sim.world.projectiles.clear();
+        sim.world.player_mut().fire_cooldown = 0.0;
+        sim.step(1.0 / 60.0, &fire_in);
+        let normal_dmg = sim
+            .world
+            .projectiles
+            .iter()
+            .find(|p| p.kind == ProjectileKind::SuppressedBolt)
+            .expect("expected follow-up SuppressedBolt")
+            .damage;
+        assert!((normal_dmg - 21.0).abs() < 1e-3);
+
+        // 4. Taking damage breaks cloak immediately
+        sim.world.player_mut().cloak_timer = 4.0;
+        sim.world.player_mut().spawn_invuln_timer = 0.0;
+        sim.world.player_mut().take_damage(5.0);
+        assert_eq!(sim.world.player().cloak_timer, 0.0);
+
+        // 5. Saboteur passive: 1.5x hijack range on parked enemy ship (28m) & tank (18m),
+        //    and boarding breaks cloak
+        let enemy_ship_idx = sim
+            .world
+            .starfighters
+            .iter()
+            .position(|s| s.pilot == PilotKind::Parked && s.faction == Faction::Dominion)
+            .expect("parked enemy ship");
+        let ship_pos = sim.world.starfighters[enemy_ship_idx].position;
+        let p_pos_28m = ship_pos + Vec3::new(28.0, 0.0, 0.0);
+        sim.world.player_mut().class = InfantryClass::Trooper;
+        assert!(
+            sim.world
+                .find_boarding_candidate(p_pos_28m, -Vec3::X, Faction::Vanguard)
+                .is_none(),
+            "Trooper must NOT hijack parked enemy ship at 28m (> 22m)"
+        );
+        sim.world.player_mut().class = InfantryClass::Infiltrator;
+        let cand_ship = sim
+            .world
+            .find_boarding_candidate(p_pos_28m, -Vec3::X, Faction::Vanguard)
+            .expect("Infiltrator must hijack parked enemy ship at 28m (<= 33m)");
+        assert_eq!(cand_ship.kind, BoardingKind::HijackEnemy);
+
+        let enemy_tank_idx = sim
+            .world
+            .hover_tanks
+            .iter()
+            .position(|k| k.pilot == PilotKind::Parked && k.faction == Faction::Dominion)
+            .expect("parked enemy tank");
+        sim.world.hover_tanks[enemy_tank_idx].alive = true;
+        let tank_pos = sim.world.hover_tanks[enemy_tank_idx].position;
+        let p_pos_18m = tank_pos + Vec3::new(18.0, 0.0, 0.0);
+        sim.world.player_mut().class = InfantryClass::Trooper;
+        assert!(
+            sim.world
+                .find_tank_boarding_candidate(p_pos_18m, Faction::Vanguard)
+                .is_none(),
+            "Trooper must NOT hijack parked enemy tank at 18m (> 14m)"
+        );
+        sim.world.player_mut().class = InfantryClass::Infiltrator;
+        let cand_tank = sim
+            .world
+            .find_tank_boarding_candidate(p_pos_18m, Faction::Vanguard)
+            .expect("Infiltrator must hijack parked enemy tank at 18m (<= 21m)");
+        assert_eq!(cand_tank.kind, BoardingKind::HijackEnemy);
+
+        // Boarding breaks cloak immediately
+        sim.world.player_mut().cloak_timer = 5.0;
+        let mut sfx = Vec::new();
+        assert!(try_board_hover_tank(&mut sim.world, cand_tank, &mut sfx));
+        assert_eq!(
+            sim.world.player().cloak_timer,
+            0.0,
+            "boarding a vehicle must immediately end Optical Camo"
+        );
+
+        // 6. Saboteur passive: +35% weapon damage vs Hover Tanks & Capital Cruiser Subsystems
+        let sb = Projectile {
+            position: Vec3::ZERO,
+            origin: Vec3::ZERO,
+            velocity: Vec3::new(0.0, 0.0, -290.0),
+            faction: Faction::Vanguard,
+            kind: ProjectileKind::SuppressedBolt,
+            owner_is_player: true,
+            damage: 21.0,
+            splash_radius: 0.0,
+            ttl: 1.5,
+            max_ttl: 1.5,
+            scale: Vec3::ONE,
+            color: [0.54, 0.74, 1.0, 1.0],
+            homing_target: None,
+        };
+        assert!((sb.headshot_multiplier() - 1.5).abs() < 1e-5);
+        assert!((sb.armor_multiplier_tank() - 1.35).abs() < 1e-5);
+        assert!((sb.subsystem_multiplier() - 1.35).abs() < 1e-5);
+    }
+
+    #[test]
+    fn ai_symmetric_mid_match_escalation_fields_capped_bonus_classes() {
+        let mut sim = Simulation::new(42);
+        sim.game_phase = GamePhase::Playing;
+
+        // Initial AI roster uses strictly the 4 base classes
+        let initial_bonus = sim
+            .world
+            .troopers
+            .iter()
+            .skip(1)
+            .filter(|t| matches!(t.class, InfantryClass::Jet | InfantryClass::Infiltrator))
+            .count();
+        assert_eq!(
+            initial_bonus, 0,
+            "initial AI roster must contain only the 4 base classes"
+        );
+
+        // Drop both sides below 115 tickets and cycle AI respawns -> each side fields 1..=2 bonus units
+        sim.vanguard_tickets = 100;
+        sim.dominion_tickets = 100;
+        let idle = InputState::default();
+        for _ in 0..6 {
+            for t in sim.world.troopers.iter_mut().skip(1) {
+                t.alive = false;
+                t.respawn_timer = 0.0;
+            }
+            sim.step(1.0 / 60.0, &idle);
+        }
+        let van_bonus = sim
+            .world
+            .troopers
+            .iter()
+            .skip(1)
+            .filter(|t| {
+                t.faction == Faction::Vanguard
+                    && matches!(t.class, InfantryClass::Jet | InfantryClass::Infiltrator)
+            })
+            .count();
+        let dom_bonus = sim
+            .world
+            .troopers
+            .iter()
+            .skip(1)
+            .filter(|t| {
+                t.faction == Faction::Dominion
+                    && matches!(t.class, InfantryClass::Jet | InfantryClass::Infiltrator)
+            })
+            .count();
+        assert!(
+            (1..=2).contains(&van_bonus) && (1..=2).contains(&dom_bonus),
+            "escalated AI must field 1..=2 bonus classes per side, got van={van_bonus} dom={dom_bonus}"
+        );
+    }
 }

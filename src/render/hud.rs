@@ -1876,7 +1876,15 @@ fn draw_infantry_reticle_and_arcs(
             BOX_CHIP,
         );
         b.tc1(cx, cy + 29.0, cloak_col, "CLOAK");
-        b.bar(cx - 41.0, cy + 37.5, 82.0, 3.0, hud.cloak_frac, cloak_col, 0);
+        b.bar(
+            cx - 41.0,
+            cy + 37.5,
+            82.0,
+            3.0,
+            hud.cloak_frac,
+            cloak_col,
+            0,
+        );
     } else if hud.player_class == InfantryClass::Jet || hud.jet_fuel < 0.99 {
         let jf = saturate(hud.jet_fuel);
         let jcol = if jf > 0.25 { CYAN_ACCENT } else { AMBER_ACCENT };
@@ -4060,5 +4068,115 @@ mod tests {
             build_hud_quads(&hud_orb, Vec3::ZERO, w, h, 2.5, &mut q_lost);
             assert!(q_lost.len() > 240 && q_lost.len() < 1800);
         }
+    }
+
+    #[test]
+    fn bonus_class_hud_redeployment_six_cards_and_playing_score_cloak_jet_indicators() {
+        // 1. 2x3 six-class Redeployment screen: locked vs unlocked bonus states + zero overflow
+        for &(score, u_jet, u_inf, cls) in &[
+            (200u32, false, false, InfantryClass::Trooper),
+            (450u32, true, false, InfantryClass::Jet),
+            (820u32, true, true, InfantryClass::Infiltrator),
+        ] {
+            let mut hud = HudState {
+                game_phase: GamePhase::Respawn,
+                player_class: cls,
+                player_score: score,
+                unlocked_jet: u_jet,
+                unlocked_infiltrator: u_inf,
+                orbital_spawn_available: true,
+                ..HudState::default()
+            };
+            hud.command_posts.push(CommandPostHud {
+                id: 0,
+                name: "VANGUARD FORWARD BASE",
+                world_pos: Vec3::ZERO,
+                screen_pos: None,
+                owner: Faction::Vanguard,
+                capture_progress: 1.0,
+                contested: false,
+            });
+            for &(w, h) in &[(1280.0f32, 720.0f32), (1920.0, 1080.0)] {
+                let layout = respawn_layout::RespawnLayout::from_screen(w, h);
+                let s = layout.scale;
+                let mut quads = Vec::new();
+                build_hud_quads(&hud, Vec3::ZERO, w, h, 1.5, &mut quads);
+                assert!(quads.len() > 260 && quads.len() < 2000);
+                let mx0 = layout.modal.x * s;
+                let my0 = layout.modal.y * s;
+                let mx1 = (layout.modal.x + layout.modal.w) * s;
+                let my1 = (layout.modal.y + layout.modal.h) * s;
+                for q in &quads {
+                    assert!(q.rect.iter().all(|v| v.is_finite()));
+                    if q.params[0] == HUD_MODE_GLYPH && q.rect[1] >= my0 - 1.0 {
+                        assert!(
+                            q.rect[0] >= mx0 + 4.0 * s && q.rect[0] + q.rect[2] <= mx1 - 4.0 * s,
+                            "6-card modal glyph X {:?} overflowed at {w}x{h} score={score}",
+                            q.rect
+                        );
+                        assert!(q.rect[1] + q.rect[3] <= my1 - 4.0 * s);
+                    }
+                }
+            }
+        }
+
+        // 2. Playing HUD: Score/Next Unlock readout, 6-slot CP footer, active CLOAK bar, and JET fuel arc
+        let base_hud = HudState {
+            game_phase: GamePhase::Playing,
+            player_class: InfantryClass::Trooper,
+            player_score: 320,
+            jet_fuel: 1.0,
+            cloak_frac: 0.0,
+            can_switch_class: true,
+            ..HudState::default()
+        };
+        let mut q_base = Vec::new();
+        build_hud_quads(&base_hud, Vec3::ZERO, 1280.0, 720.0, 1.0, &mut q_base);
+
+        // Active Infiltrator Cloak emits extra center CLOAK bar + outer right arc
+        let cloak_hud = HudState {
+            player_class: InfantryClass::Infiltrator,
+            player_score: 800,
+            unlocked_jet: true,
+            unlocked_infiltrator: true,
+            cloak_frac: 0.72,
+            ..base_hud.clone()
+        };
+        let mut q_cloak = Vec::new();
+        build_hud_quads(&cloak_hud, Vec3::ZERO, 1280.0, 720.0, 1.0, &mut q_cloak);
+        assert!(
+            q_cloak.len() > q_base.len() + 6,
+            "active cloak must emit CLOAK reticle bar & arc"
+        );
+        assert!(
+            q_cloak.iter().any(|q| {
+                q.params[0] == HUD_MODE_CIRCLE
+                    && (q.rect[2] - 136.0).abs() < 1.0
+                    && q.params[2] > 0.01
+                    && q.params[3] < 2.5
+            }),
+            "active cloak must emit right flanking arc at r=68"
+        );
+
+        // Jet Specialist emits readable JET fuel flanking arc & status bar
+        let jet_hud = HudState {
+            player_class: InfantryClass::Jet,
+            player_score: 520,
+            unlocked_jet: true,
+            jet_fuel: 0.65,
+            cloak_frac: 0.0,
+            ..base_hud
+        };
+        let mut q_jet = Vec::new();
+        build_hud_quads(&jet_hud, Vec3::ZERO, 1280.0, 720.0, 1.0, &mut q_jet);
+        assert!(
+            q_jet.iter().any(|q| {
+                q.params[0] == HUD_MODE_CIRCLE
+                    && (q.rect[2] - 136.0).abs() < 1.0
+                    && q.params[2] > 0.01
+                    && q.params[3] < 2.5
+            }),
+            "Jet Specialist must emit right flanking JET fuel arc at r=68"
+        );
     }
 }
