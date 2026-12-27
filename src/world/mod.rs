@@ -586,17 +586,12 @@ impl World {
             }
         }
 
-        if a.y < 1400.0
+        !(a.y < 1400.0
             && b.y < 1400.0
             && self
                 .terrain
                 .raycast(&self.map, a, dir, (dist - 0.1).max(0.0), -0.35)
-                .is_some()
-        {
-            return false;
-        }
-
-        true
+                .is_some())
     }
 
     /// Swept segment impact test against all architectural walls/roofs/sills and solid structure OBBs.
