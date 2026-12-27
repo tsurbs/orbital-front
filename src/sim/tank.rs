@@ -15,14 +15,13 @@ fn wrap_angle(mut a: f32) -> f32 {
     a
 }
 
-/// Computes terrain-aligned hull `(slope_pitch, slope_roll)` at `pos` for heading `yaw`.
+/// Computes multi-point terrain-aligned hull `(slope_pitch, slope_roll)` at `pos` for heading `yaw`.
 #[inline(never)]
 pub fn compute_slope_tilt(world: &World, pos: Vec3, yaw: f32) -> (f32, f32) {
-    let n = world.map.terrain_normal(pos.x, pos.z);
-    let (s, c) = yaw.sin_cos();
-    let pitch = clamp(-(n.x * (-s) + n.z * (-c)).asin(), -0.34, 0.34);
-    let roll = clamp(-(n.x * c + n.z * (-s)).asin(), -0.32, 0.32);
-    (pitch, roll)
+    let fp = world
+        .terrain
+        .sample_oriented_hull(&world.map, pos.x, pos.z, yaw, 3.0, 4.5);
+    (fp.slope_pitch, fp.slope_roll)
 }
 
 /// Boards a resolved Hover Tank candidate (`E`): friendly/neutral parked tank, empty enemy hijack,
@@ -92,28 +91,15 @@ pub fn disembark_hover_tank(world: &mut World, tank_id: u32, sounds: &mut Vec<Au
         let tank = &world.hover_tanks[tank_idx];
         let (s, c) = tank.yaw.sin_cos();
         let right_flat = Vec3::new(c, 0.0, -s);
-        let snap_side = |sign: f32| -> Vec3 {
-            let raw_x = clamp(
-                tank.position.x + right_flat.x * (5.4 * sign),
-                -1150.0,
-                1150.0,
-            );
-            let raw_z = clamp(
-                tank.position.z + right_flat.z * (5.4 * sign),
-                -1150.0,
-                1150.0,
-            );
-            let gy = world.ground_support_y(raw_x, raw_z);
-            let mut p = world.resolve_structure_collision(Vec3::new(raw_x, gy, raw_z), 0.75, 1.85);
-            p.x = clamp(p.x, -1150.0, 1150.0);
-            p.z = clamp(p.z, -1150.0, 1150.0);
-            p.y = world.ground_support_y(p.x, p.z);
-            p
-        };
-        let mut exit = snap_side(1.0);
-        if (exit.xz() - tank.position.xz()).length() < 3.6 {
-            exit = snap_side(-1.0);
-        }
+        let fwd_flat = Vec3::new(-s, 0.0, -c);
+        let exit = crate::physics::find_safe_disembark_pos(
+            world,
+            tank.position,
+            right_flat,
+            fwd_flat,
+            5.4,
+            None,
+        );
         (exit, tank.turret_yaw)
     };
 
@@ -268,7 +254,7 @@ pub fn step_player_hover_tank(
     let mut fire_cannon = false;
     let mut fire_coax = false;
 
-    let (raw_next_pos, mut vel, pre_yaw, next_tyaw, next_tpitch) = {
+    let (start_pos, vel, pre_yaw, next_tyaw, next_tpitch) = {
         let t = &mut world.hover_tanks[tank_idx];
         t.fire_cooldown = (t.fire_cooldown - dt).max(0.0);
         t.coax_cooldown = (t.coax_cooldown - dt).max(0.0);
@@ -334,9 +320,6 @@ pub fn step_player_hover_tank(
         t.velocity.z = damp(t.velocity.z, desired.z, accel, dt);
         t.velocity.y = 0.0;
 
-        let next_x = clamp(t.position.x + t.velocity.x * dt, -1120.0, 1120.0);
-        let next_z = clamp(t.position.z + t.velocity.z * dt, -1120.0, 1120.0);
-
         // Hull yaw gently tracks movement / aim direction while letting turret swivel independently
         let horiz_spd = t.velocity.xz().length();
         if horiz_spd > 1.2 {
@@ -369,47 +352,21 @@ pub fn step_player_hover_tank(
             }
         }
 
-        (
-            Vec3::new(next_x, t.position.y, next_z),
-            t.velocity,
-            t.yaw,
-            t.turret_yaw,
-            t.turret_pitch,
-        )
+        (t.position, t.velocity, t.yaw, t.turret_yaw, t.turret_pitch)
     };
 
-    // Resolve structure sliding using ground-footed height so barricades & bunkers both block cleanly
-    let raw_gy = world.ground_support_y(raw_next_pos.x, raw_next_pos.z);
-    let resolved_ground = world.resolve_structure_collision(
-        Vec3::new(raw_next_pos.x, raw_gy, raw_next_pos.z),
-        3.8,
-        3.2,
-    );
-    let rx = clamp(resolved_ground.x, -1120.0, 1120.0);
-    let rz = clamp(resolved_ground.z, -1120.0, 1120.0);
-    let push = Vec3::new(rx - raw_next_pos.x, 0.0, rz - raw_next_pos.z);
-    if push.length_sq() > 1e-6 {
-        let n = push.normalize_or_zero();
-        let vn = vel.dot(n);
-        if vn < 0.0 {
-            vel -= n * vn;
-        }
-    }
-    let target_y = world.ground_support_y(rx, rz) + 1.45;
-    let final_y = clamp(
-        damp(world.hover_tanks[tank_idx].position.y, target_y, 14.0, dt),
-        target_y - 0.15,
-        target_y + 0.65,
-    );
-    let final_pos = Vec3::new(rx, final_y, rz);
-    let (target_sp, target_sr) = compute_slope_tilt(world, final_pos, pre_yaw);
+    // Unified CCD + multi-point hover suspension + steep-slope & dynamic vehicle collision solver
+    let mv =
+        crate::physics::move_and_slide_tank(world, tank_idx, start_pos, vel, pre_yaw, dt, 1120.0);
+    let final_pos = mv.position;
+    let vel = mv.velocity;
 
     {
         let t = &mut world.hover_tanks[tank_idx];
         t.position = final_pos;
         t.velocity = vel;
-        t.slope_pitch = damp(t.slope_pitch, target_sp, 7.5, dt);
-        t.slope_roll = damp(t.slope_roll, target_sr, 7.5, dt);
+        t.slope_pitch = damp(t.slope_pitch, mv.slope_pitch, 7.5, dt);
+        t.slope_roll = damp(t.slope_roll, mv.slope_roll, 7.5, dt);
         let (hs, hc) = t.yaw.sin_cos();
         let hull_right = Vec3::new(hc, 0.0, -hs);
         let strafe_vel = vel.dot(hull_right);

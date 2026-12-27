@@ -1,0 +1,21 @@
+//! Unified zero-dependency 3D physics & collision engine (`src/physics/` — PRD 020).
+
+pub mod primitives;
+pub mod solver;
+pub mod terrain;
+pub mod world_colliders;
+
+pub use primitives::{Contact, Obb, ray_sphere, sphere_sphere_contact};
+pub use solver::{
+    INFANTRY_MAX_SLOPE_COS, MoveResult, TANK_MAX_SLOPE_COS, find_safe_disembark_pos,
+    move_and_slide_infantry, move_and_slide_starfighter, move_and_slide_tank,
+    overlaps_any_solid_capsule, raycast_camera_fraction, resolve_static_capsule,
+    starfighter_impact_damage,
+};
+pub use terrain::{
+    FootprintSample, TERRAIN_CELL_STEP, TERRAIN_INNER_CELLS, TERRAIN_INNER_HALF, TerrainCollider,
+};
+pub use world_colliders::{
+    cruiser_capsule_contact, cruiser_sphere_contact, hover_tank_obb, landing_pad_support_y,
+    raycast_cruiser_hull, starfighter_obbs, structure_obb,
+};

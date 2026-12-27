@@ -1,10 +1,11 @@
 use crate::math::{Vec2, Vec3, clamp, lerp};
+use crate::physics::terrain::{TERRAIN_INNER_CELLS, TERRAIN_INNER_HALF};
 use crate::procgen::builder::safe_unit;
 use crate::terrain_math::{MapSpec, TERRAIN_OUTER_RADIUS};
 use crate::types::{MeshData, Vertex};
 
-const INNER_HALF_EXTENT: f32 = 1300.0;
-const INNER_CELLS: usize = 160;
+const INNER_HALF_EXTENT: f32 = TERRAIN_INNER_HALF;
+const INNER_CELLS: usize = TERRAIN_INNER_CELLS;
 const OUTER_RINGS: usize = 14;
 
 /// Builds the seamless Battlefront ground terrain mesh (`MeshId::Terrain`) from `MapSpec`:

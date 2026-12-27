@@ -3,6 +3,7 @@ pub mod entities;
 pub mod weather;
 
 use crate::math::{Aabb, PI, Quat, Rng, TAU, Vec2, Vec3, clamp};
+use crate::physics::{self, TerrainCollider};
 use crate::terrain_math::{AsteroidPattern, MapOverrides, MapSpec};
 use crate::types::{Faction, InfantryClass, MeshId};
 
@@ -20,6 +21,7 @@ pub const PLANET_RADIUS: f32 = 12_000.0;
 pub struct World {
     pub seed: u64,
     pub map: MapSpec,
+    pub terrain: TerrainCollider,
     pub command_posts: Vec<CommandPostState>,
     pub landing_pads: Vec<LandingPadState>,
     pub arch: ArchitectureWorld,
@@ -75,6 +77,7 @@ impl World {
             });
         }
 
+        let terrain = TerrainCollider::from_map(&map);
         let arch = architecture::build_architecture(&map, &mut rng_props);
         let weather = WeatherState::from_map(&map);
         let structures = build_fortifications(&map, &command_posts, &arch, &mut rng_props);
@@ -100,6 +103,7 @@ impl World {
         let mut world = Self {
             seed,
             map,
+            terrain,
             command_posts,
             landing_pads,
             arch,
@@ -556,7 +560,7 @@ impl World {
         resolved
     }
 
-    /// Fast slab ray-vs-AABB + local-OBB architecture + midpoint terrain crest visibility test.
+    /// Fast slab ray-vs-OBB + local-OBB architecture + exact rendered terrain crest visibility test.
     #[inline(never)]
     pub fn has_line_of_sight(&self, a: Vec3, b: Vec3) -> bool {
         let delta = b - a;
@@ -574,7 +578,7 @@ impl World {
                 if !prop.blocks_movement || (prop.aabb.max.y - prop.aabb.min.y) < 1.1 {
                     continue;
                 }
-                if let Some(t) = prop.aabb.ray_intersect(a, dir, dist)
+                if let Some((t, _)) = physics::structure_obb(prop).ray_intersect(a, dir, dist)
                     && t < dist - 0.05
                 {
                     return false;
@@ -582,19 +586,20 @@ impl World {
             }
         }
 
-        if a.y < 1400.0 && b.y < 1400.0 {
-            for &frac in &[0.25f32, 0.50, 0.75] {
-                let p = a.lerp(b, frac);
-                if self.map.terrain_height(p.x, p.z) > p.y + 0.35 {
-                    return false;
-                }
-            }
+        if a.y < 1400.0
+            && b.y < 1400.0
+            && self
+                .terrain
+                .raycast(&self.map, a, dir, (dist - 0.1).max(0.0), -0.35)
+                .is_some()
+        {
+            return false;
         }
 
         true
     }
 
-    /// Swept segment impact test against all architectural walls/roofs/sills and solid structures.
+    /// Swept segment impact test against all architectural walls/roofs/sills and solid structure OBBs.
     /// Returns the nearest `(hit_point, world_normal)` along segment `[a, b]`.
     #[inline(never)]
     pub fn raycast_solid_hit(&self, a: Vec3, b: Vec3) -> Option<(Vec3, Vec3)> {
@@ -617,8 +622,7 @@ impl World {
             if !prop.blocks_movement {
                 continue;
             }
-            if let Some((t, n)) =
-                architecture::ray_aabb_with_normal(prop.aabb.min, prop.aabb.max, a, dir, best_t)
+            if let Some((t, n)) = physics::structure_obb(prop).ray_intersect(a, dir, best_t)
                 && t <= best_t
             {
                 best_t = t;
@@ -630,37 +634,9 @@ impl World {
     }
 
     /// Spring-arm camera occlusion pullback fraction in `[0.12..1.0]` from `pivot` to `desired_eye`.
-    #[inline(never)]
+    #[inline]
     pub fn raycast_camera_fraction(&self, pivot: Vec3, desired_eye: Vec3) -> f32 {
-        let delta = desired_eye - pivot;
-        let dist = delta.length();
-        if dist < 0.25 {
-            return 1.0;
-        }
-        let dir = delta / dist;
-        let mut best_t = dist;
-        let mut hit = false;
-
-        if let Some((t, _)) = self.arch.raycast(pivot, dir, best_t, false) {
-            best_t = t;
-            hit = true;
-        }
-        for prop in &self.structures {
-            if !prop.blocks_movement || (prop.aabb.max.y - prop.aabb.min.y) < 1.8 {
-                continue;
-            }
-            if let Some(t) = prop.aabb.ray_intersect(pivot, dir, best_t)
-                && t < best_t
-            {
-                best_t = t;
-                hit = true;
-            }
-        }
-        if hit {
-            clamp((best_t - 0.36).max(0.42) / dist, 0.12, 1.0)
-        } else {
-            1.0
-        }
+        physics::raycast_camera_fraction(self, pivot, desired_eye)
     }
 
     /// Lowest architectural ceiling underside directly above `pos`, if sheltered indoors.
@@ -669,15 +645,12 @@ impl World {
         self.arch.ceiling_limit_y(pos, radius)
     }
 
-    /// Ground elevation including flat landing pad decks (`y + 0.8m`) and single-level interior floors.
+    /// Exact rendered-mesh ground elevation including sloped landing pad decks (`+0.80m`)
+    /// and single-level interior floors.
     pub fn ground_support_y(&self, x: f32, z: f32) -> f32 {
-        let mut h = self.map.terrain_height(x, z);
-        for pad in &self.landing_pads {
-            let dx = x - pad.position.x;
-            let dz = z - pad.position.z;
-            if dx * dx + dz * dz <= (pad.spec.radius * 0.92).powi(2) {
-                h = h.max(pad.position.y + 0.8);
-            }
+        let mut h = self.terrain.height(&self.map, x, z);
+        if let Some(pad_y) = physics::landing_pad_support_y(self, x, z) {
+            h = h.max(pad_y);
         }
         if let Some(floor_y) = self.arch.ground_floor_y(x, z) {
             h = h.max(floor_y);
@@ -697,49 +670,10 @@ impl World {
         (self.ground_support_y(pos.x, pos.z), None)
     }
 
-    /// Resolves horizontal AABB & rotated-OBB overlap against fortifications and indoor architecture.
+    /// Resolves static capsule overlap against fortifications (exact OBBs) and indoor architecture.
+    #[inline]
     pub fn resolve_structure_collision(&self, pos: Vec3, radius: f32, height: f32) -> Vec3 {
-        let mut out = pos;
-        for _ in 0..2 {
-            for prop in &self.structures {
-                if !prop.blocks_movement {
-                    continue;
-                }
-                if out.y > prop.aabb.max.y || out.y + height < prop.aabb.min.y {
-                    continue;
-                }
-                let closest_x = clamp(out.x, prop.aabb.min.x, prop.aabb.max.x);
-                let closest_z = clamp(out.z, prop.aabb.min.z, prop.aabb.max.z);
-                let dx = out.x - closest_x;
-                let dz = out.z - closest_z;
-                let dist_sq = dx * dx + dz * dz;
-                if dist_sq < radius * radius {
-                    if dist_sq > 1e-6 {
-                        let dist = dist_sq.sqrt();
-                        let push = radius - dist;
-                        out.x += (dx / dist) * push;
-                        out.z += (dz / dist) * push;
-                    } else {
-                        let left = (out.x - prop.aabb.min.x).abs();
-                        let right = (prop.aabb.max.x - out.x).abs();
-                        let back = (out.z - prop.aabb.min.z).abs();
-                        let front = (prop.aabb.max.z - out.z).abs();
-                        let min_pen = left.min(right).min(back).min(front);
-                        if (min_pen - left).abs() < 1e-4 {
-                            out.x = prop.aabb.min.x - radius;
-                        } else if (min_pen - right).abs() < 1e-4 {
-                            out.x = prop.aabb.max.x + radius;
-                        } else if (min_pen - back).abs() < 1e-4 {
-                            out.z = prop.aabb.min.z - radius;
-                        } else {
-                            out.z = prop.aabb.max.z + radius;
-                        }
-                    }
-                }
-            }
-            out = self.arch.resolve_collision(out, radius, height);
-        }
-        out
+        physics::resolve_static_capsule(self, pos, radius, height)
     }
 
     /// Finds the highest-priority boardable starfighter for a player on foot:

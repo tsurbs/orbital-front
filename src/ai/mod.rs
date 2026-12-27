@@ -322,7 +322,7 @@ impl AiController {
             let new_yaw = cur_yaw + yaw_diff * clamp(dt * 8.5, 0.0, 1.0);
             let new_pitch = lerp(cur_pitch, target_pitch, clamp(dt * 8.5, 0.0, 1.0));
 
-            // Integrate movement and clamp to terrain + fortifications
+            // Integrate movement via unified CCD + steep-slope + solid world/vehicle solver
             let speed = base_move_speed
                 * if desired_aim_target.is_some() && has_los {
                     0.78
@@ -330,13 +330,12 @@ impl AiController {
                     0.95
                 };
             let move_vec = desired_move.normalize_or_zero() * speed;
-            let mut next_pos = pos + move_vec * dt;
-            next_pos.x = clamp(next_pos.x, -1080.0, 1080.0);
-            next_pos.z = clamp(next_pos.z, -1080.0, 1080.0);
-            next_pos = world.resolve_structure_collision(next_pos, 0.65, 1.85);
-            next_pos.y = world.ground_support_y(next_pos.x, next_pos.z);
+            let mv = crate::physics::move_and_slide_infantry(
+                world, pos, move_vec, dt, 0.65, 1.85, true, 1080.0,
+            );
+            let next_pos = mv.position;
 
-            let horiz_speed = move_vec.length();
+            let horiz_speed = mv.velocity.xz().length();
             let walk_phase = walk_phase_prev + horiz_speed * dt * 1.15;
 
             let (can_fire, right_h, fwd_h) = {
@@ -524,9 +523,10 @@ impl AiController {
             let yaw_diff = wrap_angle(desired_yaw - cur_yaw);
             let new_yaw = cur_yaw + yaw_diff * clamp(dt * 2.4, 0.0, 1.0);
             let vel = move_dir * 16.5;
-            let mut next_pos = pos + vel * dt;
-            next_pos.y = world.map.terrain_height(next_pos.x, next_pos.z) + 1.45;
-            let (sp, sr) = crate::sim::tank::compute_slope_tilt(world, next_pos, new_yaw);
+            let mv = crate::physics::move_and_slide_tank(world, idx, pos, vel, new_yaw, dt, 1080.0);
+            let next_pos = mv.position;
+            let vel = mv.velocity;
+            let (sp, sr) = (mv.slope_pitch, mv.slope_roll);
 
             // Find best visible target (prioritize opposing hover tank, then enemy troopers)
             let tank_eye = next_pos + Vec3::new(0.0, 2.35, 0.0);
@@ -843,22 +843,29 @@ impl AiController {
                 target_speed,
                 clamp(dt * 2.0, 0.0, 1.0),
             );
-            let mut new_pos = pos + new_fwd * (new_speed * dt);
-            let safe_y = world.map.terrain_height(new_pos.x, new_pos.z) + 52.0;
+            let mv = crate::physics::move_and_slide_starfighter(
+                world,
+                idx,
+                pos,
+                new_fwd * new_speed,
+                new_rot,
+                dt,
+                1600.0,
+                4800.0,
+            );
+            let mut new_pos = mv.position;
+            let safe_y = world.terrain.height(&world.map, new_pos.x, new_pos.z) + 42.0;
             if new_pos.y < safe_y {
                 new_pos.y = safe_y;
             }
-            new_pos.x = clamp(new_pos.x, -1600.0, 1600.0);
-            new_pos.z = clamp(new_pos.z, -1600.0, 1600.0);
-            new_pos.y = clamp(new_pos.y, safe_y, 4800.0);
 
             {
                 let f = &mut world.starfighters[idx];
                 f.rotation = new_rot;
                 f.visual_bank = lerp(f.visual_bank, target_bank, clamp(dt * 4.5, 0.0, 1.0));
                 f.position = new_pos;
-                f.speed = new_speed;
-                f.velocity = new_fwd * new_speed;
+                f.velocity = mv.velocity;
+                f.speed = mv.velocity.length().max(25.0);
                 f.yaw = (-new_fwd.x).atan2(-new_fwd.z);
                 f.pitch = clamp(new_fwd.y.asin(), -1.35, 1.35);
             }
