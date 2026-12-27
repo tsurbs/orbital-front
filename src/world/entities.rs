@@ -398,6 +398,9 @@ pub struct Trooper {
     pub detour_timer: f32,
     pub stuck_timer: f32,
     pub stuck_anchor: Vec3,
+    pub escape_dir: Vec3,
+    pub escape_timer: f32,
+    pub jet_hop_timer: f32,
 }
 
 impl Trooper {
@@ -469,6 +472,9 @@ impl Trooper {
             detour_timer: 0.0,
             stuck_timer: 0.0,
             stuck_anchor: pos,
+            escape_dir: Vec3::ZERO,
+            escape_timer: 0.0,
+            jet_hop_timer: 0.0,
         }
     }
 
@@ -844,6 +850,8 @@ pub struct HoverTank {
     pub reverse_timer: f32,
     pub stuck_timer: f32,
     pub stuck_anchor: Vec3,
+    pub escape_dir: Vec3,
+    pub escape_timer: f32,
 }
 
 impl HoverTank {
@@ -892,6 +900,8 @@ impl HoverTank {
             reverse_timer: 0.0,
             stuck_timer: 0.0,
             stuck_anchor: pos,
+            escape_dir: Vec3::ZERO,
+            escape_timer: 0.0,
         }
     }
 

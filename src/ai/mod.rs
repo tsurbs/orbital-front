@@ -1,5 +1,7 @@
 use crate::math::{PI, Quat, Rng, TAU, Vec3, clamp, lerp};
-use crate::physics::{INFANTRY_MAX_SLOPE_COS, TANK_MAX_SLOPE_COS, probe_ground_obstacle};
+use crate::physics::{
+    INFANTRY_MAX_SLOPE_COS, TANK_MAX_SLOPE_COS, probe_ground_obstacle, probe_terrain_drop_hazard,
+};
 use crate::terrain_math::MAX_CPS;
 use crate::types::{AudioCue, Faction, InfantryClass, MeshId};
 use crate::world::{
@@ -186,6 +188,11 @@ impl AiController {
                         t.detour_timer = 0.0;
                         t.stuck_timer = 0.0;
                         t.stuck_anchor = spawn_pos;
+                        t.escape_dir = Vec3::ZERO;
+                        t.escape_timer = 0.0;
+                        t.jet_hop_timer = 0.0;
+                        t.jet_fuel = 1.0;
+                        t.jet_active = false;
                         if faction == Faction::Vanguard {
                             outcome.vanguard_spawns += 1;
                         } else {
@@ -213,6 +220,10 @@ impl AiController {
                 mut detour_timer,
                 mut stuck_timer,
                 mut stuck_anchor,
+                mut escape_dir,
+                mut escape_timer,
+                mut jet_hop_timer,
+                mut jet_fuel,
             ) = {
                 let t = &mut world.troopers[idx];
                 t.fire_cooldown = (t.fire_cooldown - dt).max(0.0);
@@ -221,6 +232,7 @@ impl AiController {
                 t.spawn_invuln_timer = (t.spawn_invuln_timer - dt).max(0.0);
                 t.cloak_timer = (t.cloak_timer - dt).max(0.0);
                 t.detour_timer = (t.detour_timer - dt).max(0.0);
+                t.escape_timer = (t.escape_timer - dt).max(0.0);
                 t.decision_timer -= dt;
                 if t.shield_regen_delay > 0.0 {
                     t.shield_regen_delay -= dt;
@@ -265,6 +277,10 @@ impl AiController {
                     t.detour_timer,
                     t.stuck_timer,
                     t.stuck_anchor,
+                    t.escape_dir,
+                    t.escape_timer,
+                    t.jet_hop_timer,
+                    t.jet_fuel,
                 )
             };
 
@@ -404,25 +420,105 @@ impl AiController {
                 stuck_timer = 0.0;
                 stuck_anchor = pos;
                 detour_timer = 0.0;
+                escape_timer = 0.0;
+                jet_hop_timer = 0.0;
             }
 
-            // Proactive unified multi-whisker obstacle avoidance, wall-tangent sliding & strafe guard
-            if desired_move.length_sq() > 1e-4 {
+            let raw_goal_dir = desired_move.normalize_or_zero();
+            let escaping_pit = !is_indoor
+                && pos.y < 1400.0
+                && (escape_timer > 0.0 || jet_hop_timer > 0.0)
+                && escape_dir.length_sq() > 0.25;
+
+            // Proactive unified multi-whisker obstacle avoidance, pit/lava rim guard,
+            // wall-tangent sliding, and committed pit-escape ascent
+            if escaping_pit {
+                let feel_o = pos + Vec3::new(0.0, 0.72, 0.0);
+                // Never let a walking pit-escape dir step off a steep downhill pit lip!
+                if jet_hop_timer <= 0.0
+                    && probe_terrain_drop_hazard(
+                        world,
+                        feel_o,
+                        escape_dir,
+                        6.5,
+                        0.55,
+                        INFANTRY_MAX_SLOPE_COS,
+                    )
+                    .is_some()
+                {
+                    escape_timer = 0.0;
+                    desired_move = steer_around_obstacles(
+                        world,
+                        pos,
+                        desired_move,
+                        target_dist,
+                        &mut detour_side,
+                        &mut detour_timer,
+                        strafe_sign,
+                        &INFANTRY_STEER,
+                    );
+                } else {
+                    // Re-scan if a solid obstacle blocks our committed ramp escape
+                    if jet_hop_timer <= 0.0
+                        && probe_ground_obstacle(world, feel_o, escape_dir, 2.4, 0.55, 0.0, None)
+                            .is_some()
+                    {
+                        let plan = find_pit_escape_dir(
+                            world,
+                            pos,
+                            raw_goal_dir,
+                            0.55,
+                            INFANTRY_MAX_SLOPE_COS,
+                            None,
+                            0.72,
+                        );
+                        escape_dir = plan.dir;
+                    }
+                    desired_move = escape_dir;
+                }
+            } else if desired_move.length_sq() > 1e-4 {
                 let feel_o = pos + Vec3::new(0.0, 0.72, 0.0);
                 if let Some((enemy_aim, enemy_dist)) = best_enemy
                     && has_los
                 {
                     let goal_d = desired_move.normalize_or_zero();
-                    if let Some((hit_t, hit_n)) = probe_ground_obstacle(
+                    let obs_hit = probe_ground_obstacle(
                         world,
                         feel_o,
                         goal_d,
-                        4.0,
+                        if is_indoor { 4.0 } else { 5.6 },
                         0.58,
                         INFANTRY_MAX_SLOPE_COS,
                         None,
-                    ) && hit_t < 2.8
-                    {
+                    );
+                    let drop_hit = if is_indoor {
+                        None
+                    } else {
+                        probe_terrain_drop_hazard(
+                            world,
+                            feel_o,
+                            goal_d,
+                            6.0,
+                            0.58,
+                            INFANTRY_MAX_SLOPE_COS,
+                        )
+                    };
+                    let triggered = match (obs_hit, drop_hit) {
+                        (Some((ht, hn)), Some((dt_h, dn))) => {
+                            if dt_h < 5.5 && (dt_h <= ht || ht >= 2.8) {
+                                Some((dt_h, dn, true))
+                            } else if ht < 2.8 {
+                                Some((ht, hn, false))
+                            } else {
+                                None
+                            }
+                        }
+                        (Some((ht, hn)), None) if ht < 2.8 => Some((ht, hn, false)),
+                        (None, Some((dt_h, dn))) if dt_h < 5.5 => Some((dt_h, dn, true)),
+                        _ => None,
+                    };
+                    if let Some((hit_t, hit_n, is_rim_hazard)) = triggered {
+                        let probe_len = if is_rim_hazard { 5.8 } else { 4.0 };
                         let to_e = Vec3::new(enemy_aim.x - pos.x, 0.0, enemy_aim.z - pos.z)
                             .normalize_or_zero();
                         let sr = Vec3::new(-to_e.z, 0.0, to_e.x);
@@ -431,30 +527,31 @@ impl AiController {
                             world,
                             feel_o,
                             alt_strafe,
-                            4.0,
+                            probe_len,
                             0.58,
                             INFANTRY_MAX_SLOPE_COS,
                             None,
                         )
-                        .map_or(4.0, |(t, _)| t);
+                        .map_or(probe_len, |(t, _)| t);
                         let same_lat = (sr * strafe_sign).normalize_or_zero();
                         let same_clear = probe_ground_obstacle(
                             world,
                             feel_o,
                             same_lat,
-                            4.0,
+                            probe_len,
                             0.58,
                             INFANTRY_MAX_SLOPE_COS,
                             None,
                         )
-                        .map_or(4.0, |(t, _)| t);
-                        if alt_clear > hit_t + 0.7 && alt_clear >= same_clear {
+                        .map_or(probe_len, |(t, _)| t);
+                        let min_ok = if is_rim_hazard { 4.8 } else { hit_t + 0.7 };
+                        if alt_clear >= min_ok && alt_clear >= same_clear {
                             strafe_sign = -strafe_sign;
                             desired_move = alt_strafe;
-                        } else if same_clear > hit_t + 0.7 {
-                            // Backing up into a wall behind us: drop retreat component and slide laterally
+                        } else if same_clear >= min_ok {
+                            // Backing up toward wall or pit rim: drop retreat component and slide laterally
                             desired_move = same_lat;
-                        } else if enemy_dist > ideal_combat_dist + 12.0 {
+                        } else if !is_rim_hazard && enemy_dist > ideal_combat_dist + 12.0 {
                             desired_move = steer_around_obstacles(
                                 world,
                                 pos,
@@ -466,19 +563,26 @@ impl AiController {
                                 &INFANTRY_STEER,
                             );
                         } else {
-                            // Tight corner/embrasure cover: slide gently along wall tangent or hold fire
-                            let tang = wall_tangent(hit_n, strafe_sign, hit_t, 1.2);
+                            // Tight corner/embrasure or narrow rim: skirt safely along tangent or hold fire
+                            let tang = wall_tangent(
+                                hit_n,
+                                strafe_sign,
+                                hit_t,
+                                if is_rim_hazard { 2.6 } else { 1.2 },
+                            );
+                            let t_probe = if is_rim_hazard { 4.5 } else { 2.4 };
                             let tc = probe_ground_obstacle(
                                 world,
                                 feel_o,
                                 tang,
-                                2.4,
+                                t_probe,
                                 0.58,
                                 INFANTRY_MAX_SLOPE_COS,
                                 None,
                             )
-                            .map_or(2.4, |(t, _)| t);
-                            desired_move = if tc > 1.3 { tang } else { Vec3::ZERO };
+                            .map_or(t_probe, |(t, _)| t);
+                            let t_req = if is_rim_hazard { 4.0 } else { 1.3 };
+                            desired_move = if tc >= t_req { tang } else { Vec3::ZERO };
                         }
                     }
                 } else {
@@ -512,24 +616,53 @@ impl AiController {
             let new_yaw = cur_yaw + yaw_diff * clamp(dt * 8.5, 0.0, 1.0);
             let new_pitch = lerp(cur_pitch, target_pitch, clamp(dt * 8.5, 0.0, 1.0));
 
-            // Integrate movement via unified CCD + steep-slope + solid world/vehicle solver (with gravity!)
+            // Integrate movement via unified CCD + steep-slope + solid world/vehicle solver
+            // including physics-legal Jet-Hop pit escape (real jet_fuel burn + jet_active plumes!)
             let ai_wading = matches!(
                 world.map.liquid_kind,
                 crate::terrain_math::LiquidKind::Water | crate::terrain_math::LiquidKind::IceWater
             ) && world.map.liquid_level.is_some_and(|ly| pos.y < ly - 0.12);
             let speed = base_move_speed
-                * if desired_aim_target.is_some() && has_los {
+                * if desired_aim_target.is_some() && has_los && !escaping_pit {
                     0.78
                 } else {
                     0.95
                 }
                 * if ai_wading { 0.78 } else { 1.0 };
-            let move_vec = desired_move.normalize_or_zero() * speed;
             let (prev_vy, prev_grounded) = {
                 let t = &world.troopers[idx];
                 (t.velocity.y, t.grounded)
             };
-            let ai_vel = Vec3::new(move_vec.x, (prev_vy - 24.0 * dt).max(-30.0), move_vec.z);
+            let is_jet = class == InfantryClass::Jet;
+            let (fuel_floor, climb_acc, climb_cap, burn_rate, recharge_rate, jump_v) = if is_jet {
+                (0.02f32, 42.0f32, 16.0f32, 0.30f32, 0.95f32, 11.8f32)
+            } else {
+                (0.05, 34.0, 12.5, 0.65, 0.55, 10.5)
+            };
+            let mut next_vy = prev_vy;
+            let mut jet_active = false;
+            let mut horiz_scale = 1.0f32;
+            if jet_hop_timer > 0.0 {
+                if jet_fuel > fuel_floor {
+                    let pre_fp = world.terrain.sample_circle(&world.map, pos.x, pos.z, 0.65);
+                    if (prev_grounded || pos.y <= pre_fp.center_y + 0.30) && next_vy < jump_v * 0.7
+                    {
+                        next_vy = jump_v;
+                    }
+                    next_vy = (next_vy + climb_acc * dt).min(climb_cap);
+                    jet_fuel = (jet_fuel - burn_rate * dt).max(0.0);
+                    jet_active = true;
+                    jet_hop_timer = (jet_hop_timer - dt).max(0.0);
+                    // Lift vertically clear of steep cliff lip before pulling full horizontal
+                    if pos.y <= pre_fp.max_y + 0.35 && next_vy > 4.0 {
+                        horiz_scale = 0.48;
+                    }
+                } else {
+                    jet_hop_timer = 0.0;
+                }
+            }
+            let move_vec = desired_move.normalize_or_zero() * (speed * horiz_scale);
+            let ai_vel = Vec3::new(move_vec.x, (next_vy - 24.0 * dt).max(-30.0), move_vec.z);
             let mv = crate::physics::move_and_slide_infantry(
                 world,
                 pos,
@@ -537,22 +670,108 @@ impl AiController {
                 dt,
                 0.65,
                 1.85,
-                prev_grounded,
+                prev_grounded && !jet_active,
                 1080.0,
             );
             let next_pos = mv.position;
 
+            // Recharge jet_fuel on ground identically to player physics (plus gentle V-basin floor recharge)
+            let next_fp = if !is_indoor && next_pos.y < 1400.0 {
+                Some(
+                    world
+                        .terrain
+                        .sample_circle(&world.map, next_pos.x, next_pos.z, 0.65),
+                )
+            } else {
+                None
+            };
+            if !jet_active {
+                if mv.grounded {
+                    jet_fuel = (jet_fuel + recharge_rate * dt).min(1.0);
+                } else if let Some(fp) = next_fp
+                    && next_pos.y <= fp.center_y + 0.16
+                    && mv.velocity.y.abs() < 0.6
+                {
+                    jet_fuel = (jet_fuel + recharge_rate * 0.65 * dt).min(1.0);
+                }
+            }
+
+            // Early exit from Jet-Hop or pit escape once cleanly standing on walkable rim ground
+            let in_lava_now = world.map.liquid_kind == crate::terrain_math::LiquidKind::Lava
+                && world
+                    .map
+                    .liquid_level
+                    .is_some_and(|ly| next_pos.y < ly + 0.65);
+            if let Some(fp) = next_fp
+                && mv.grounded
+                && !in_lava_now
+                && fp.center_normal.y >= INFANTRY_MAX_SLOPE_COS + 0.04
+                && fp.steepest_normal.y >= SURROUNDED_SLOPE_COS
+            {
+                if jet_hop_timer > 0.0 && jet_hop_timer < 0.80 {
+                    jet_hop_timer = 0.0;
+                }
+                if escape_timer > 0.0 && escape_timer < 1.35 {
+                    let goal_check = probe_ground_obstacle(
+                        world,
+                        next_pos + Vec3::new(0.0, 0.72, 0.0),
+                        raw_goal_dir,
+                        6.2,
+                        0.55,
+                        INFANTRY_MAX_SLOPE_COS,
+                        None,
+                    );
+                    if goal_check.is_none() {
+                        escape_timer = 0.0;
+                    }
+                }
+            }
+
             let horiz_speed = mv.velocity.xz().length();
             let walk_phase = walk_phase_prev + horiz_speed * dt * 1.15;
 
-            // Wall-contact feedback + progress-window stuck recovery so troopers never pin on walls!
-            let wants_move = desired_move.length_sq() > 1e-4;
+            // Wall-contact feedback + 12-direction gentle-slope pit escape + Jet-Hop trigger
+            let wants_move = desired_move.length_sq() > 1e-4 || in_lava_now;
             let actual_step = Vec3::new(next_pos.x - pos.x, 0.0, next_pos.z - pos.z).length();
+            let in_deep_water = matches!(
+                world.map.liquid_kind,
+                crate::terrain_math::LiquidKind::Water | crate::terrain_math::LiquidKind::IceWater
+            ) && world
+                .map
+                .liquid_level
+                .is_some_and(|ly| next_pos.y < ly - 0.65);
+            let on_sloped_ground = next_fp.is_some_and(|fp| {
+                fp.center_normal.y < SURROUNDED_SLOPE_COS
+                    || (fp.steepest_normal.y < SURROUNDED_SLOPE_COS
+                        && fp.steepest_y >= fp.center_y - 0.05)
+            });
+            let hit_steep_slope = mv.hit_wall
+                && next_fp.is_some_and(|fp| {
+                    fp.steepest_normal.y < INFANTRY_MAX_SLOPE_COS + 0.06
+                        && (fp.steepest_y >= fp.center_y - 0.05
+                            || fp.center_normal.y < SURROUNDED_SLOPE_COS)
+                });
+            let pit_context = !is_indoor
+                && next_pos.y < 1400.0
+                && (on_sloped_ground || in_lava_now || in_deep_water || hit_steep_slope);
+
             if wants_move {
-                if mv.hit_wall || actual_step < speed * dt * 0.35 {
-                    if has_los && best_enemy.is_some() {
+                if pit_context && hit_steep_slope && escape_timer <= 0.0 {
+                    let plan = find_pit_escape_dir(
+                        world,
+                        next_pos,
+                        raw_goal_dir,
+                        0.55,
+                        INFANTRY_MAX_SLOPE_COS,
+                        None,
+                        0.72,
+                    );
+                    escape_dir = plan.dir;
+                    escape_timer = 2.2;
+                } else if mv.hit_wall || actual_step < speed * dt * 0.35 {
+                    if has_los && best_enemy.is_some() && !escaping_pit {
                         strafe_sign = -strafe_sign;
-                    } else if detour_side == 0 || detour_timer < 0.35 {
+                    } else if !escaping_pit && (detour_side == 0 || detour_timer < 0.35) {
                         let feel_o = next_pos + Vec3::new(0.0, 0.72, 0.0);
                         let n = mv.impact_normal;
                         let tl = wall_tangent(n, -1.0, 0.0, 1.0);
@@ -581,14 +800,85 @@ impl AiController {
                         detour_timer = 1.5;
                     }
                 }
+
                 let net_disp = (next_pos.xz() - stuck_anchor.xz()).length();
-                if net_disp >= 1.1 {
+                let elev_prog = (next_pos.y - stuck_anchor.y).abs();
+                let progress_req = if is_indoor {
+                    1.1
+                } else if pit_context {
+                    2.4
+                } else {
+                    2.25
+                };
+                if (net_disp >= progress_req || (pit_context && elev_prog >= 2.2)) && !in_lava_now {
                     stuck_anchor = next_pos;
                     stuck_timer = 0.0;
                 } else {
                     stuck_timer += dt;
-                    if stuck_timer >= 0.65 {
-                        // Flip detour & strafe commitment to escape corners/U-traps cleanly!
+                    let goal_has_terrain_haz = !is_indoor
+                        && next_pos.y < 1400.0
+                        && (pit_context
+                            || (detour_timer > 0.0 && stuck_timer >= 0.60)
+                            || (stuck_timer >= 0.65
+                                && probe_terrain_drop_hazard(
+                                    world,
+                                    next_pos + Vec3::new(0.0, 0.72, 0.0),
+                                    raw_goal_dir,
+                                    7.5,
+                                    0.55,
+                                    INFANTRY_MAX_SLOPE_COS,
+                                )
+                                .is_some()));
+                    if ((pit_context && stuck_timer >= 0.55)
+                        || (goal_has_terrain_haz && stuck_timer >= 0.65))
+                        && escape_timer <= 0.0
+                    {
+                        let plan = find_pit_escape_dir(
+                            world,
+                            next_pos,
+                            raw_goal_dir,
+                            0.55,
+                            INFANTRY_MAX_SLOPE_COS,
+                            None,
+                            0.72,
+                        );
+                        escape_dir = plan.dir;
+                        escape_timer = 2.2;
+                    }
+                    // Physics-legal Jet-Hop burst when trapped in steep >42 deg pit/crater or lava!
+                    let lava_urgent = in_lava_now && stuck_timer >= 0.22;
+                    if (pit_context || goal_has_terrain_haz)
+                        && (stuck_timer >= 0.85 || lava_urgent)
+                        && jet_hop_timer <= 0.0
+                        && jet_fuel >= 0.25
+                    {
+                        let plan = find_pit_escape_dir(
+                            world,
+                            next_pos,
+                            raw_goal_dir,
+                            0.55,
+                            INFANTRY_MAX_SLOPE_COS,
+                            None,
+                            0.72,
+                        );
+                        let trapped_steep = !plan.has_walkable_ramp
+                            || plan.uphill_min_ny < JET_TRAP_SLOPE_COS
+                            || in_lava_now
+                            || in_deep_water;
+                        if trapped_steep {
+                            escape_dir = plan.dir;
+                            escape_timer = 2.6;
+                            jet_hop_timer = if is_jet { 2.4 } else { 1.45 };
+                            stuck_anchor = next_pos;
+                            stuck_timer = 0.0;
+                        } else {
+                            escape_dir = plan.dir;
+                            escape_timer = 2.2;
+                            stuck_anchor = next_pos;
+                            stuck_timer = 0.0;
+                        }
+                    } else if !pit_context && !goal_has_terrain_haz && stuck_timer >= 0.65 {
+                        // Flip detour & strafe commitment to escape flat-ground corners/U-traps cleanly!
                         detour_side = if detour_side != 0 {
                             -detour_side
                         } else if strafe_sign >= 0.0 {
@@ -600,6 +890,21 @@ impl AiController {
                         strafe_sign = -strafe_sign;
                         stuck_anchor = next_pos;
                         stuck_timer = 0.0;
+                    } else if (pit_context || goal_has_terrain_haz) && stuck_timer >= 1.25 {
+                        // Fallback if fuel was recharging while stuck in a pit/ledge
+                        let plan = find_pit_escape_dir(
+                            world,
+                            next_pos,
+                            raw_goal_dir,
+                            0.55,
+                            INFANTRY_MAX_SLOPE_COS,
+                            None,
+                            0.72,
+                        );
+                        escape_dir = plan.dir;
+                        escape_timer = 2.2;
+                        stuck_anchor = next_pos;
+                        stuck_timer = 0.45;
                     }
                 }
             } else {
@@ -621,6 +926,11 @@ impl AiController {
                 t.detour_timer = detour_timer;
                 t.stuck_timer = stuck_timer;
                 t.stuck_anchor = stuck_anchor;
+                t.escape_dir = escape_dir;
+                t.escape_timer = escape_timer;
+                t.jet_hop_timer = jet_hop_timer;
+                t.jet_fuel = jet_fuel;
+                t.jet_active = jet_active;
                 if world.map.liquid_kind == crate::terrain_math::LiquidKind::Lava
                     && world
                         .map
@@ -751,6 +1061,8 @@ impl AiController {
                 mut reverse_timer,
                 mut stuck_timer,
                 mut stuck_anchor,
+                mut escape_dir,
+                mut escape_timer,
             ) = {
                 let tank = &mut world.hover_tanks[idx];
                 if !tank.alive {
@@ -766,6 +1078,8 @@ impl AiController {
                         0.0,
                         0.0,
                         Vec3::ZERO,
+                        Vec3::ZERO,
+                        0.0,
                     )
                 } else {
                     tank.fire_cooldown = (tank.fire_cooldown - dt).max(0.0);
@@ -774,6 +1088,7 @@ impl AiController {
                     tank.muzzle_flash_timer = (tank.muzzle_flash_timer - dt).max(0.0);
                     tank.detour_timer = (tank.detour_timer - dt).max(0.0);
                     tank.reverse_timer = (tank.reverse_timer - dt).max(0.0);
+                    tank.escape_timer = (tank.escape_timer - dt).max(0.0);
                     if tank.shield_regen_delay > 0.0 {
                         tank.shield_regen_delay -= dt;
                     } else if tank.shield < tank.max_shield {
@@ -790,6 +1105,8 @@ impl AiController {
                         tank.reverse_timer,
                         tank.stuck_timer,
                         tank.stuck_anchor,
+                        tank.escape_dir,
+                        tank.escape_timer,
                     )
                 }
             };
@@ -823,11 +1140,13 @@ impl AiController {
                     tank.reverse_timer = 0.0;
                     tank.stuck_timer = 0.0;
                     tank.stuck_anchor = tank.position;
+                    tank.escape_dir = Vec3::ZERO;
+                    tank.escape_timer = 0.0;
                 }
                 continue;
             }
 
-            // Smooth patrol loop along faction's seeded corridor waypoints (pausing drift while detouring)
+            // Smooth patrol loop along faction's seeded corridor waypoints (pausing drift while escaping)
             let lane_idx = usize::from(faction != Faction::Vanguard);
             let lane = &world.map.tank_lanes[lane_idx];
             let seg_f = (phase * 0.45).rem_euclid(4.0);
@@ -839,7 +1158,8 @@ impl AiController {
             let to_goal = Vec3::new(goal_x - pos.x, 0.0, goal_z - pos.z);
             let goal_dist = to_goal.length();
             let goal_dir = to_goal.normalize_or_zero();
-            let phase_rate = if reverse_timer > 0.0 {
+            let escaping_bowl = escape_timer > 0.0 && escape_dir.length_sq() > 0.25;
+            let phase_rate = if reverse_timer > 0.0 || escaping_bowl {
                 0.0
             } else if goal_dist > 55.0 {
                 0.05
@@ -853,14 +1173,14 @@ impl AiController {
                 min_slope_cos: TANK_MAX_SLOPE_COS,
                 fwd_look: 18.0,
                 fan_look: 22.0,
-                push_thresh: 5.5,
+                push_thresh: 6.0,
                 min_side_clear: 6.0,
                 commit_secs: 2.2,
                 ignore_tank: Some(idx),
             };
 
             let (steer_dir, drive_speed, desired_yaw) = if reverse_timer > 0.0 {
-                // Reverse-and-turn unstick recovery: back off wall while swinging toward clearer side!
+                // Reverse-and-pivot unstick recovery: back off wall while swinging toward escape ramp!
                 let (s, c) = cur_yaw.sin_cos();
                 let fwd = Vec3::new(-s, 0.0, -c);
                 let right = Vec3::new(c, 0.0, -s);
@@ -869,7 +1189,11 @@ impl AiController {
                 } else {
                     1.0
                 };
-                let back_dir = (-fwd * 0.72 + right * (side * 0.69)).normalize_or_zero();
+                let back_dir = if escaping_bowl {
+                    (-fwd * 0.55 + escape_dir * 0.84).normalize_or_zero()
+                } else {
+                    (-fwd * 0.72 + right * (side * 0.69)).normalize_or_zero()
+                };
                 let back_clear = probe_ground_obstacle(
                     world,
                     pos,
@@ -882,11 +1206,45 @@ impl AiController {
                 .map_or(7.5, |(t, _)| t);
                 let esc_dir = if back_clear > 3.0 {
                     back_dir
+                } else if escaping_bowl {
+                    escape_dir
                 } else {
                     (right * side).normalize_or_zero()
                 };
-                let turn_dir = (fwd * 0.35 + right * (side * 0.94)).normalize_or_zero();
+                let turn_dir = if escaping_bowl {
+                    escape_dir
+                } else {
+                    (fwd * 0.35 + right * (side * 0.94)).normalize_or_zero()
+                };
                 (esc_dir, 11.0, (-turn_dir.x).atan2(-turn_dir.z))
+            } else if escaping_bowl {
+                // Climb smoothly up the gentlest exit ramp chosen by the 12-direction scanner
+                if probe_ground_obstacle(world, pos, escape_dir, 6.5, 3.2, 0.0, Some(idx)).is_some()
+                    || probe_terrain_drop_hazard(
+                        world,
+                        pos,
+                        escape_dir,
+                        14.0,
+                        3.35,
+                        TANK_MAX_SLOPE_COS,
+                    )
+                    .is_some()
+                {
+                    let plan = find_pit_escape_dir(
+                        world,
+                        pos,
+                        goal_dir,
+                        3.35,
+                        TANK_MAX_SLOPE_COS,
+                        Some(idx),
+                        0.0,
+                    );
+                    escape_dir = plan.dir;
+                }
+                let yaw_t = (-escape_dir.x).atan2(-escape_dir.z);
+                let align = wrap_angle(yaw_t - cur_yaw).abs();
+                let spd = if align > 0.95 { 9.5 } else { 15.0 };
+                (escape_dir, spd, yaw_t)
             } else {
                 let sdir = steer_around_obstacles(
                     world,
@@ -898,65 +1256,185 @@ impl AiController {
                     if idx.is_multiple_of(2) { 1.0 } else { -1.0 },
                     &tank_steer_cfg,
                 );
-                let yaw_t = (-sdir.x).atan2(-sdir.z);
+                // Detect 3-sided steep terrain ravine/bowl (forward, left, and right all blocked
+                // by >38 deg terrain slopes, not flat-ground buildings!) -> 12-dir gentle-ramp escape!
+                let boxed_in_ravine = detour_timer > 0.0
+                    && probe_ground_obstacle(world, pos, goal_dir, 18.0, 3.35, 0.0, Some(idx))
+                        .is_none()
+                    && probe_ground_obstacle(
+                        world,
+                        pos,
+                        goal_dir,
+                        18.0,
+                        3.35,
+                        TANK_MAX_SLOPE_COS,
+                        Some(idx),
+                    )
+                    .is_some()
+                    && {
+                        let left_g = Vec3::new(goal_dir.z, 0.0, -goal_dir.x);
+                        let right_g = Vec3::new(-goal_dir.z, 0.0, goal_dir.x);
+                        probe_ground_obstacle(
+                            world,
+                            pos,
+                            left_g,
+                            22.0,
+                            3.35,
+                            TANK_MAX_SLOPE_COS,
+                            Some(idx),
+                        )
+                        .is_some()
+                            && probe_ground_obstacle(
+                                world,
+                                pos,
+                                right_g,
+                                22.0,
+                                3.35,
+                                TANK_MAX_SLOPE_COS,
+                                Some(idx),
+                            )
+                            .is_some()
+                    };
+                let final_dir = if boxed_in_ravine {
+                    let plan = find_pit_escape_dir(
+                        world,
+                        pos,
+                        goal_dir,
+                        3.35,
+                        TANK_MAX_SLOPE_COS,
+                        Some(idx),
+                        0.0,
+                    );
+                    escape_dir = plan.dir;
+                    escape_timer = 5.0;
+                    plan.dir
+                } else {
+                    sdir
+                };
+                let yaw_t = (-final_dir.x).atan2(-final_dir.z);
                 let align = wrap_angle(yaw_t - cur_yaw).abs();
                 let spd = if align > 0.85 {
                     10.5
-                } else if detour_timer > 0.0 {
-                    14.0
+                } else if detour_timer > 0.0 || escape_timer > 0.0 {
+                    14.5
                 } else {
                     16.5
                 };
-                (sdir, spd, yaw_t)
+                (final_dir, spd, yaw_t)
             };
 
             let yaw_diff = wrap_angle(desired_yaw - cur_yaw);
-            let new_yaw = cur_yaw + yaw_diff * clamp(dt * 3.1, 0.0, 1.0);
+            let new_yaw = cur_yaw + yaw_diff * clamp(dt * 3.4, 0.0, 1.0);
             let vel = steer_dir * drive_speed;
             let mv = crate::physics::move_and_slide_tank(world, idx, pos, vel, new_yaw, dt, 1080.0);
             let next_pos = mv.position;
             let vel = mv.velocity;
             let (sp, sr) = (mv.slope_pitch, mv.slope_roll);
 
-            // Detect head-on wall pinning or stall -> trigger reverse-and-turn unstick recovery!
+            // Detect steep terrain hollow / wall pinning -> 12-direction gentle-ramp scanner + pivot!
+            let tank_fp = world
+                .terrain
+                .sample_oriented_hull(&world.map, next_pos.x, next_pos.z, new_yaw, 3.0, 4.5);
+            let tank_steep_hollow = tank_fp.steepest_normal.y < TANK_MAX_SLOPE_COS + 0.04;
             let tank_step = Vec3::new(next_pos.x - pos.x, 0.0, next_pos.z - pos.z).length();
+
+            // Sustain ramp ascent while actively climbing out of a ravine, and only clear early
+            // once back on flat plateau with a wide-open 24m corridor toward goal!
+            if escaping_bowl {
+                if next_pos.y > pos.y + 0.015 {
+                    escape_timer = escape_timer.max(1.6);
+                } else if escape_timer < 1.2
+                    && tank_fp.steepest_normal.y >= SURROUNDED_SLOPE_COS
+                    && probe_ground_obstacle(
+                        world,
+                        next_pos,
+                        goal_dir,
+                        24.0,
+                        3.35,
+                        TANK_MAX_SLOPE_COS,
+                        Some(idx),
+                    )
+                    .is_none()
+                {
+                    escape_timer = 0.0;
+                }
+            }
+
             if reverse_timer <= 0.0 && mv.hit_wall && tank_step < drive_speed * dt * 0.35 {
-                let n = mv.impact_normal;
-                let tl = wall_tangent(n, -1.0, 0.0, 4.0);
-                let tr = wall_tangent(n, 1.0, 0.0, 4.0);
-                let cl = probe_ground_obstacle(
-                    world,
-                    next_pos,
-                    tl,
-                    18.0,
-                    3.35,
-                    TANK_MAX_SLOPE_COS,
-                    Some(idx),
-                )
-                .map_or(18.0, |(t, _)| t);
-                let cr = probe_ground_obstacle(
-                    world,
-                    next_pos,
-                    tr,
-                    18.0,
-                    3.35,
-                    TANK_MAX_SLOPE_COS,
-                    Some(idx),
-                )
-                .map_or(18.0, |(t, _)| t);
-                detour_side = if cr >= cl { 1 } else { -1 };
-                detour_timer = 2.4;
-                reverse_timer = 0.75;
+                if tank_steep_hollow {
+                    let plan = find_pit_escape_dir(
+                        world,
+                        next_pos,
+                        goal_dir,
+                        3.35,
+                        TANK_MAX_SLOPE_COS,
+                        Some(idx),
+                        0.0,
+                    );
+                    escape_dir = plan.dir;
+                    escape_timer = 3.4;
+                    let esc_yaw = (-escape_dir.x).atan2(-escape_dir.z);
+                    let turn_ang = wrap_angle(esc_yaw - new_yaw);
+                    detour_side = if turn_ang >= 0.0 { 1 } else { -1 };
+                    if turn_ang.abs() > 1.05 {
+                        reverse_timer = 0.65;
+                    }
+                } else {
+                    let n = mv.impact_normal;
+                    let tl = wall_tangent(n, -1.0, 0.0, 4.0);
+                    let tr = wall_tangent(n, 1.0, 0.0, 4.0);
+                    let cl = probe_ground_obstacle(
+                        world,
+                        next_pos,
+                        tl,
+                        18.0,
+                        3.35,
+                        TANK_MAX_SLOPE_COS,
+                        Some(idx),
+                    )
+                    .map_or(18.0, |(t, _)| t);
+                    let cr = probe_ground_obstacle(
+                        world,
+                        next_pos,
+                        tr,
+                        18.0,
+                        3.35,
+                        TANK_MAX_SLOPE_COS,
+                        Some(idx),
+                    )
+                    .map_or(18.0, |(t, _)| t);
+                    detour_side = if cr >= cl { 1 } else { -1 };
+                    detour_timer = 2.4;
+                    reverse_timer = 0.75;
+                }
             }
             if (next_pos.xz() - stuck_anchor.xz()).length() >= 1.8 {
                 stuck_anchor = next_pos;
                 stuck_timer = 0.0;
             } else {
                 stuck_timer += dt;
-                if stuck_timer >= 0.85 {
-                    detour_side = if detour_side != 0 { -detour_side } else { 1 };
-                    detour_timer = 2.6;
-                    reverse_timer = 0.90;
+                if stuck_timer >= 0.70 {
+                    let plan = find_pit_escape_dir(
+                        world,
+                        next_pos,
+                        goal_dir,
+                        3.35,
+                        TANK_MAX_SLOPE_COS,
+                        Some(idx),
+                        0.0,
+                    );
+                    if tank_steep_hollow || plan.uphill_min_ny >= TANK_MAX_SLOPE_COS {
+                        escape_dir = plan.dir;
+                        escape_timer = 3.4;
+                        let esc_yaw = (-escape_dir.x).atan2(-escape_dir.z);
+                        let turn_ang = wrap_angle(esc_yaw - new_yaw);
+                        detour_side = if turn_ang >= 0.0 { 1 } else { -1 };
+                        reverse_timer = if turn_ang.abs() > 0.95 { 0.65 } else { 0.35 };
+                    } else {
+                        detour_side = if detour_side != 0 { -detour_side } else { 1 };
+                        detour_timer = 2.6;
+                        reverse_timer = 0.90;
+                    }
                     stuck_anchor = next_pos;
                     stuck_timer = 0.0;
                 }
@@ -1005,6 +1483,8 @@ impl AiController {
             tank.reverse_timer = reverse_timer;
             tank.stuck_timer = stuck_timer;
             tank.stuck_anchor = stuck_anchor;
+            tank.escape_dir = escape_dir;
+            tank.escape_timer = escape_timer;
 
             if let Some((target_pos, dist)) = best_target {
                 let to_t =
@@ -1728,6 +2208,9 @@ struct SteerParams {
     ignore_tank: Option<usize>,
 }
 
+const SURROUNDED_SLOPE_COS: f32 = 0.882_947_6; // cos(28 deg)
+const JET_TRAP_SLOPE_COS: f32 = 0.743_144_8; // cos(42 deg)
+
 const INFANTRY_STEER: SteerParams = SteerParams {
     feel_y_offset: 0.72,
     inflate_r: 0.55,
@@ -1739,6 +2222,184 @@ const INFANTRY_STEER: SteerParams = SteerParams {
     commit_secs: 1.5,
     ignore_tank: None,
 };
+
+/// Result of the 12-direction gentle-slope ascent & switchback scanner (`find_pit_escape_dir`).
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct PitEscapePlan {
+    pub dir: Vec3,
+    pub uphill_min_ny: f32,
+    pub has_walkable_ramp: bool,
+}
+
+/// Zero-allocation 12-direction (`0..360°` every `30°`) gentle-slope ascent & switchback scanner
+/// for AI troopers and Hover Tanks trapped inside pits, craters, ravines, or lava basins.
+/// Evaluates short (`8 m`) and medium (`16 m`) probes along each compass spoke by peak slope
+/// gentleness, diagonal switchback grade, positive rim elevation gain, solid obstacle clearance,
+/// lava avoidance, and soft objective alignment.
+#[allow(clippy::too_many_arguments)]
+#[inline(never)]
+pub(crate) fn find_pit_escape_dir(
+    world: &World,
+    pos: Vec3,
+    goal_dir: Vec3,
+    inflate_r: f32,
+    min_slope_cos: f32,
+    ignore_tank: Option<usize>,
+    feel_y_offset: f32,
+) -> PitEscapePlan {
+    let is_vehicle = inflate_r > 1.8;
+    let feel_o = Vec3::new(pos.x, pos.y + feel_y_offset, pos.z);
+    let (orig_ty, _) = world.terrain.sample(&world.map, pos.x, pos.z);
+    let goal_h = Vec3::new(goal_dir.x, 0.0, goal_dir.z).normalize_or_zero();
+    let lava_y = if !is_vehicle && world.map.liquid_kind == crate::terrain_math::LiquidKind::Lava {
+        world.map.liquid_level
+    } else {
+        None
+    };
+    let in_lava = lava_y.is_some_and(|ly| orig_ty < ly + 0.65);
+
+    let probes: [f32; 5] = if is_vehicle {
+        [6.0, 12.0, 18.0, 26.0, 36.0]
+    } else {
+        [2.8, 5.5, 8.0, 12.0, 16.0]
+    };
+    let clear_range = if is_vehicle { 18.0f32 } else { 8.0f32 };
+    let min_clear = if is_vehicle { 5.5f32 } else { 2.2f32 };
+
+    let mut best_walk_score = f32::NEG_INFINITY;
+    let mut best_walk_dir = if goal_h.length_sq() > 0.25 {
+        goal_h
+    } else {
+        Vec3::X
+    };
+    let mut best_walk_uphill_ny = 0.0f32;
+    let mut found_walkable_ramp = false;
+
+    let mut best_rim_score = f32::NEG_INFINITY;
+    let mut best_rim_dir = best_walk_dir;
+    let mut best_rim_uphill_ny = 0.0f32;
+
+    for k in 0..12 {
+        let ang = (k as f32) * (TAU / 12.0);
+        let (sa, ca) = ang.sin_cos();
+        let d = Vec3::new(ca, 0.0, sa);
+
+        let mut min_ny = 1.0f32;
+        let mut avg_ny = 0.0f32;
+        let mut uphill_min_ny = 1.0f32;
+        let mut max_uphill_grade = 0.0f32;
+        let mut h_short = orig_ty;
+        let mut h_med = orig_ty;
+        let mut hits_lava = false;
+        let mut hits_steep_drop = false;
+
+        for (pi, &dist) in probes.iter().enumerate() {
+            let sx = pos.x + d.x * dist;
+            let sz = pos.z + d.z * dist;
+            let (sy, sn) = world.terrain.sample(&world.map, sx, sz);
+            min_ny = min_ny.min(sn.y);
+            avg_ny += sn.y;
+            let dot_n = d.x * sn.x + d.z * sn.z;
+            if dot_n < -0.05 {
+                uphill_min_ny = uphill_min_ny.min(sn.y);
+                let grade = (-dot_n) / sn.y.max(0.18);
+                max_uphill_grade = max_uphill_grade.max(grade);
+            } else if sn.y < min_slope_cos && sy < orig_ty - 0.65 {
+                hits_steep_drop = true;
+            }
+            if pi == 2 {
+                h_short = sy;
+            } else if pi == 4 {
+                h_med = sy;
+            }
+            if lava_y.is_some_and(|ly| sy < ly + 0.65) {
+                hits_lava = true;
+            }
+        }
+        avg_ny *= 0.2;
+
+        let gain_short = h_short - orig_ty;
+        let gain_med = h_med - orig_ty;
+        let best_gain = gain_short.max(gain_med * 0.8);
+
+        // Solid obstacle clearance only (min_slope_cos = 0.0; terrain slope scored explicitly above)
+        let solid_clear =
+            probe_ground_obstacle(world, feel_o, d, clear_range, inflate_r, 0.0, ignore_tank)
+                .map_or(clear_range, |(t, _)| t);
+
+        // Composite score: peak slope gentleness + diagonal switchback preference + elevation gain
+        // + solid obstacle clearance + lava avoidance + soft goal alignment
+        let mut score = min_ny * 14.0 + avg_ny * 8.0 + uphill_min_ny * 12.0
+            - max_uphill_grade.min(2.5) * 4.5
+            + clamp(best_gain, -6.0, 14.0) * 1.15
+            + (solid_clear / clear_range) * 9.0
+            + d.dot(goal_h) * 1.35;
+
+        if gain_short < -1.5 || hits_steep_drop {
+            score -= 18.0;
+        }
+        if solid_clear < min_clear {
+            score -= 22.0;
+        }
+        if let Some(ly) = lava_y {
+            if in_lava {
+                if h_short > ly + 0.85 {
+                    score += 18.0;
+                } else if hits_lava {
+                    score -= 18.0;
+                }
+            } else if hits_lava {
+                score -= 30.0;
+            }
+        }
+
+        let ray_walkable = uphill_min_ny >= min_slope_cos
+            && min_ny >= min_slope_cos - 0.03
+            && !hits_steep_drop
+            && solid_clear >= min_clear
+            && (!hits_lava || (in_lava && lava_y.is_some_and(|ly| h_short > ly + 0.85)));
+
+        // Walkable exit ramp or open flat corridor leading out of a wide ravine/corner
+        // (ascending walkable ramps earn an extra bonus over flat floor corridors; plunging drops excluded)
+        if ray_walkable && gain_short >= -1.0 && gain_med >= -1.5 {
+            let climb_bonus = if best_gain >= 0.45 { 18.0 } else { 8.0 };
+            let walk_score = score + climb_bonus;
+            if walk_score > best_walk_score {
+                best_walk_score = walk_score;
+                best_walk_dir = d;
+                best_walk_uphill_ny = uphill_min_ny;
+                found_walkable_ramp = true;
+            }
+        }
+
+        // Track best rim-ascent direction (for steep bowls needing Jet-Hop or switchback climb)
+        let mut rim_score = score;
+        if best_gain >= 0.6 {
+            rim_score += 9.0;
+        } else if best_gain <= 0.1 {
+            rim_score -= 6.0;
+        }
+        if rim_score > best_rim_score {
+            best_rim_score = rim_score;
+            best_rim_dir = d;
+            best_rim_uphill_ny = uphill_min_ny;
+        }
+    }
+
+    if found_walkable_ramp {
+        PitEscapePlan {
+            dir: best_walk_dir,
+            uphill_min_ny: best_walk_uphill_ny,
+            has_walkable_ramp: true,
+        }
+    } else {
+        PitEscapePlan {
+            dir: best_rim_dir,
+            uphill_min_ny: best_rim_uphill_ny,
+            has_walkable_ramp: false,
+        }
+    }
+}
 
 #[inline]
 fn rot_xz(dir: Vec3, cos_a: f32, sin_a: f32) -> Vec3 {
