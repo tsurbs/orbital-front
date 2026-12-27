@@ -86,4 +86,4 @@ We introduce a dedicated, zero-dependency `src/physics/` module shared identical
    - Zero external crates (`Cargo.toml` `[dependencies]` empty).
    - Zero `core::num::flt2dec` symbols.
    - `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`.
-   - Metal performance remains `> 300 FPS`; stripped release binary stays `< 600 KiB` (or `< 640 KiB` cap if a single 16 KiB arm64 Mach-O page is crossed).
+   - Metal performance remains `> 300 FPS`; stripped release binary stays lean within a `640 KiB` (`655,360 B`) CI gate (covering the single 16 KiB Apple Silicon arm64 Mach-O page boundary across Rust 1.95/1.101 toolchains: `586 KiB` local / `602 KiB` CI).
