@@ -1,4 +1,5 @@
 use crate::math::{PI, Quat, TAU, Vec3, clamp};
+use crate::platform::gamepad::GamepadButton;
 use crate::types::{AudioCue, Faction, InputState, Key, SoundEvent};
 use crate::world::{
     LockTarget, PilotKind, Projectile, ProjectileKind, TankBoardingCandidate, World,
@@ -194,7 +195,7 @@ pub fn step_player_hover_tank(
         return;
     };
 
-    if input.just_pressed(Key::E) {
+    if input.interact_pressed() {
         ground_lock.clear();
         disembark_hover_tank(world, tank_id, sounds);
         return;
@@ -208,10 +209,16 @@ pub fn step_player_hover_tank(
 
     let tank_fac = world.hover_tanks[tank_idx].faction;
     let wants_cannon = input.primary_fire_down();
-    let wants_coax = input.mouse_right_down || input.is_down(Key::Q) || input.is_down(Key::G);
-    let wants_missile_edge = input.secondary_missile_pressed();
+    let wants_coax = input.mouse_right_down
+        || input.is_down(Key::Q)
+        || input.is_down(Key::G)
+        || input.gamepad.down(GamepadButton::Rb)
+        || input.gamepad.down(GamepadButton::Lt);
+    let wants_missile_edge =
+        input.secondary_missile_pressed() || input.gamepad.pressed(GamepadButton::Lt);
 
     // Crisp direct turret aiming (zero aggressive rotational turret auto-pull)
+    let gp_look = input.gamepad.look_stick;
     let mdx = if ctrl.has_precise_scroll && ctrl.mouse_delta.x.abs() < 0.12 {
         0.0
     } else {
@@ -223,13 +230,25 @@ pub fn step_player_hover_tank(
         ctrl.mouse_delta.y
     };
     let sens = ctrl.look_sensitivity;
-    let yaw_delta = -mdx * 0.0024 * sens - ctrl.kb_axis.x * 1.85 * sens * dt;
-    let pitch_delta = -mdy * 0.0022 * sens + ctrl.kb_axis.y * 1.35 * sens * dt;
+    let yaw_delta =
+        -mdx * 0.0024 * sens - ctrl.kb_axis.x * 1.85 * sens * dt - gp_look.x * 2.15 * sens * dt;
+    let pitch_delta =
+        -mdy * 0.0022 * sens + ctrl.kb_axis.y * 1.35 * sens * dt + gp_look.y * 1.45 * sens * dt;
 
-    let fwd_in: f32 = (if input.is_down(Key::W) { 1.0 } else { 0.0 })
-        - (if input.is_down(Key::S) { 1.0 } else { 0.0 });
-    let right_in: f32 = (if input.is_down(Key::D) { 1.0 } else { 0.0 })
-        - (if input.is_down(Key::A) { 1.0 } else { 0.0 });
+    let fwd_in: f32 = clamp(
+        (if input.is_down(Key::W) { 1.0 } else { 0.0 })
+            - (if input.is_down(Key::S) { 1.0 } else { 0.0 })
+            + input.gamepad.move_stick.y,
+        -1.0,
+        1.0,
+    );
+    let right_in: f32 = clamp(
+        (if input.is_down(Key::D) { 1.0 } else { 0.0 })
+            - (if input.is_down(Key::A) { 1.0 } else { 0.0 })
+            + input.gamepad.move_stick.x,
+        -1.0,
+        1.0,
+    );
 
     let mut fire_cannon = false;
     let mut fire_coax = false;
@@ -259,7 +278,8 @@ pub fn step_player_hover_tank(
         t.turret_yaw = wrap_angle(t.turret_yaw + yaw_delta);
         t.turret_pitch = clamp(t.turret_pitch + pitch_delta, -0.22, 0.48);
 
-        let wants_boost = input.is_down(Key::Shift) && t.boost > 0.04;
+        let wants_boost =
+            (input.is_down(Key::Shift) || input.gamepad.down(GamepadButton::L3)) && t.boost > 0.04;
         if wants_boost {
             t.boosting = true;
             t.boost = (t.boost - 0.28 * dt).max(0.0);
@@ -384,7 +404,7 @@ pub fn step_player_hover_tank(
         cannon_dir,
         tank_fac,
         LockMode::HoverTank { tank_idx },
-        input.just_pressed(Key::X),
+        input.target_lock_pressed(),
         ground_lock,
         sounds,
     );

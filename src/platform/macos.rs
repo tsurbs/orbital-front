@@ -6,6 +6,7 @@ use core::ffi::c_void;
 use core::mem::transmute;
 
 use crate::math::Vec2;
+use crate::platform::gamepad::GamepadPoller;
 use crate::platform::objc::{
     AutoreleasePool, CGPoint, CGRect, CGSize, Id, NIL, NSDefaultRunLoopMode, Sel, cls, msg_f64,
     msg_id, msg_point, msg_rect, msg_u8, msg_u8_isize, msg_u16, msg_usize, msg_void, msg_void_f64,
@@ -188,6 +189,7 @@ pub struct PlatformWindow {
     cursor_locked: bool,
     lock_settle_events: u8,
     closed: bool,
+    gamepad: GamepadPoller,
 }
 
 impl PlatformWindow {
@@ -271,6 +273,7 @@ impl PlatformWindow {
                 cursor_locked: false,
                 lock_settle_events: 0,
                 closed: false,
+                gamepad: GamepadPoller::new(),
             };
             win.sync_drawable_size();
             Ok(win)
@@ -421,6 +424,9 @@ impl PlatformWindow {
                         );
                         input.mouse_delta.x += delta.x;
                         input.mouse_delta.y += delta.y;
+                        if delta.length_sq() > 4.0 {
+                            input.using_gamepad = false;
+                        }
                         self.update_mouse_pos(event, sel_loc, input);
                     }
                     NS_EVENT_SCROLL_WHEEL => {
@@ -428,10 +434,13 @@ impl PlatformWindow {
                         if precise {
                             input.has_precise_scroll = true;
                         }
-                        input.scroll_delta_x +=
-                            normalize_scroll_delta(msg_f64(event, sel_scroll_x), precise);
-                        input.scroll_delta +=
-                            normalize_scroll_delta(msg_f64(event, sel_scroll_y), precise);
+                        let sx = normalize_scroll_delta(msg_f64(event, sel_scroll_x), precise);
+                        let sy = normalize_scroll_delta(msg_f64(event, sel_scroll_y), precise);
+                        input.scroll_delta_x += sx;
+                        input.scroll_delta += sy;
+                        if sx.abs() > 0.05 || sy.abs() > 0.05 {
+                            input.using_gamepad = false;
+                        }
                     }
                     _ => {}
                 }
@@ -456,6 +465,8 @@ impl PlatformWindow {
                     self.set_cursor_locked(false);
                 }
                 input.clear_held_inputs();
+            } else {
+                self.gamepad.poll(input);
             }
 
             input.window_width = self.drawable_w;

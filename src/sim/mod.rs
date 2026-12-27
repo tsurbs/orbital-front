@@ -8,6 +8,7 @@ use crate::ai::AiController;
 use crate::math::{
     Mat4, PI, Quat, TAU, Vec2, Vec3, clamp, deg_to_rad, lerp, smoothstep, world_to_screen,
 };
+use crate::platform::gamepad::{GamepadButton, ads_sensitivity_scale};
 use crate::terrain_math::{MAX_CORRIDORS, MAX_CPS, MapOverrides, MapSpec};
 use crate::types::{
     ActiveCaptureHud, AlertSeverity, AltitudeRegime, AudioCue, AwardTier, BlastDoorHud,
@@ -143,6 +144,9 @@ pub struct Simulation {
     pub stamina: f32,
     pub ads_factor: f32,
     pub cursor_locked: bool,
+    pub gamepad_connected: bool,
+    pub using_gamepad: bool,
+    gamepad_sprint_latched: bool,
     pub look_sensitivity: f32,
     pub invert_flight_pitch: bool,
     pub cam_zoom_offset: f32,
@@ -208,6 +212,9 @@ impl Simulation {
             stamina: 1.0,
             ads_factor: 0.0,
             cursor_locked: false,
+            gamepad_connected: false,
+            using_gamepad: false,
+            gamepad_sprint_latched: false,
             look_sensitivity: 1.0,
             invert_flight_pitch: false,
             cam_zoom_offset: 0.0,
@@ -263,12 +270,16 @@ impl Simulation {
         let sens_step = self.sens_step;
         let look_sens = self.look_sensitivity;
         let invert_pitch = self.invert_flight_pitch;
+        let gp_conn = self.gamepad_connected;
+        let using_gp = self.using_gamepad;
         *self = Self::new_with_overrides(seed, overrides);
         self.map_generation_rev = rev;
         self.show_telemetry = show_tel;
         self.sens_step = sens_step;
         self.look_sensitivity = look_sens;
         self.invert_flight_pitch = invert_pitch;
+        self.gamepad_connected = gp_conn;
+        self.using_gamepad = using_gp;
         self.game_phase = phase;
     }
 
@@ -401,6 +412,25 @@ impl Simulation {
     }
 
     #[inline(never)]
+    fn cycle_unlocked_class(&mut self, step_dir: i32, apply_live: bool) {
+        let idx = InfantryClass::ALL
+            .iter()
+            .position(|&c| c == self.selected_class)
+            .unwrap_or(0) as i32;
+        let n = InfantryClass::ALL.len() as i32;
+        for k in 1..=n {
+            let cand = InfantryClass::ALL[(idx + step_dir * k).rem_euclid(n) as usize];
+            if self.is_class_unlocked(cand) {
+                self.selected_class = cand;
+                if apply_live && self.world.player().alive && !self.world.player().in_vehicle() {
+                    self.world.player_mut().apply_class(cand);
+                }
+                break;
+            }
+        }
+    }
+
+    #[inline(never)]
     fn apply_resume_fire_guard(&mut self, min_cd: f32) {
         let (ship_id, tank_id) = {
             let p = self.world.player_mut();
@@ -443,6 +473,9 @@ impl Simulation {
 
     pub fn step(&mut self, dt: f32, input: &InputState) -> (Vec<AudioCue>, EngineAudioState) {
         self.cursor_locked = input.cursor_locked;
+        self.gamepad_connected = input.gamepad_connected;
+        self.using_gamepad = input.using_gamepad;
+        let gp = &input.gamepad;
 
         if input.just_pressed(Key::F3) {
             self.show_telemetry = !self.show_telemetry;
@@ -466,7 +499,7 @@ impl Simulation {
         }
 
         let esc_key = input.just_pressed(Key::Escape);
-        let pause_key = esc_key || input.just_pressed(Key::P);
+        let pause_key = esc_key || input.just_pressed(Key::P) || gp.pressed(GamepadButton::Menu);
         if self.game_phase == GamePhase::Playing && self.map_expanded && esc_key {
             self.map_expanded = false;
         } else if self.game_phase == GamePhase::Paused
@@ -485,11 +518,13 @@ impl Simulation {
                 let hovered = layout.hit_test(layout.to_logical(input.mouse_pos));
                 self.hovered_menu_btn = hovered.map(|b| b as u8);
                 if input.just_pressed(Key::M)
+                    || gp.pressed(GamepadButton::Y)
                     || (input.mouse_left_pressed
                         && hovered == Some(menu_layout::PauseButton::MainMenu))
                 {
                     self.return_to_title();
                 } else if input.just_pressed(Key::R)
+                    || gp.pressed(GamepadButton::X)
                     || (input.mouse_left_pressed
                         && hovered == Some(menu_layout::PauseButton::Restart))
                 {
@@ -501,6 +536,8 @@ impl Simulation {
                     }
                 } else if pause_key
                     || input.just_pressed(Key::Enter)
+                    || gp.pressed(GamepadButton::A)
+                    || gp.pressed(GamepadButton::B)
                     || (input.mouse_left_pressed
                         && hovered == Some(menu_layout::PauseButton::Resume))
                 {
@@ -521,7 +558,13 @@ impl Simulation {
 
         let mut sounds: Vec<AudioCue> = Vec::with_capacity(8);
 
-        if input.just_pressed(Key::V) {
+        let on_foot_playing =
+            self.game_phase == GamePhase::Playing && !self.world.player().in_vehicle();
+        if input.just_pressed(Key::V)
+            || (self.game_phase == GamePhase::Playing
+                && (gp.pressed(GamepadButton::R3)
+                    || (on_foot_playing && gp.pressed(GamepadButton::DpadDown))))
+        {
             self.first_person = !self.first_person;
         }
         if self.suppress_lmb_until_release {
@@ -606,7 +649,7 @@ impl Simulation {
         // Phase state machine
         match self.game_phase {
             GamePhase::Title => {
-                if input.just_pressed(Key::N) {
+                if input.just_pressed(Key::N) || gp.pressed(GamepadButton::X) {
                     let next_seed = self
                         .world
                         .seed
@@ -622,12 +665,12 @@ impl Simulation {
                     };
                     self.rebuild_map(next_seed, ovr, GamePhase::Title);
                     return (sounds, self.build_engine_audio_state());
-                } else if input.just_pressed(Key::B) {
+                } else if input.just_pressed(Key::B) || gp.pressed(GamepadButton::Y) {
                     let mut ovr = self.map_overrides;
                     ovr.biome = Some(self.world.map.biome.next());
                     self.rebuild_map(self.world.seed, ovr, GamePhase::Title);
                     return (sounds, self.build_engine_audio_state());
-                } else if input.just_pressed(Key::M) {
+                } else if input.just_pressed(Key::M) || gp.pressed(GamepadButton::DpadUp) {
                     let mut ovr = self.map_overrides;
                     ovr.archetype = Some(self.world.map.archetype.next());
                     if self.world.map.is_indoor() {
@@ -635,22 +678,22 @@ impl Simulation {
                     }
                     self.rebuild_map(self.world.seed, ovr, GamePhase::Title);
                     return (sounds, self.build_engine_audio_state());
-                } else if input.just_pressed(Key::W) {
+                } else if input.just_pressed(Key::W) || gp.pressed(GamepadButton::Rb) {
                     let mut ovr = self.map_overrides;
                     ovr.weather = Some(self.world.map.weather.next());
                     self.rebuild_map(self.world.seed, ovr, GamePhase::Title);
                     return (sounds, self.build_engine_audio_state());
-                } else if input.just_pressed(Key::D) {
+                } else if input.just_pressed(Key::D) || gp.pressed(GamepadButton::DpadRight) {
                     let mut ovr = self.map_overrides;
                     ovr.building_density = Some(self.world.map.building_density.next());
                     self.rebuild_map(self.world.seed, ovr, GamePhase::Title);
                     return (sounds, self.build_engine_audio_state());
-                } else if input.just_pressed(Key::S) {
+                } else if input.just_pressed(Key::S) || gp.pressed(GamepadButton::DpadLeft) {
                     let mut ovr = self.map_overrides;
                     ovr.map_size = Some(self.world.map.map_size.next());
                     self.rebuild_map(self.world.seed, ovr, GamePhase::Title);
                     return (sounds, self.build_engine_audio_state());
-                } else if input.just_pressed(Key::L) {
+                } else if input.just_pressed(Key::L) || gp.pressed(GamepadButton::DpadDown) {
                     let mut ovr = self.map_overrides;
                     if self.world.map.is_indoor() {
                         ovr.indoor_layout = Some(self.world.map.indoor_layout.next());
@@ -661,6 +704,7 @@ impl Simulation {
                 } else if input.just_pressed(Key::Enter)
                     || input.primary_fire_pressed()
                     || input.just_pressed(Key::Space)
+                    || gp.pressed(GamepadButton::A)
                 {
                     let clicked = input.mouse_left_pressed;
                     let seed = self.world.seed;
@@ -668,8 +712,8 @@ impl Simulation {
                     self.rebuild_map(seed, ovr, GamePhase::Playing);
                     if clicked {
                         self.suppress_lmb_until_release = input.mouse_left_down;
-                        self.apply_resume_fire_guard(0.15);
                     }
+                    self.apply_resume_fire_guard(0.15);
                     return (Vec::new(), self.build_engine_audio_state());
                 }
             }
@@ -683,6 +727,8 @@ impl Simulation {
                 self.hovered_menu_btn = hovered.map(|b| b as u8);
                 if input.just_pressed(Key::M)
                     || esc_key
+                    || gp.pressed(GamepadButton::B)
+                    || gp.pressed(GamepadButton::Y)
                     || (input.mouse_left_pressed
                         && hovered == Some(menu_layout::EndgameButton::MainMenu))
                 {
@@ -690,6 +736,7 @@ impl Simulation {
                     return (Vec::new(), self.build_engine_audio_state());
                 } else if input.just_pressed(Key::R)
                     || input.just_pressed(Key::Enter)
+                    || gp.pressed(GamepadButton::A)
                     || (input.mouse_left_pressed
                         && hovered == Some(menu_layout::EndgameButton::Rematch))
                 {
@@ -722,7 +769,7 @@ impl Simulation {
                     .hit_test_spawn(mp, &cp_pos[..cp_count], orbital_ok)
                     .filter(|&id| self.is_valid_spawn_id(id));
 
-                // Direct A..I Command Post hotkeys (when friendly) + Left/Right/Tab cycling
+                // Direct A..I Command Post hotkeys (when friendly) + Left/Right/Tab/D-Pad/Stick cycling
                 const CP_KEYS: [Key; MAX_CPS] = [
                     Key::A,
                     Key::B,
@@ -743,21 +790,35 @@ impl Simulation {
                     }
                 }
                 if !picked_hotkey {
-                    if input.just_pressed(Key::Tab) || input.just_pressed(Key::Right) {
+                    if input.just_pressed(Key::Tab)
+                        || input.just_pressed(Key::Right)
+                        || gp.pressed(GamepadButton::DpadRight)
+                        || gp.stick_nav_right_pressed()
+                    {
                         self.cycle_spawn_cp(1);
-                    } else if input.just_pressed(Key::Left) {
+                    } else if input.just_pressed(Key::Left)
+                        || gp.pressed(GamepadButton::DpadLeft)
+                        || gp.stick_nav_left_pressed()
+                    {
                         self.cycle_spawn_cp(-1);
                     }
                 }
+                if gp.pressed(GamepadButton::Rb) {
+                    self.cycle_unlocked_class(1, false);
+                } else if gp.pressed(GamepadButton::Lb) {
+                    self.cycle_unlocked_class(-1, false);
+                }
 
-                // Toggle Primary A / Primary B for currently highlighted class via [R]
-                if input.just_pressed(Key::R) {
+                // Toggle Primary A / Primary B for currently highlighted class via [R] or Xbox [Y]
+                if input.just_pressed(Key::R) || gp.pressed(GamepadButton::Y) {
                     self.toggle_class_weapon(self.selected_class);
                     AudioCue::push_ui(&mut sounds, SoundEvent::CaptureTick);
                 }
 
                 let mut trigger_deploy = timer <= 0.0
-                    && (input.just_pressed(Key::Enter) || input.just_pressed(Key::Space));
+                    && (input.just_pressed(Key::Enter)
+                        || input.just_pressed(Key::Space)
+                        || gp.pressed(GamepadButton::A));
                 if input.mouse_left_pressed {
                     if let Some(id) = self.hovered_spawn_id {
                         if self.selected_spawn_cp == id && timer <= 0.0 {
@@ -787,7 +848,11 @@ impl Simulation {
                 }
             }
             GamePhase::Playing => {
-                if input.just_pressed(Key::M) || input.just_pressed(Key::Tab) {
+                if input.just_pressed(Key::M)
+                    || input.just_pressed(Key::Tab)
+                    || gp.pressed(GamepadButton::View)
+                    || gp.pressed(GamepadButton::DpadUp)
+                {
                     self.map_expanded = !self.map_expanded;
                 }
                 if let Some(ship_id) = self.world.player().in_ship_id {
@@ -1049,7 +1114,7 @@ impl Simulation {
         } else {
             None
         };
-        if input.just_pressed(Key::E) {
+        if input.interact_pressed() {
             if pick_tank
                 && let Some(cand) = tank_cand
                 && try_board_hover_tank(&mut self.world, cand, sounds)
@@ -1060,6 +1125,7 @@ impl Simulation {
                     let chassis_fac = self.world.hover_tanks[cand.tank_idx].chassis_faction;
                     self.record_vehicle_hijack(p_fac, chassis_fac, true);
                 }
+                self.gamepad_sprint_latched = false;
                 self.interact_prompt = None;
                 return;
             } else if !pick_tank
@@ -1072,6 +1138,7 @@ impl Simulation {
                     let chassis_fac = self.world.starfighters[cand.ship_idx].chassis_faction;
                     self.record_vehicle_hijack(p_fac, chassis_fac, false);
                 }
+                self.gamepad_sprint_latched = false;
                 self.interact_prompt = None;
                 return;
             } else if let Some(d_idx) = self
@@ -1084,26 +1151,22 @@ impl Simulation {
             }
         }
 
-        // Two-finger trackpad scroll on foot: cycle unlocked class at friendly CP/hangar, else 3P zoom
+        // Two-finger trackpad scroll or Xbox D-Pad L/R on foot: cycle unlocked class at friendly CP/hangar
+        let can_switch_here = self.player_can_switch_class();
+        if can_switch_here {
+            let dpad_dir = i32::from(input.gamepad.pressed(GamepadButton::DpadRight))
+                - i32::from(input.gamepad.pressed(GamepadButton::DpadLeft));
+            if dpad_dir != 0 {
+                self.cycle_unlocked_class(dpad_dir, true);
+            }
+        }
         if input.scroll_delta.abs() > 1e-4 {
-            if self.player_can_switch_class() {
+            if can_switch_here {
                 self.scroll_class_accum += input.scroll_delta;
                 if self.scroll_class_accum.abs() >= 1.0 {
                     let step_dir = if self.scroll_class_accum > 0.0 { 1 } else { -1 };
                     self.scroll_class_accum = 0.0;
-                    let idx = InfantryClass::ALL
-                        .iter()
-                        .position(|&c| c == self.selected_class)
-                        .unwrap_or(0) as i32;
-                    let n = InfantryClass::ALL.len() as i32;
-                    for k in 1..=n {
-                        let cand = InfantryClass::ALL[(idx + step_dir * k).rem_euclid(n) as usize];
-                        if self.is_class_unlocked(cand) {
-                            self.selected_class = cand;
-                            self.world.player_mut().apply_class(cand);
-                            break;
-                        }
-                    }
+                    self.cycle_unlocked_class(step_dir, true);
                 }
             } else if !self.first_person {
                 self.cam_zoom_offset =
@@ -1112,6 +1175,7 @@ impl Simulation {
         }
 
         // Subtle direct-aim crosshair friction on foot (zero rotational nose-pull, PRD 032)
+        let gp_look = input.gamepad.look_stick;
         let friction = {
             let p = self.world.player();
             evaluate_infantry_friction(&self.world, p.eye_pos(), p.aim_dir(), p.faction)
@@ -1129,13 +1193,21 @@ impl Simulation {
         };
         let ads_scale = lerp(1.0, 0.58, self.ads_factor);
         let sens = self.look_sensitivity * ads_scale;
-        let yaw_delta = -mdx * 0.0026 * sens * friction - kb_axis.x * 2.0 * sens * dt;
-        let pitch_delta = -mdy * 0.0026 * sens * friction + kb_axis.y * 1.6 * sens * dt;
+        let gp_sens = self.look_sensitivity * ads_sensitivity_scale(self.ads_factor);
+        let gp_pitch_sign = if self.invert_flight_pitch { -1.0 } else { 1.0 };
+        let yaw_delta = -mdx * 0.0026 * sens * friction
+            - kb_axis.x * 2.0 * sens * dt
+            - gp_look.x * 2.45 * gp_sens * friction * dt;
+        let pitch_delta = -mdy * 0.0026 * sens * friction
+            + kb_axis.y * 1.6 * sens * dt
+            + gp_look.y * 1.85 * gp_sens * friction * gp_pitch_sign * dt;
 
-        let fwd_in = (if input.is_down(Key::W) { 1.0 } else { 0.0 })
+        let kb_fwd = (if input.is_down(Key::W) { 1.0 } else { 0.0 })
             - (if input.is_down(Key::S) { 1.0 } else { 0.0 });
-        let right_in = (if input.is_down(Key::D) { 1.0 } else { 0.0 })
+        let kb_right = (if input.is_down(Key::D) { 1.0 } else { 0.0 })
             - (if input.is_down(Key::A) { 1.0 } else { 0.0 });
+        let fwd_in = clamp(kb_fwd + input.gamepad.move_stick.y, -1.0, 1.0);
+        let right_in = clamp(kb_right + input.gamepad.move_stick.x, -1.0, 1.0);
 
         let mut fire_primary = false;
         let mut fire_charge = 0.0f32;
@@ -1150,6 +1222,25 @@ impl Simulation {
         let wants_aim = input.secondary_aim_down();
         let wants_fire = input.primary_fire_down();
         let pressed_fire = input.primary_fire_pressed();
+        let jump_pressed =
+            input.just_pressed(Key::Space) || input.gamepad.pressed(GamepadButton::A);
+        let jump_down = input.is_down(Key::Space) || input.gamepad.down(GamepadButton::A);
+        let dodge_pressed = input.just_pressed(Key::C)
+            || input.gamepad.pressed(GamepadButton::Lb)
+            || input.gamepad.pressed(GamepadButton::B);
+        let secondary_pressed = input.just_pressed(Key::Q)
+            || input.just_pressed(Key::G)
+            || input.gamepad.pressed(GamepadButton::Rb);
+
+        if input.gamepad.pressed(GamepadButton::L3) {
+            self.gamepad_sprint_latched = !self.gamepad_sprint_latched;
+        }
+        if fwd_in <= 0.1 || wants_aim || self.stamina <= 0.02 {
+            self.gamepad_sprint_latched = false;
+        }
+        let wants_sprint = input.is_down(Key::Shift)
+            || input.gamepad.down(GamepadButton::L3)
+            || self.gamepad_sprint_latched;
 
         // Live Primary A/B weapon swap via [R] at friendly Command Post / Cruiser Hangar when cool
         if input.just_pressed(Key::R) && self.player_can_switch_class() {
@@ -1208,23 +1299,28 @@ impl Simulation {
             p.yaw += yaw_delta;
             p.pitch = clamp(p.pitch + pitch_delta, -1.28, 1.28);
             p.aiming = wants_aim;
-            p.sprinting =
-                input.is_down(Key::Shift) && fwd_in > 0.1 && !p.aiming && self.stamina > 0.02;
+            p.sprinting = wants_sprint && fwd_in > 0.1 && !p.aiming && self.stamina > 0.02;
             is_aiming_now = p.aiming;
             is_sprinting_now = p.sprinting;
 
             let fwd = p.forward_horizontal();
             let right = p.right_horizontal();
-            let move_wish = (fwd * fwd_in + right * right_in).normalize_or_zero();
+            let raw_wish = fwd * fwd_in + right * right_in;
+            let wish_len = raw_wish.length();
+            let move_wish = if wish_len > 1.0 {
+                raw_wish / wish_len
+            } else {
+                raw_wish
+            };
             let is_jet = p.class == InfantryClass::Jet;
 
-            // Grounded combat dodge roll OR airborne Jet-Dash on C
-            if input.just_pressed(Key::C) && p.dodge_timer <= 0.0 {
+            // Grounded combat dodge roll OR airborne Jet-Dash on C / LB / B
+            if dodge_pressed && p.dodge_timer <= 0.0 {
                 if p.grounded {
                     p.dodge_timer = 0.42;
                     did_dodge = true;
                     p.dodge_dir = if move_wish.length_sq() > 1e-4 {
-                        move_wish
+                        move_wish.normalize_or_zero()
                     } else {
                         fwd
                     };
@@ -1234,7 +1330,7 @@ impl Simulation {
                     p.velocity.y = p.velocity.y.max(1.8);
                     did_jet_dash = true;
                     p.dodge_dir = if move_wish.length_sq() > 1e-4 {
-                        move_wish
+                        move_wish.normalize_or_zero()
                     } else {
                         fwd
                     };
@@ -1278,7 +1374,7 @@ impl Simulation {
             p.velocity.x = lerp(p.velocity.x, horiz_vel.x, h_blend);
             p.velocity.z = lerp(p.velocity.z, horiz_vel.z, h_blend);
 
-            // Coyote time (0.12s) + Jump buffer (0.12s) + Jet-hop / Jet Specialist flight (`Space`)
+            // Coyote time (0.12s) + Jump buffer (0.12s) + Jet-hop / Jet Specialist flight (`Space` / `A`)
             if p.grounded {
                 p.coyote_timer = 0.12;
                 p.air_time = 0.0;
@@ -1286,7 +1382,7 @@ impl Simulation {
                 p.coyote_timer = (p.coyote_timer - dt).max(0.0);
                 p.air_time += dt;
             }
-            if input.just_pressed(Key::Space) {
+            if jump_pressed {
                 p.jump_buffer = 0.12;
             } else {
                 p.jump_buffer = (p.jump_buffer - dt).max(0.0);
@@ -1304,7 +1400,7 @@ impl Simulation {
                 p.coyote_timer = 0.0;
                 p.jump_buffer = 0.0;
                 p.air_time = 0.0;
-            } else if input.is_down(Key::Space)
+            } else if jump_down
                 && !p.grounded
                 && (p.velocity.y < 6.0 || p.air_time > 0.14 || is_jet)
                 && p.jet_fuel > fuel_floor
@@ -1326,7 +1422,7 @@ impl Simulation {
             }
 
             let (_, _, sec_cd) = class_fire_params(p.class);
-            // Primary weapon trigger state machine (spool, ADS charge, bursts, semi-auto, auto)
+            // Primary weapon trigger state machine (spool, ADS charge, bursts, semi-auto, auto; LMB/F/RT)
             let trig = weapons::step_player_trigger(
                 dt,
                 active_spec,
@@ -1367,11 +1463,8 @@ impl Simulation {
                 }
             }
 
-            // Secondary ability (Q or G)
-            if (input.just_pressed(Key::Q) || input.just_pressed(Key::G))
-                && p.secondary_cooldown <= 0.0
-                && p.ammo > 0
-            {
+            // Secondary ability (Q, G, or Xbox RB)
+            if secondary_pressed && p.secondary_cooldown <= 0.0 && p.ammo > 0 {
                 fire_secondary = true;
                 p.spawn_invuln_timer = 0.0;
                 p.secondary_cooldown = sec_cd;
@@ -1505,7 +1598,7 @@ impl Simulation {
                 aim_dir,
                 fac,
                 LockMode::Infantry { cruiser_idx },
-                input.just_pressed(Key::X),
+                input.target_lock_pressed(),
                 &mut self.ground_lock,
                 sounds,
             );
@@ -2056,6 +2149,7 @@ impl Simulation {
         self.stamina = 1.0;
         self.ads_factor = 0.0;
         self.fire_bloom = 0.0;
+        self.gamepad_sprint_latched = false;
         self.ground_lock.clear();
         self.cam_rig = CameraRig::default();
         self.damage_sources.clear();
@@ -3254,6 +3348,8 @@ impl Simulation {
         hud.camera_yaw_rad = fwd_xz.x.atan2(-fwd_xz.z);
         hud.fire_bloom = self.fire_bloom;
         hud.cursor_locked = self.cursor_locked;
+        hud.gamepad_connected = self.gamepad_connected;
+        hud.using_gamepad = self.using_gamepad;
         hud.score_popups = self.score_popups.clone();
         hud.map_seed = self.world.map.seed;
         hud.sector_code = self.world.map.sector_code;
@@ -13628,6 +13724,438 @@ mod tests {
                 renderer.upload_meshes(&meshes);
                 renderer.render_to_png(snap, &dir_path.join(name)).unwrap();
             }
+        }
+    }
+
+    #[test]
+    fn xbox_gamepad_end_to_end_covers_menus_infantry_tank_starfighter_and_hotplug() {
+        use crate::platform::gamepad::GamepadSnapshot;
+        let dt = 1.0 / 60.0;
+
+        let step_gp = |sim: &mut Simulation, input: &mut InputState, snap: GamepadSnapshot| {
+            input.apply_gamepad_snapshot(&snap);
+            sim.step(dt, input);
+            input.begin_frame();
+        };
+        let idle_gp = GamepadSnapshot {
+            connected: true,
+            ..GamepadSnapshot::default()
+        };
+
+        let mut sim = Simulation::new(42);
+        let mut input = InputState::default();
+        assert_eq!(sim.game_phase, GamePhase::Title);
+
+        // 1. Title screen: [X] seed, [Y] biome, [RB] weather, D-Pad mode/size/terrain, [A] deploy
+        let seed0 = sim.world.seed;
+        step_gp(&mut sim, &mut input, GamepadSnapshot { x: true, ..idle_gp });
+        assert_ne!(sim.world.seed, seed0, "[X] must reroll seed on Title");
+        assert!(sim.gamepad_connected && sim.using_gamepad);
+
+        step_gp(&mut sim, &mut input, idle_gp);
+        let biome0 = sim.world.map.biome;
+        step_gp(&mut sim, &mut input, GamepadSnapshot { y: true, ..idle_gp });
+        assert_ne!(sim.world.map.biome, biome0, "[Y] must cycle biome on Title");
+
+        step_gp(&mut sim, &mut input, idle_gp);
+        let weather0 = sim.world.map.weather;
+        step_gp(
+            &mut sim,
+            &mut input,
+            GamepadSnapshot {
+                rb: true,
+                ..idle_gp
+            },
+        );
+        assert_ne!(
+            sim.world.map.weather, weather0,
+            "[RB] must cycle weather on Title"
+        );
+
+        step_gp(&mut sim, &mut input, idle_gp);
+        let density0 = sim.world.map.building_density;
+        step_gp(
+            &mut sim,
+            &mut input,
+            GamepadSnapshot {
+                dpad_right: true,
+                ..idle_gp
+            },
+        );
+        assert_ne!(
+            sim.world.map.building_density, density0,
+            "D-Pad Right must cycle density mode on Title"
+        );
+
+        // Ensure outdoor/mixed map for tank & starfighter tests, then deploy with [A]
+        sim.rebuild_map(42, MapOverrides::default(), GamePhase::Title);
+        step_gp(&mut sim, &mut input, idle_gp);
+        step_gp(&mut sim, &mut input, GamepadSnapshot { a: true, ..idle_gp });
+        assert_eq!(
+            sim.game_phase,
+            GamePhase::Playing,
+            "[A] must deploy from Title"
+        );
+        step_gp(&mut sim, &mut input, idle_gp);
+
+        // 2. Infantry: analog Left Stick move + L3 sprint, Right Stick look, RT fire, LT ADS, RB sec,
+        // LB dodge, A jump/jetpack, R3/D-Pad Down camera, View/D-Pad Up map, D-Pad L/R class cycle
+        let pos0 = sim.world.player().position;
+        let yaw0 = sim.world.player().yaw;
+        let pitch0 = sim.world.player().pitch;
+        for i in 0..10 {
+            step_gp(
+                &mut sim,
+                &mut input,
+                GamepadSnapshot {
+                    ly: 0.9,
+                    rx: 0.85,
+                    ry: 0.65,
+                    l3: i == 0,
+                    ..idle_gp
+                },
+            );
+        }
+        assert!(
+            sim.world.player().position.distance(pos0) > 0.3,
+            "Left Stick must move infantry"
+        );
+        assert!(
+            (sim.world.player().yaw - yaw0).abs() > 0.05,
+            "Right Stick X must rotate infantry yaw"
+        );
+        assert!(
+            (sim.world.player().pitch - pitch0).abs() > 0.02,
+            "Right Stick Y must rotate infantry pitch"
+        );
+
+        // LT ADS + RT Primary Fire + RB Secondary + LB Dodge + A Jump/Jetpack
+        sim.world.player_mut().fire_cooldown = 0.0;
+        let proj0 = sim.world.projectiles.len();
+        let ammo0 = sim.world.player().ammo;
+        step_gp(
+            &mut sim,
+            &mut input,
+            GamepadSnapshot {
+                lt: 0.9,
+                rt: 0.9,
+                rb: true,
+                ..idle_gp
+            },
+        );
+        assert!(sim.world.player().aiming, "[LT] must engage ADS");
+        assert!(
+            sim.world.projectiles.len() > proj0,
+            "[RT] must fire primary weapon"
+        );
+        assert_eq!(
+            sim.world.player().ammo,
+            ammo0 - 1,
+            "[RB] must trigger secondary ability"
+        );
+
+        step_gp(&mut sim, &mut input, idle_gp);
+        step_gp(
+            &mut sim,
+            &mut input,
+            GamepadSnapshot {
+                lb: true,
+                ..idle_gp
+            },
+        );
+        assert!(
+            sim.world.player().dodge_timer > 0.0,
+            "[LB] must trigger combat dodge roll"
+        );
+
+        sim.world.player_mut().dodge_timer = 0.0;
+        sim.world.player_mut().grounded = true;
+        step_gp(&mut sim, &mut input, idle_gp);
+        step_gp(&mut sim, &mut input, GamepadSnapshot { a: true, ..idle_gp });
+        assert!(
+            sim.world.player().velocity.y > 5.0,
+            "[A] must jump from ground"
+        );
+        for _ in 0..12 {
+            step_gp(&mut sim, &mut input, GamepadSnapshot { a: true, ..idle_gp });
+        }
+        assert!(
+            sim.world.player().jet_fuel < 0.98,
+            "Holding [A] airborne must engage jetpack"
+        );
+
+        // Camera toggle (R3 / D-Pad Down), Expanded Map (View / D-Pad Up), Class cycle (D-Pad Right)
+        step_gp(&mut sim, &mut input, idle_gp);
+        let fp0 = sim.first_person;
+        step_gp(
+            &mut sim,
+            &mut input,
+            GamepadSnapshot {
+                r3: true,
+                ..idle_gp
+            },
+        );
+        assert_ne!(sim.first_person, fp0, "[R3] must toggle 1P/3P camera");
+        step_gp(&mut sim, &mut input, idle_gp);
+        step_gp(
+            &mut sim,
+            &mut input,
+            GamepadSnapshot {
+                view: true,
+                ..idle_gp
+            },
+        );
+        assert!(sim.map_expanded, "[View] must open expanded tactical map");
+        step_gp(&mut sim, &mut input, idle_gp);
+        step_gp(
+            &mut sim,
+            &mut input,
+            GamepadSnapshot {
+                dpad_up: true,
+                ..idle_gp
+            },
+        );
+        assert!(!sim.map_expanded, "[D-Pad Up] must close expanded map");
+
+        // Move player to friendly CP0 so class switching is enabled
+        let cp0_pos = sim.world.command_posts[0].position;
+        sim.world.player_mut().position = cp0_pos + Vec3::new(2.0, 0.0, 0.0);
+        let cls0 = sim.selected_class;
+        step_gp(&mut sim, &mut input, idle_gp);
+        step_gp(
+            &mut sim,
+            &mut input,
+            GamepadSnapshot {
+                dpad_right: true,
+                ..idle_gp
+            },
+        );
+        assert_ne!(
+            sim.selected_class, cls0,
+            "[D-Pad Right] must cycle unlocked class at friendly CP"
+        );
+
+        // 3. Hover Tank: board via [X], drive via Left Stick, aim turret via Right Stick, fire [RT]/[RB], exit [X]
+        let tank_idx = sim
+            .world
+            .hover_tanks
+            .iter()
+            .position(|t| t.alive && t.faction == Faction::Vanguard && t.pilot == PilotKind::Parked)
+            .expect("friendly parked hover tank");
+        let tank_pos = sim.world.hover_tanks[tank_idx].position;
+        sim.world.player_mut().position = tank_pos + Vec3::new(3.0, 0.0, 0.0);
+        step_gp(&mut sim, &mut input, idle_gp);
+        step_gp(&mut sim, &mut input, GamepadSnapshot { x: true, ..idle_gp });
+        assert!(
+            sim.world.player().in_tank_id.is_some(),
+            "[X] must board nearby Hover Tank"
+        );
+        let tyaw0 = sim.world.hover_tanks[tank_idx].turret_yaw;
+        let tproj0 = sim.world.projectiles.len();
+        step_gp(&mut sim, &mut input, idle_gp);
+        for _ in 0..8 {
+            step_gp(
+                &mut sim,
+                &mut input,
+                GamepadSnapshot {
+                    ly: 1.0,
+                    rx: 0.85,
+                    l3: true,
+                    rt: 0.9,
+                    rb: true,
+                    ..idle_gp
+                },
+            );
+        }
+        assert!(
+            (sim.world.hover_tanks[tank_idx].turret_yaw - tyaw0).abs() > 0.05,
+            "Right Stick must rotate Hover Tank turret"
+        );
+        assert!(
+            sim.world.projectiles.len() > tproj0,
+            "[RT]/[RB] must fire Hover Tank weapons"
+        );
+        step_gp(&mut sim, &mut input, idle_gp);
+        step_gp(&mut sim, &mut input, GamepadSnapshot { x: true, ..idle_gp });
+        assert!(
+            sim.world.player().in_tank_id.is_none(),
+            "[X] must disembark Hover Tank"
+        );
+
+        // 4. Starfighter: board via [X], throttle/steer/boost/fire/missile/barrel-roll/disembark
+        let ship_idx = sim
+            .world
+            .starfighters
+            .iter()
+            .position(|s| s.alive && s.faction == Faction::Vanguard && s.pilot == PilotKind::Parked)
+            .expect("friendly parked starfighter");
+        let ship_pos = sim.world.starfighters[ship_idx].position;
+        sim.world.player_mut().position = ship_pos + Vec3::new(4.0, 0.0, 0.0);
+        step_gp(&mut sim, &mut input, idle_gp);
+        step_gp(&mut sim, &mut input, GamepadSnapshot { x: true, ..idle_gp });
+        assert!(
+            sim.world.player().in_ship_id.is_some(),
+            "[X] must board Starfighter"
+        );
+        let syaw0 = sim.world.starfighters[ship_idx].yaw;
+        sim.world.starfighters[ship_idx].fire_cooldown = 0.0;
+        sim.world.starfighters[ship_idx].missile_cooldown = 0.0;
+        sim.world.starfighters[ship_idx].weapon_heat = 0.0;
+        step_gp(&mut sim, &mut input, idle_gp);
+        for _ in 0..10 {
+            step_gp(
+                &mut sim,
+                &mut input,
+                GamepadSnapshot {
+                    ly: 1.0,
+                    rx: 0.85,
+                    lt: 0.9,
+                    rt: 0.9,
+                    rb: true,
+                    ..idle_gp
+                },
+            );
+        }
+        assert!(
+            sim.world.starfighters[ship_idx].throttle > 0.5,
+            "Left Stick Y + [LT] boost must advance Starfighter throttle"
+        );
+        assert!(
+            (sim.world.starfighters[ship_idx].yaw - syaw0).abs() > 0.05,
+            "Right Stick must steer Starfighter"
+        );
+        assert!(
+            sim.world.starfighters[ship_idx].weapon_heat > 0.0
+                && sim.world.starfighters[ship_idx].missile_cooldown > 0.0,
+            "[RT]/[RB] must fire Starfighter lasers and missile"
+        );
+        // Trigger barrel roll at cruising speed via [LB]
+        sim.world.starfighters[ship_idx].speed = 120.0;
+        sim.world.starfighters[ship_idx].position.y = 400.0;
+        step_gp(&mut sim, &mut input, idle_gp);
+        step_gp(
+            &mut sim,
+            &mut input,
+            GamepadSnapshot {
+                lb: true,
+                ..idle_gp
+            },
+        );
+        assert!(
+            sim.world.starfighters[ship_idx].dodge_roll_timer > 0.0,
+            "[LB] must trigger Starfighter barrel roll at cruising speed"
+        );
+
+        // 5. Pause Menu: [Menu] pauses, [A] resumes, [Menu] + [Y] returns to Title
+        step_gp(&mut sim, &mut input, idle_gp);
+        step_gp(
+            &mut sim,
+            &mut input,
+            GamepadSnapshot {
+                menu: true,
+                ..idle_gp
+            },
+        );
+        assert_eq!(sim.game_phase, GamePhase::Paused, "[Menu] must pause");
+        step_gp(&mut sim, &mut input, idle_gp);
+        step_gp(&mut sim, &mut input, GamepadSnapshot { a: true, ..idle_gp });
+        assert_eq!(sim.game_phase, GamePhase::Playing, "[A] must resume");
+
+        // 6. Redeployment screen: LB/RB class cycle, D-Pad spawn cycle, [Y] Primary A/B toggle, [A] deploy
+        sim.game_phase = GamePhase::Respawn;
+        sim.world.player_mut().alive = false;
+        sim.world.player_mut().in_ship_id = None;
+        sim.world.player_mut().respawn_timer = 0.0;
+        let rcls0 = sim.selected_class;
+        let rcp0 = sim.selected_spawn_cp;
+        step_gp(&mut sim, &mut input, idle_gp);
+        step_gp(
+            &mut sim,
+            &mut input,
+            GamepadSnapshot {
+                rb: true,
+                dpad_right: true,
+                ..idle_gp
+            },
+        );
+        assert_ne!(
+            sim.selected_class, rcls0,
+            "[RB] must cycle class on Redeploy"
+        );
+        assert_ne!(
+            sim.selected_spawn_cp, rcp0,
+            "[D-Pad Right] must cycle friendly spawn on Redeploy"
+        );
+        let wvar0 = sim.active_weapon_variant(sim.selected_class);
+        step_gp(&mut sim, &mut input, idle_gp);
+        step_gp(&mut sim, &mut input, GamepadSnapshot { y: true, ..idle_gp });
+        assert_ne!(
+            sim.active_weapon_variant(sim.selected_class),
+            wvar0,
+            "[Y] on Redeploy must toggle Primary A/B weapon"
+        );
+        step_gp(&mut sim, &mut input, idle_gp);
+        step_gp(&mut sim, &mut input, GamepadSnapshot { a: true, ..idle_gp });
+        assert_eq!(
+            sim.game_phase,
+            GamePhase::Playing,
+            "[A] must deploy from Redeploy"
+        );
+        assert!(sim.world.player().alive);
+        assert_eq!(sim.world.player().weapon_variant, wvar0.toggle());
+
+        // 7. Victory screen: [B] returns to Main Menu, and keyboard flips using_gamepad = false
+        sim.game_phase = GamePhase::Victory;
+        step_gp(&mut sim, &mut input, idle_gp);
+        step_gp(&mut sim, &mut input, GamepadSnapshot { b: true, ..idle_gp });
+        assert_eq!(
+            sim.game_phase,
+            GamePhase::Title,
+            "[B] on Victory must return to Title"
+        );
+
+        // Automatic mode switch back to keyboard + hot-plug disconnect zeroing
+        input.set_key(Key::W, true);
+        assert!(
+            !input.using_gamepad,
+            "Keyboard press must flip using_gamepad to false"
+        );
+        input.set_key(Key::W, false);
+        input.apply_gamepad_snapshot(&GamepadSnapshot {
+            connected: true,
+            rt: 1.0,
+            lx: 1.0,
+            ..GamepadSnapshot::default()
+        });
+        assert!(input.using_gamepad && input.primary_fire_down());
+        input.apply_gamepad_snapshot(&GamepadSnapshot::default());
+        assert!(!input.gamepad_connected && !input.using_gamepad);
+        assert!(
+            !input.primary_fire_down(),
+            "Disconnect must zero held triggers immediately"
+        );
+        assert_eq!(input.gamepad.move_stick, Vec2::ZERO);
+
+        if let Ok(dir) = std::env::var("CAPTURE_PRD034_DIR") {
+            let mut sim_vis = Simulation::new(42);
+            let mut gp_in = InputState::default();
+            gp_in.apply_gamepad_snapshot(&GamepadSnapshot {
+                connected: true,
+                lx: 0.25,
+                ..GamepadSnapshot::default()
+            });
+            sim_vis.step(dt, &gp_in);
+            let tel = TelemetrySnapshot::default();
+            let snap = sim_vis.build_snapshot(&tel, 16.0 / 9.0);
+            assert!(snap.hud.gamepad_connected && snap.hud.using_gamepad);
+            let dir_path = std::path::Path::new(&dir);
+            let _ = std::fs::create_dir_all(dir_path);
+            let meshes = crate::procgen::build_all_meshes(&sim_vis.world.map);
+            let mut renderer = crate::render::Renderer::new(1920, 1080, true).unwrap();
+            renderer.upload_meshes(&meshes);
+            renderer
+                .render_to_png(&snap, &dir_path.join("xbox_hud_prompts.png"))
+                .unwrap();
         }
     }
 
