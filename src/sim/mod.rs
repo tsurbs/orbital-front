@@ -920,16 +920,13 @@ impl Simulation {
                 p.jet_fuel = (p.jet_fuel + 0.55 * dt).min(1.0);
             }
 
-            // Gravity & movement integration
+            // Gravity (position & CCD collision resolved immediately via `move_and_slide_infantry`)
             p.velocity.y -= 24.0 * dt;
-            p.position += p.velocity * dt;
 
             if let Some(ci) = pre_hangar {
                 p.on_cruiser_hangar = Some(ci);
             } else {
                 p.on_cruiser_hangar = None;
-                p.position.x = clamp(p.position.x, -1150.0, 1150.0);
-                p.position.z = clamp(p.position.z, -1150.0, 1150.0);
             }
 
             const CLASS_CD: [(f32, f32, f32); 4] = [
@@ -964,48 +961,34 @@ impl Simulation {
             }
         }
 
-        // Resolve fortification & interior collisions, ceiling clamp, and updated support surface
-        let clamped_pos =
-            self.world
-                .resolve_structure_collision(self.world.player().position, 0.65, 1.85);
-        let (final_support, final_hangar) = self.world.support_surface_y(clamped_pos);
-        let ceiling_y = self.world.ceiling_limit_y(clamped_pos, 0.65);
+        // Unified CCD + steep-slope contour slide + 4-pass solid world/vehicle/hangar solver
+        let (pre_pos, pre_vel) = {
+            let p = self.world.player();
+            (p.position, p.velocity)
+        };
+        let mv = crate::physics::move_and_slide_infantry(
+            &self.world,
+            pre_pos,
+            pre_vel,
+            dt,
+            0.65,
+            1.85,
+            prev_grounded,
+            1150.0,
+        );
         {
             let p = self.world.player_mut();
-            p.position.x = clamped_pos.x;
-            p.position.z = clamped_pos.z;
-            p.on_cruiser_hangar = final_hangar;
-
-            if let Some(cy) = ceiling_y
-                && p.position.y + 1.80 > cy
-            {
-                p.position.y = (cy - 1.80).max(final_support);
-                if p.velocity.y > 0.0 {
-                    p.velocity.y = 0.0;
-                }
-            }
-
-            if p.position.y <= final_support {
-                p.position.y = final_support;
+            p.position = mv.position;
+            p.velocity = mv.velocity;
+            p.on_cruiser_hangar = mv.on_cruiser_hangar;
+            if mv.grounded {
                 if !prev_grounded && pre_land_vy < -3.5 {
                     landing_impact = clamp((-pre_land_vy - 3.5) / 14.0, 0.15, 1.0);
                     p.landing_squash = p.landing_squash.max(landing_impact);
                 }
-                if p.velocity.y < 0.0 {
-                    p.velocity.y = 0.0;
-                }
                 p.grounded = true;
                 p.air_time = 0.0;
-            } else if prev_grounded && p.velocity.y <= 0.5 && (p.position.y - final_support) <= 0.85
-            {
-                // Downhill slope sticking: zero bounce/stutter running down canyon ramps!
-                p.position.y = final_support;
-                if p.velocity.y < 0.0 {
-                    p.velocity.y = 0.0;
-                }
-                p.grounded = true;
-                p.air_time = 0.0;
-            } else if p.position.y > final_support + 0.25 {
+            } else {
                 p.grounded = false;
             }
 
@@ -1306,7 +1289,8 @@ impl Simulation {
                     s.rotation = Quat::looking_to(to_center, Vec3::UP);
                 } else if let Some(ci) = home_cruiser {
                     let pos = self.world.capital_ships[ci].hangar_center_world();
-                    let rot = self.world.capital_ships[ci].rotation;
+                    let exit_dir = self.world.capital_ships[ci].rotation.right();
+                    let rot = Quat::looking_to(exit_dir, Vec3::UP);
                     let cfac = self.world.capital_ships[ci].faction;
                     let s = &mut self.world.starfighters[idx];
                     s.alive = true;
@@ -1316,6 +1300,10 @@ impl Simulation {
                     s.shield = s.max_shield;
                     s.position = pos;
                     s.rotation = rot;
+                    let fwd = rot.forward();
+                    s.yaw = (-fwd.x).atan2(-fwd.z);
+                    s.pitch = 0.0;
+                    s.roll = 0.0;
                 } else {
                     // Former AI starfighter destroyed after disembarking -> return to AI orbital pool
                     self.world.starfighters[idx].pilot = PilotKind::Ai;
@@ -2220,17 +2208,47 @@ impl Simulation {
         } else if cam_mode == 1 {
             let eye_rate = if self.first_person { 40.0 } else { 14.0 };
             self.cam_rig.eye = damp_vec3(self.cam_rig.eye, want.eye, eye_rate, dt);
+            if !self.first_person
+                && let Some(ship_id) = self.world.player().in_ship_id
+                && let Some(ship) = self.world.fighter_by_id(ship_id)
+            {
+                let pivot = ship.position + Vec3::UP * 1.5;
+                let frac = self.world.raycast_camera_fraction(pivot, self.cam_rig.eye);
+                if frac < 0.999 {
+                    self.cam_rig.eye = pivot.lerp(self.cam_rig.eye, frac);
+                }
+                if self.cam_rig.eye.y < 1400.0 {
+                    let min_y = self.world.terrain.height(
+                        &self.world.map,
+                        self.cam_rig.eye.x,
+                        self.cam_rig.eye.z,
+                    ) + 2.2;
+                    if self.cam_rig.eye.y < min_y {
+                        self.cam_rig.eye.y = min_y;
+                    }
+                }
+            }
             self.cam_rig.target = damp_vec3(self.cam_rig.target, want.target, 20.0, dt);
             self.cam_rig.up = damp_vec3(self.cam_rig.up, want.up, 10.0, dt).normalize_or_zero();
             self.cam_rig.fov_deg = damp(self.cam_rig.fov_deg, want.fov_deg, 8.0, dt);
         } else if cam_mode == 2 {
             let eye_rate = if self.first_person { 42.0 } else { 16.0 };
             self.cam_rig.eye = damp_vec3(self.cam_rig.eye, want.eye, eye_rate, dt);
-            let min_y = self
-                .world
-                .map
-                .terrain_height(self.cam_rig.eye.x, self.cam_rig.eye.z)
-                + 1.2;
+            if !self.first_person
+                && let Some(tank_id) = self.world.player().in_tank_id
+                && let Some(tank) = self.world.tank_by_id(tank_id)
+            {
+                let pivot = tank.position + Vec3::new(0.0, 2.85, 0.0);
+                let frac = self.world.raycast_camera_fraction(pivot, self.cam_rig.eye);
+                if frac < 0.999 {
+                    self.cam_rig.eye = pivot.lerp(self.cam_rig.eye, frac);
+                }
+            }
+            let min_y =
+                self.world
+                    .terrain
+                    .height(&self.world.map, self.cam_rig.eye.x, self.cam_rig.eye.z)
+                    + 1.25;
             if self.cam_rig.eye.y < min_y {
                 self.cam_rig.eye.y = min_y;
             }
@@ -2252,18 +2270,18 @@ impl Simulation {
             self.cam_rig.eye.x = damp(self.cam_rig.eye.x, want.eye.x, xz_r, dt);
             self.cam_rig.eye.z = damp(self.cam_rig.eye.z, want.eye.z, xz_r, dt);
             self.cam_rig.eye.y = damp(self.cam_rig.eye.y, want.eye.y, y_r, dt);
-            if p.on_cruiser_hangar.is_none() {
-                if !self.first_person {
-                    let frac = self.world.raycast_camera_fraction(pivot, self.cam_rig.eye);
-                    if frac < 0.999 {
-                        self.cam_rig.eye = pivot.lerp(self.cam_rig.eye, frac);
-                    }
+            if !self.first_person {
+                let frac = self.world.raycast_camera_fraction(pivot, self.cam_rig.eye);
+                if frac < 0.999 {
+                    self.cam_rig.eye = pivot.lerp(self.cam_rig.eye, frac);
                 }
-                let min_y = self
-                    .world
-                    .map
-                    .terrain_height(self.cam_rig.eye.x, self.cam_rig.eye.z)
-                    + 0.65;
+            }
+            if p.on_cruiser_hangar.is_none() {
+                let min_y = self.world.terrain.height(
+                    &self.world.map,
+                    self.cam_rig.eye.x,
+                    self.cam_rig.eye.z,
+                ) + 0.65;
                 if self.cam_rig.eye.y < min_y {
                     self.cam_rig.eye.y = min_y;
                 }
@@ -2358,9 +2376,17 @@ impl Simulation {
                 } else {
                     ship.visual_bank * 0.22
                 };
+                let pivot = ship.position + Vec3::UP * 1.5;
                 let mut e = ship.position - fwd * (20.5 + speed_factor * 6.0) + Vec3::UP * 5.6
                     - ship.rotation.right() * (ship.visual_bank * 2.2);
-                e.y = e.y.max(self.world.map.terrain_height(e.x, e.z) + 3.0);
+                let frac = self.world.raycast_camera_fraction(pivot, e);
+                if frac < 0.999 {
+                    e = pivot.lerp(e, frac);
+                }
+                if e.y < 1400.0 {
+                    e.y =
+                        e.y.max(self.world.terrain.height(&self.world.map, e.x, e.z) + 2.4);
+                }
                 (
                     e,
                     ship.position + fwd * 120.0,
@@ -2402,7 +2428,8 @@ impl Simulation {
                 if frac < 0.999 {
                     e = pivot.lerp(e, frac);
                 }
-                e.y = e.y.max(self.world.map.terrain_height(e.x, e.z) + 1.45);
+                e.y =
+                    e.y.max(self.world.terrain.height(&self.world.map, e.x, e.z) + 1.45);
                 (
                     e,
                     tank.position + Vec3::new(0.0, 2.75, 0.0) + aim * 140.0,
@@ -2456,12 +2483,13 @@ impl Simulation {
             let mut e = p.position + Vec3::new(0.0, 2.05 + bob_y - dip, 0.0)
                 - aim * lerp(4.2 + self.cam_zoom_offset, 2.7, self.ads_factor)
                 + right * (lerp(1.15, 0.85, self.ads_factor) + bob_x);
+            let frac = self.world.raycast_camera_fraction(pivot, e);
+            if frac < 0.999 {
+                e = pivot.lerp(e, frac);
+            }
             if p.on_cruiser_hangar.is_none() {
-                let frac = self.world.raycast_camera_fraction(pivot, e);
-                if frac < 0.999 {
-                    e = pivot.lerp(e, frac);
-                }
-                e.y = e.y.max(self.world.map.terrain_height(e.x, e.z) + 0.65);
+                e.y =
+                    e.y.max(self.world.terrain.height(&self.world.map, e.x, e.z) + 0.65);
             }
             (e, p.eye_pos() + aim * 90.0)
         };
@@ -8319,11 +8347,13 @@ mod tests {
             sim.step(1.0 / 60.0, &fwd_in);
         }
         let after_pos = sim.world.hover_tanks[tank_idx].position;
+        let bunker_obb = crate::physics::structure_obb(&sim.world.structures[bunker_idx]);
         assert!(
-            after_pos.z >= b_aabb.max.z + 3.2,
-            "hover tank must slide outside bunker AABB (z={}, max_z={})",
-            after_pos.z,
-            b_aabb.max.z
+            bunker_obb
+                .sphere_contact(after_pos + Vec3::new(0.0, 1.35, 0.0), 2.95)
+                .is_none()
+                && after_pos.z > b_center.z + 4.0,
+            "hover tank must slide cleanly outside rotated bunker OBB (pos={after_pos:?}, center={b_center:?})"
         );
 
         // 3. Dual weapons: Primary Heavy Plasma Cannon (1.5x vs enemy Hover Tank) + Twin Coax Blasters

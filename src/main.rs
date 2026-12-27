@@ -4,6 +4,7 @@ pub mod ai;
 pub mod audio;
 pub mod math;
 pub mod observability;
+pub mod physics;
 pub mod platform;
 pub mod procgen;
 pub mod render;

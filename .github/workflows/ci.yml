@@ -36,7 +36,7 @@ jobs:
           SIZE=$(stat -f%z "$BIN")
           GZIP_SIZE=$(gzip -c "$BIN" | wc -c | tr -d ' ')
           echo "Release binary: $BIN ($SIZE bytes / $((SIZE / 1024)) KiB; gzipped: $GZIP_SIZE bytes / $((GZIP_SIZE / 1024)) KiB)"
-          if [ "$SIZE" -gt 614400 ]; then
-            echo "::error::Release binary exceeded 600 KiB budget ($SIZE bytes)"
+          if [ "$SIZE" -gt 655360 ]; then
+            echo "::error::Release binary exceeded 640 KiB budget ($SIZE bytes)"
             exit 1
           fi

@@ -70,17 +70,17 @@ impl NavGraph {
         if a == b {
             return;
         }
-        let d = self.nodes[a as usize]
-            .pos
-            .distance(self.nodes[b as usize].pos)
-            .max(1.0);
+        let (Some(na), Some(nb)) = (self.nodes.get(a as usize), self.nodes.get(b as usize)) else {
+            return;
+        };
+        let d = na.pos.distance(nb.pos).max(1.0);
         self.edges.push((a, b, d * weight_scale));
     }
 
     /// Runs 5 reverse Dijkstra sweeps (one per Command Post) in `< 0.1 ms` at map generation.
     #[inline(never)]
     pub fn build_routing_tables(&mut self) {
-        let n = self.nodes.len();
+        let n = self.nodes.len().min(MAX_NAV_NODES);
         self.next_hop = vec![[u8::MAX; 5]; n];
         if n == 0 {
             return;
@@ -94,41 +94,50 @@ impl NavGraph {
             let Some(goal) = self.nodes.iter().position(|nd| nd.cp_id == Some(cp as u8)) else {
                 continue;
             };
-            for i in 0..n {
-                dist[i] = f32::INFINITY;
-                visited[i] = false;
-                parent[i] = u8::MAX;
+            dist.fill(f32::INFINITY);
+            visited.fill(false);
+            parent.fill(u8::MAX);
+            if let Some(slot) = dist.get_mut(goal) {
+                *slot = 0.0;
             }
-            dist[goal] = 0.0;
-            parent[goal] = goal as u8;
+            if let Some(slot) = parent.get_mut(goal) {
+                *slot = goal as u8;
+            }
 
             for _ in 0..n {
                 let mut u = usize::MAX;
                 let mut best = f32::INFINITY;
-                for i in 0..n {
-                    if !visited[i] && dist[i] < best {
-                        best = dist[i];
+                for (i, (&vis, &d)) in visited.iter().zip(dist.iter()).take(n).enumerate() {
+                    if !vis && d < best {
+                        best = d;
                         u = i;
                     }
                 }
                 if u == usize::MAX {
                     break;
                 }
-                visited[u] = true;
+                if let Some(slot) = visited.get_mut(u) {
+                    *slot = true;
+                }
+                let dist_u = dist.get(u).copied().unwrap_or(f32::INFINITY);
 
                 for &(ea, eb, w) in &self.edges {
-                    let (src, dst) = if ea as usize == u {
-                        (u, eb as usize)
+                    let dst = if ea as usize == u {
+                        eb as usize
                     } else if eb as usize == u {
-                        (u, ea as usize)
+                        ea as usize
                     } else {
                         continue;
                     };
-                    if !visited[dst] {
-                        let cand = dist[src] + w;
-                        if cand < dist[dst] {
-                            dist[dst] = cand;
-                            parent[dst] = src as u8;
+                    if visited.get(dst) == Some(&false) {
+                        let cand = dist_u + w;
+                        if let Some(d_slot) = dist.get_mut(dst)
+                            && cand < *d_slot
+                        {
+                            *d_slot = cand;
+                            if let Some(p_slot) = parent.get_mut(dst) {
+                                *p_slot = u as u8;
+                            }
                         }
                     }
                 }
@@ -161,12 +170,12 @@ impl NavGraph {
         if best_idx == usize::MAX {
             return None;
         }
-        let hop = self.next_hop[best_idx][target_cp];
+        let hop = *self.next_hop.get(best_idx)?.get(target_cp)?;
         if hop == u8::MAX || hop as usize == best_idx {
             return None;
         }
-        let cur_nd = self.nodes[best_idx];
-        let hop_nd = self.nodes[hop as usize];
+        let cur_nd = *self.nodes.get(best_idx)?;
+        let hop_nd = *self.nodes.get(hop as usize)?;
         // If we are still > 5m from our entry threshold node, steer into it first unless hop is closer
         let d_cur = (cur_nd.pos.xz() - pos.xz()).length();
         let d_hop = (hop_nd.pos.xz() - pos.xz()).length();
@@ -202,20 +211,20 @@ pub fn ray_aabb_with_normal(
     let mut hit_axis = -1i32;
     let mut hit_sign = 1.0f32;
 
-    let o = origin.to_array();
-    let d = dir.to_array();
-    let bmin = min.to_array();
-    let bmax = max.to_array();
-
-    for i in 0..3 {
-        if d[i].abs() < 1e-8 {
-            if o[i] < bmin[i] || o[i] > bmax[i] {
+    let axes = [
+        (origin.x, dir.x, min.x, max.x),
+        (origin.y, dir.y, min.y, max.y),
+        (origin.z, dir.z, min.z, max.z),
+    ];
+    for (i, &(oi, di, bmini, bmaxi)) in axes.iter().enumerate() {
+        if di.abs() < 1e-8 {
+            if oi < bmini || oi > bmaxi {
                 return None;
             }
         } else {
-            let inv = 1.0 / d[i];
-            let mut t1 = (bmin[i] - o[i]) * inv;
-            let mut t2 = (bmax[i] - o[i]) * inv;
+            let inv = 1.0 / di;
+            let mut t1 = (bmini - oi) * inv;
+            let mut t2 = (bmaxi - oi) * inv;
             let mut sign = -1.0f32;
             if t1 > t2 {
                 core::mem::swap(&mut t1, &mut t2);
@@ -239,12 +248,12 @@ pub fn ray_aabb_with_normal(
         2 => Vec3::new(0.0, 0.0, hit_sign),
         _ => {
             // Origin started inside the box: push along nearest outward face
-            let dx0 = (o[0] - bmin[0]).abs();
-            let dx1 = (bmax[0] - o[0]).abs();
-            let dy0 = (o[1] - bmin[1]).abs();
-            let dy1 = (bmax[1] - o[1]).abs();
-            let dz0 = (o[2] - bmin[2]).abs();
-            let dz1 = (bmax[2] - o[2]).abs();
+            let dx0 = (origin.x - min.x).abs();
+            let dx1 = (max.x - origin.x).abs();
+            let dy0 = (origin.y - min.y).abs();
+            let dy1 = (max.y - origin.y).abs();
+            let dz0 = (origin.z - min.z).abs();
+            let dz1 = (max.z - origin.z).abs();
             let m = dx0.min(dx1).min(dy0).min(dy1).min(dz0).min(dz1);
             if (m - dx0).abs() < 1e-4 {
                 Vec3::new(-1.0, 0.0, 0.0)
@@ -284,7 +293,10 @@ impl ArchitectureWorld {
             let mut moved = false;
             let start = b.box_start as usize;
             let end = start + b.box_len as usize;
-            for bx in &self.boxes[start..end] {
+            let Some(boxes) = self.boxes.get(start..end) else {
+                continue;
+            };
+            for bx in boxes {
                 match bx.kind {
                     ArchBoxKind::FloorDeck => {
                         // Ground floor pad is walked on; overhead roof only blocks vehicles with low clearance
@@ -354,7 +366,10 @@ impl ArchitectureWorld {
                 .mul_vec3(Vec3::new(x - b.origin.x, 0.0, z - b.origin.z));
             let start = b.box_start as usize;
             let end = start + b.box_len as usize;
-            for bx in &self.boxes[start..end] {
+            let Some(boxes) = self.boxes.get(start..end) else {
+                continue;
+            };
+            for bx in boxes {
                 if bx.kind != ArchBoxKind::FloorDeck || bx.max.y > 0.8 {
                     continue;
                 }
@@ -393,7 +408,10 @@ impl ArchitectureWorld {
             let local = b.inv_rot.mul_vec3(pos - b.origin);
             let start = b.box_start as usize;
             let end = start + b.box_len as usize;
-            for bx in &self.boxes[start..end] {
+            let Some(boxes) = self.boxes.get(start..end) else {
+                continue;
+            };
+            for bx in boxes {
                 if bx.kind != ArchBoxKind::FloorDeck {
                     continue;
                 }
@@ -433,7 +451,10 @@ impl ArchitectureWorld {
             let local = b.inv_rot.mul_vec3(pos - b.origin);
             let start = b.box_start as usize;
             let end = start + b.box_len as usize;
-            for bx in &self.boxes[start..end] {
+            let Some(boxes) = self.boxes.get(start..end) else {
+                continue;
+            };
+            for bx in boxes {
                 if bx.kind != ArchBoxKind::FloorDeck || bx.min.y < 2.0 {
                     continue;
                 }
@@ -474,7 +495,10 @@ impl ArchitectureWorld {
             let ld = b.inv_rot.mul_vec3(dir);
             let start = b.box_start as usize;
             let end = start + b.box_len as usize;
-            for bx in &self.boxes[start..end] {
+            let Some(boxes) = self.boxes.get(start..end) else {
+                continue;
+            };
+            for bx in boxes {
                 if !include_window_sills && bx.kind == ArchBoxKind::WindowSlit {
                     continue;
                 }
@@ -530,7 +554,9 @@ impl ArchitectureWorld {
                 raw_best = i;
             }
         }
-        let best_idx = if raw_best != usize::MAX && clear_to(self.nav.nodes[raw_best].pos) {
+        let best_idx = if let Some(nd) = self.nav.nodes.get(raw_best)
+            && clear_to(nd.pos)
+        {
             raw_best
         } else {
             let mut bi = usize::MAX;
@@ -549,12 +575,12 @@ impl ArchitectureWorld {
         if best_idx == usize::MAX {
             return None;
         }
-        let hop = self.nav.next_hop[best_idx][target_cp];
+        let hop = *self.nav.next_hop.get(best_idx)?.get(target_cp)?;
         if hop == u8::MAX || hop as usize == best_idx {
             return None;
         }
-        let cur_nd = self.nav.nodes[best_idx];
-        let hop_nd = self.nav.nodes[hop as usize];
+        let cur_nd = *self.nav.nodes.get(best_idx)?;
+        let hop_nd = *self.nav.nodes.get(hop as usize)?;
         // Steer into our nearest doorway/portal node first if > 3.5m away or hop is occluded
         let d_cur = (cur_nd.pos.xz() - pos.xz()).length();
         let hop_dist = (hop_nd.pos.xz() - pos.xz()).length();

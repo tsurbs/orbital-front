@@ -118,24 +118,26 @@ pub fn disembark_starfighter(
         return false;
     };
 
-    let (park_pos, exit_pos, ship_yaw) = {
+    let (park_pos, ship_yaw, right_flat, fwd_flat) = {
         let ship = &world.starfighters[ship_idx];
         let mut pos = ship.position;
         let right = ship.rotation.right();
+        let fwd = ship.rotation.forward();
         let right_flat = Vec3::new(right.x, 0.0, right.z).normalize_or_zero();
-        let mut exit = pos + right_flat * 6.5;
+        let fwd_flat = Vec3::new(fwd.x, 0.0, fwd.z).normalize_or_zero();
 
         if let Some(ci) = hangar_cruiser {
-            let deck_y =
-                world.capital_ships[ci].position.y + world.capital_ships[ci].hangar_deck_local_y;
-            pos.y = deck_y + 2.4;
-            exit.y = deck_y;
+            let cruiser = &world.capital_ships[ci];
+            let mut local = cruiser.world_to_local(pos);
+            local.x = clamp(local.x, -34.0, 34.0);
+            local.z = clamp(local.z, -14.0, 56.0);
+            local.y = cruiser.hangar_deck_local_y + 2.4;
+            pos = cruiser.local_to_world(local);
         } else {
             let gy = world.ground_support_y(pos.x, pos.z);
             pos.y = gy + 2.4;
-            exit.y = world.ground_support_y(exit.x, exit.z);
         }
-        (pos, exit, ship.yaw)
+        (pos, ship.yaw, right_flat, fwd_flat)
     };
 
     {
@@ -158,6 +160,16 @@ pub fn disembark_starfighter(
             ship.repair(120.0);
         }
     }
+
+    // Find a guaranteed non-penetrating exit spot outside the parked hull, walls, and cliffs
+    let exit_pos = crate::physics::find_safe_disembark_pos(
+        world,
+        park_pos,
+        right_flat,
+        fwd_flat,
+        6.8,
+        hangar_cruiser,
+    );
 
     {
         let player = world.player_mut();
@@ -317,11 +329,12 @@ pub fn step_player_starfighter(
     let mut fire_missile = false;
     let mut locked_target_for_missile: Option<LockTarget> = None;
 
-    {
+    let (pre_pos, post_vel, post_rot) = {
         let ship = &mut world.starfighters[ship_idx];
         ship.fire_cooldown = (ship.fire_cooldown - dt).max(0.0);
         ship.missile_cooldown = (ship.missile_cooldown - dt).max(0.0);
         ship.hit_flash = (ship.hit_flash - dt).max(0.0);
+        ship.scrape_cooldown = (ship.scrape_cooldown - dt).max(0.0);
         ship.muzzle_flash_timer = (ship.muzzle_flash_timer - dt).max(0.0);
 
         if ship.shield_regen_delay > 0.0 {
@@ -479,37 +492,6 @@ pub fn step_player_starfighter(
         if low_hover && vtol_vertical.abs() < 0.05 && ship.pitch.abs() < 0.12 {
             ship.velocity.y = damp(ship.velocity.y, 0.0, 6.5, dt);
         }
-        ship.position += ship.velocity * dt;
-
-        // World boundary & smooth ground/hangar floor clamping
-        ship.position.x = clamp(ship.position.x, -2600.0, 2600.0);
-        ship.position.z = clamp(ship.position.z, -2600.0, 2600.0);
-        ship.position.y = clamp(ship.position.y, -200.0, ORBIT_CEILING_Y);
-
-        let floor_y = ground_y + 2.4;
-        if ship.position.y < floor_y {
-            ship.position.y = floor_y;
-            if ship.velocity.y < 0.0 {
-                ship.velocity.y = 0.0;
-            }
-            if ship.pitch < 0.0 {
-                ship.pitch = damp(ship.pitch, 0.05, 8.0, dt);
-            }
-        }
-
-        // Atmospheric Re-entry intensity when diving fast (`vy < -85 m/s`) between 1400m..3000m
-        let in_reentry_band = ship.position.y >= 1400.0 && ship.position.y <= 3000.0;
-        let dive_factor = if in_reentry_band && ship.velocity.y < -85.0 {
-            clamp((-ship.velocity.y - 85.0) / 140.0, 0.0, 1.0)
-        } else {
-            0.0
-        };
-        ship.reentry_intensity = damp(ship.reentry_intensity, dive_factor, 4.5, dt);
-
-        if ship.reentry_intensity > 0.25 && *reentry_sound_cooldown <= 0.0 {
-            AudioCue::push_ui(sounds, SoundEvent::ReentryWhoosh);
-            *reentry_sound_cooldown = 1.6;
-        }
 
         // Primary twin converging lasers (LMB or clickless F)
         if input.primary_fire_down() && !ship.overheated && ship.fire_cooldown <= 0.0 {
@@ -527,6 +509,59 @@ pub fn step_player_starfighter(
             fire_missile = true;
             ship.missile_cooldown = 3.0;
             locked_target_for_missile = ship.locked_target;
+        }
+        (ship.position, ship.velocity, ship.rotation)
+    };
+
+    // Unified CCD + swept-sphere collision against terrain, buildings, structures, cruisers,
+    // asteroids, tanks, and other starfighters (keeping the Cruiser Hangar bay cleanly flyable!)
+    let mv = crate::physics::move_and_slide_starfighter(
+        world,
+        ship_idx,
+        pre_pos,
+        post_vel,
+        post_rot,
+        dt,
+        2600.0,
+        ORBIT_CEILING_Y,
+    );
+
+    {
+        let ship = &mut world.starfighters[ship_idx];
+        ship.position = mv.position;
+        ship.velocity = mv.velocity;
+        if mv.hit_wall {
+            ship.speed = mv.velocity.length().min(ship.speed);
+            if mv.impact_normal.y > 0.45 && ship.pitch < 0.0 {
+                ship.pitch = damp(ship.pitch, 0.05, 8.0, dt);
+            }
+            let dmg = crate::physics::starfighter_impact_damage(mv.max_impact_speed);
+            if dmg > 0.0 && ship.scrape_cooldown <= 0.0 {
+                let (shield_hit, _) = ship.take_damage(dmg);
+                ship.scrape_cooldown = 0.35;
+                AudioCue::push_ui(
+                    sounds,
+                    if shield_hit {
+                        SoundEvent::ShieldHit
+                    } else {
+                        SoundEvent::Explosion
+                    },
+                );
+            }
+        }
+
+        // Atmospheric Re-entry intensity when diving fast (`vy < -85 m/s`) between 1400m..3000m
+        let in_reentry_band = ship.position.y >= 1400.0 && ship.position.y <= 3000.0;
+        let dive_factor = if in_reentry_band && ship.velocity.y < -85.0 {
+            clamp((-ship.velocity.y - 85.0) / 140.0, 0.0, 1.0)
+        } else {
+            0.0
+        };
+        ship.reentry_intensity = damp(ship.reentry_intensity, dive_factor, 4.5, dt);
+
+        if ship.reentry_intensity > 0.25 && *reentry_sound_cooldown <= 0.0 {
+            AudioCue::push_ui(sounds, SoundEvent::ReentryWhoosh);
+            *reentry_sound_cooldown = 1.6;
         }
     }
 
