@@ -213,7 +213,7 @@ const PATCHES: [VoicePatch; EVENT_COUNT] = [
         dur_10ms: 7,
         cd_5ms: 9,
         gain_u8: 158,
-        jitter_u8: 12,
+        jitter_u8: 8,
         pan_u8: 10,
         mix_flags: mfl(2, 3, true),
         notes: nr(0, 2),
@@ -368,7 +368,7 @@ const PATCHES: [VoicePatch; EVENT_COUNT] = [
         dur_10ms: 24,
         cd_5ms: 8,
         gain_u8: 142,
-        jitter_u8: 45,
+        jitter_u8: 15,
         pan_u8: 77,
         mix_flags: mfl(3, 1, false),
         notes: 0,
@@ -522,9 +522,10 @@ impl NoteSpec {
 }
 
 const ALL_NOTES: [NoteSpec; 25] = [
-    // 0..2: HitConfirm (1450 Hz -> 2175 Hz smoothly crossfaded fifth)
-    NoteSpec::chime(0, 14500, 3, 62, 217),
-    NoteSpec::chime(14, 21750, 3, 52, 242),
+    // 0..2: HitConfirm (D6 1174.7 Hz -> A6 1760 Hz smoothly crossfaded fifth;
+    // stays crystalline & non-harsh across 0.90x..1.85x vitality/kill pitch scaling)
+    NoteSpec::chime(0, 11747, 3, 62, 217),
+    NoteSpec::chime(14, 17600, 3, 52, 242),
     // 2..4: CaptureTick (D5 + A5 warm holographic ping)
     NoteSpec::chime(0, 5873, 6, 22, 210),
     NoteSpec::chime(8, 8800, 8, 28, 90),
@@ -700,6 +701,7 @@ pub struct SynthState {
     engine_target: EngineAudioState,
     last_trigger_sample: [u32; EVENT_COUNT],
     last_trigger_gain: [u8; EVENT_COUNT],
+    last_trigger_pitch: [u8; EVENT_COUNT],
 
     voices: [Voice; MAX_VOICES],
     reverb: [[f32; 2]; REVERB_LEN],
@@ -736,6 +738,7 @@ impl SynthState {
             engine_target: EngineAudioState::default(),
             last_trigger_sample: [0; EVENT_COUNT],
             last_trigger_gain: [0; EVENT_COUNT],
+            last_trigger_pitch: [0; EVENT_COUNT],
             voices: [Voice::default(); MAX_VOICES],
             reverb: [[0.0; 2]; REVERB_LEN],
         }
@@ -756,6 +759,12 @@ impl SynthState {
         }
         let gain_scale = clip(cue.gain, 0.0, 1.0);
         let gain_u8 = (gain_scale * 255.0) as u8;
+        let cue_pitch = if cue.pitch_mul.is_finite() {
+            clip(cue.pitch_mul, 0.5, 2.2)
+        } else {
+            1.0
+        };
+        let pitch_u8 = (cue_pitch * 100.0) as u8;
         let event = cue.event;
         let idx = event_index(event);
         let patch = &PATCHES[idx];
@@ -764,7 +773,10 @@ impl SynthState {
             .sample_clock
             .wrapping_sub(self.last_trigger_sample[idx])
             < u32::from(patch.cd_5ms) * 220;
-        if in_cooldown && gain_u8 <= self.last_trigger_gain[idx].saturating_add(64) {
+        if in_cooldown
+            && gain_u8 <= self.last_trigger_gain[idx].saturating_add(64)
+            && pitch_u8 <= self.last_trigger_pitch[idx].saturating_add(15)
+        {
             return;
         }
 
@@ -856,6 +868,7 @@ impl SynthState {
 
         self.last_trigger_sample[idx] = self.sample_clock;
         self.last_trigger_gain[idx] = gain_u8;
+        self.last_trigger_pitch[idx] = pitch_u8;
         *dst = Voice {
             active: true,
             event,
@@ -866,7 +879,7 @@ impl SynthState {
             phase_a: 0.0,
             phase_b: 0.0,
             svf: Svf::default(),
-            pitch_mul: 1.0 + rng_pitch * (f32::from(patch.jitter_u8) * 0.001),
+            pitch_mul: (1.0 + rng_pitch * (f32::from(patch.jitter_u8) * 0.001)) * cue_pitch,
             pan,
             gain: f32::from(patch.gain_u8) * INV_255 * OVERLAP_ATTEN[overlap] * gain_scale,
             last_out: [0.0; 2],
@@ -1167,7 +1180,7 @@ fn step_voice(v: &mut Voice, white: f32, pink: f32) -> (f32, bool) {
     if p.lp_w > 0 || p.bp_w > 0 {
         let fc0 = f32::from(p.fc0_20) * 20.0;
         let fc1 = f32::from(p.fc1_20) * 20.0;
-        let fc = if fc_mode == FC_TRACK_A {
+        let mut fc = if fc_mode == FC_TRACK_A {
             tracked_freq * 1.15
         } else if fc_mode == FC_EXP {
             exp_sweep(fc1, fc0 - fc1, f32::from(p.svf_rate), t)
@@ -1176,6 +1189,9 @@ fn step_voice(v: &mut Voice, white: f32, pink: f32) -> (f32, bool) {
         } else {
             lerp(fc0, fc1, progress)
         };
+        if fc_mode == FC_EXP || fc_mode == FC_LERP {
+            fc *= pm;
+        }
         let (lp, bp) = v.svf.step(svf_in, fc, f32::from(p.svf_q_x10) * 0.1);
         let sd = (-t * f32::from(p.svf_dec)).exp() * INV_128;
         let mut bp_o = bp * f32::from(p.bp_w) * sd;
@@ -1444,6 +1460,122 @@ mod tests {
             sat.voices
                 .iter()
                 .any(|v| v.active && v.event == SoundEvent::Explosion && v.priority == 2)
+        );
+    }
+
+    fn zero_crossing_hz(interleaved: &[f32]) -> f32 {
+        let (frames, _) = interleaved.as_chunks::<2>();
+        let mut crossings = 0usize;
+        let mut prev = 0.0f32;
+        let mut active_frames = 0usize;
+        for &[l, r] in frames {
+            let m = 0.5 * (l + r);
+            if m.abs() > 0.015 {
+                active_frames += 1;
+                if (prev <= 0.0 && m > 0.0) || (prev >= 0.0 && m < 0.0) {
+                    crossings += 1;
+                }
+            }
+            prev = m;
+        }
+        let secs = (active_frames.max(1) as f32) * INV_SAMPLE_RATE;
+        (crossings as f32) * 0.5 / secs
+    }
+
+    #[test]
+    fn pitched_hit_confirm_and_shield_hit_render_cleanly_with_higher_frequency() {
+        let frames = (SAMPLE_RATE * 0.12) as usize;
+
+        let render_cue = |cue: AudioCue| -> (Vec<f32>, f32, f32, f32) {
+            let mut synth = SynthState::new();
+            synth.trigger_cue(cue);
+            assert_eq!(synth.active_voice_count(), 1);
+            let mut buf = vec![0.0f32; frames * 2];
+            synth.render_block(&mut buf);
+            let mut peak = 0.0f32;
+            let mut max_step = 0.0f32;
+            let mut prev = [0.0f32; 2];
+            for &[l, r] in buf.as_chunks::<2>().0 {
+                assert!(l.is_finite() && r.is_finite());
+                assert!((-1.0..=1.0).contains(&l) && (-1.0..=1.0).contains(&r));
+                peak = peak.max(l.abs()).max(r.abs());
+                max_step = max_step.max((l - prev[0]).abs()).max((r - prev[1]).abs());
+                prev = [l, r];
+            }
+            let zc_hz = zero_crossing_hz(&buf);
+            (buf, peak, max_step, zc_hz)
+        };
+
+        // 1. HitConfirm at 0.92x (full HP) vs 1.75x (kill) vs 1.85x (headshot kill)
+        let (_, low_peak, low_step, low_hz) =
+            render_cue(AudioCue::ui_pitched(SoundEvent::HitConfirm, 0.92));
+        let (_, high_peak, high_step, high_hz) =
+            render_cue(AudioCue::ui_pitched(SoundEvent::HitConfirm, 1.75));
+        let (_, hs_peak, hs_step, hs_hz) =
+            render_cue(AudioCue::ui_pitched(SoundEvent::HitConfirm, 1.85));
+
+        assert!((0.15..=0.88).contains(&low_peak), "low peak={low_peak:.3}");
+        assert!(
+            (0.15..=0.88).contains(&high_peak),
+            "high peak={high_peak:.3}"
+        );
+        assert!((0.15..=0.88).contains(&hs_peak), "hs peak={hs_peak:.3}");
+        assert!(
+            low_step < 0.25 && high_step < 0.35 && hs_step < 0.38,
+            "pitched HitConfirm must stay smooth/click-free: steps=({low_step:.3}, {high_step:.3}, {hs_step:.3})"
+        );
+        assert!(
+            high_hz > low_hz * 1.45,
+            "1.75x HitConfirm zero-crossing frequency ({high_hz:.1} Hz) must be substantially higher than 0.92x ({low_hz:.1} Hz)"
+        );
+        assert!(
+            hs_hz > high_hz,
+            "1.85x headshot kill ({hs_hz:.1} Hz) must exceed 1.75x kill ({high_hz:.1} Hz)"
+        );
+
+        // 2. ShieldHit also respects pitch_mul cleanly across 0.92x .. 1.55x
+        let (_, sh_lo_peak, _, sh_lo_hz) =
+            render_cue(AudioCue::ui_pitched(SoundEvent::ShieldHit, 0.92));
+        let (_, sh_hi_peak, _, sh_hi_hz) =
+            render_cue(AudioCue::ui_pitched(SoundEvent::ShieldHit, 1.55));
+        assert!((0.15..=0.88).contains(&sh_lo_peak) && (0.15..=0.88).contains(&sh_hi_peak));
+        assert!(
+            sh_hi_hz > sh_lo_hz * 1.25,
+            "1.55x ShieldHit frequency ({sh_hi_hz:.1} Hz) must exceed 0.92x ({sh_lo_hz:.1} Hz)"
+        );
+
+        // 3. Extreme / NaN pitch_mul is safely clamped to [0.5, 2.2] (fallback 1.0 on NaN)
+        let mut clamp_synth = SynthState::new();
+        for &(raw, expected_lo, expected_hi) in &[
+            (0.1f32, 0.48f32, 0.52f32),
+            (9.9, 2.15, 2.25),
+            (f32::NAN, 0.98, 1.02),
+        ] {
+            clamp_synth.trigger_cue(AudioCue::ui_pitched(SoundEvent::CaptureComplete, raw));
+            let v = clamp_synth
+                .voices
+                .iter()
+                .find(|v| v.active && v.event == SoundEvent::CaptureComplete)
+                .expect("CaptureComplete voice should activate");
+            let pm = v.pitch_mul;
+            assert!(
+                (expected_lo..=expected_hi).contains(&pm),
+                "raw pitch_mul={raw} clamped to {pm:.3}, expected [{expected_lo}, {expected_hi}]"
+            );
+            let mut drain = vec![0.0f32; (SAMPLE_RATE * 0.7) as usize * 2];
+            clamp_synth.render_block(&mut drain);
+        }
+
+        // 4. Higher-pitched kill HitConfirm arriving in same frame after non-lethal hit bypasses cooldown
+        let mut cd_synth = SynthState::new();
+        cd_synth.trigger_cue(AudioCue::ui_pitched(SoundEvent::HitConfirm, 1.05));
+        cd_synth.trigger_cue(AudioCue::ui_pitched(SoundEvent::HitConfirm, 1.75));
+        assert!(
+            cd_synth
+                .voices
+                .iter()
+                .any(|v| v.active && v.event == SoundEvent::HitConfirm && v.pitch_mul > 1.65),
+            "finishing-blow 1.75x HitConfirm must bypass cooldown set by a lower-pitched hit"
         );
     }
 }

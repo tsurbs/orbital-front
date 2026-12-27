@@ -1155,6 +1155,7 @@ pub struct AudioCue {
     pub event: SoundEvent,
     pub gain: f32,
     pub pan: f32,
+    pub pitch_mul: f32,
 }
 
 impl AudioCue {
@@ -1164,12 +1165,38 @@ impl AudioCue {
             event,
             gain: 1.0,
             pan: 0.0,
+            pitch_mul: 1.0,
+        }
+    }
+
+    #[inline]
+    pub const fn ui_pitched(event: SoundEvent, pitch_mul: f32) -> Self {
+        Self {
+            event,
+            gain: 1.0,
+            pan: 0.0,
+            pitch_mul,
         }
     }
 
     #[inline]
     pub const fn spatial(event: SoundEvent, gain: f32, pan: f32) -> Self {
-        Self { event, gain, pan }
+        Self {
+            event,
+            gain,
+            pan,
+            pitch_mul: 1.0,
+        }
+    }
+
+    #[inline]
+    pub fn push_ui(out: &mut Vec<Self>, event: SoundEvent) {
+        Self::push_ui_pitched(out, event, 1.0);
+    }
+
+    #[inline(never)]
+    pub fn push_ui_pitched(out: &mut Vec<Self>, event: SoundEvent, pitch_mul: f32) {
+        out.push(Self::ui_pitched(event, pitch_mul));
     }
 }
 
