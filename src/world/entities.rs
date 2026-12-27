@@ -4,6 +4,7 @@ use crate::types::{Faction, InfantryClass, MeshId, SubsystemKind};
 
 pub const CAPITAL_SHIELD_MAX: f32 = 800.0;
 pub const CAPITAL_HULL_MAX: f32 = 2000.0;
+pub const MAX_SECONDARY_AMMO: i32 = 4;
 
 #[derive(Debug, Clone)]
 pub struct CommandPostState {
@@ -275,6 +276,8 @@ pub struct Trooper {
     pub jet_fuel: f32,
     pub walk_phase: f32,
     pub hit_flash: f32,
+    pub spawn_invuln_timer: f32,
+    pub resupply_timer: f32,
     // Movement feel & procedural animation state (PRD 008)
     pub legs_yaw: f32,
     pub recoil_timer: f32,
@@ -331,7 +334,7 @@ impl Trooper {
             overheated: false,
             fire_cooldown: 0.0,
             secondary_cooldown: 0.0,
-            ammo: 4,
+            ammo: MAX_SECONDARY_AMMO,
             dodge_timer: 0.0,
             dodge_dir: Vec3::ZERO,
             sprinting: false,
@@ -339,6 +342,8 @@ impl Trooper {
             jet_fuel: 1.0,
             walk_phase: 0.0,
             hit_flash: 0.0,
+            spawn_invuln_timer: 0.0,
+            resupply_timer: 0.0,
             legs_yaw: initial_yaw,
             recoil_timer: 0.0,
             muzzle_flash_timer: 0.0,
@@ -369,12 +374,8 @@ impl Trooper {
         self.weapon_heat = 0.0;
         self.overheated = false;
         self.fire_cooldown = 0.0;
-        self.ammo = match class {
-            InfantryClass::Trooper => 4,
-            InfantryClass::Heavy => 3,
-            InfantryClass::Marksman => 5,
-            InfantryClass::Engineer => 6,
-        };
+        self.ammo = MAX_SECONDARY_AMMO;
+        self.resupply_timer = 0.0;
     }
 
     #[inline]
@@ -419,7 +420,7 @@ impl Trooper {
 
     /// Applies damage to shields first, then health. Returns `(shield_hit, killed)`.
     pub fn take_damage(&mut self, amount: f32) -> (bool, bool) {
-        if !self.alive {
+        if !self.alive || self.spawn_invuln_timer > 0.0 {
             return (false, false);
         }
         self.shield_regen_delay = 3.2;

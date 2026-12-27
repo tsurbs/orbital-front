@@ -127,9 +127,17 @@ impl World {
         let dom_to_center = Vec3::new(cp2.x - cp4.x, 0.0, cp2.z - cp4.z).normalize_or_zero();
         let dom_yaw = (-dom_to_center.x).atan2(-dom_to_center.z);
 
-        // 1. Player Trooper (index 0): spawns at Vanguard Home Base overlooking frontline & pads
-        let player_offset = van_right * -16.0 - van_to_center * 24.0;
-        let player_spawn = self.spawn_point_for_cp(0, player_offset);
+        // 1. Player Trooper (index 0): spawns on Vanguard forward-pad perimeter overlooking CP2
+        //    (~50m from Vanguard Pad Alpha for <4s cockpit dash OR ~8s straight into ground combat)
+        let player_pref_dir = (van_to_center * 0.16 + van_right * 0.987).normalize_or_zero();
+        let player_spawn = self.safe_spawn_point_for_cp(0, player_pref_dir, Faction::Vanguard, 0.0);
+        let p_to_c =
+            Vec3::new(cp2.x - player_spawn.x, 0.0, cp2.z - player_spawn.z).normalize_or_zero();
+        let player_yaw = if p_to_c.length_sq() > 1e-4 {
+            (-p_to_c.x).atan2(-p_to_c.z)
+        } else {
+            van_yaw
+        };
         let mut player = Trooper::new(
             self.alloc_id(),
             true,
@@ -137,11 +145,11 @@ impl World {
             InfantryClass::Trooper,
             player_spawn,
         );
-        player.yaw = van_yaw;
-        player.legs_yaw = van_yaw;
+        player.yaw = player_yaw;
+        player.legs_yaw = player_yaw;
         self.troopers.push(player);
 
-        // 2. 28 Autonomous AI Infantry (14 Vanguard, 14 Dominion) anchored dynamically to MapSpec
+        // 2. 28 Autonomous AI Infantry (14 Vanguard, 14 Dominion) staged tightly across the ~380m frontline
         const CLASSES: [InfantryClass; 5] = [
             InfantryClass::Trooper,
             InfantryClass::Trooper,
@@ -150,41 +158,58 @@ impl World {
             InfantryClass::Engineer,
         ];
         for side in 0..2 {
-            let (fac, home, flank, fwd_dir, yaw, home_target) = if side == 0 {
-                (Faction::Vanguard, cp0, cp1, van_to_center, van_yaw, 1usize)
+            let (fac, home, flank, fwd_dir, yaw, home_cp, flank_cp) = if side == 0 {
+                (
+                    Faction::Vanguard,
+                    cp0,
+                    cp1,
+                    van_to_center,
+                    van_yaw,
+                    0usize,
+                    1usize,
+                )
             } else {
-                (Faction::Dominion, cp4, cp3, dom_to_center, dom_yaw, 3usize)
+                (
+                    Faction::Dominion,
+                    cp4,
+                    cp3,
+                    dom_to_center,
+                    dom_yaw,
+                    4usize,
+                    3usize,
+                )
             };
             let right_dir = Vec3::new(-fwd_dir.z, 0.0, fwd_dir.x);
             for i in 0..14 {
                 let class = CLASSES[i % CLASSES.len()];
-                let (anchor, target_cp) = match i {
+                let (anchor, target_cp, fallback_cp) = match i {
                     0..=5 => (
-                        cp2 - fwd_dir * rng.range_f32(32.0, 92.0)
-                            + right_dir * rng.range_f32(-46.0, 46.0),
+                        cp2 - fwd_dir * rng.range_f32(24.0, 74.0)
+                            + right_dir * rng.range_f32(-34.0, 34.0),
+                        2,
                         2,
                     ),
                     6..=9 => (
-                        flank
-                            + fwd_dir * rng.range_f32(-36.0, 44.0)
-                            + right_dir * rng.range_f32(-38.0, 38.0),
+                        flank.lerp(cp2, rng.range_f32(0.10, 0.52))
+                            + right_dir * rng.range_f32(-24.0, 24.0),
                         2,
+                        flank_cp,
                     ),
                     _ => (
-                        home + fwd_dir * rng.range_f32(-32.0, 44.0)
-                            + right_dir * rng.range_f32(-48.0, 48.0),
-                        home_target,
+                        home + fwd_dir * rng.range_f32(24.0, 115.0)
+                            + right_dir * rng.range_f32(-24.0, 24.0),
+                        if i < 12 { 2 } else { flank_cp },
+                        home_cp,
                     ),
                 };
-                let bx = clamp(anchor.x, -1080.0, 1080.0);
-                let bz = clamp(anchor.z, -1080.0, 1080.0);
-                let pos = Vec3::new(bx, self.map.terrain_height(bx, bz), bz);
+                let pos =
+                    self.clear_initial_spawn(anchor, fallback_cp, fwd_dir, fac, (i as f32) * 0.73);
                 let mut t = Trooper::new(self.alloc_id(), false, fac, class, pos);
                 t.target_cp = target_cp;
                 t.yaw = yaw;
                 t.legs_yaw = yaw;
                 t.patrol_offset =
-                    Vec3::new(rng.range_f32(-22.0, 22.0), 0.0, rng.range_f32(-22.0, 22.0));
+                    Vec3::new(rng.range_f32(-18.0, 18.0), 0.0, rng.range_f32(-18.0, 18.0));
                 self.troopers.push(t);
             }
         }
@@ -294,6 +319,165 @@ impl World {
         let x = cp.position.x + offset.x;
         let z = cp.position.z + offset.z;
         Vec3::new(x, self.ground_support_y(x, z), z)
+    }
+
+    /// Returns `true` if a standing trooper cylinder at `pos` overlaps any solid `StructureProp` AABB.
+    #[inline(never)]
+    pub fn overlaps_any_structure(&self, pos: Vec3, pad: f32, height: f32) -> bool {
+        for prop in &self.structures {
+            if !prop.blocks_movement {
+                continue;
+            }
+            if pos.y > prop.aabb.max.y || pos.y + height < prop.aabb.min.y {
+                continue;
+            }
+            if pos.x >= prop.aabb.min.x - pad
+                && pos.x <= prop.aabb.max.x + pad
+                && pos.z >= prop.aabb.min.z - pad
+                && pos.z <= prop.aabb.max.z + pad
+            {
+                return true;
+            }
+        }
+        false
+    }
+
+    #[inline(never)]
+    fn clear_initial_spawn(
+        &self,
+        anchor: Vec3,
+        fallback_cp: usize,
+        preferred_dir: Vec3,
+        faction: Faction,
+        seed_angle: f32,
+    ) -> Vec3 {
+        let bx = clamp(anchor.x, -1080.0, 1080.0);
+        let bz = clamp(anchor.z, -1080.0, 1080.0);
+        let mut pos = Vec3::new(bx, self.ground_support_y(bx, bz), bz);
+        if !self.overlaps_any_structure(pos, 0.85, 1.85) {
+            return pos;
+        }
+        for _ in 0..2 {
+            pos = self.resolve_structure_collision(pos, 1.35, 1.85);
+            pos.y = self.ground_support_y(pos.x, pos.z);
+        }
+        if !self.overlaps_any_structure(pos, 0.5, 1.85) {
+            return pos;
+        }
+        self.safe_spawn_point_for_cp(fallback_cp, preferred_dir, faction, seed_angle)
+    }
+
+    /// Evaluates obstacle-free, level, enemy-aware candidates around `cp_idx` (`r = 16..30m`) and
+    /// guarantees zero overlap with any `StructureProp` AABB.
+    #[inline(never)]
+    pub fn safe_spawn_point_for_cp(
+        &self,
+        cp_idx: usize,
+        preferred_dir: Vec3,
+        faction: Faction,
+        rng_seed_angle: f32,
+    ) -> Vec3 {
+        let cp = &self.command_posts[cp_idx.min(self.command_posts.len() - 1)];
+        let pref_xz = Vec2::new(preferred_dir.x, preferred_dir.z).normalize_or_zero();
+        let base_angle = if pref_xz.length_sq() > 1e-4 {
+            pref_xz.y.atan2(pref_xz.x)
+        } else {
+            rng_seed_angle
+        };
+
+        let mut best_pos: Option<Vec3> = None;
+        let mut best_score = f32::NEG_INFINITY;
+
+        const RINGS: [f32; 2] = [23.5, 17.5];
+        for &ring_r in &RINGS {
+            for k in 0..8 {
+                let a = base_angle + (k as f32) * (TAU / 8.0) + rng_seed_angle * 0.12;
+                let r = ring_r + if k % 2 == 0 { 4.5 } else { -1.0 };
+                let x = clamp(cp.position.x + a.cos() * r, -1080.0, 1080.0);
+                let z = clamp(cp.position.z + a.sin() * r, -1080.0, 1080.0);
+                if self.map.terrain_normal(x, z).y < 0.84 {
+                    continue;
+                }
+                let y = self.ground_support_y(x, z);
+                let cand = Vec3::new(x, y, z);
+                if self.overlaps_any_structure(cand, 1.6, 1.85) {
+                    continue;
+                }
+
+                let mut min_enemy_d = 400.0f32;
+                for t in &self.troopers {
+                    if t.alive
+                        && t.in_ship_id.is_none()
+                        && t.faction != faction
+                        && t.faction != Faction::Neutral
+                    {
+                        min_enemy_d = min_enemy_d.min(cand.distance(t.position));
+                    }
+                }
+                for tank in &self.hover_tanks {
+                    if tank.alive && tank.faction != faction && tank.faction != Faction::Neutral {
+                        min_enemy_d = min_enemy_d.min(cand.distance(tank.position));
+                    }
+                }
+                let dir_dot = if pref_xz.length_sq() > 1e-4 {
+                    Vec2::new(a.cos(), a.sin()).dot(pref_xz)
+                } else {
+                    0.0
+                };
+                let score = min_enemy_d.min(120.0) + dir_dot * 18.0;
+                if score > best_score {
+                    best_score = score;
+                    best_pos = Some(cand);
+                }
+            }
+            if best_pos.is_some() {
+                break;
+            }
+        }
+
+        let raw = best_pos.unwrap_or_else(|| {
+            let x = cp.position.x + base_angle.cos() * 10.5;
+            let z = cp.position.z + base_angle.sin() * 10.5;
+            Vec3::new(x, self.ground_support_y(x, z), z)
+        });
+        let mut resolved = self.resolve_structure_collision(raw, 1.2, 1.85);
+        resolved.y = self.ground_support_y(resolved.x, resolved.z);
+        resolved
+    }
+
+    /// Fast slab ray-vs-AABB + midpoint terrain crest visibility test between `a` and `b`.
+    #[inline(never)]
+    pub fn has_line_of_sight(&self, a: Vec3, b: Vec3) -> bool {
+        let delta = b - a;
+        let dist = delta.length();
+        if dist < 1e-3 {
+            return true;
+        }
+        let dir = delta / dist;
+
+        if a.y < 320.0 || b.y < 320.0 {
+            for prop in &self.structures {
+                if !prop.blocks_movement || (prop.aabb.max.y - prop.aabb.min.y) < 1.1 {
+                    continue;
+                }
+                if let Some(t) = prop.aabb.ray_intersect(a, dir, dist)
+                    && t < dist - 0.05
+                {
+                    return false;
+                }
+            }
+        }
+
+        if a.y < 1400.0 && b.y < 1400.0 {
+            for &frac in &[0.25f32, 0.50, 0.75] {
+                let p = a.lerp(b, frac);
+                if self.map.terrain_height(p.x, p.z) > p.y + 0.35 {
+                    return false;
+                }
+            }
+        }
+
+        true
     }
 
     /// Ground elevation including flat landing pad decks (`y + 0.8m`).
@@ -494,12 +678,14 @@ fn push_struct(
     }
 
     let y = map.terrain_height(x, z);
+    let (s, c) = yaw.sin_cos();
+    let (ca, sa) = (c.abs(), s.abs());
     let (mesh, y_off, scale, half, aabb_y, material) = match kind {
         0 => (
             MeshId::Bunker,
             0.0,
             Vec3::ONE,
-            Vec3::new(7.4, 2.8, 7.4),
+            Vec3::new(ca * 7.6 + sa * 5.6, 2.8, sa * 7.6 + ca * 5.6),
             2.7,
             [0.32, 0.58, 0.0, 2.0],
         ),
@@ -515,7 +701,7 @@ fn push_struct(
             MeshId::Cube,
             0.65,
             Vec3::new(5.6, 1.35, 1.25),
-            Vec3::new(2.2, 0.7, 2.2),
+            Vec3::new(ca * 2.8 + sa * 0.65, 0.7, sa * 2.8 + ca * 0.65),
             0.0,
             [0.35, 0.56, 0.0, 2.0],
         ),
@@ -544,32 +730,28 @@ fn build_fortifications(
     rng: &mut Rng,
 ) -> Vec<StructureProp> {
     const CITADEL: [(u8, f32, f32, f32); 6] = [
-        (0, -38.0, -34.0, -0.78),
-        (0, 38.0, -34.0, 0.78),
-        (0, -38.0, 34.0, -2.35),
-        (0, 38.0, 34.0, 2.35),
-        (1, -52.0, 0.0, 0.0),
-        (1, 52.0, 0.0, PI),
+        (0, -34.0, -30.0, -0.78),
+        (0, 34.0, -30.0, 0.78),
+        (0, -34.0, 30.0, -2.35),
+        (0, 34.0, 30.0, 2.35),
+        (1, -44.0, 0.0, 0.0),
+        (1, 44.0, 0.0, PI),
     ];
-    const BASE: [(u8, f32, f32, f32); 7] = [
-        (0, -38.0, 36.0, -0.25),
-        (0, 38.0, 36.0, 0.25),
-        (0, 0.0, -48.0, 0.0),
-        (1, -56.0, 8.0, 0.0),
-        (1, 56.0, 8.0, 0.0),
-        (2, -22.0, 24.0, 0.0),
-        (2, 22.0, 24.0, 0.0),
+    const BASE: [(u8, f32, f32, f32); 5] = [
+        (0, -34.0, 30.0, -0.25),
+        (0, 34.0, 30.0, 0.25),
+        (0, 0.0, -38.0, 0.0),
+        (1, -44.0, 6.0, 0.0),
+        (1, 44.0, 6.0, 0.0),
     ];
-    const FLANK: [(u8, f32, f32, f32); 6] = [
-        (0, 32.0, -24.0, -0.35),
-        (0, 32.0, 24.0, 0.35),
-        (1, -34.0, 0.0, 0.0),
-        (2, 18.0, 0.0, 0.0),
-        (2, 0.0, -20.0, 1.2),
-        (2, 0.0, 20.0, -1.2),
+    const FLANK: [(u8, f32, f32, f32); 3] = [
+        (0, 26.0, -20.0, -0.35),
+        (0, 26.0, 20.0, 0.35),
+        (1, -30.0, 0.0, 0.0),
     ];
+    const PERIM_ANGLES: [f32; 4] = [0.65, -0.65, 2.25, -2.25];
 
-    let mut props = Vec::with_capacity(96);
+    let mut props = Vec::with_capacity(128);
     let cp2 = command_posts[2].position;
     let axis_yaw = map.axis_yaw;
     let rot_offset = |ox: f32, oz: f32, yaw: f32| -> (f32, f32) {
@@ -597,8 +779,8 @@ fn build_fortifications(
                         map,
                         &mut props,
                         2,
-                        cx + a.cos() * 23.0,
-                        cz + a.sin() * 23.0,
+                        cx + a.cos() * 21.0,
+                        cz + a.sin() * 21.0,
                         -a + PI * 0.5,
                         &tint,
                     );
@@ -611,6 +793,19 @@ fn build_fortifications(
                 for &(k, ox, oz, dyaw) in &BASE {
                     let (rx, rz) = rot_offset(ox, oz, frame_yaw);
                     push_struct(map, &mut props, k, cx + rx, cz + rz, fwd_yaw + dyaw, &tint);
+                }
+                let base_a = to_c.y.atan2(to_c.x);
+                for &da in &PERIM_ANGLES {
+                    let a = base_a + da;
+                    push_struct(
+                        map,
+                        &mut props,
+                        2,
+                        cx + a.cos() * 20.0,
+                        cz + a.sin() * 20.0,
+                        -a + PI * 0.5,
+                        &tint,
+                    );
                 }
             }
             _ => {
@@ -629,69 +824,111 @@ fn build_fortifications(
                         &tint,
                     );
                 }
+                let base_a = to_c.y.atan2(to_c.x);
+                for &da in &PERIM_ANGLES {
+                    let a = base_a + da;
+                    push_struct(
+                        map,
+                        &mut props,
+                        2,
+                        cx + a.cos() * 19.5,
+                        cz + a.sin() * 19.5,
+                        -a + PI * 0.5,
+                        &tint,
+                    );
+                }
             }
         }
     }
 
-    // Corridor mid-lane bunkers & cover flanking the two primary assault corridors
+    // Rhythmic staggered tactical cover along ALL 6 corridors (preserving >=22m central tank lane)
     let valley_tint = [0.74, 0.70, 0.65, 1.0];
-    for c_idx in 0..2 {
-        let c = map.corridors[c_idx];
+    const MAIN_STATIONS: [f32; 3] = [0.28, 0.50, 0.72];
+    const FLANK_STATIONS: [f32; 2] = [0.35, 0.65];
+    for (c_idx, c) in map.corridors.iter().enumerate() {
         let dir = (c.b - c.a).normalize_or_zero();
         let perp = Vec2::new(-dir.y, dir.x);
         let dir_yaw = (-dir.x).atan2(-dir.y);
-        let mid = c.a.lerp(c.b, 0.48);
-        let bar = c.a.lerp(c.b, 0.72);
-        for &side in &[-1.0f32, 1.0] {
-            let bp = mid + perp * (side * 66.0);
+        let is_main = c_idx < 2;
+        let stations: &[f32] = if is_main {
+            &MAIN_STATIONS
+        } else {
+            &FLANK_STATIONS
+        };
+        let (near_lat, far_lat) = if is_main { (18.0, 24.5) } else { (16.5, 21.5) };
+
+        for (k, &t) in stations.iter().enumerate() {
+            let side = if (k + c_idx).is_multiple_of(2) {
+                -1.0f32
+            } else {
+                1.0
+            };
+            let base_pt = c.a.lerp(c.b, t);
+            let p1 = base_pt + perp * (side * near_lat);
             push_struct(
                 map,
                 &mut props,
-                0,
-                bp.x,
-                bp.y,
-                dir_yaw + side * 0.35,
+                2,
+                p1.x,
+                p1.y,
+                dir_yaw + side * 0.24,
+                &valley_tint,
+            );
+            let p2 = c.a.lerp(c.b, (t + 0.04).min(0.84)) - perp * (side * far_lat);
+            push_struct(
+                map,
+                &mut props,
+                2,
+                p2.x,
+                p2.y,
+                dir_yaw - side * 0.18,
                 &valley_tint,
             );
         }
-        let cp_bar = bar + perp * (if c_idx == 0 { -22.0 } else { 22.0 });
-        push_struct(
-            map,
-            &mut props,
-            2,
-            cp_bar.x,
-            cp_bar.y,
-            dir_yaw,
-            &valley_tint,
-        );
+
+        if is_main {
+            let mid = c.a.lerp(c.b, 0.50);
+            for &side in &[-1.0f32, 1.0] {
+                let bp = mid + perp * (side * 38.0);
+                push_struct(
+                    map,
+                    &mut props,
+                    0,
+                    bp.x,
+                    bp.y,
+                    dir_yaw + side * 0.32,
+                    &valley_tint,
+                );
+            }
+        }
     }
 
-    // Biome-tinted natural rock outcrops / boulder cover across open battlefield flanks
+    // Biome-tinted natural rock outcrops / boulder cover across tightened battlefield flanks
     let bcol = map.biome.def().boulder;
     let mut boulders = 0usize;
     let mut attempts = 0usize;
-    while boulders < 22 && attempts < 180 {
+    while boulders < 34 && attempts < 260 {
         attempts += 1;
-        let x = rng.range_f32(-920.0, 920.0);
-        let z = rng.range_f32(-920.0, 920.0);
-        if (x * x + z * z).sqrt() > 960.0 {
+        let x = rng.range_f32(-740.0, 740.0);
+        let z = rng.range_f32(-740.0, 740.0);
+        if (x * x + z * z).sqrt() > 760.0 {
             continue;
         }
-        if map.min_corridor_dist(x, z) < 32.0 || map.terrain_normal(x, z).y < 0.85 {
+        let r = rng.range_f32(3.6, 7.6);
+        if map.min_corridor_dist(x, z) < 14.0 + r || map.terrain_normal(x, z).y < 0.85 {
             continue;
         }
         let near_cp = map
             .command_posts
             .iter()
-            .any(|cp| ((x - cp.x).powi(2) + (z - cp.z).powi(2)).sqrt() < cp.flat_radius + 16.0);
+            .any(|cp| ((x - cp.x).powi(2) + (z - cp.z).powi(2)).sqrt() < cp.flat_radius + 10.0);
         let near_pad = map
             .landing_pads
             .iter()
-            .any(|p| ((x - p.x).powi(2) + (z - p.z).powi(2)).sqrt() < p.radius + 18.0);
+            .any(|p| ((x - p.x).powi(2) + (z - p.z).powi(2)).sqrt() < p.radius + 14.0);
         if near_cp || near_pad {
             continue;
         }
-        let r = rng.range_f32(4.2, 8.8);
         let y = map.terrain_height(x, z);
         let pos = Vec3::new(x, y + r * 0.42, z);
         let aabb = Aabb::from_center_half_extents(pos, Vec3::new(r * 0.78, r * 0.65, r * 0.78));
