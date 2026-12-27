@@ -1432,9 +1432,9 @@ fn draw_world_markers(b: &mut HudBuilder<'_>, hud: &HudState, camera_eye: Vec3) 
             }
             if in_cruiser_on_foot {
                 if sub.destroyed {
-                    b.fmt_buf("$ REPAIR", &[], sub.kind.core_label());
+                    b.fmt_buf("~s REPAIR", &[], sub.kind.core_label());
                 } else {
-                    b.fmt_buf("$ ~00%", &[hp_frac * 100.0], sub.kind.core_label());
+                    b.fmt_buf("~s ~00%", &[hp_frac * 100.0], sub.kind.core_label());
                 }
                 let lbl_col = if sub.faction == Faction::Vanguard && hp_frac < 0.99 {
                     ALLY_TEAL
