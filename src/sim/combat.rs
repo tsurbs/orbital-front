@@ -849,8 +849,7 @@ fn detonate_splash(
             let victim_pos = t.position;
             let victim_fac = t.faction;
             let was_protected = t.spawn_invuln_timer > 0.0;
-            let (shield_hit, killed) =
-                t.take_damage_with_shield_mul(dmg, proj.shield_multiplier());
+            let (shield_hit, killed) = t.take_damage_with_shield_mul(dmg, proj.shield_multiplier());
             if !was_protected {
                 if is_player_victim {
                     state.on_player_damaged(0.35, center - victim_pos, shield_hit);

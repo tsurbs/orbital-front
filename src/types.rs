@@ -1425,10 +1425,8 @@ mod tests {
                 for j in (i + 1)..6 {
                     let a = layout.class_cards[i];
                     let b = layout.class_cards[j];
-                    let overlap = a.x < b.x + b.w
-                        && a.x + a.w > b.x
-                        && a.y < b.y + b.h
-                        && a.y + a.h > b.y;
+                    let overlap =
+                        a.x < b.x + b.w && a.x + a.w > b.x && a.y < b.y + b.h && a.y + a.h > b.y;
                     assert!(!overlap, "class cards {i} and {j} must not overlap");
                 }
             }
