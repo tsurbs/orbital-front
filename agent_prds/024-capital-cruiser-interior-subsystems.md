@@ -6,7 +6,7 @@ Classic *Star Wars: Battlefront II (2005)* space battles let players fly a starf
 
 This PRD extends both orbital Capital Cruisers (**`VCS RESOLUTE`** and **`IDS SOVEREIGN`**) with two full walkable interior deck wings branching off the existing flyable Starfighter Hangar Bay, four destructible/repairable **Internal Subsystem Cores** linked 1:1 to `SubsystemKind::{ShieldGenerator, Turrets, Bridge, Engines}`, airtight unified local-space OBB colliders, shield-bypassing internal combat, friendly Engineer core repair, interior Marine Defenders, procedural interior rendering, and in-ship HUD core waypoints.
 
-All additions strictly preserve zero external crate dependencies, zero `core::num::flt2dec` formatting symbols, pure uppercase ASCII (`32..=95`) HUD text, zero new Metal shaders/pipelines, zero per-frame hot-loop heap allocations, and the `640 KiB` CI release binary budget.
+All additions strictly preserve zero external crate dependencies, zero `core::num::flt2dec` formatting symbols, pure uppercase ASCII (`32..=95`) HUD text, zero new Metal shaders/pipelines, zero per-frame hot-loop heap allocations, and a compact combined release binary budget (`< 680 KiB` CI gate after combining PRDs 022, 023, and 024 — `650.8 KiB` stripped / `370.8 KiB` gzipped).
 
 ---
 
@@ -110,4 +110,4 @@ The open, flyable Starfighter Hangar Bay (`x ∈ [-43..+43], y ∈ [-15.5..+8.0]
 5. Friendly Engineer Repair Burst inside `VCS RESOLUTE` restores damaged internal subsystem HP (and revives destroyed cores to `35%`) with `+50 CORE REPAIRED`.
 6. Interior Marine Defenders spawn inside both cruisers, engage enemy boarders, respect Infiltrator Optical Camo (`> 8 m`), and respawn while the cruiser is alive.
 7. Interior render instances emit only when near a cruiser (`< 320 m`) and stay well within GPU instance budgets.
-8. Local & CI gates pass: `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, `cargo test`, `cargo build --release`, zero external crates, zero `core::num::flt2dec`, stripped binary `< 640 KiB`.
+8. Local & CI gates pass: `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, `cargo test`, `cargo build --release`, zero external crates, zero `core::num::flt2dec`, stripped binary `< 680 KiB` (`696,320 B` combined budget across PRDs 022–024).

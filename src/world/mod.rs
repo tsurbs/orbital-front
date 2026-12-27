@@ -244,6 +244,7 @@ impl World {
                 let mut m = Trooper::new(self.alloc_id(), false, ship_fac, cls, wpos);
                 m.cruiser_home = Some(ci);
                 m.on_cruiser_hangar = Some(ci);
+                m.ai_state = InfantryAiState::CapturePost;
                 m.target_cp = slot_i;
                 self.troopers.push(m);
             }

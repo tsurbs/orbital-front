@@ -3610,6 +3610,11 @@ fn step_cruiser_marines(
             t.velocity = mv.velocity;
             t.grounded = mv.grounded;
             t.on_cruiser_hangar = mv.on_cruiser_hangar.or(Some(ci));
+            t.ai_state = if target.is_some() {
+                crate::world::InfantryAiState::EngageTarget
+            } else {
+                crate::world::InfantryAiState::CapturePost
+            };
             t.yaw = next_yaw;
             t.pitch = next_pitch;
             t.walk_phase += Vec2::new(mv.velocity.x, mv.velocity.z).length() * dt * 1.15;
