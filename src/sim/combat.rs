@@ -252,8 +252,12 @@ pub fn step_projectiles_and_explosions(dt: f32, world: &mut World, state: &mut M
         proj.ttl -= dt;
         if proj.ttl <= 0.0 {
             if proj.splash_radius > 0.0
-                && (matches!(proj.kind, ProjectileKind::Grenade | ProjectileKind::Missile)
-                    || proj.is_arc_mortar())
+                && (matches!(
+                    proj.kind,
+                    ProjectileKind::Grenade
+                        | ProjectileKind::Missile
+                        | ProjectileKind::ProtonTorpedo
+                ) || proj.is_arc_mortar())
             {
                 detonate_splash(
                     world,
@@ -275,11 +279,14 @@ pub fn step_projectiles_and_explosions(dt: f32, world: &mut World, state: &mut M
             proj.velocity.y -= grav * dt;
         }
 
-        // Calibrated angularly-clamped homing guidance for locked missiles & rockets (PRD 032)
+        // Calibrated angularly-clamped homing guidance for locked missiles, torpedoes & rockets (PRD 032 / PRD 040)
         if proj.homing_target.is_some()
             && matches!(
                 proj.kind,
-                ProjectileKind::Missile | ProjectileKind::Rocket | ProjectileKind::EmpRocket
+                ProjectileKind::Missile
+                    | ProjectileKind::ProtonTorpedo
+                    | ProjectileKind::Rocket
+                    | ProjectileKind::EmpRocket
             )
         {
             steer_homing_projectile(&mut proj, dt, world);
@@ -924,7 +931,8 @@ fn try_bounce_weapon_shot(
 fn steer_homing_projectile(proj: &mut crate::world::Projectile, dt: f32, world: &World) {
     let max_turn_rate = match proj.kind {
         ProjectileKind::Missile => 1.45, // ~83 deg/s: realistic curve, dodgeable by barrel roll
-        ProjectileKind::Rocket => 1.25,  // ~72 deg/s: Heavy AV Rocket calibrated tracking
+        ProjectileKind::ProtonTorpedo => crate::sim::vehicle_specs::PROTON_TORPEDO_HOMING_TURN_RATE, // ~54 deg/s: heavier anti-capital/anti-tank homing
+        ProjectileKind::Rocket => 1.25, // ~72 deg/s: Heavy AV Rocket calibrated tracking
         ProjectileKind::EmpRocket => 1.65, // ~95 deg/s: Jet EMP Micro-Rocket agile tracking
         _ => return,
     };

@@ -2904,9 +2904,17 @@ fn draw_status_cluster(b: &mut HudBuilder<'_>, hud: &HudState, accent: u32) {
         py + 8.0,
         accent,
         if hud.in_ship {
-            "STARFIGHTER"
+            if hud.weapon_name.is_empty() {
+                "STARFIGHTER"
+            } else {
+                hud.weapon_name
+            }
         } else if hud.in_tank {
-            "HOVER TANK"
+            if hud.weapon_name.is_empty() {
+                "HOVER TANK"
+            } else {
+                hud.weapon_name
+            }
         } else {
             hud.player_class.name()
         },
@@ -3005,7 +3013,11 @@ fn draw_status_cluster(b: &mut HudBuilder<'_>, hud: &HudState, accent: u32) {
             b.boost_col(hud),
             hud.boost,
             hud.ammo.max(0) as f32,
-            "MSL ~00",
+            if hud.secondary_name == "PROTON TORPEDO" {
+                "TRP ~00"
+            } else {
+                "MSL ~00"
+            },
         )
     } else if hud.in_tank {
         ("BST", b.boost_col(hud), hud.boost, -1.0, "~00%")
@@ -3071,7 +3083,11 @@ fn draw_status_cluster(b: &mut HudBuilder<'_>, hud: &HudState, accent: u32) {
                 px + 271.0,
                 ord_y + 3.5,
                 TEXT_MUTED,
-                "HEAVY",
+                if hud.secondary_name.is_empty() {
+                    "HEAVY"
+                } else {
+                    hud.secondary_name
+                },
                 S10 | ALIGN_RIGHT,
             );
         } else {

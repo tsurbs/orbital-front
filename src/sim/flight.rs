@@ -319,6 +319,12 @@ pub fn step_player_starfighter(
 
     let mut fire_lasers = false;
     let mut fire_missile = false;
+    let stats = super::vehicle_specs::effective_fighter_stats(
+        world.starfighters[ship_idx].class,
+        world.starfighters[ship_idx].chassis_faction,
+    );
+    let desired_yaw_rate = clamp(desired_yaw_rate * stats.turn_mul, -5.8, 5.8);
+    let desired_pitch_rate = clamp(desired_pitch_rate * stats.turn_mul, -5.2, 5.2);
 
     let (pre_pos, post_vel, post_rot) = {
         let ship = &mut world.starfighters[ship_idx];
@@ -331,7 +337,7 @@ pub fn step_player_starfighter(
         if ship.shield_regen_delay > 0.0 {
             ship.shield_regen_delay -= dt;
         } else if ship.shield < ship.max_shield {
-            ship.shield = (ship.shield + 22.0 * dt).min(ship.max_shield);
+            ship.shield = (ship.shield + stats.shield_regen_rate * dt).min(ship.max_shield);
         }
 
         // Smooth weapon heat cooling
@@ -341,17 +347,17 @@ pub fn step_player_starfighter(
             ship.overheated = false;
         }
 
-        // Critically damped angular velocity smoothing
+        // Critically damped angular velocity smoothing scaled by class & faction turn doctrine
         let yaw_resp = if desired_yaw_rate.abs() > 0.02 {
             18.0
         } else {
             12.0
-        };
+        } * stats.turn_mul;
         let pitch_resp = if desired_pitch_rate.abs() > 0.02 {
             18.0
         } else {
             12.0
-        };
+        } * stats.turn_mul;
         ship.yaw_rate = damp(ship.yaw_rate, desired_yaw_rate, yaw_resp, dt);
         ship.pitch_rate = damp(ship.pitch_rate, desired_pitch_rate, pitch_resp, dt);
 
@@ -438,7 +444,7 @@ pub fn step_player_starfighter(
             // Auto-spool throttle immediately even from hover/parked!
             ship.throttle = clamp(ship.throttle.max(0.75) + 0.85 * dt, 0.75, 1.0);
             ship.boosting = true;
-            ship.boost = (ship.boost - 0.082 * dt).max(0.0);
+            ship.boost = (ship.boost - 0.082 * stats.boost_drain_mul * dt).max(0.0);
         } else {
             ship.boosting = false;
             ship.boost = (ship.boost + 0.22 * dt).min(1.0);
@@ -475,9 +481,9 @@ pub fn step_player_starfighter(
             165.0
         } else {
             145.0
-        };
+        } * stats.speed_mul;
         let target_speed = if ship.boosting {
-            380.0
+            380.0 * stats.speed_mul
         } else {
             ship.throttle * max_cruise
         };
@@ -506,21 +512,21 @@ pub fn step_player_starfighter(
             ship.velocity.y = damp(ship.velocity.y, 0.0, 6.5, dt);
         }
 
-        // Primary twin converging lasers (LMB or clickless F)
+        // Primary twin converging lasers (LMB or clickless F) scaled by class & faction doctrine
         if input.primary_fire_down() && !ship.overheated && ship.fire_cooldown <= 0.0 {
             fire_lasers = true;
-            ship.fire_cooldown = 0.13;
+            ship.fire_cooldown = stats.laser_cd;
             ship.muzzle_flash_timer = 0.055;
-            ship.weapon_heat = (ship.weapon_heat + 0.075).min(1.0);
+            ship.weapon_heat = (ship.weapon_heat + stats.laser_heat).min(1.0);
             if ship.weapon_heat >= 0.99 {
                 ship.overheated = true;
             }
         }
 
-        // Secondary concussion missiles (RMB or clickless Q/G); homing strictly requires full [X] lock!
+        // Secondary ordnance (RMB or clickless Q/G): Concussion Missile or Twin Proton Torpedo Salvo!
         if input.secondary_missile_pressed() && ship.missile_cooldown <= 0.0 {
             fire_missile = true;
-            ship.missile_cooldown = 3.0;
+            ship.missile_cooldown = stats.ordnance_cd;
         }
         (ship.position, ship.velocity, ship.rotation)
     };
@@ -630,15 +636,20 @@ pub fn step_player_starfighter(
         } else {
             [1.0, 0.28, 0.22, 1.0]
         };
-        for &wing in &[-3.8f32, 3.8] {
+        let wing_x = 3.8 * stats.hull_scale[0];
+        for &wing in &[-wing_x, wing_x] {
             let muzzle = ship_pos + ship_right * wing + ship_fwd * 5.2;
             let aim_dir = (convergence_point - muzzle).normalize_or_zero();
             spawn_ship_proj(
                 world,
                 muzzle,
-                aim_dir * 640.0,
+                aim_dir * stats.laser_speed,
                 ship_fac,
-                false,
+                ProjectileKind::FighterLaser,
+                stats.laser_dmg,
+                2.5,
+                1.9,
+                Vec3::new(1.0, 1.0, 2.2),
                 &color,
                 None,
             );
@@ -654,49 +665,67 @@ pub fn step_player_starfighter(
         } else {
             None
         };
-        let muzzle = ship_pos + ship_fwd * 5.5 - ship_rot.up() * 1.1;
-        spawn_ship_proj(
-            world,
-            muzzle,
-            ship_fwd * 290.0 + ship_vel * 0.35,
-            ship_fac,
-            true,
-            &[1.0, 0.76, 0.22, 1.0],
-            lock,
-        );
+        if stats.ordnance_is_torpedo {
+            // Bomber Twin Proton Torpedo Salvo (2.0x anti-armor vs cruiser subsystems, turrets & tanks!)
+            let pod_x = 3.55 * stats.hull_scale[0];
+            for &side in &[-pod_x, pod_x] {
+                let muzzle = ship_pos + ship_right * side + ship_fwd * 3.8 - ship_rot.up() * 0.95;
+                let dir = if let Some(tp) = locked_target_pos(world, lock) {
+                    (tp - muzzle).normalize_or_zero()
+                } else {
+                    ship_fwd
+                };
+                spawn_ship_proj(
+                    world,
+                    muzzle,
+                    dir * stats.ordnance_speed + ship_vel * 0.30,
+                    ship_fac,
+                    ProjectileKind::ProtonTorpedo,
+                    stats.ordnance_dmg,
+                    stats.ordnance_splash,
+                    6.0,
+                    Vec3::new(1.25, 1.25, 2.80),
+                    &[1.0, 0.58, 0.14, 1.0],
+                    lock,
+                );
+            }
+        } else {
+            let muzzle = ship_pos + ship_fwd * 5.5 - ship_rot.up() * 1.1;
+            spawn_ship_proj(
+                world,
+                muzzle,
+                ship_fwd * stats.ordnance_speed + ship_vel * 0.35,
+                ship_fac,
+                ProjectileKind::Missile,
+                stats.ordnance_dmg,
+                stats.ordnance_splash,
+                4.5,
+                Vec3::new(1.35, 1.35, 2.6),
+                &[1.0, 0.76, 0.22, 1.0],
+                lock,
+            );
+        }
         AudioCue::push_ui(sounds, SoundEvent::MissileLaunch);
     }
 
     prompt
 }
 
+#[allow(clippy::too_many_arguments)]
 #[inline(never)]
 fn spawn_ship_proj(
     world: &mut World,
     position: Vec3,
     velocity: Vec3,
     faction: Faction,
-    is_missile: bool,
+    kind: ProjectileKind,
+    damage: f32,
+    splash_radius: f32,
+    ttl: f32,
+    scale: Vec3,
     color: &[f32; 4],
     homing_target: Option<LockTarget>,
 ) {
-    let (kind, damage, splash_radius, ttl, scale) = if is_missile {
-        (
-            ProjectileKind::Missile,
-            180.0,
-            16.0,
-            4.5,
-            Vec3::new(1.35, 1.35, 2.6),
-        )
-    } else {
-        (
-            ProjectileKind::FighterLaser,
-            34.0,
-            2.5,
-            1.9,
-            Vec3::new(1.0, 1.0, 2.2),
-        )
-    };
     world.spawn_projectile(Projectile {
         position,
         origin: position,
@@ -1301,15 +1330,11 @@ pub const fn subsystem_target_name(faction: Faction, kind: SubsystemKind) -> &'s
 }
 
 pub const fn vehicle_target_name(is_ship: bool, faction: Faction) -> &'static str {
-    const NAMES: [[&str; 3]; 2] = [
-        ["VANGUARD HOVER TANK", "DOMINION HOVER TANK", "HOVER TANK"],
-        [
-            "VANGUARD STARFIGHTER",
-            "DOMINION INTERCEPTOR",
-            "STARFIGHTER",
-        ],
-    ];
-    NAMES[is_ship as usize][faction as usize]
+    if is_ship {
+        super::vehicle_specs::fighter_display_name(crate::world::FighterClass::Striker, faction)
+    } else {
+        super::vehicle_specs::tank_display_name(faction)
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1359,7 +1384,7 @@ pub fn compute_locked_target_info_for(
                 &origin_vel,
                 &other.position,
                 &other.velocity,
-                vehicle_target_name(true, other.faction),
+                super::vehicle_specs::fighter_display_name(other.class, other.chassis_faction),
                 other.faction,
                 &[
                     other.health,
@@ -1446,7 +1471,7 @@ pub fn compute_locked_target_info_for(
                 &origin_vel,
                 &tpos,
                 &tank.velocity,
-                vehicle_target_name(false, tank.faction),
+                super::vehicle_specs::tank_display_name(tank.chassis_faction),
                 tank.faction,
                 &[tank.health, tank.max_health, tank.shield, tank.max_shield],
                 false,

@@ -297,7 +297,8 @@ impl World {
             }
         }
 
-        // 3. Parked flyable starfighters on all 6 ground Landing Pads (facing inward toward focal CP)
+        // 3. Parked flyable starfighters on all 6 ground Landing Pads (class mix per faction)
+        let mut fac_pad_counts = [0usize; 3];
         for pad_idx in 0..self.landing_pads.len() {
             let pad_pos = self.landing_pads[pad_idx].position;
             let owner_cp = self.landing_pads[pad_idx]
@@ -305,14 +306,18 @@ impl World {
                 .owner_cp
                 .min(cp_count.saturating_sub(1));
             let faction = self.command_posts[owner_cp].owner;
+            let per_fac_idx = fac_pad_counts[faction as usize];
+            fac_pad_counts[faction as usize] += 1;
+            let fclass = crate::sim::vehicle_specs::pad_fighter_class(faction, per_fac_idx);
             let to_center =
                 Vec3::new(cp_mid.x - pad_pos.x, 0.0, cp_mid.z - pad_pos.z).normalize_or_zero();
             let rot = Quat::looking_to(to_center, Vec3::Y);
             let ship_pos = pad_pos + Vec3::new(0.0, 2.4, 0.0);
             let id = self.alloc_id();
-            self.starfighters.push(Starfighter::new_parked(
+            self.starfighters.push(Starfighter::new_parked_classed(
                 id,
                 faction,
+                fclass,
                 ship_pos,
                 rot,
                 Some(pad_idx),
@@ -321,29 +326,42 @@ impl World {
         }
 
         // 3b. Parked flyable starfighters inside Indoor Base Launch Hangar Bays (facing straight out!)
+        let mut bay_fac_counts = [0usize; 3];
         for bay_idx in 0..self.arch.hangar_bays.len() {
             let Some(bay) = self.arch.hangar_bays[bay_idx] else {
                 continue;
             };
+            let per_fac_idx = bay_fac_counts[bay.faction as usize];
+            bay_fac_counts[bay.faction as usize] += 1;
+            let fclass = crate::sim::vehicle_specs::pad_fighter_class(bay.faction, per_fac_idx);
             let rot = Quat::looking_to(bay.launch_dir, Vec3::Y);
             let id = self.alloc_id();
-            let mut ship =
-                Starfighter::new_parked(id, bay.faction, bay.ship_spawn, rot, None, None);
+            let mut ship = Starfighter::new_parked_classed(
+                id,
+                bay.faction,
+                fclass,
+                bay.ship_spawn,
+                rot,
+                None,
+                None,
+            );
             ship.home_indoor_bay = Some(bay_idx);
             self.starfighters.push(ship);
         }
 
         // Also place 1 parked flyable starfighter inside each Capital Cruiser's open hangar bay,
-        // facing straight out the wide-open Starboard (`+X`) hangar exit!
+        // facing straight out the wide-open Starboard (`+X`) hangar exit (Vanguard Bomber / Dominion Interceptor)!
         for ship_idx in 0..self.capital_ships.len() {
             let faction = self.capital_ships[ship_idx].faction;
+            let fclass = crate::sim::vehicle_specs::cruiser_hangar_fighter_class(faction);
             let pos = self.capital_ships[ship_idx].hangar_center_world();
             let exit_dir = self.capital_ships[ship_idx].rotation.right();
             let rot = Quat::looking_to(exit_dir, Vec3::Y);
             let id = self.alloc_id();
-            self.starfighters.push(Starfighter::new_parked(
+            self.starfighters.push(Starfighter::new_parked_classed(
                 id,
                 faction,
+                fclass,
                 pos,
                 rot,
                 None,
@@ -365,6 +383,7 @@ impl World {
                     2 | 3 => FighterAiRole::CruiserAssault,
                     _ => FighterAiRole::GroundStrafe,
                 };
+                let fclass = crate::sim::vehicle_specs::ai_role_fighter_class(role, i);
                 let angle = (i as f32) * (TAU / 6.0) + (f_idx as f32) * 0.55;
                 let pos = match role {
                     FighterAiRole::OrbitalDogfight | FighterAiRole::CruiserAssault => {
@@ -393,8 +412,8 @@ impl World {
                     _ => van_home_cp,
                 };
                 let id = self.alloc_id();
-                self.starfighters.push(Starfighter::new_ai(
-                    id, faction, pos, role, angle, strafe_cp,
+                self.starfighters.push(Starfighter::new_ai_classed(
+                    id, faction, fclass, pos, role, angle, strafe_cp,
                 ));
             }
         }

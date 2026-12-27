@@ -1113,6 +1113,7 @@ impl AiController {
             let (
                 alive,
                 faction,
+                chassis_faction,
                 phase,
                 pos,
                 cur_yaw,
@@ -1130,6 +1131,7 @@ impl AiController {
                     (
                         false,
                         tank.chassis_faction,
+                        tank.chassis_faction,
                         0.0,
                         Vec3::ZERO,
                         0.0,
@@ -1142,6 +1144,7 @@ impl AiController {
                         0.0,
                     )
                 } else {
+                    let tspec = crate::sim::vehicle_specs::tank_spec(tank.chassis_faction);
                     tank.fire_cooldown = (tank.fire_cooldown - dt).max(0.0);
                     tank.hit_flash = (tank.hit_flash - dt).max(0.0);
                     tank.recoil_timer = (tank.recoil_timer - dt).max(0.0);
@@ -1152,11 +1155,13 @@ impl AiController {
                     if tank.shield_regen_delay > 0.0 {
                         tank.shield_regen_delay -= dt;
                     } else if tank.shield < tank.max_shield {
-                        tank.shield = (tank.shield + 14.0 * dt).min(tank.max_shield);
+                        tank.shield =
+                            (tank.shield + tspec.shield_regen_rate * dt).min(tank.max_shield);
                     }
                     (
                         true,
                         tank.faction,
+                        tank.chassis_faction,
                         tank.patrol_phase,
                         tank.position,
                         tank.yaw,
@@ -1383,9 +1388,10 @@ impl AiController {
                 (final_dir, spd, yaw_t)
             };
 
+            let tspec = crate::sim::vehicle_specs::tank_spec(chassis_faction);
             let yaw_diff = wrap_angle(desired_yaw - cur_yaw);
-            let new_yaw = cur_yaw + yaw_diff * clamp(dt * 3.4, 0.0, 1.0);
-            let vel = steer_dir * drive_speed;
+            let new_yaw = cur_yaw + yaw_diff * clamp(dt * 3.4 * tspec.turn_rate_mul, 0.0, 1.0);
+            let vel = steer_dir * (drive_speed * tspec.speed_mul);
             let mv = crate::physics::move_and_slide_tank(world, idx, pos, vel, new_yaw, dt, 1080.0);
             let next_pos = mv.position;
             let vel = mv.velocity;
@@ -1549,8 +1555,12 @@ impl AiController {
             if let Some((target_pos, dist)) = best_target {
                 let to_t =
                     (target_pos - (next_pos + Vec3::new(0.0, 2.35, 0.0))).normalize_or_zero();
-                tank.turret_yaw = (-to_t.x).atan2(-to_t.z);
-                tank.turret_pitch = clamp(to_t.y.asin(), -0.22, 0.48);
+                let desired_tyaw = (-to_t.x).atan2(-to_t.z);
+                let desired_tpitch = clamp(to_t.y.asin(), -0.22, 0.48);
+                let slew = clamp(dt * 5.8 * tspec.turret_slew_mul, 0.0, 1.0);
+                tank.turret_yaw =
+                    tank.turret_yaw + wrap_angle(desired_tyaw - tank.turret_yaw) * slew;
+                tank.turret_pitch = lerp(tank.turret_pitch, desired_tpitch, slew);
 
                 if tank.fire_cooldown <= 0.0 {
                     let muzzle = next_pos + Vec3::new(0.0, 2.52, 0.0) + to_t * 5.8;
@@ -1565,27 +1575,29 @@ impl AiController {
                     } else {
                         [1.0, 0.30, 0.22, 1.0]
                     };
+                    let ai_shell_spd = tspec.cannon_speed * 0.90;
                     push_ai_proj(
                         &mut spawned,
                         &muzzle,
-                        &(fire_dir * 260.0),
+                        &(fire_dir * ai_shell_spd),
                         faction,
                         ProjectileKind::TankShell,
-                        65.0,
-                        6.5,
-                        (dist / 260.0 + 0.8).min(3.0),
+                        tspec.cannon_damage * 0.72,
+                        tspec.cannon_splash,
+                        (dist / ai_shell_spd + 0.8).min(3.0),
                         3.0,
                         &[1.3, 1.3, 2.2],
                         &color,
                         None,
                     );
-                    tank.fire_cooldown = self.rng.range_f32(1.4, 2.1);
+                    tank.fire_cooldown = self.rng.range_f32(1.25, 1.80) * tspec.cannon_cooldown;
                     tank.recoil_timer = 0.22;
                     tank.muzzle_flash_timer = 0.085;
                 }
             } else {
                 tank.turret_yaw = tank.turret_yaw
-                    + wrap_angle(new_yaw - tank.turret_yaw) * clamp(dt * 3.0, 0.0, 1.0);
+                    + wrap_angle(new_yaw - tank.turret_yaw)
+                        * clamp(dt * 3.0 * tspec.turret_slew_mul, 0.0, 1.0);
                 tank.turret_pitch = lerp(tank.turret_pitch, 0.0, clamp(dt * 4.0, 0.0, 1.0));
             }
         }
@@ -1672,6 +1684,10 @@ impl AiController {
             }
 
             let faction = world.starfighters[idx].faction;
+            let fstats = crate::sim::vehicle_specs::effective_fighter_stats(
+                world.starfighters[idx].class,
+                world.starfighters[idx].chassis_faction,
+            );
             let pos = world.starfighters[idx].position;
             let cur_rot = world.starfighters[idx].rotation;
             let cur_fwd = cur_rot.forward();
@@ -1687,19 +1703,38 @@ impl AiController {
                 if f.shield_regen_delay > 0.0 {
                     f.shield_regen_delay -= dt;
                 } else if f.shield < f.max_shield {
-                    f.shield = (f.shield + 16.0 * dt).min(f.max_shield);
+                    f.shield = (f.shield + fstats.shield_regen_rate * 0.72 * dt).min(f.max_shield);
                 }
             }
 
-            // Dynamic role rotation so fighters seamlessly traverse space <-> ground!
+            // Dynamic role rotation matched to hull class so silhouettes never morph mid-flight!
             if world.starfighters[idx].decision_timer <= 0.0 {
                 let roll = self.rng.next_f32();
-                let new_role = if roll < 0.38 {
-                    FighterAiRole::OrbitalDogfight
-                } else if roll < 0.72 {
-                    FighterAiRole::CruiserAssault
-                } else {
-                    FighterAiRole::GroundStrafe
+                let fclass = world.starfighters[idx].class;
+                let new_role = match fclass {
+                    crate::world::FighterClass::Interceptor => {
+                        if roll < 0.72 {
+                            FighterAiRole::OrbitalDogfight
+                        } else {
+                            FighterAiRole::GroundStrafe
+                        }
+                    }
+                    crate::world::FighterClass::Bomber => {
+                        if roll < 0.65 {
+                            FighterAiRole::CruiserAssault
+                        } else {
+                            FighterAiRole::GroundStrafe
+                        }
+                    }
+                    crate::world::FighterClass::Striker => {
+                        if roll < 0.38 {
+                            FighterAiRole::OrbitalDogfight
+                        } else if roll < 0.72 {
+                            FighterAiRole::CruiserAssault
+                        } else {
+                            FighterAiRole::GroundStrafe
+                        }
+                    }
                 };
                 let strafe_cp = self.rng.range_usize(0, cp_positions.len());
                 let f = &mut world.starfighters[idx];
@@ -1872,12 +1907,12 @@ impl AiController {
                 }
             }
 
-            // Compute smooth steering direction & visual bank
+            // Compute smooth steering direction & visual bank scaled by class & faction doctrine
             let desired_dir = (target_point - pos).normalize_or_zero();
             let turn_right = cur_rot.right().dot(desired_dir);
             let target_bank = clamp(-turn_right * 1.15, -0.95, 0.95);
             let target_rot = Quat::looking_to(desired_dir, Vec3::Y);
-            let new_rot = cur_rot.slerp(target_rot, clamp(dt * 2.1, 0.0, 1.0));
+            let new_rot = cur_rot.slerp(target_rot, clamp(dt * 2.1 * fstats.turn_mul, 0.0, 1.0));
             let new_fwd = new_rot.forward();
 
             let target_speed = if pos.y > 2400.0 {
@@ -1886,7 +1921,7 @@ impl AiController {
                 250.0 // fast descent through clouds!
             } else {
                 135.0
-            };
+            } * fstats.speed_mul;
 
             let new_speed = lerp(
                 world.starfighters[idx].speed,
@@ -1931,17 +1966,20 @@ impl AiController {
                     } else {
                         [1.0, 0.28, 0.22, 1.0]
                     };
-                    for &wing in &[-3.6f32, 3.6] {
+                    let wing_x = 3.6 * fstats.hull_scale[0];
+                    let ai_bolt_spd = fstats.laser_speed * 0.85;
+                    let ai_bolt_dmg = fstats.laser_dmg * 0.54;
+                    for &wing in &[-wing_x, wing_x] {
                         let muzzle = new_pos + right * wing + new_fwd * 4.5;
                         let bolt_dir = (aim_pt - muzzle).normalize_or_zero();
-                        let vel = bolt_dir * 540.0;
+                        let vel = bolt_dir * ai_bolt_spd;
                         push_ai_proj(
                             &mut spawned,
                             &muzzle,
                             &vel,
                             faction,
                             ProjectileKind::FighterLaser,
-                            18.0,
+                            ai_bolt_dmg,
                             1.5,
                             1.85,
                             1.85,
@@ -1950,30 +1988,59 @@ impl AiController {
                             None,
                         );
                     }
-                    world.starfighters[idx].fire_cooldown = self.rng.range_f32(0.28, 0.52);
+                    world.starfighters[idx].fire_cooldown =
+                        self.rng.range_f32(2.15, 3.85) * fstats.laser_cd;
 
-                    // Occasional homing missile on orbital target
+                    // Occasional homing missile or Bomber Twin Proton Torpedo salvo on orbital target
                     if lock_opt.is_some()
                         && world.starfighters[idx].missile_cooldown <= 0.0
-                        && self.rng.next_bool(0.18)
+                        && self.rng.next_bool(if fstats.ordnance_is_torpedo {
+                            0.28
+                        } else {
+                            0.18
+                        })
                     {
-                        let mpos = new_pos + new_fwd * 5.0 - new_rot.up() * 1.2;
-                        let mvel = new_fwd * 240.0;
-                        push_ai_proj(
-                            &mut spawned,
-                            &mpos,
-                            &mvel,
-                            faction,
-                            ProjectileKind::Missile,
-                            55.0,
-                            10.0,
-                            4.0,
-                            4.0,
-                            &[1.3, 1.3, 2.4],
-                            &[1.0, 0.78, 0.25, 1.0],
-                            lock_opt,
-                        );
-                        world.starfighters[idx].missile_cooldown = 7.5;
+                        if fstats.ordnance_is_torpedo {
+                            let pod_x = 3.55 * fstats.hull_scale[0];
+                            for &side in &[-pod_x, pod_x] {
+                                let mpos =
+                                    new_pos + right * side + new_fwd * 3.8 - new_rot.up() * 0.95;
+                                let mvel = new_fwd * fstats.ordnance_speed;
+                                push_ai_proj(
+                                    &mut spawned,
+                                    &mpos,
+                                    &mvel,
+                                    faction,
+                                    ProjectileKind::ProtonTorpedo,
+                                    fstats.ordnance_dmg * 0.35,
+                                    fstats.ordnance_splash,
+                                    5.2,
+                                    5.2,
+                                    &[1.75, 1.75, 3.4],
+                                    &[1.0, 0.72, 0.18, 1.0],
+                                    lock_opt,
+                                );
+                            }
+                            world.starfighters[idx].missile_cooldown = 9.0;
+                        } else {
+                            let mpos = new_pos + new_fwd * 5.0 - new_rot.up() * 1.2;
+                            let mvel = new_fwd * 240.0;
+                            push_ai_proj(
+                                &mut spawned,
+                                &mpos,
+                                &mvel,
+                                faction,
+                                ProjectileKind::Missile,
+                                55.0,
+                                10.0,
+                                4.0,
+                                4.0,
+                                &[1.3, 1.3, 2.4],
+                                &[1.0, 0.78, 0.25, 1.0],
+                                lock_opt,
+                            );
+                            world.starfighters[idx].missile_cooldown = 7.5;
+                        }
                     }
                 }
             }
