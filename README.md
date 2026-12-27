@@ -7,8 +7,8 @@ A single-player, continuous space-to-ground sci-fi combined-arms combat game ins
 - **Zero External Dependencies**: Pure Rust `std` + direct FFI to native macOS frameworks — no external crates, no texture packs, no audio files.
 - **Continuous Space-to-Ground Battlefield**: Seamlessly board a starfighter on the canyon floor (`y = 24 m`), climb through a sunlit volumetric cloud deck (`900–1700 m`), storm orbital Capital Cruisers (`y ≈ 3600 m`), land inside open hangar bays, or dive back down through atmospheric re-entry plasma with zero loading screens.
 - **Native Metal HDR PBR Renderer**: Reversed-Z `Depth32Float`, `RGBA16Float` HDR pipeline, `2048×2048` PCF directional shadows, Cook-Torrance PBR + procedural surface micro-detail, Rayleigh/Mie sky & curved planetary limb, HDR bloom, ACES filmic tonemapping, and GPU-instanced Battlefront HUD.
-- **Combined-Arms Battlefront Gameplay**: Vanguard Coalition (Blue) vs. Iron Dominion (Red) Conquest (`150` tickets each), 5 ground Command Posts with holographic beacons, 2 destructible orbital Capital Cruisers (Shield Generator, Bridge, Engines, Turrets), 4 infantry classes, autonomous combined-arms AI, and real-time procedural CoreAudio synthesis.
-- **Tiny & Blazing Fast**: `~521 KiB` stripped arm64 release binary (`~291 KiB` gzipped), `60 Hz` fixed-timestep simulation, and `> 450 FPS` Metal HDR rendering (`~1.9 ms` p50 frame time at `1280×720` on Apple M1 Pro).
+- **Combined-Arms Battlefront Gameplay**: Vanguard Coalition (Blue) vs. Iron Dominion (Red) Conquest (`150` tickets each), 5 ground Command Posts with walk-in bunkers, covered passageways, urban alleys & archetype strongholds, dynamic planetary weather (`Clear`, `Monsoon Storm`, `Cryo Blizzard`, `Dust Storm`, `Volcanic Ashfall`), drivable Hover Tanks, 2 destructible orbital Capital Cruisers, 4 infantry classes, doorway-aware combined-arms AI, and real-time procedural CoreAudio synthesis.
+- **Tiny & Blazing Fast**: `~586 KiB` stripped arm64 release binary (`~327 KiB` gzipped), `60 Hz` fixed-timestep simulation (`~0.16 ms/tick`), and high-FPS native Metal HDR rendering on Apple Silicon.
 
 ## Play Now (macOS Apple Silicon / Metal)
 
@@ -19,8 +19,8 @@ A single-player, continuous space-to-ground sci-fi combined-arms combat game ins
 # Or directly via Cargo
 cargo run --release
 
-# Or run the prebuilt release binary with custom resolution / seeded map options
-./target/release/orbital-front --width 1920 --height 1080 --seed HOTH-7 --biome cryo --archetype caldera
+# Or run the prebuilt release binary with custom resolution / seeded map & weather options
+./target/release/orbital-front --width 1920 --height 1080 --seed HOTH-7 --biome cryo --archetype caldera --weather snow
 ```
 
 ### macOS Window & Focus Tips
@@ -54,7 +54,7 @@ cargo run --release
 | Input | Action |
 |---|---|
 | `Enter` / `Space` / `F` / `Left-Click` | Deploy from Title screen / Confirm Respawn |
-| `N` / `B` / `M` (Title screen) | Roll New Seed / Cycle Biome / Cycle Terrain Archetype (live preview) |
+| `N` / `B` / `M` / `W` (Title screen) | Roll New Seed / Cycle Biome / Cycle Terrain / Cycle Weather (live preview) |
 | `1` / `2` / `3` / `4` | Select Class (`Trooper` / `Heavy` / `Marksman` / `Engineer`) |
 | `Tab` / `A` / `D` / `←` / `→` | Cycle spawn Command Post on Respawn screen |
 | `[` / `]` | Decrease / Increase look & flight sensitivity (`40%`–`220%`) |
