@@ -104,6 +104,9 @@ const VANGUARD_LABEL: u32 = 12;
 const DOMINION_LABEL: u32 = 13;
 const DARK_PILL: u32 = 14;
 const TRACK_BG: u32 = 15;
+const HOSTILE_RED: u32 = 0xFF38_38FA; // [1.0, 0.22, 0.22, 0.98]
+const ALLY_TEAL: u32 = 0x3DF5_ADF5; // [0.24, 0.96, 0.68, 0.96]
+const ALLY_CHEVRON: u32 = 0x42D8_FFB8; // subtle cyan-blue upward chevron (~0.72 alpha)
 
 const PALETTE: [u32; 16] = [
     0x0000_0000,
@@ -1255,6 +1258,8 @@ fn draw_altitude_ribbon(b: &mut HudBuilder<'_>, hud: &HudState, accent: u32) {
 fn draw_world_markers(b: &mut HudBuilder<'_>, hud: &HudState, camera_eye: Vec3) {
     let (vw, vh) = (b.vw, b.vh);
 
+    let mut cp_pts = [(0.0f32, 0.0f32); 5];
+    let mut cp_n = 0usize;
     for cp in &hud.command_posts {
         let Some((px, py)) = cp
             .screen_pos
@@ -1262,6 +1267,10 @@ fn draw_world_markers(b: &mut HudBuilder<'_>, hud: &HudState, camera_eye: Vec3) 
         else {
             continue;
         };
+        if cp_n < 5 {
+            cp_pts[cp_n] = (px, py);
+            cp_n += 1;
+        }
         let col = faction_col(cp.owner);
         b.diamond(px, py, 8.5, col, 0.625, true);
         if cp.contested {
@@ -1269,6 +1278,62 @@ fn draw_world_markers(b: &mut HudBuilder<'_>, hud: &HudState, camera_eye: Vec3) 
         }
         b.tc1(px, py - 3.5, TEXT_WHITE, CP_LABELS[cp.id.min(4)]);
         b.pill(px, py + 11.5, col, (cp.world_pos - camera_eye).length());
+    }
+
+    // In-world overhead Friend-or-Foe IFF chevrons + mini enemy HP bars
+    let lock_px = if hud.in_ship {
+        hud.target_screen_pos.map(|tp| (tp.x * vw, tp.y * vh))
+    } else {
+        None
+    };
+    let card_active = !hud.in_ship && hud.target_info.is_some();
+    for m in &hud.iff_markers {
+        let Some((px, py)) = b.on_screen(m.screen_pos.x, m.screen_pos.y, 0.03, 0.14) else {
+            continue;
+        };
+        let near_cp = cp_pts[..cp_n]
+            .iter()
+            .any(|&(cx, cy)| (px - cx).abs() < 26.0 && (py - cy).abs() < 26.0);
+        let near_lock =
+            lock_px.is_some_and(|(lx, ly)| (px - lx).abs() < 24.0 && (py - ly).abs() < 24.0);
+        let in_card = card_active
+            && (px - vw * 0.5).abs() < 124.0
+            && py > vh * 0.5 + 38.0
+            && py < vh * 0.5 + 84.0;
+        if near_cp || near_lock || in_card {
+            continue;
+        }
+        if m.faction == Faction::Dominion {
+            let sz = if m.is_vehicle { 6.5 } else { 5.25 };
+            b.chevron(px, py + 0.5, 0.0, 1.0, sz + 1.25, 3.25, DARK_PILL);
+            b.chevron(px, py, 0.0, 1.0, sz, 1.85, HOSTILE_RED);
+            if m.is_vehicle {
+                b.diamond(px, py - sz - 1.5, 2.25, HOSTILE_RED, 0.0, true);
+            }
+            if m.health_frac < 0.98 || m.distance_m <= 75.0 || m.is_aimed {
+                let (bw, bh) = if m.is_vehicle {
+                    (32.0, 3.5)
+                } else {
+                    (24.0, 3.0)
+                };
+                let by = py - sz - if m.is_vehicle { 8.5 } else { 5.5 };
+                b.rect(
+                    px - bw * 0.5 - 1.0,
+                    by - 1.0,
+                    bw + 2.0,
+                    bh + 2.0,
+                    DARK_PILL,
+                    1.0,
+                );
+                b.bar(px - bw * 0.5, by, bw, bh, m.health_frac, HOSTILE_RED, 0);
+            }
+        } else if m.faction == Faction::Vanguard {
+            b.chevron(px, py - 4.5, 0.0, -1.0, 5.75, 2.8, ca(DARK_PILL, 150));
+            b.chevron(px, py - 5.0, 0.0, -1.0, 5.0, 1.6, ALLY_CHEVRON);
+            if m.health_frac < 0.75 {
+                b.bar(px - 10.0, py - 11.0, 20.0, 2.5, m.health_frac, ALLY_TEAL, 0);
+            }
+        }
     }
 
     let focus_px = hud
@@ -1363,16 +1428,30 @@ fn draw_center_avionics(b: &mut HudBuilder<'_>, hud: &HudState, accent: u32) {
     ];
 
     let (cx, cy) = (b.vw * 0.5, b.vh * 0.5);
+    let aim_faction = if !hud.in_ship {
+        hud.target_info.map(|ti| ti.faction)
+    } else if let (Some(ti), Some(tp)) = (hud.target_info, hud.target_screen_pos)
+        && (tp.x - 0.5).abs() < 0.055
+        && (tp.y - 0.5).abs() < 0.075
+    {
+        Some(ti.faction)
+    } else {
+        None
+    };
     let ret_col = if hud.weapon_overheated {
         RED_ACCENT
     } else {
-        accent
+        match aim_faction {
+            Some(Faction::Dominion) => HOSTILE_RED,
+            Some(Faction::Vanguard) => ALLY_TEAL,
+            _ => accent,
+        }
     };
 
     if hud.in_ship {
         draw_starfighter_horizon_and_arcs(b, hud, cx, cy, accent, ret_col);
     } else {
-        draw_infantry_reticle_and_arcs(b, hud, cx, cy, accent, ret_col);
+        draw_infantry_reticle_and_arcs(b, hud, cx, cy, accent, ret_col, aim_faction);
     }
 
     let dmg_r = if hud.in_ship { 96.0 } else { 86.0 };
@@ -1629,6 +1708,7 @@ fn draw_infantry_reticle_and_arcs(
     cy: f32,
     accent: u32,
     ret_col: u32,
+    aim_faction: Option<Faction>,
 ) {
     const MARKSMAN_OPS: [Op; 2] = [
         op_line(-24.0, -7.0, -24.0, 7.0, 1.25, 0, 0),
@@ -1636,14 +1716,29 @@ fn draw_infantry_reticle_and_arcs(
     ];
     let ads = saturate(hud.ads_factor);
     let gap = lerp(8.0, 2.75, ads) + saturate(hud.fire_bloom) * 13.0 + hud.weapon_heat * 6.0;
-    let (len, thick) = (lerp(9.0, 6.5, ads), lerp(2.0, 1.5, ads));
+    let is_hostile = aim_faction == Some(Faction::Dominion);
+    let is_ally = aim_faction == Some(Faction::Vanguard);
+    let (len, thick) = (
+        lerp(9.0, 6.5, ads),
+        lerp(2.0, 1.5, ads) + if is_hostile { 0.4 } else { 0.0 },
+    );
 
     for k in 0..2u8 {
         let s = if k == 0 { -1.0 } else { 1.0 };
         b.line(cx + s * gap, cy, cx + s * (gap + len), cy, thick, ret_col);
         b.line(cx, cy + s * gap, cx, cy + s * (gap + len), thick, ret_col);
     }
-    b.circle(cx, cy, lerp(2.0, 1.5, ads), TEXT_WHITE, 0.0);
+    let dot_col = if is_hostile {
+        HOSTILE_RED
+    } else if is_ally {
+        ALLY_TEAL
+    } else {
+        TEXT_WHITE
+    };
+    b.circle(cx, cy, lerp(2.0, 1.5, ads), dot_col, 0.0);
+    if is_ally {
+        b.diamond(cx, cy, 8.5, ALLY_TEAL, 0.76, false);
+    }
 
     if hud.player_class == InfantryClass::Marksman && ads > 0.25 {
         b.run_ops(cx, cy, ca(accent, (ads * 166.0) as u8), &MARKSMAN_OPS);
@@ -1678,28 +1773,44 @@ fn draw_infantry_reticle_and_arcs(
 fn draw_target_card(b: &mut HudBuilder<'_>, ti: &TargetInfoHud, tx: f32, ty: f32, lx: f32) {
     // [w, h, pad, name_y, hp_y, hp_h, sh_y, sh_h, dist_x, dist_y] for infantry (0) vs ship (1).
     const CFG: [[f32; 10]; 2] = [
-        [152.0, 25.0, 6.0, 4.0, 14.5, 3.5, 19.0, 2.25, 146.0, 4.0],
-        [164.0, 42.0, 7.0, 5.0, 16.0, 4.5, 21.5, 3.0, 7.0, 29.0],
+        [236.0, 29.0, 8.0, 4.5, 16.0, 4.5, 22.0, 2.5, 228.0, 4.5],
+        [196.0, 42.0, 7.0, 5.0, 16.0, 4.5, 21.5, 3.0, 7.0, 29.0],
     ];
     let (vw, vh) = (b.vw, b.vh);
-    let fcol = faction_col(ti.faction);
+    let (fcol, lcol, pat) = match ti.faction {
+        Faction::Dominion => (
+            HOSTILE_RED,
+            0xFF6E_6EFF,
+            if tx >= 0.0 {
+                "[FOE] ~s"
+            } else {
+                "HOSTILE // ~s"
+            },
+        ),
+        Faction::Vanguard => (
+            ALLY_TEAL,
+            ALLY_TEAL,
+            if tx >= 0.0 { "[ALLY] ~s" } else { "ALLY // ~s" },
+        ),
+        Faction::Neutral => (faction_col(ti.faction), TEXT_WHITE, "~s"),
+    };
     let is_ship = tx >= 0.0;
     let cfg = &CFG[usize::from(is_ship)];
 
     let (x, y, style, bd) = if is_ship {
-        let place_left = tx > vw - 300.0 || (lx > tx + 6.0 && tx > 260.0);
+        let place_left = tx > vw - 332.0 || (lx > tx + 6.0 && tx > 280.0);
         let cx0 = clamp(
-            if place_left { tx - 194.0 } else { tx + 30.0 },
+            if place_left { tx - 226.0 } else { tx + 30.0 },
             120.0,
-            vw - 302.0,
+            vw - 334.0,
         );
         let mut cy0 = clamp(ty - 21.0, 114.0, vh - 196.0);
         let (scx, scy) = (vw * 0.5, vh * 0.5);
-        if (cx0 + 82.0 - scx).abs() < 214.0 && (cy0 + 19.0 - scy).abs() < 45.0 {
+        if (cx0 + 98.0 - scx).abs() < 230.0 && (cy0 + 19.0 - scy).abs() < 45.0 {
             cy0 = (scy - 68.0).max(114.0);
         }
         let (ex, tex) = if place_left {
-            (cx0 + 164.0, tx - 21.0)
+            (cx0 + 196.0, tx - 21.0)
         } else {
             (cx0, tx + 21.0)
         };
@@ -1708,13 +1819,16 @@ fn draw_target_card(b: &mut HudBuilder<'_>, ti: &TargetInfoHud, tx: f32, ty: f32
         }
         (cx0, cy0, BOX_PANEL, fcol)
     } else {
-        (vw * 0.5 - 76.0, vh * 0.5 + 44.0, BOX_CHIP, fcol)
+        (vw * 0.5 - 118.0, vh * 0.5 + 48.0, BOX_PANEL, fcol)
     };
 
     let (w, h, pad) = (cfg[0], cfg[1], cfg[2]);
     let bw = w - pad * 2.0;
     b.box_ui(x, y, w, h, GLASS_DARK, bd, style);
-    b.t1(x + pad, y + cfg[3], faction_label_col(ti.faction), ti.name);
+    if !is_ship {
+        b.rect(x + 1.0, y + 1.0, 3.0, h - 2.0, fcol, 1.0);
+    }
+    b.fmt_txt(x + pad, y + cfg[3], lcol, S10, pat, &[], ti.name);
     b.bar(x + pad, y + cfg[4], bw, cfg[5], ti.health_frac, fcol, 0);
     if is_ship || ti.shield_frac > 0.01 {
         b.bar(
@@ -2971,5 +3085,123 @@ mod tests {
         );
         hb.fmt_buf("~z", &[45.0], "");
         assert_eq!(core::str::from_utf8(hb.buf.as_bytes()).unwrap(), "045");
+    }
+
+    #[test]
+    fn iff_crosshair_shifts_hostile_red_and_ally_teal_with_overhead_chevrons() {
+        use crate::types::IffMarker;
+        let is_center_crosshair = |q: &HudQuad| {
+            q.params[0] == HUD_MODE_LINE
+                && ((q.rect[0] - 640.0).abs() < 30.0 && (q.rect[1] - 360.0).abs() < 30.0)
+                && ((q.rect[2] - 640.0).abs() < 30.0 && (q.rect[3] - 360.0).abs() < 30.0)
+        };
+
+        // 1. Hostile target -> bright hostile red center crosshair
+        let mut foe_hud = HudState {
+            game_phase: GamePhase::Playing,
+            in_ship: false,
+            target_info: Some(TargetInfoHud {
+                name: "DOMINION TROOPER",
+                faction: Faction::Dominion,
+                health_frac: 0.65,
+                shield_frac: 0.25,
+                distance_m: 38.0,
+                closing_speed: 2.0,
+                is_subsystem: false,
+            }),
+            ..HudState::default()
+        };
+        foe_hud.iff_markers.push(IffMarker {
+            screen_pos: Vec2::new(0.42, 0.44),
+            faction: Faction::Dominion,
+            health_frac: 0.55,
+            distance_m: 35.0,
+            is_vehicle: false,
+            is_aimed: false,
+        });
+        foe_hud.iff_markers.push(IffMarker {
+            screen_pos: Vec2::new(0.32, 0.48),
+            faction: Faction::Vanguard,
+            health_frac: 0.90,
+            distance_m: 24.0,
+            is_vehicle: false,
+            is_aimed: false,
+        });
+        let mut q_foe = Vec::new();
+        build_hud_quads(&foe_hud, Vec3::ZERO, 1280.0, 720.0, 1.0, &mut q_foe);
+        let hostile_lines = q_foe
+            .iter()
+            .filter(|q| {
+                is_center_crosshair(q)
+                    && q.color[0] > 0.95
+                    && q.color[1] < 0.30
+                    && q.color[2] < 0.30
+            })
+            .count();
+        assert!(
+            hostile_lines >= 4,
+            "expected >= 4 bright hostile red crosshair arms, got {hostile_lines}"
+        );
+
+        // Overhead enemy red chevron + ally cyan chevron emitted near marker positions
+        let has_enemy_chev = q_foe.iter().any(|q| {
+            q.params[0] == HUD_MODE_LINE
+                && (q.rect[2] - 0.42 * 1280.0).abs() < 3.0
+                && (q.rect[3] - 0.44 * 720.0).abs() < 3.0
+                && q.color[0] > 0.95
+                && q.color[1] < 0.30
+        });
+        assert!(
+            has_enemy_chev,
+            "expected red downward overhead enemy chevron"
+        );
+        let has_ally_chev = q_foe.iter().any(|q| {
+            q.params[0] == HUD_MODE_LINE
+                && (q.rect[2] - 0.32 * 1280.0).abs() < 3.0
+                && (q.rect[3] - (0.48 * 720.0 - 5.0)).abs() < 3.0
+                && q.color[2] > 0.90
+        });
+        assert!(has_ally_chev, "expected cyan upward overhead ally chevron");
+
+        // 2. Friendly ally target -> crisp allied blue-green crosshair + friendly diamond ring
+        let ally_hud = HudState {
+            game_phase: GamePhase::Playing,
+            in_ship: false,
+            target_info: Some(TargetInfoHud {
+                name: "VANGUARD TROOPER",
+                faction: Faction::Vanguard,
+                health_frac: 0.90,
+                shield_frac: 1.0,
+                distance_m: 22.0,
+                closing_speed: 0.0,
+                is_subsystem: false,
+            }),
+            ..HudState::default()
+        };
+        let mut q_ally = Vec::new();
+        build_hud_quads(&ally_hud, Vec3::ZERO, 1280.0, 720.0, 1.0, &mut q_ally);
+        let ally_lines = q_ally
+            .iter()
+            .filter(|q| {
+                is_center_crosshair(q)
+                    && q.color[0] < 0.35
+                    && q.color[1] > 0.90
+                    && q.color[2] > 0.60
+            })
+            .count();
+        assert!(
+            ally_lines >= 4,
+            "expected >= 4 allied blue-green crosshair arms, got {ally_lines}"
+        );
+        let has_ally_diamond = q_ally.iter().any(|q| {
+            q.params[0] == HUD_MODE_DIAMOND
+                && (q.rect[0] + q.rect[2] * 0.5 - 640.0).abs() < 1.0
+                && (q.rect[1] + q.rect[3] * 0.5 - 360.0).abs() < 1.0
+                && q.color[1] > 0.90
+        });
+        assert!(
+            has_ally_diamond,
+            "expected friendly blue-green diamond ring around center dot"
+        );
     }
 }

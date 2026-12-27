@@ -9,7 +9,7 @@ use crate::math::{
 use crate::terrain_math::{MapOverrides, MapSpec};
 use crate::types::{
     ActiveCaptureHud, AlertSeverity, AltitudeRegime, AudioCue, CapitalShipHud, CaptureShot,
-    CombatAlert, CommandPostHud, DamageIndicator, EngineAudioState, Faction, GamePhase,
+    CombatAlert, CommandPostHud, DamageIndicator, EngineAudioState, Faction, GamePhase, IffMarker,
     InfantryClass, InputState, Key, KillFeedEntry, MeshId, OffscreenMarker, OffscreenMarkerKind,
     PointLight, RadarBlip, RadarBlipKind, RenderInstance, SceneSnapshot, ScorePopup, SoundEvent,
     SubsystemHud, TargetInfoHud, TelemetrySnapshot,
@@ -2160,6 +2160,23 @@ impl Simulation {
         }
         hud.regime = AltitudeRegime::from_altitude(hud.altitude);
 
+        // In-world Friend-or-Foe overhead IFF markers (up to 12 closest units in forward cone)
+        hud.iff_markers.clear();
+        if self.game_phase == GamePhase::Playing && player.alive {
+            let ref_pos = piloted_ship.map_or(player.position, |s| s.position);
+            populate_iff_markers(
+                &self.world,
+                view_proj,
+                cam_eye,
+                cam_fwd,
+                ref_pos,
+                player,
+                hud.in_ship,
+                hud.target_info,
+                &mut hud.iff_markers,
+            );
+        }
+
         // Active Command Post Capture Ring/Banner (when standing inside a capture zone on foot)
         hud.active_capture = if !hud.in_ship && player.alive && !hud.in_hangar {
             compute_active_capture(&self.world, player)
@@ -3181,7 +3198,12 @@ fn compute_infantry_target_info(
         if align <= min_align {
             return;
         }
-        let score = align * 3.0 - dist * 0.0018;
+        let enemy_bias = if faction != player.faction {
+            0.045
+        } else {
+            0.0
+        };
+        let score = align * 3.0 - dist * 0.0018 + enemy_bias;
         if best.is_none_or(|(bs, _)| score > bs) {
             best = Some((
                 score,
@@ -3200,7 +3222,7 @@ fn compute_infantry_target_info(
     };
 
     for t in &world.troopers {
-        if t.alive && t.in_ship_id.is_none() && t.faction != player.faction {
+        if t.alive && !t.is_player && t.in_ship_id.is_none() && t.faction != Faction::Neutral {
             consider(
                 t.position + Vec3::new(0.0, 1.1, 0.0),
                 &t.velocity,
@@ -3213,7 +3235,7 @@ fn compute_infantry_target_info(
         }
     }
     for tank in &world.hover_tanks {
-        if tank.alive && tank.faction != player.faction {
+        if tank.alive && tank.faction != Faction::Neutral {
             consider(
                 tank.position + Vec3::new(0.0, 1.5, 0.0),
                 &tank.velocity,
@@ -3227,8 +3249,8 @@ fn compute_infantry_target_info(
     }
     for ship in &world.starfighters {
         if ship.alive
-            && ship.faction != player.faction
             && ship.faction != Faction::Neutral
+            && Some(ship.id) != player.in_ship_id
             && ship.position.y <= 900.0
         {
             consider(
@@ -3243,6 +3265,156 @@ fn compute_infantry_target_info(
         }
     }
     best.map(|(_, info)| info)
+}
+
+#[inline(never)]
+fn push_iff_marker(out: &mut Vec<IffMarker>, marker: IffMarker) {
+    if out.len() < 12 {
+        out.push(marker);
+        return;
+    }
+    let mut worst_idx = None;
+    let mut worst_dist = -1.0f32;
+    for (i, m) in out.iter().enumerate() {
+        if !m.is_aimed && m.distance_m > worst_dist {
+            worst_dist = m.distance_m;
+            worst_idx = Some(i);
+        }
+    }
+    if let Some(wi) = worst_idx
+        && (marker.is_aimed || marker.distance_m < worst_dist)
+    {
+        out[wi] = marker;
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+#[inline(never)]
+fn populate_iff_markers(
+    world: &World,
+    view_proj: &Mat4,
+    cam_eye: Vec3,
+    cam_fwd: Vec3,
+    ref_pos: Vec3,
+    player: &Trooper,
+    in_ship: bool,
+    target_info: Option<TargetInfoHud>,
+    out: &mut Vec<IffMarker>,
+) {
+    let mut consider = |pos: Vec3,
+                        head_off_y: f32,
+                        los_off_y: f32,
+                        faction: Faction,
+                        hp: f32,
+                        max_hp: f32,
+                        is_vehicle: bool,
+                        close_dist: f32,
+                        max_dist: f32| {
+        let dist = pos.distance(ref_pos);
+        if dist < 1.5 || dist > max_dist {
+            return;
+        }
+        let anchor = pos + Vec3::new(0.0, head_off_y, 0.0);
+        let to_anchor = anchor - cam_eye;
+        let alen = to_anchor.length();
+        if alen < 1.0 || (to_anchor / alen).dot(cam_fwd) <= 0.35 {
+            return;
+        }
+        let los_pt = pos + Vec3::new(0.0, los_off_y, 0.0);
+        let is_enemy = faction != player.faction;
+        if is_enemy && dist > close_dist && !world.has_line_of_sight(cam_eye, los_pt) {
+            return;
+        }
+        let Some(sp) = world_to_screen(view_proj, anchor, 1.0, 1.0) else {
+            return;
+        };
+        if !(0.03..=0.97).contains(&sp.x) || !(0.12..=0.92).contains(&sp.y) {
+            return;
+        }
+        let align = (los_pt - cam_eye).normalize_or_zero().dot(cam_fwd);
+        let is_aimed = target_info.is_some_and(|ti| {
+            ti.faction == faction && (dist - ti.distance_m).abs() < 4.5 && align > 0.955
+        });
+        push_iff_marker(
+            out,
+            IffMarker {
+                screen_pos: Vec2::new(sp.x, sp.y),
+                faction,
+                health_frac: clamp(hp / max_hp.max(1.0), 0.0, 1.0),
+                distance_m: dist,
+                is_vehicle,
+                is_aimed,
+            },
+        );
+    };
+
+    for t in &world.troopers {
+        if !t.alive || t.is_player || t.in_ship_id.is_some() || t.faction == Faction::Neutral {
+            continue;
+        }
+        let (close_d, max_d) = if t.faction != player.faction {
+            (85.0, 200.0)
+        } else {
+            (95.0, 95.0)
+        };
+        consider(
+            t.position,
+            2.15,
+            1.35,
+            t.faction,
+            t.health,
+            t.max_health,
+            false,
+            close_d,
+            max_d,
+        );
+    }
+    for tank in &world.hover_tanks {
+        if !tank.alive || tank.faction == Faction::Neutral {
+            continue;
+        }
+        let (close_d, max_d) = if tank.faction != player.faction {
+            (320.0, 460.0)
+        } else {
+            (280.0, 280.0)
+        };
+        consider(
+            tank.position,
+            3.4,
+            1.8,
+            tank.faction,
+            tank.health,
+            tank.max_health,
+            true,
+            close_d,
+            max_d,
+        );
+    }
+    for ship in &world.starfighters {
+        if !ship.alive
+            || ship.pilot == PilotKind::Parked
+            || ship.faction == Faction::Neutral
+            || Some(ship.id) == player.in_ship_id
+        {
+            continue;
+        }
+        let (close_d, max_d) = if ship.faction != player.faction {
+            (320.0, if in_ship { 780.0 } else { 420.0 })
+        } else {
+            (280.0, 280.0)
+        };
+        consider(
+            ship.position,
+            6.0,
+            0.0,
+            ship.faction,
+            ship.health,
+            ship.max_health,
+            true,
+            close_d,
+            max_d,
+        );
+    }
 }
 
 #[cfg(test)]
@@ -6599,6 +6771,167 @@ mod tests {
                 "20 m left shell expected pan < -0.7, got {}",
                 near_exp.pan
             );
+        }
+    }
+
+    #[test]
+    fn infantry_target_info_detects_both_friendly_allies_and_hostile_enemies() {
+        let mut sim = Simulation::new(150);
+        sim.game_phase = GamePhase::Playing;
+        let base = sim.world.command_posts[2].position;
+        let gy = sim.world.ground_support_y(base.x, base.z);
+        let ppos = Vec3::new(base.x, gy, base.z);
+        for t in sim.world.troopers.iter_mut().skip(1) {
+            t.alive = false;
+        }
+        for tank in &mut sim.world.hover_tanks {
+            tank.alive = false;
+        }
+        for ship in &mut sim.world.starfighters {
+            ship.alive = false;
+        }
+        {
+            let p = sim.world.player_mut();
+            p.alive = true;
+            p.in_ship_id = None;
+            p.position = ppos;
+            p.yaw = 0.0;
+            p.pitch = 0.0;
+        }
+
+        let cam_eye = ppos + Vec3::new(0.0, 1.55, 0.0);
+        let cam_fwd = Vec3::NEG_Z;
+
+        // 1. Aiming at a friendly Vanguard trooper -> returns friendly target info
+        let ally_idx = sim
+            .world
+            .troopers
+            .iter()
+            .position(|t| !t.is_player && t.faction == Faction::Vanguard)
+            .expect("ally trooper");
+        sim.world.troopers[ally_idx].alive = true;
+        sim.world.troopers[ally_idx].class = InfantryClass::Trooper;
+        sim.world.troopers[ally_idx].position = ppos + Vec3::new(0.0, 0.0, -24.0);
+        sim.world.troopers[ally_idx].health = 72.0;
+
+        let ally_info =
+            compute_infantry_target_info(&sim.world, cam_eye, cam_fwd, sim.world.player())
+                .expect("aiming at ally trooper must populate target_info");
+        assert_eq!(ally_info.faction, Faction::Vanguard);
+        assert_eq!(ally_info.name, "VANGUARD TROOPER");
+
+        // 2. Aiming at a hostile Dominion trooper -> returns hostile target info
+        let foe_idx = sim
+            .world
+            .troopers
+            .iter()
+            .position(|t| t.faction == Faction::Dominion)
+            .expect("enemy trooper");
+        sim.world.troopers[ally_idx].alive = false;
+        sim.world.troopers[foe_idx].alive = true;
+        sim.world.troopers[foe_idx].class = InfantryClass::Heavy;
+        sim.world.troopers[foe_idx].position = ppos + Vec3::new(0.0, 0.0, -26.0);
+
+        let foe_info =
+            compute_infantry_target_info(&sim.world, cam_eye, cam_fwd, sim.world.player())
+                .expect("aiming at enemy trooper must populate target_info");
+        assert_eq!(foe_info.faction, Faction::Dominion);
+        assert_eq!(foe_info.name, "DOMINION HEAVY");
+
+        // 3. When both overlap tightly along the aim ray, prefers enemy slightly
+        sim.world.troopers[ally_idx].alive = true;
+        let overlap_info =
+            compute_infantry_target_info(&sim.world, cam_eye, cam_fwd, sim.world.player())
+                .expect("overlapping targets must return target_info");
+        assert_eq!(
+            overlap_info.faction,
+            Faction::Dominion,
+            "overlapping ally & foe should prioritize hostile threat"
+        );
+
+        // 4. Aiming at a friendly Vanguard hover tank -> returns VANGUARD HOVER TANK
+        sim.world.troopers[ally_idx].alive = false;
+        sim.world.troopers[foe_idx].alive = false;
+        let van_tank = sim
+            .world
+            .hover_tanks
+            .iter_mut()
+            .find(|t| t.faction == Faction::Vanguard)
+            .expect("Vanguard hover tank");
+        van_tank.alive = true;
+        van_tank.position = ppos + Vec3::new(0.0, 0.0, -42.0);
+        let tank_info =
+            compute_infantry_target_info(&sim.world, cam_eye, cam_fwd, sim.world.player())
+                .expect("aiming at friendly tank must populate target_info");
+        assert_eq!(tank_info.faction, Faction::Vanguard);
+        assert_eq!(tank_info.name, "VANGUARD HOVER TANK");
+    }
+
+    #[test]
+    fn iff_markers_populate_visible_allies_and_enemies_within_cap() {
+        let mut sim = Simulation::new(151);
+        sim.game_phase = GamePhase::Playing;
+        let base = sim.world.command_posts[2].position;
+        let ppos = Vec3::new(base.x, sim.world.ground_support_y(base.x, base.z), base.z);
+        {
+            let p = sim.world.player_mut();
+            p.alive = true;
+            p.in_ship_id = None;
+            p.position = ppos;
+            p.yaw = 0.0;
+            p.pitch = 0.0;
+        }
+        // Stage 2 nearby Vanguard allies and 3 Dominion enemies directly in forward view cone
+        let mut van_n = 0usize;
+        let mut dom_n = 0usize;
+        for t in sim.world.troopers.iter_mut().skip(1) {
+            t.in_ship_id = None;
+            if t.faction == Faction::Vanguard && van_n < 2 {
+                let x = ppos.x - 6.0 - (van_n as f32) * 4.0;
+                let z = ppos.z - 22.0 - (van_n as f32) * 5.0;
+                t.alive = true;
+                t.position = Vec3::new(x, ppos.y, z);
+                t.health = 60.0;
+                van_n += 1;
+            } else if t.faction == Faction::Dominion && dom_n < 3 {
+                let x = ppos.x + (dom_n as f32 - 1.0) * 6.0;
+                let z = ppos.z - 28.0 - (dom_n as f32) * 4.0;
+                t.alive = true;
+                t.position = Vec3::new(x, ppos.y, z);
+                t.health = 50.0;
+                dom_n += 1;
+            } else {
+                t.alive = false;
+            }
+        }
+        let tel = TelemetrySnapshot::default();
+        let snap = sim.build_snapshot(&tel, 16.0 / 9.0);
+        let markers = &snap.hud.iff_markers;
+        assert!(
+            markers.len() <= 12,
+            "iff_markers must cap at 12, got {}",
+            markers.len()
+        );
+        let allies = markers
+            .iter()
+            .filter(|m| m.faction == Faction::Vanguard)
+            .count();
+        let enemies = markers
+            .iter()
+            .filter(|m| m.faction == Faction::Dominion)
+            .count();
+        assert!(
+            allies >= 2,
+            "expected >= 2 visible ally markers, got {allies}"
+        );
+        assert!(
+            enemies >= 3,
+            "expected >= 3 visible enemy markers, got {enemies}"
+        );
+        for m in markers {
+            assert!((0.0..=1.0).contains(&m.screen_pos.x));
+            assert!((0.0..=1.0).contains(&m.screen_pos.y));
+            assert!(m.health_frac > 0.0 && m.health_frac <= 1.0);
         }
     }
 }
