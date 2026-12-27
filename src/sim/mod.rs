@@ -5915,4 +5915,317 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    fn boarding_covers_parked_friendly_enemy_hijack_allied_ai_transfer_and_rejects_enemy_ai() {
+        let idle = InputState::default();
+        let mut press_e = InputState::default();
+        press_e.set_key(Key::E, true);
+        let tel = TelemetrySnapshot::default();
+
+        // Helper: quiet sim with no interference from AI ground combat
+        let make_quiet_sim = |seed: u64| {
+            let mut sim = Simulation::new(seed);
+            sim.game_phase = GamePhase::Playing;
+            for t in sim.world.troopers.iter_mut().skip(1) {
+                t.alive = false;
+                t.respawn_timer = 999.0;
+            }
+            for tank in &mut sim.world.hover_tanks {
+                tank.alive = false;
+                tank.respawn_timer = 999.0;
+            }
+            sim.world.player_mut().spawn_invuln_timer = 10.0;
+            sim
+        };
+
+        // 1. Parked friendly ship within 22 m -> "[E] BOARD STARFIGHTER", Vanguard chassis
+        {
+            let mut sim = make_quiet_sim(601);
+            let van_pad_idx = sim
+                .world
+                .starfighters
+                .iter()
+                .position(|s| {
+                    s.faction == Faction::Vanguard
+                        && s.pilot == PilotKind::Parked
+                        && s.home_pad.is_some()
+                })
+                .unwrap();
+            let ship_id = sim.world.starfighters[van_pad_idx].id;
+            let ship_pos = sim.world.starfighters[van_pad_idx].position;
+            sim.world.player_mut().position = ship_pos + Vec3::new(19.5, 0.0, 0.0);
+            sim.step(1.0 / 60.0, &idle);
+            assert_eq!(
+                sim.interact_prompt.as_deref(),
+                Some("[E] BOARD STARFIGHTER"),
+                "parked friendly within 22m must show board prompt"
+            );
+            sim.step(1.0 / 60.0, &press_e);
+            assert_eq!(sim.world.player().in_ship_id, Some(ship_id));
+            assert_eq!(
+                sim.world.starfighters[van_pad_idx].mesh_id(),
+                MeshId::VanguardFighter
+            );
+        }
+
+        // 2a. Hijack empty enemy ship on Dominion ground pad -> preserves DominionFighter chassis, flips faction, awards +75 SHIP HIJACKED & kill feed
+        {
+            let mut sim = make_quiet_sim(602);
+            let dom_pad_idx = sim
+                .world
+                .starfighters
+                .iter()
+                .position(|s| {
+                    s.faction == Faction::Dominion
+                        && s.pilot == PilotKind::Parked
+                        && s.home_pad.is_some()
+                })
+                .unwrap();
+            let ship_id = sim.world.starfighters[dom_pad_idx].id;
+            let ship_pos = sim.world.starfighters[dom_pad_idx].position;
+            sim.world.player_mut().position = ship_pos + Vec3::new(10.0, 0.0, 0.0);
+            sim.step(1.0 / 60.0, &idle);
+            assert_eq!(
+                sim.interact_prompt.as_deref(),
+                Some("[E] HIJACK ENEMY STARFIGHTER")
+            );
+            sim.step(1.0 / 60.0, &press_e);
+            assert_eq!(sim.world.player().in_ship_id, Some(ship_id));
+            let ship = &sim.world.starfighters[dom_pad_idx];
+            assert_eq!(ship.pilot, PilotKind::Player);
+            assert_eq!(
+                ship.faction,
+                Faction::Vanguard,
+                "hijacked ship allegiance must flip to player faction"
+            );
+            assert_eq!(
+                ship.chassis_faction,
+                Faction::Dominion,
+                "hijacked ship must keep Dominion chassis_faction"
+            );
+            assert_eq!(ship.mesh_id(), MeshId::DominionFighter);
+            assert!(
+                sim.score_popups
+                    .iter()
+                    .any(|p| p.text == "SHIP HIJACKED" && p.points == 75),
+                "hijacking enemy ship must emit +75 SHIP HIJACKED popup"
+            );
+            assert!(
+                sim.kill_feed
+                    .iter()
+                    .any(|e| e.text.contains("HIJACKED") && e.text.contains("DOMINION")),
+                "hijacking enemy ship must log kill feed entry, got {:?}",
+                sim.kill_feed
+            );
+            // Verify snapshot actually renders the hijacked ship with MeshId::DominionFighter!
+            sim.first_person = false;
+            let snap = sim.build_snapshot(&tel, 16.0 / 9.0);
+            assert!(
+                snap.opaque
+                    .iter()
+                    .any(|inst| inst.mesh == MeshId::DominionFighter),
+                "hijacked Dominion ship must render using MeshId::DominionFighter"
+            );
+        }
+
+        // 2b. Hijack empty enemy ship parked inside IDS SOVEREIGN's open orbital hangar bay!
+        {
+            let mut sim = make_quiet_sim(603);
+            let dom_hangar_idx = sim
+                .world
+                .starfighters
+                .iter()
+                .position(|s| {
+                    s.faction == Faction::Dominion
+                        && s.pilot == PilotKind::Parked
+                        && s.home_cruiser == Some(1)
+                })
+                .unwrap();
+            let ship_id = sim.world.starfighters[dom_hangar_idx].id;
+            let deck_pos = sim.world.starfighters[dom_hangar_idx].position;
+            sim.world.player_mut().position = deck_pos + Vec3::new(6.0, -2.0, 0.0);
+            sim.world.player_mut().on_cruiser_hangar = Some(1);
+            sim.step(1.0 / 60.0, &idle);
+            assert_eq!(
+                sim.interact_prompt.as_deref(),
+                Some("[E] HIJACK ENEMY STARFIGHTER")
+            );
+            sim.step(1.0 / 60.0, &press_e);
+            assert_eq!(sim.world.player().in_ship_id, Some(ship_id));
+            assert_eq!(
+                sim.world.starfighters[dom_hangar_idx].faction,
+                Faction::Vanguard
+            );
+            assert_eq!(
+                sim.world.starfighters[dom_hangar_idx].mesh_id(),
+                MeshId::DominionFighter
+            );
+        }
+
+        // 3. Take command of nearby allied AI-piloted ship (<= 35 m AND aimed <= 75 m) preserving live momentum!
+        for (dist, aim_at_ship) in [(28.0f32, false), (62.0f32, true)] {
+            let mut sim = make_quiet_sim(604);
+            // Move parked ships far away so Priority 1 doesn't trigger
+            for s in &mut sim.world.starfighters {
+                if s.pilot == PilotKind::Parked {
+                    s.alive = false;
+                    s.respawn_timer = 999.0;
+                }
+            }
+            let ally_idx = sim
+                .world
+                .starfighters
+                .iter()
+                .position(|s| s.faction == Faction::Vanguard && s.pilot == PilotKind::Ai)
+                .unwrap();
+            let ship_id = sim.world.starfighters[ally_idx].id;
+            let base = Vec3::new(0.0, sim.world.map.terrain_height(0.0, 0.0), 0.0);
+            {
+                let p = sim.world.player_mut();
+                p.position = base;
+                p.yaw = 0.0; // facing -Z
+                p.pitch = 0.0;
+            }
+            let ally_pos = if aim_at_ship {
+                base + Vec3::new(0.0, 1.62, -dist)
+            } else {
+                base + Vec3::new(dist, 4.0, 0.0) // off-axis but within 35m proximity!
+            };
+            {
+                let s = &mut sim.world.starfighters[ally_idx];
+                s.position = ally_pos;
+                s.speed = 140.0;
+                s.rotation = Quat::from_rotation_y(0.4);
+                s.velocity = s.rotation.forward() * 140.0;
+                s.visual_bank = 0.32;
+            }
+            sim.step(1.0 / 60.0, &idle);
+            assert_eq!(
+                sim.interact_prompt.as_deref(),
+                Some("[E] TAKE COMMAND OF ALLIED STARFIGHTER"),
+                "allied AI ship at dist={dist} (aim={aim_at_ship}) must offer command takeover"
+            );
+            // Keep ship in range for the E press tick
+            {
+                let s = &mut sim.world.starfighters[ally_idx];
+                s.position = ally_pos;
+                s.speed = 140.0;
+                s.velocity = s.rotation.forward() * 140.0;
+            }
+            sim.step(1.0 / 60.0, &press_e);
+            assert_eq!(sim.world.player().in_ship_id, Some(ship_id));
+            let s = &sim.world.starfighters[ally_idx];
+            assert_eq!(s.pilot, PilotKind::Player);
+            assert!(
+                s.speed >= 120.0 && s.velocity.length() >= 120.0,
+                "taking command of allied AI ship must preserve live flight speed/velocity, got speed={}",
+                s.speed
+            );
+            assert!(
+                s.throttle >= 0.80,
+                "taking command of flying ally must preserve non-zero throttle, got {}",
+                s.throttle
+            );
+        }
+
+        // 4. Empty friendly Landing Pad AND empty friendly Cruiser Hangar -> remote transfer to nearest allied AI ship!
+        for in_hangar in [false, true] {
+            let mut sim = make_quiet_sim(605);
+            // Remove all parked ships so the friendly pad / friendly hangar is empty
+            for s in &mut sim.world.starfighters {
+                if s.pilot == PilotKind::Parked {
+                    s.alive = false;
+                    s.respawn_timer = 999.0;
+                }
+            }
+            // Place player either on Vanguard's Landing Pad 0 or inside VCS RESOLUTE's hangar bay
+            if in_hangar {
+                let h_pos = sim.world.capital_ships[0].hangar_center_world();
+                sim.world.player_mut().position = h_pos;
+                sim.world.player_mut().on_cruiser_hangar = Some(0);
+            } else {
+                let pad_pos = sim.world.landing_pads[0].position;
+                sim.world.player_mut().position = pad_pos + Vec3::new(4.0, 0.8, 0.0);
+            }
+            // Ensure allied AI ships are airborne far away (> 200 m) so Priority 3 triggers
+            for s in &mut sim.world.starfighters {
+                if s.pilot == PilotKind::Ai && s.faction == Faction::Vanguard {
+                    s.position = Vec3::new(400.0, 1800.0, 400.0);
+                    s.speed = 150.0;
+                    s.velocity = s.rotation.forward() * 150.0;
+                }
+            }
+            sim.step(1.0 / 60.0, &idle);
+            assert_eq!(
+                sim.interact_prompt.as_deref(),
+                Some("[E] TRANSFER TO ALLIED STARFIGHTER"),
+                "empty friendly {} must offer remote transfer to allied AI fighter",
+                if in_hangar { "hangar" } else { "pad" }
+            );
+            sim.step(1.0 / 60.0, &press_e);
+            let boarded_id = sim.world.player().in_ship_id.expect(
+                "pressing E on empty friendly pad/hangar must transfer into allied AI ship",
+            );
+            let s = sim.world.fighter_by_id(boarded_id).unwrap();
+            assert_eq!(s.pilot, PilotKind::Player);
+            assert_eq!(s.faction, Faction::Vanguard);
+            assert!(
+                s.speed >= 120.0 && s.throttle >= 0.8,
+                "transferred allied AI ship must preserve live momentum (speed={}, throttle={})",
+                s.speed,
+                s.throttle
+            );
+        }
+
+        // 5. Hard safety rule: NEVER board an occupied enemy AI starfighter, even at 5 m directly in front!
+        {
+            let mut sim = make_quiet_sim(606);
+            // Disable all parked ships and allied AI ships so only the occupied enemy AI ship is nearby
+            for s in &mut sim.world.starfighters {
+                if s.pilot == PilotKind::Parked || s.faction == Faction::Vanguard {
+                    s.alive = false;
+                    s.respawn_timer = 999.0;
+                }
+            }
+            let dom_ai_idx = sim
+                .world
+                .starfighters
+                .iter()
+                .position(|s| s.faction == Faction::Dominion && s.pilot == PilotKind::Ai)
+                .unwrap();
+            let base = Vec3::new(0.0, sim.world.map.terrain_height(0.0, 0.0), 0.0);
+            {
+                let p = sim.world.player_mut();
+                p.position = base;
+                p.yaw = 0.0; // facing -Z directly at enemy AI fighter
+                p.pitch = 0.0;
+            }
+            sim.world.starfighters[dom_ai_idx].position = base + Vec3::new(0.0, 1.62, -5.0);
+            assert!(
+                sim.world
+                    .find_boarding_candidate(
+                        sim.world.player().position,
+                        sim.world.player().aim_dir(),
+                        Faction::Vanguard
+                    )
+                    .is_none(),
+                "occupied enemy AI starfighter at 5 m must NEVER be a boarding candidate"
+            );
+            sim.step(1.0 / 60.0, &press_e);
+            assert!(
+                sim.interact_prompt.is_none(),
+                "occupied enemy AI ship must produce no interact prompt"
+            );
+            assert!(
+                sim.world.player().in_ship_id.is_none(),
+                "pressing E next to occupied enemy AI ship must NEVER board it"
+            );
+            assert_eq!(sim.world.starfighters[dom_ai_idx].pilot, PilotKind::Ai);
+            assert_eq!(
+                sim.world.starfighters[dom_ai_idx].faction,
+                Faction::Dominion
+            );
+        }
+    }
 }
