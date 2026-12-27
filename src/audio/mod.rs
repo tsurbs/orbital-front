@@ -5,7 +5,7 @@ pub mod synth;
 use std::sync::{Arc, Mutex};
 
 use crate::audio::synth::SynthState;
-use crate::types::{EngineAudioState, SoundEvent};
+use crate::types::{AudioCue, EngineAudioState, SoundEvent};
 
 #[cfg(target_os = "macos")]
 use crate::audio::macos_audio::{AudioSharedState, MacOsAudioOutput};
@@ -60,6 +60,17 @@ impl AudioEngine {
         let mut synth = self.lock_synth();
         for &ev in events {
             synth.trigger_event(ev);
+        }
+    }
+
+    pub fn push_cues(&mut self, cues: &[AudioCue]) {
+        if cues.is_empty() {
+            return;
+        }
+        self.events_processed += cues.len() as u64;
+        let mut synth = self.lock_synth();
+        for &cue in cues {
+            synth.trigger_cue(cue);
         }
     }
 
@@ -521,6 +532,12 @@ mod tests {
             SoundEvent::Explosion,
         ]);
         assert_eq!(engine.events_processed(), 3);
+
+        engine.push_cues(&[
+            AudioCue::ui(SoundEvent::CaptureTick),
+            AudioCue::spatial(SoundEvent::Explosion, 0.5, 0.75),
+        ]);
+        assert_eq!(engine.events_processed(), 5);
 
         engine.update_engine(&EngineAudioState {
             in_ship: true,

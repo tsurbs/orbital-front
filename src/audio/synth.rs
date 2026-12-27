@@ -1,5 +1,5 @@
 use crate::math::{PI, TAU, lerp};
-use crate::types::{EngineAudioState, SoundEvent};
+use crate::types::{AudioCue, EngineAudioState, SoundEvent};
 
 pub const SAMPLE_RATE: f32 = 44_100.0;
 pub const INV_SAMPLE_RATE: f32 = 1.0 / SAMPLE_RATE;
@@ -639,6 +639,7 @@ impl PinkNoise {
 struct Voice {
     active: bool,
     event: SoundEvent,
+    priority: u8,
     age: f32,
     duration: f32,
     fade_left: f32,
@@ -656,6 +657,7 @@ impl Default for Voice {
         Self {
             active: false,
             event: SoundEvent::BlasterFire,
+            priority: 0,
             age: 0.0,
             duration: 0.0,
             fade_left: 0.0,
@@ -697,6 +699,7 @@ pub struct SynthState {
     reverb_idx: usize,
     engine_target: EngineAudioState,
     last_trigger_sample: [u32; EVENT_COUNT],
+    last_trigger_gain: [u8; EVENT_COUNT],
 
     voices: [Voice; MAX_VOICES],
     reverb: [[f32; 2]; REVERB_LEN],
@@ -732,6 +735,7 @@ impl SynthState {
             reverb_idx: 0,
             engine_target: EngineAudioState::default(),
             last_trigger_sample: [0; EVENT_COUNT],
+            last_trigger_gain: [0; EVENT_COUNT],
             voices: [Voice::default(); MAX_VOICES],
             reverb: [[0.0; 2]; REVERB_LEN],
         }
@@ -741,24 +745,36 @@ impl SynthState {
         self.engine_target = *state;
     }
 
-    #[inline(never)]
     pub fn trigger_event(&mut self, event: SoundEvent) {
+        self.trigger_cue(AudioCue::ui(event));
+    }
+
+    #[inline(never)]
+    pub fn trigger_cue(&mut self, cue: AudioCue) {
+        if !cue.gain.is_finite() || cue.gain <= 0.015 {
+            return;
+        }
+        let gain_scale = clip(cue.gain, 0.0, 1.0);
+        let gain_u8 = (gain_scale * 255.0) as u8;
+        let event = cue.event;
         let idx = event_index(event);
         let patch = &PATCHES[idx];
 
-        if self
+        let in_cooldown = self
             .sample_clock
             .wrapping_sub(self.last_trigger_sample[idx])
-            < u32::from(patch.cd_5ms) * 220
-        {
+            < u32::from(patch.cd_5ms) * 220;
+        if in_cooldown && gain_u8 <= self.last_trigger_gain[idx].saturating_add(64) {
             return;
         }
 
-        let incoming_prio = (patch.mix_flags >> 4) & 0x7;
+        let base_prio = (patch.mix_flags >> 4) & 0x7;
+        let incoming_prio = if gain_scale < 0.25 { 0 } else { base_prio };
         let max_conc = usize::from(patch.mix_flags & 0xF);
         let mut same_count = 0usize;
-        let mut oldest_same = usize::MAX;
-        let mut oldest_age = -1.0f32;
+        let mut loud_same = 0usize;
+        let mut same_victim = usize::MAX;
+        let mut same_victim_score = -1.0f32;
         let mut free_slot = usize::MAX;
         let mut victim_slot = usize::MAX;
         let mut victim_score = -1.0f32;
@@ -772,15 +788,20 @@ impl SynthState {
             }
             if v.event == event && v.fade_left <= 0.0 {
                 same_count += 1;
-                if v.age > oldest_age {
-                    oldest_age = v.age;
-                    oldest_same = i;
+                if v.priority >= incoming_prio {
+                    loud_same += 1;
+                }
+                if v.priority <= incoming_prio {
+                    let s_score = f32::from(8 - v.priority) * 4.0 + v.age / v.duration;
+                    if s_score > same_victim_score {
+                        same_victim_score = s_score;
+                        same_victim = i;
+                    }
                 }
             }
-            let v_prio = (PATCHES[event_index(v.event)].mix_flags >> 4) & 0x7;
-            if v_prio <= incoming_prio {
+            if v.priority <= incoming_prio {
                 let score = (if v.fade_left > 0.0 { 16.0 } else { 0.0 })
-                    + f32::from(8 - v_prio) * 2.0
+                    + f32::from(8 - v.priority) * 2.0
                     + v.age / v.duration;
                 if score > victim_score {
                     victim_score = score;
@@ -790,13 +811,16 @@ impl SynthState {
         }
 
         let slot = if same_count >= max_conc {
+            if same_victim == usize::MAX {
+                return;
+            }
             if free_slot != usize::MAX {
-                if let Some(old) = self.voices.get_mut(oldest_same) {
+                if let Some(old) = self.voices.get_mut(same_victim) {
                     old.fade_left = FADE_OUT_SEC;
                 }
                 free_slot
             } else {
-                oldest_same
+                same_victim
             }
         } else if free_slot != usize::MAX {
             free_slot
@@ -812,11 +836,14 @@ impl SynthState {
             self.declick[1] += dst.last_out[1];
         }
 
-        let overlap = same_count.min(4);
+        let overlap = loud_same.min(4);
         let rng_pitch = next_noise(&mut self.rng_state);
         let rng_pan = next_noise(&mut self.rng_state);
         let spread = f32::from(patch.pan_u8) * INV_255;
-        let pan = if overlap > 0 && spread > 0.08 {
+        let cue_pan = if cue.pan.is_finite() { cue.pan } else { 0.0 };
+        let pan = if cue_pan.abs() > 1e-4 {
+            clip(cue_pan, -1.0, 1.0)
+        } else if overlap > 0 && spread > 0.08 {
             let side = if (overlap & 1) == 1 { 1.0 } else { -1.0 };
             clip(
                 side * (0.28 + 0.54 * rng_pan.abs()) * (spread + 0.15 * (overlap as f32)),
@@ -828,9 +855,11 @@ impl SynthState {
         };
 
         self.last_trigger_sample[idx] = self.sample_clock;
+        self.last_trigger_gain[idx] = gain_u8;
         *dst = Voice {
             active: true,
             event,
+            priority: incoming_prio,
             age: 0.0,
             duration: f32::from(patch.dur_10ms) * 0.01,
             fade_left: 0.0,
@@ -839,7 +868,7 @@ impl SynthState {
             svf: Svf::default(),
             pitch_mul: 1.0 + rng_pitch * (f32::from(patch.jitter_u8) * 0.001),
             pan,
-            gain: f32::from(patch.gain_u8) * INV_255 * OVERLAP_ATTEN[overlap],
+            gain: f32::from(patch.gain_u8) * INV_255 * OVERLAP_ATTEN[overlap] * gain_scale,
             last_out: [0.0; 2],
         };
     }
@@ -1272,4 +1301,149 @@ fn wrap_phase(p: f32) -> f32 {
 #[inline]
 fn clip(x: f32, lo: f32, hi: f32) -> f32 {
     x.clamp(lo, hi)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn channel_rms(interleaved: &[f32]) -> (f32, f32) {
+        let (frames, _) = interleaved.as_chunks::<2>();
+        let mut sum_l = 0.0f64;
+        let mut sum_r = 0.0f64;
+        for &[l, r] in frames {
+            assert!(l.is_finite() && r.is_finite());
+            sum_l += f64::from(l) * f64::from(l);
+            sum_r += f64::from(r) * f64::from(r);
+        }
+        let n = frames.len().max(1) as f64;
+        ((sum_l / n).sqrt() as f32, (sum_r / n).sqrt() as f32)
+    }
+
+    #[test]
+    fn render_block_spatial_pan_and_gain_attenuation_behave_accurately() {
+        let frames = (SAMPLE_RATE * 0.45) as usize;
+
+        // 1. Right-panned explosion produces measurably stronger Right channel RMS than Left
+        let mut right_synth = SynthState::new();
+        right_synth.trigger_cue(AudioCue::spatial(SoundEvent::Explosion, 1.0, 0.85));
+        let mut right_buf = vec![0.0f32; frames * 2];
+        right_synth.render_block(&mut right_buf);
+        let (r_l, r_r) = channel_rms(&right_buf);
+        assert!(
+            r_r > r_l * 1.6,
+            "right-panned cue must be significantly louder in Right channel: L={r_l:.4}, R={r_r:.4}"
+        );
+
+        // 2. Left-panned explosion produces measurably stronger Left channel RMS than Right
+        let mut left_synth = SynthState::new();
+        left_synth.trigger_cue(AudioCue::spatial(SoundEvent::Explosion, 1.0, -0.85));
+        let mut left_buf = vec![0.0f32; frames * 2];
+        left_synth.render_block(&mut left_buf);
+        let (l_l, l_r) = channel_rms(&left_buf);
+        assert!(
+            l_l > l_r * 1.6,
+            "left-panned cue must be significantly louder in Left channel: L={l_l:.4}, R={l_r:.4}"
+        );
+
+        // 3. Attenuated gain = 0.2 produces significantly lower RMS than full gain = 1.0
+        let mut loud_synth = SynthState::new();
+        loud_synth.trigger_cue(AudioCue::spatial(SoundEvent::Explosion, 1.0, 0.0));
+        let mut loud_buf = vec![0.0f32; frames * 2];
+        loud_synth.render_block(&mut loud_buf);
+        let (loud_l, loud_r) = channel_rms(&loud_buf);
+        let loud_rms = 0.5 * (loud_l + loud_r);
+
+        let mut quiet_synth = SynthState::new();
+        quiet_synth.trigger_cue(AudioCue::spatial(SoundEvent::Explosion, 0.2, 0.0));
+        let mut quiet_buf = vec![0.0f32; frames * 2];
+        quiet_synth.render_block(&mut quiet_buf);
+        let (quiet_l, quiet_r) = channel_rms(&quiet_buf);
+        let quiet_rms = 0.5 * (quiet_l + quiet_r);
+
+        assert!(
+            quiet_rms > 0.005 && quiet_rms < loud_rms * 0.45,
+            "gain=0.2 must be clearly attenuated vs gain=1.0: quiet={quiet_rms:.4}, loud={loud_rms:.4}"
+        );
+
+        // 4. Silent culling at or below 0.015 (and non-finite gain) spawns zero voices
+        let mut cull_synth = SynthState::new();
+        for g in [0.015f32, 0.01, 0.0, -0.5, f32::NAN] {
+            cull_synth.trigger_cue(AudioCue::spatial(SoundEvent::Explosion, g, 0.5));
+        }
+        assert_eq!(
+            cull_synth.active_voice_count(),
+            0,
+            "cues with gain <= 0.015 or NaN must be culled silently"
+        );
+    }
+
+    #[test]
+    fn distant_low_gain_cues_never_steal_close_explosions_or_ui_and_close_overrides_cooldown() {
+        let mut synth = SynthState::new();
+        let step_frames = (SAMPLE_RATE * 0.060) as usize;
+        let mut buf = vec![0.0f32; step_frames * 2];
+
+        // Trigger 4 close full-gain explosions (fills Explosion max_concurrent = 4)
+        for _ in 0..4 {
+            synth.trigger_cue(AudioCue::spatial(SoundEvent::Explosion, 1.0, 0.25));
+            synth.render_block(&mut buf);
+        }
+        assert_eq!(synth.active_event_count(SoundEvent::Explosion), 4);
+        assert!(
+            synth
+                .voices
+                .iter()
+                .filter(|v| v.active && v.event == SoundEvent::Explosion && v.fade_left <= 0.0)
+                .all(|v| v.priority == 2)
+        );
+
+        // Distant quiet explosion (gain < 0.25 -> priority 0) must NEVER steal any close explosion
+        synth.trigger_cue(AudioCue::spatial(SoundEvent::Explosion, 0.12, -0.7));
+        assert!(
+            synth
+                .voices
+                .iter()
+                .filter(|v| v.active && v.event == SoundEvent::Explosion && v.fade_left <= 0.0)
+                .all(|v| v.priority == 2),
+            "distant gain<0.25 explosion must not steal close-range explosions"
+        );
+
+        // Distant quiet explosion arriving first must NEVER block a same-frame close explosion via cooldown
+        let mut cd_synth = SynthState::new();
+        cd_synth.trigger_cue(AudioCue::spatial(SoundEvent::Explosion, 0.08, -0.5));
+        assert_eq!(cd_synth.active_voice_count(), 1);
+        cd_synth.trigger_cue(AudioCue::spatial(SoundEvent::Explosion, 1.0, 0.4));
+        assert!(
+            cd_synth
+                .voices
+                .iter()
+                .any(|v| v.active && v.event == SoundEvent::Explosion && v.priority == 2),
+            "close full-gain explosion must bypass cooldown set by a distant quiet rumble"
+        );
+
+        // Pool saturated with priority-0 distant rumbles yields immediately to normal close voices & UI
+        let mut sat = SynthState::new();
+        let short_frames = (SAMPLE_RATE * 0.060) as usize;
+        let mut sbuf = vec![0.0f32; short_frames * 2];
+        for _ in 0..8 {
+            for &ev in &[
+                SoundEvent::Explosion,
+                SoundEvent::ReentryWhoosh,
+                SoundEvent::MissileLaunch,
+                SoundEvent::SniperFire,
+            ] {
+                sat.trigger_cue(AudioCue::spatial(ev, 0.10, 0.5));
+            }
+            sat.render_block(&mut sbuf);
+        }
+        sat.trigger_cue(AudioCue::ui(SoundEvent::CaptureComplete));
+        sat.trigger_cue(AudioCue::spatial(SoundEvent::Explosion, 1.0, 0.0));
+        assert_eq!(sat.active_event_count(SoundEvent::CaptureComplete), 1);
+        assert!(
+            sat.voices
+                .iter()
+                .any(|v| v.active && v.event == SoundEvent::Explosion && v.priority == 2)
+        );
+    }
 }
