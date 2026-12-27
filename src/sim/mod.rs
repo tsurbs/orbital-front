@@ -1421,20 +1421,27 @@ impl Simulation {
                 if ship.muzzle_flash_timer > 0.0 {
                     let ff = clamp(ship.muzzle_flash_timer / 0.055, 0.0, 1.0);
                     let fs = 0.65 + 0.35 * ff;
-                    let fscale = [0.65 * fs, 0.65 * fs, 1.35 * fs];
-                    let fmat = [0.0, 1.0, 4.8 * ff, 3.0];
-                    for &wing in &[-4.4f32, 4.4] {
-                        let fpos = render_pos + right * wing + fwd * 3.4;
-                        push_inst(
-                            &mut snap.additive,
-                            MeshId::ExplosionSphere,
-                            &fpos,
-                            &ship.rotation,
-                            &fscale,
-                            &glow_color,
-                            &fmat,
-                            false,
-                        );
+                    let fscale = [0.34 * fs, 0.34 * fs, 0.92 * fs];
+                    let fmat = [0.0, 1.0, 4.4 * ff, 3.0];
+                    let (wx, wy, wz) = if ship.faction == Faction::Vanguard {
+                        (5.46f32, 1.48f32, 2.42f32)
+                    } else {
+                        (3.72, 2.24, 6.10)
+                    };
+                    for &sx in &[-wx, wx] {
+                        for &sy in &[-wy, wy] {
+                            let fpos = render_pos + right * sx + up * sy + fwd * wz;
+                            push_inst(
+                                &mut snap.additive,
+                                MeshId::ExplosionSphere,
+                                &fpos,
+                                &ship.rotation,
+                                &fscale,
+                                &glow_color,
+                                &fmat,
+                                false,
+                            );
+                        }
                     }
                 }
                 if ship.pilot == PilotKind::Player {
@@ -3995,5 +4002,419 @@ mod tests {
         assert!(h7.velocity_screen_pos.is_some());
         assert_eq!(h7.target_info.map(|t| t.name), Some("DOMINION HOVER TANK"));
         assert!(!h7.score_popups.is_empty());
+    }
+
+    #[test]
+    fn infantry_coyote_time_and_jump_buffer_work() {
+        let mut sim = Simulation::new(201);
+        sim.game_phase = GamePhase::Playing;
+        // Disable AI so nothing interferes with jump kinematics
+        for t in sim.world.troopers.iter_mut().skip(1) {
+            t.alive = false;
+        }
+        // 1. Coyote time: just stepped off a ledge (ungrounded, coyote_timer = 0.12)
+        let base_y = sim.world.ground_support_y(0.0, 0.0);
+        {
+            let p = sim.world.player_mut();
+            p.position = Vec3::new(0.0, base_y + 2.0, 0.0);
+            p.velocity = Vec3::new(0.0, -0.5, 0.0);
+            p.grounded = false;
+            p.coyote_timer = 0.12;
+            p.jump_buffer = 0.0;
+        }
+        let mut input = InputState::default();
+        // Wait 0.06s (< 0.12s coyote window), then press Space
+        sim.step(0.06, &input);
+        assert!(sim.world.player().coyote_timer > 0.0);
+        input.set_key(Key::Space, true);
+        sim.step(1.0 / 60.0, &input);
+        assert!(
+            sim.world.player().velocity.y > 9.0,
+            "coyote jump should launch upward, got vy={}",
+            sim.world.player().velocity.y
+        );
+
+        // 2. Jump buffer: press Space 0.05s before touching down from a fall
+        let mut input2 = InputState::default();
+        {
+            let p = sim.world.player_mut();
+            p.position = Vec3::new(0.0, base_y + 0.5, 0.0);
+            p.velocity = Vec3::new(0.0, -10.0, 0.0);
+            p.grounded = false;
+            p.coyote_timer = 0.0;
+            p.jump_buffer = 0.0;
+            p.jet_fuel = 0.0; // ensure jump buffer triggers ground jump, not jetpack
+        }
+        input2.set_key(Key::Space, true);
+        sim.step(1.0 / 60.0, &input2);
+        input2.begin_frame();
+        input2.set_key(Key::Space, false);
+        // Step a few ticks to land and execute buffered jump immediately on touchdown
+        let mut launched = false;
+        for _ in 0..8 {
+            sim.step(1.0 / 60.0, &input2);
+            if sim.world.player().velocity.y > 8.5 {
+                launched = true;
+                break;
+            }
+        }
+        assert!(launched, "buffered Space press should jump on touchdown");
+    }
+
+    #[test]
+    fn infantry_downhill_slope_sticking_prevents_bounce() {
+        let mut sim = Simulation::new(202);
+        sim.game_phase = GamePhase::Playing;
+        for t in sim.world.troopers.iter_mut().skip(1) {
+            t.alive = false;
+        }
+        // Find a steep canyon slope point and orient player downhill
+        let mut start = (120.0f32, 0.0f32);
+        let mut downhill_yaw = 0.0f32;
+        for ix in -8..=8 {
+            for iz in -8..=8 {
+                let x = (ix as f32) * 35.0;
+                let z = (iz as f32) * 35.0;
+                let h0 = terrain_height(x, z);
+                let hx = terrain_height(x + 4.0, z);
+                let hz = terrain_height(x, z + 4.0);
+                let grad = Vec2::new(hx - h0, hz - h0);
+                if grad.length() > 0.65 && grad.length() < 2.2 {
+                    start = (x, z);
+                    let down = -grad.normalize_or_zero();
+                    downhill_yaw = (-down.x).atan2(-down.y);
+                    break;
+                }
+            }
+        }
+        let y0 = sim.world.ground_support_y(start.0, start.1);
+        {
+            let p = sim.world.player_mut();
+            p.position = Vec3::new(start.0, y0, start.1);
+            p.velocity = Vec3::ZERO;
+            p.yaw = downhill_yaw;
+            p.legs_yaw = downhill_yaw;
+            p.grounded = true;
+        }
+        let mut input = InputState::default();
+        input.set_key(Key::W, true);
+        input.set_key(Key::Shift, true);
+        for tick in 0..45 {
+            sim.step(1.0 / 60.0, &input);
+            let p = sim.world.player();
+            let supp = sim.world.ground_support_y(p.position.x, p.position.z);
+            assert!(
+                p.grounded && (p.position.y - supp).abs() < 0.05,
+                "tick {tick}: player bounced off downhill slope (grounded={}, y={}, supp={})",
+                p.grounded,
+                p.position.y,
+                supp
+            );
+        }
+    }
+
+    #[test]
+    fn trackpad_clickless_controls_sensitivity_invert_and_scroll_work() {
+        let mut sim = Simulation::new(203);
+        sim.game_phase = GamePhase::Playing;
+        for t in sim.world.troopers.iter_mut().skip(1) {
+            t.alive = false;
+        }
+        let tel = TelemetrySnapshot::default();
+
+        // 1. Sensitivity hotkeys `[` / `]` clamp cleanly to 0.4..=2.2 and emit CombatAlert
+        let mut input = InputState::default();
+        for _ in 0..12 {
+            input.begin_frame();
+            input.set_key(Key::BracketLeft, true);
+            sim.step(1.0 / 60.0, &input);
+            input.set_key(Key::BracketLeft, false);
+        }
+        assert!((sim.look_sensitivity - 0.4).abs() < 1e-4);
+        let snap_lo = sim.build_snapshot(&tel, 16.0 / 9.0);
+        assert!(
+            snap_lo
+                .hud
+                .combat_alerts
+                .iter()
+                .any(|a| a.text == "SENS 40%")
+        );
+
+        for _ in 0..14 {
+            input.begin_frame();
+            input.set_key(Key::BracketRight, true);
+            sim.step(1.0 / 60.0, &input);
+            input.set_key(Key::BracketRight, false);
+        }
+        assert!((sim.look_sensitivity - 2.2).abs() < 1e-4);
+        let snap_hi = sim.build_snapshot(&tel, 16.0 / 9.0);
+        assert!(
+            snap_hi
+                .hud
+                .combat_alerts
+                .iter()
+                .any(|a| a.text == "SENS 220%")
+        );
+
+        // 2. Clickless `F` fires infantry blaster, `Z` engages ADS, `I/J/K/L` steers without conflict
+        let mut inf_in = InputState::default();
+        let yaw_before = sim.world.player().yaw;
+        inf_in.set_key(Key::F, true);
+        inf_in.set_key(Key::Z, true);
+        inf_in.set_key(Key::L, true);
+        let proj_before = sim.world.projectiles.len();
+        sim.step(1.0 / 60.0, &inf_in);
+        assert!(
+            sim.world.projectiles.len() > proj_before,
+            "clickless F should fire infantry blaster"
+        );
+        assert!(sim.ads_factor > 0.0, "Z should smoothly engage ADS");
+        assert!(
+            sim.world.player().yaw < yaw_before,
+            "L key should smoothly turn yaw right"
+        );
+
+        // Two-finger scroll on foot adjusts 3P zoom when away from friendly CP
+        sim.world.player_mut().position = Vec3::new(0.0, terrain_height(0.0, 0.0), 0.0);
+        let zoom_before = sim.cam_zoom_offset;
+        let scroll_in = InputState {
+            scroll_delta: 2.0,
+            ..Default::default()
+        };
+        sim.step(1.0 / 60.0, &scroll_in);
+        assert!(
+            sim.cam_zoom_offset < zoom_before,
+            "scroll on foot should adjust 3P camera zoom"
+        );
+
+        // 3. In starfighter: `T` inverts pitch, scroll adjusts throttle & horizontal roll, `F` fires lasers, `Q` fires missile
+        let pad_idx = sim
+            .world
+            .starfighters
+            .iter()
+            .position(|s| s.faction == Faction::Vanguard && s.pilot == PilotKind::Parked)
+            .unwrap();
+        let ship_pos = sim.world.starfighters[pad_idx].position;
+        sim.world.player_mut().position = ship_pos + Vec3::new(3.0, 0.0, 0.0);
+        let mut board_in = InputState::default();
+        board_in.set_key(Key::E, true);
+        sim.step(1.0 / 60.0, &board_in);
+        assert!(sim.world.player().in_ship_id.is_some());
+
+        // Move ship to open air for flight control checks
+        {
+            let s = &mut sim.world.starfighters[pad_idx];
+            s.position = Vec3::new(0.0, 450.0, 0.0);
+            s.throttle = 0.2;
+            s.speed = 60.0;
+            s.pitch = 0.0;
+            s.pitch_rate = 0.0;
+        }
+        // Scroll throttle up + horizontal scroll strafe/bank + clickless F & Q
+        let mut ship_in = InputState {
+            scroll_delta: 3.0,
+            scroll_delta_x: 2.0,
+            ..Default::default()
+        };
+        ship_in.set_key(Key::F, true);
+        ship_in.set_key(Key::Q, true);
+        let before_ship_proj = sim.world.projectiles.len();
+        sim.step(1.0 / 60.0, &ship_in);
+        let s = &sim.world.starfighters[pad_idx];
+        assert!(
+            s.throttle > 0.35,
+            "two-finger scroll_delta should raise ship throttle, got {}",
+            s.throttle
+        );
+        assert!(
+            s.visual_bank.abs() > 0.01,
+            "two-finger scroll_delta_x should bank/strafe starfighter"
+        );
+        let spawned = &sim.world.projectiles[before_ship_proj..];
+        assert!(
+            spawned
+                .iter()
+                .any(|p| p.kind == ProjectileKind::FighterLaser),
+            "clickless F should fire twin fighter lasers"
+        );
+        assert!(
+            spawned.iter().any(|p| p.kind == ProjectileKind::Missile),
+            "clickless Q should launch lock-on missile"
+        );
+
+        // `T` toggles invert_flight_pitch and reverses pitch input response
+        let mut inv_in = InputState::default();
+        inv_in.set_key(Key::T, true);
+        sim.step(1.0 / 60.0, &inv_in);
+        assert!(sim.invert_flight_pitch);
+        let snap_inv = sim.build_snapshot(&tel, 16.0 / 9.0);
+        assert!(
+            snap_inv
+                .hud
+                .combat_alerts
+                .iter()
+                .any(|a| a.text == "FLIGHT PITCH INVERT ON")
+        );
+        sim.world.starfighters[pad_idx].pitch = 0.0;
+        sim.world.starfighters[pad_idx].pitch_rate = 0.0;
+        let mut pitch_in = InputState::default();
+        pitch_in.set_key(Key::I, true);
+        sim.step(1.0 / 60.0, &pitch_in);
+        let pitch_inverted = sim.world.starfighters[pad_idx].pitch;
+        assert!(
+            pitch_inverted < 0.0,
+            "inverted pitch with Key::I should nose down, got {pitch_inverted}"
+        );
+    }
+
+    #[test]
+    fn starfighter_boost_auto_spools_from_zero_and_low_hover_auto_levels() {
+        let mut sim = Simulation::new(204);
+        sim.game_phase = GamePhase::Playing;
+        let pad_idx = sim
+            .world
+            .starfighters
+            .iter()
+            .position(|s| s.faction == Faction::Vanguard && s.pilot == PilotKind::Parked)
+            .unwrap();
+        let ship_id = sim.world.starfighters[pad_idx].id;
+        let gy = sim.world.ground_support_y(0.0, 0.0);
+        sim.world.player_mut().in_ship_id = Some(ship_id);
+        {
+            let s = &mut sim.world.starfighters[pad_idx];
+            s.pilot = PilotKind::Player;
+            s.alive = true;
+            s.position = Vec3::new(0.0, gy + 12.0, 0.0);
+            s.throttle = 0.0;
+            s.speed = 0.0;
+            s.pitch = 0.45;
+            s.velocity = Vec3::new(0.0, -8.0, 0.0);
+        }
+
+        // Low-altitude hover with no pitch input gently auto-levels pitch toward 0 and damps vy
+        let idle = InputState::default();
+        for _ in 0..30 {
+            sim.step(1.0 / 60.0, &idle);
+        }
+        assert!(
+            sim.world.starfighters[pad_idx].pitch.abs() < 0.18,
+            "low-altitude hover should auto-level pitch, got {}",
+            sim.world.starfighters[pad_idx].pitch
+        );
+
+        // Holding Shift from throttle == 0.0 immediately spools throttle >= 0.75 & activates boost
+        sim.world.starfighters[pad_idx].throttle = 0.0;
+        sim.world.starfighters[pad_idx].speed = 0.0;
+        let mut boost_in = InputState::default();
+        boost_in.set_key(Key::Shift, true);
+        sim.step(1.0 / 60.0, &boost_in);
+        let s = &sim.world.starfighters[pad_idx];
+        assert!(s.boosting, "Shift should engage boost from parked/hover");
+        assert!(
+            s.throttle >= 0.75,
+            "Shift should auto-spool throttle >= 0.75 from 0, got {}",
+            s.throttle
+        );
+    }
+
+    #[test]
+    fn procedural_animations_emit_yaw_split_dodge_roll_muzzle_flash_jetpack_and_vehicle_motion() {
+        let mut sim = Simulation::new(205);
+        sim.game_phase = GamePhase::Playing;
+        sim.first_person = false;
+        let tel = TelemetrySnapshot::default();
+
+        // 1. Strafing separates legs_yaw smoothly from upper-body aim yaw
+        {
+            let p = sim.world.player_mut();
+            p.yaw = 0.0;
+            p.legs_yaw = 0.0;
+            p.velocity = Vec3::new(10.0, 0.0, 0.0);
+            update_trooper_legs_yaw(p, 0.15);
+            assert!(
+                (p.legs_yaw - p.yaw).abs() > 0.25,
+                "strafing should yaw hips toward travel direction, legs_yaw={}",
+                p.legs_yaw
+            );
+        }
+
+        // 2. Muzzle flash & jetpack plumes emit additive instances
+        let mut opaque = Vec::new();
+        let mut additive = Vec::new();
+        {
+            let p = sim.world.player_mut();
+            p.dodge_timer = 0.0;
+            p.recoil_timer = 0.10;
+            p.muzzle_flash_timer = 0.045;
+            p.jet_active = true;
+            emit_trooper_instances(p, 1.5, &mut opaque, &mut additive);
+        }
+        assert_eq!(opaque.len(), 7, "trooper rig emits 7 opaque meshes");
+        assert!(
+            additive.iter().any(|i| i.mesh == MeshId::ExplosionSphere),
+            "firing trooper should emit additive muzzle flash"
+        );
+        let jet_plumes = additive
+            .iter()
+            .filter(|i| i.mesh == MeshId::BlasterBolt)
+            .count();
+        assert_eq!(
+            jet_plumes, 2,
+            "jetpack_active trooper should emit twin additive jet plumes"
+        );
+
+        // 3. 360-deg dodge roll rotates all parts cohesively (head stays ~0.66m from torso)
+        opaque.clear();
+        additive.clear();
+        {
+            let p = sim.world.player_mut();
+            p.dodge_timer = 0.21; // mid-roll (180 deg inverted!)
+            p.dodge_dir = Vec3::NEG_Z;
+            emit_trooper_instances(p, 1.5, &mut opaque, &mut additive);
+        }
+        let body = opaque
+            .iter()
+            .find(|i| i.mesh == MeshId::TrooperBody)
+            .unwrap();
+        let head = opaque
+            .iter()
+            .find(|i| i.mesh == MeshId::TrooperHead)
+            .unwrap();
+        let body_pos = Vec3::new(
+            body.model.cols[3][0],
+            body.model.cols[3][1],
+            body.model.cols[3][2],
+        );
+        let head_pos = Vec3::new(
+            head.model.cols[3][0],
+            head.model.cols[3][1],
+            head.model.cols[3][2],
+        );
+        let neck_dist = body_pos.distance(head_pos);
+        assert!(
+            (neck_dist - 0.66).abs() < 0.02,
+            "dodge-roll head must stay rigidly attached to torso collar (dist={neck_dist})"
+        );
+        assert!(
+            head_pos.y < body_pos.y,
+            "at mid-roll (180 deg) trooper head should be inverted below torso!"
+        );
+
+        // 4. Starfighter wingtip muzzle flash emits additive spheres in snapshot
+        let ship_idx = sim
+            .world
+            .starfighters
+            .iter()
+            .position(|s| s.pilot == PilotKind::Ai)
+            .unwrap();
+        sim.world.starfighters[ship_idx].alive = true;
+        sim.world.starfighters[ship_idx].muzzle_flash_timer = 0.04;
+        let snap = sim.build_snapshot(&tel, 16.0 / 9.0);
+        assert!(
+            snap.additive
+                .iter()
+                .any(|i| i.mesh == MeshId::ExplosionSphere),
+            "firing starfighter should emit additive wingtip muzzle flashes"
+        );
     }
 }

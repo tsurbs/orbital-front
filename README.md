@@ -33,16 +33,34 @@ cargo run --release
 
 ## Controls
 
+### MacBook Trackpad & Keyboard-Only Quick Start
+
+**ORBITAL FRONT** is built for effortless play on a MacBook trackpad or pure keyboard — **no external mouse required**:
+
+| Input | Action |
+|---|---|
+| `Trackpad` / `Mouse` / `I` `J` `K` `L` / `Arrow Keys` | Smooth look & starfighter steering (with subtle trackpad tremor smoothing & aim-assist) |
+| `F` (or `Left-Click`) | Clickless primary fire (infantry blaster & twin starfighter lasers) |
+| `Z` / `Option (Alt)` (or `Right-Click`) | Aim Down Sights / Marksman zoom on foot |
+| `Q` / `G` (or `Right-Click` in flight) | Infantry secondary ordnance / Starfighter lock-on concussion missile |
+| Two-Finger Scroll (`Up` / `Down`) | Smooth starfighter throttle · 3P infantry zoom (or cycle class at friendly CP/hangar) |
+| Two-Finger Scroll (`Left` / `Right`) | Gentle starfighter lateral roll/strafe trim |
+| `[` / `]` | Adjust look & flight sensitivity live (`40%`–`220%`, default `100%`) |
+| `T` | Toggle Invert Flight Pitch live |
+| `Shift` (in starfighter) | Afterburner boost — auto-spools throttle even straight off a landing pad! |
+
 ### General & Match Flow
 
 | Input | Action |
 |---|---|
-| `Enter` / `Space` / `Left-Click` | Deploy from Title screen / Confirm Respawn |
+| `Enter` / `Space` / `F` / `Left-Click` | Deploy from Title screen / Confirm Respawn |
 | `1` / `2` / `3` / `4` | Select Class (`Trooper` / `Heavy` / `Marksman` / `Engineer`) |
 | `Tab` / `A` / `D` / `←` / `→` | Cycle spawn Command Post on Respawn screen |
+| `[` / `]` | Decrease / Increase look & flight sensitivity (`40%`–`220%`) |
+| `T` | Toggle Invert Flight Pitch |
 | `V` | Toggle 3rd-Person / 1st-Person camera |
 | `F3` | Toggle live performance & telemetry HUD overlay |
-| `Escape` | Unlock / re-lock mouse cursor |
+| `Escape` | Unlock / re-lock cursor |
 | `R` | Instant rematch on Victory / Defeat screen |
 | `Cmd+Q` / `Cmd+W` | Quit cleanly |
 
@@ -50,29 +68,30 @@ cargo run --release
 
 | Input | Action |
 |---|---|
-| `W` `A` `S` `D` | Move |
-| `Mouse` (or `Arrow Keys`) | Aim / Look |
-| `Left-Click` | Fire primary blaster |
-| `Right-Click` | Aim / Zoom |
-| `Q` / `G` | Secondary ability (Grenade / Rocket / Overcharge / Repair) |
+| `W` `A` `S` `D` | Move (snappy accel, downhill slope sticking, coyote time & jump buffer) |
+| `Trackpad` / `Mouse` / `I` `J` `K` `L` / `Arrow Keys` | Aim / Look |
+| `F` or `Left-Click` | Fire primary blaster |
+| `Z` / `Option (Alt)` or `Right-Click` | Aim Down Sights / Zoom |
+| `Q` / `G` | Secondary ability (Thermal Frag / AV Rocket / Overcharge / Repair Burst) |
 | `Shift` | Sprint |
-| `Space` | Jump (hold airborne for short Jet-Hop) |
-| `C` | Combat dodge roll |
+| `Space` | Jump (hold airborne for glowing Jet-Hop) |
+| `C` | 360° Combat dodge roll |
+| Two-Finger Scroll | 3P camera zoom (or cycle class near friendly Command Post / hangar) |
 | `E` | Board nearby friendly or neutral starfighter |
 
 ### Starfighter (Ground ↔ Cloud Deck ↔ Low Orbit)
 
 | Input | Action |
 |---|---|
-| `Mouse` (or `Arrow Keys`) | Pitch & Yaw steering |
-| `W` / `S` | Throttle up / down |
-| `Shift` | Afterburner boost (`380 m/s` — ground to orbit in ~12 s) |
-| `A` / `D` | Lateral strafe & bank |
-| `Space` | VTOL lift (near ground/hangar) / Barrel-roll dodge (cruise) / Orbital up |
+| `Trackpad` / `Mouse` / `I` `J` `K` `L` / `Arrow Keys` | Critically damped Pitch & Yaw steering |
+| `W` / `S` or Two-Finger Vertical Scroll | Throttle up / down |
+| `Shift` | Afterburner boost (`380 m/s`, auto-spools from hover — ground to orbit in ~12 s) |
+| `A` / `D` or Two-Finger Horizontal Scroll | Lateral strafe & bank |
+| `Space` | VTOL lift (near ground/hangar) / 360° Barrel-roll dodge (cruise) / Orbital up |
 | `Ctrl` / `C` | VTOL descend / Orbital down |
-| `Left-Click` | Dual linked laser cannons |
-| `Right-Click` | Fire lock-on proton torpedo (fighters & Cruiser subsystems) |
-| `E` | Land & disembark (terrain, landing pads, or Capital Cruiser hangars) |
+| `F` or `Left-Click` | Dual converging laser cannons |
+| `Q` / `G` or `Right-Click` | Fire lock-on concussion missile (fighters, hover tanks & Cruiser subsystems) |
+| `E` | Land & disembark (terrain, landing pads, or Capital Cruiser hangars — with low-hover auto-level) |
 
 ## Verification, Benchmarking & Telemetry
 
@@ -99,6 +118,8 @@ Design specifications live in [`agent_prds/`](agent_prds/):
 - `004-battlefront-gameplay-ai-and-audio.md` — Conquest rules, classes, weapons, AI squads/pilots, procedural CoreAudio
 - `005-hud-ux-and-visual-verification.md` — Battlefront HUD, radar, F3 telemetry overlay, 7-shot verification tour
 - `006-size-and-performance-optimization.md` — Cargo release profiles, zero-alloc hot loops, size & frame-time gates
+- `007-hud-design-and-polish.md` — Starfighter avionics, compass tape, active capture widget, damage & off-screen cues
+- `008-movement-animations-and-trackpad-controls.md` — Trackpad/no-mouse controls, movement feel, spring camera & procedural animations
 
 ## License
 

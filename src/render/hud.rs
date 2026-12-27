@@ -891,7 +891,7 @@ pub fn build_hud_quads(
             draw_status_cluster(&mut b, hud, accent);
             draw_kill_feed(&mut b, hud);
             if !hud.show_telemetry && !hud.cursor_locked {
-                b.set_str("[CLICK] LOCK AIM  [ESC] CURSOR");
+                b.set_str("[CLICK] LOCK  [F] FIRE  [ESC] FREE");
                 b.text_box(
                     14.0,
                     14.0,
@@ -2179,7 +2179,7 @@ fn draw_status_cluster(b: &mut HudBuilder<'_>, hud: &HudState, accent: u32) {
         ord_y + 3.5,
         ord_col,
         S10,
-        if hud.in_ship { "[RMB] ~s" } else { "[Q] ~s" },
+        if hud.in_ship { "[Q/RMB] ~s" } else { "[Q] ~s" },
         &[],
         if hud.secondary_name.is_empty() {
             "ORDNANCE"
@@ -2226,9 +2226,9 @@ fn draw_status_cluster(b: &mut HudBuilder<'_>, hud: &HudState, accent: u32) {
             foot_y,
             TEXT_MUTED,
             if hud.in_ship {
-                "[V] CAM  [SHF] BST  [F3] STAT"
+                "[F] FIRE  [Q] MSL  [T] INV"
             } else {
-                "[V] CAM  [E] BOARD  [F3] STAT"
+                "[F] FIRE  [Z] ADS  [C] ROLL"
             },
         );
         b.num1(
@@ -2332,7 +2332,7 @@ fn draw_title_overlay(b: &mut HudBuilder<'_>) {
             -46.0,
             S12,
             TEXT_MUTED,
-            "WASD MOVE/FLY   MOUSE AIM   LMB FIRE   RMB MISSILE   Q ORDNANCE   E BOARD/EXIT   V CAM   F3 STATS",
+            "WASD MOVE/FLY   TRACKPAD/IJKL AIM   F/LMB FIRE   Z/ALT ADS   Q/RMB MSL   C ROLL   E BOARD   [/] SENS   T INV",
         ),
         (
             -24.0,
