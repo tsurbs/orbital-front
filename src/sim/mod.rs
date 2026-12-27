@@ -8,17 +8,18 @@ use crate::math::{
 };
 use crate::terrain_math::{MapOverrides, MapSpec};
 use crate::types::{
-    ActiveCaptureHud, AlertSeverity, AltitudeRegime, CapitalShipHud, CaptureShot, CombatAlert,
-    CommandPostHud, DamageIndicator, EngineAudioState, Faction, GamePhase, InfantryClass,
-    InputState, Key, KillFeedEntry, MeshId, OffscreenMarker, OffscreenMarkerKind, PointLight,
-    RadarBlip, RadarBlipKind, RenderInstance, SceneSnapshot, ScorePopup, SoundEvent, SubsystemHud,
-    TargetInfoHud, TelemetrySnapshot,
+    ActiveCaptureHud, AlertSeverity, AltitudeRegime, AudioCue, CapitalShipHud, CaptureShot,
+    CombatAlert, CommandPostHud, DamageIndicator, EngineAudioState, Faction, GamePhase,
+    InfantryClass, InputState, Key, KillFeedEntry, MeshId, OffscreenMarker, OffscreenMarkerKind,
+    PointLight, RadarBlip, RadarBlipKind, RenderInstance, SceneSnapshot, ScorePopup, SoundEvent,
+    SubsystemHud, TargetInfoHud, TelemetrySnapshot,
 };
 use crate::world::{
     BoardingKind, MAX_SECONDARY_AMMO, PLANET_CENTER, PLANET_RADIUS, PilotKind, Projectile,
     ProjectileKind, Trooper, World, push_explosion,
 };
 
+pub use combat::spatialize_cue;
 use combat::{MatchState, step_conquest, step_projectiles_and_explosions};
 use flight::{
     AimAssistQuery, FlightControlParams, build_target_info, compute_locked_target_info,
@@ -238,7 +239,19 @@ impl Simulation {
         }
     }
 
-    pub fn step(&mut self, dt: f32, input: &InputState) -> (Vec<SoundEvent>, EngineAudioState) {
+    /// Computes the active audio listener frame `(position, right_axis)` from the piloted
+    /// starfighter or infantry player heading.
+    pub fn listener_frame(&self) -> (Vec3, Vec3) {
+        if let Some(ship_id) = self.world.player().in_ship_id
+            && let Some(ship) = self.world.fighter_by_id(ship_id)
+        {
+            return (ship.position, ship.rotation.right().normalize_or_zero());
+        }
+        let p = self.world.player();
+        (p.eye_pos(), p.right_horizontal())
+    }
+
+    pub fn step(&mut self, dt: f32, input: &InputState) -> (Vec<AudioCue>, EngineAudioState) {
         self.cursor_locked = input.cursor_locked;
 
         if input.just_pressed(Key::F3) {
@@ -284,7 +297,7 @@ impl Simulation {
         let dt = clamp(dt, 0.0001, 0.05);
         self.time += dt;
 
-        let mut sounds: Vec<SoundEvent> = Vec::with_capacity(8);
+        let mut sounds: Vec<AudioCue> = Vec::with_capacity(8);
 
         if input.just_pressed(Key::V) {
             self.first_person = !self.first_person;
@@ -498,6 +511,7 @@ impl Simulation {
 
         // Step projectiles, collisions, explosions, subsystem destruction, and Conquest capture/bleed
         {
+            let (listener_pos, listener_right) = self.listener_frame();
             let mut match_state = MatchState {
                 vanguard_tickets: &mut self.vanguard_tickets,
                 dominion_tickets: &mut self.dominion_tickets,
@@ -510,6 +524,8 @@ impl Simulation {
                 kill_feed: &mut self.kill_feed,
                 damage_sources: &mut self.damage_sources,
                 score_popups: &mut self.score_popups,
+                listener_pos,
+                listener_right,
                 sounds: &mut sounds,
             };
             step_projectiles_and_explosions(dt, &mut self.world, &mut match_state);
@@ -529,13 +545,13 @@ impl Simulation {
                 self.game_phase = GamePhase::Victory;
                 if !self.match_end_sound_played {
                     self.match_end_sound_played = true;
-                    sounds.push(SoundEvent::Victory);
+                    sounds.push(AudioCue::ui(SoundEvent::Victory));
                 }
             } else if self.vanguard_tickets <= 0 {
                 self.game_phase = GamePhase::Defeat;
                 if !self.match_end_sound_played {
                     self.match_end_sound_played = true;
-                    sounds.push(SoundEvent::Defeat);
+                    sounds.push(AudioCue::ui(SoundEvent::Defeat));
                 }
             }
         }
@@ -552,7 +568,7 @@ impl Simulation {
         dt: f32,
         input: &InputState,
         kb_axis: Vec2,
-        sounds: &mut Vec<SoundEvent>,
+        sounds: &mut Vec<AudioCue>,
     ) {
         // Check 3-tier seamless starfighter boarding (parked, empty enemy hijack, allied AI, pad/hangar transfer)
         let boardable = {
@@ -937,7 +953,7 @@ impl Simulation {
                 };
                 spawn_weapon_proj(&mut self.world, muzzle, d * spec.speed, faction, spec);
             }
-            sounds.push(spec.sound);
+            sounds.push(AudioCue::ui(spec.sound));
         }
 
         if fire_secondary {
@@ -969,7 +985,7 @@ impl Simulation {
                     [0.25, 1.0, 0.72, 1.0],
                     0.45,
                 );
-                sounds.push(SoundEvent::CaptureTick);
+                sounds.push(AudioCue::ui(SoundEvent::CaptureTick));
             } else {
                 if class == InfantryClass::Marksman {
                     let pm = self.world.player_mut();
@@ -985,7 +1001,7 @@ impl Simulation {
                         Vec3::ZERO
                     };
                 spawn_weapon_proj(&mut self.world, muzzle, vel, faction, spec);
-                sounds.push(spec.sound);
+                sounds.push(AudioCue::ui(spec.sound));
             }
         }
     }
@@ -3275,7 +3291,7 @@ mod tests {
         input.set_key(Key::E, true);
         let (events, _) = sim.step(1.0 / 60.0, &input);
         assert!(sim.world.player().in_ship_id.is_some());
-        assert!(events.contains(&SoundEvent::ShipBoard));
+        assert!(events.iter().any(|c| c.event == SoundEvent::ShipBoard));
 
         // Pitch steeply up (+75 deg) and hold W + Shift afterburner boost -> climb from ground to Low Orbit!
         let ship_id = sim.world.player().in_ship_id.unwrap();
@@ -3312,7 +3328,7 @@ mod tests {
         for _ in 0..90 {
             let (ev, audio) = sim.step(1.0 / 60.0, &climb_input);
             max_reentry = max_reentry.max(audio.reentry_intensity);
-            if ev.contains(&SoundEvent::ReentryWhoosh) {
+            if ev.iter().any(|c| c.event == SoundEvent::ReentryWhoosh) {
                 heard_reentry = true;
             }
         }
@@ -3334,7 +3350,7 @@ mod tests {
         let mut exit_input = InputState::default();
         exit_input.set_key(Key::E, true);
         let (ev, _) = sim.step(1.0 / 60.0, &exit_input);
-        assert!(ev.contains(&SoundEvent::ShipBoard));
+        assert!(ev.iter().any(|c| c.event == SoundEvent::ShipBoard));
         assert!(sim.world.player().in_ship_id.is_none());
         assert_eq!(sim.world.player().on_cruiser_hangar, Some(0));
     }
@@ -3368,7 +3384,7 @@ mod tests {
         let mut captured_event = false;
         for _ in 0..360 {
             let (ev, _) = sim.step(1.0 / 60.0, &idle);
-            if ev.contains(&SoundEvent::CaptureComplete) {
+            if ev.iter().any(|c| c.event == SoundEvent::CaptureComplete) {
                 captured_event = true;
             }
         }
@@ -3391,6 +3407,8 @@ mod tests {
 
         let start_dom_tickets = sim.dominion_tickets;
         let target_pos = sim.world.capital_ships[1].subsystem_world_pos(0);
+        // Position player in Low Orbit within cruiser combat range so the orbital explosion is audible
+        sim.world.player_mut().position = target_pos + Vec3::new(180.0, 40.0, -220.0);
         // Fire high-damage player missile directly into IDS SOVEREIGN's Shield Generator
         for _ in 0..4 {
             sim.world.spawn_projectile(Projectile {
@@ -3414,7 +3432,7 @@ mod tests {
         let mut exploded = false;
         for _ in 0..15 {
             let (ev, _) = sim.step(1.0 / 60.0, &idle);
-            if ev.contains(&SoundEvent::Explosion) {
+            if ev.iter().any(|c| c.event == SoundEvent::Explosion) {
                 exploded = true;
             }
         }
@@ -3611,7 +3629,7 @@ mod tests {
         let idle = InputState::default();
         let (ev, _) = sim.step(1.0 / 60.0, &idle);
         assert_eq!(sim.game_phase, GamePhase::Victory);
-        assert!(ev.contains(&SoundEvent::Victory));
+        assert!(ev.iter().any(|c| c.event == SoundEvent::Victory));
 
         let mut restart = InputState::default();
         restart.set_key(Key::R, true);
@@ -6263,6 +6281,323 @@ mod tests {
             assert_eq!(
                 sim.world.starfighters[dom_ai_idx].faction,
                 Faction::Dominion
+            );
+        }
+    }
+
+    #[test]
+    fn spatialize_cue_attenuates_by_distance_and_pans_stereo() {
+        let listener_pos = Vec3::new(0.0, 30.0, 0.0);
+        let listener_right = Vec3::X; // Facing North (-Z)
+
+        // Tank shell 400 m away -> silent cull (None)
+        assert!(
+            spatialize_cue(
+                SoundEvent::Explosion,
+                Vec3::new(0.0, 30.0, -400.0),
+                listener_pos,
+                listener_right,
+                24.0,
+                190.0,
+            )
+            .is_none(),
+            "tank shell 400 m away must return None"
+        );
+
+        // Tank shell from Low Orbit (3600 m up) -> silent cull (None)
+        assert!(
+            spatialize_cue(
+                SoundEvent::Explosion,
+                Vec3::new(0.0, 30.0, 0.0),
+                Vec3::new(0.0, 3600.0, 0.0),
+                listener_right,
+                24.0,
+                190.0,
+            )
+            .is_none(),
+            "ground tank shell heard from Low Orbit (3600 m) must return None"
+        );
+
+        // Explosion 140 m away -> subtle attenuated distant rumble (< 0.25)
+        let mid = spatialize_cue(
+            SoundEvent::Explosion,
+            Vec3::new(0.0, 30.0, -140.0),
+            listener_pos,
+            listener_right,
+            24.0,
+            190.0,
+        )
+        .expect("explosion at 140 m must be audible as subtle distant rumble");
+        assert!(
+            mid.gain > 0.015 && mid.gain < 0.25,
+            "explosion at 140 m should have subtle attenuated gain (< 0.25), got {}",
+            mid.gain
+        );
+        assert!(
+            mid.pan.abs() < 1e-4,
+            "straight-ahead cue should be centered"
+        );
+
+        // Explosion 20 m to the right -> full gain (1.0) and strong right pan (> 0.7)
+        let right = spatialize_cue(
+            SoundEvent::Explosion,
+            Vec3::new(20.0, 30.0, 0.0),
+            listener_pos,
+            listener_right,
+            24.0,
+            190.0,
+        )
+        .expect("explosion 20 m to the right must be audible");
+        assert_eq!(right.gain, 1.0);
+        assert!(
+            right.pan > 0.7,
+            "explosion 20 m right must pan right (> 0.7), got {}",
+            right.pan
+        );
+
+        // Explosion 20 m to the left -> full gain (1.0) and strong left pan (< -0.7)
+        let left = spatialize_cue(
+            SoundEvent::Explosion,
+            Vec3::new(-20.0, 30.0, 0.0),
+            listener_pos,
+            listener_right,
+            24.0,
+            190.0,
+        )
+        .expect("explosion 20 m to the left must be audible");
+        assert_eq!(left.gain, 1.0);
+        assert!(
+            left.pan < -0.7,
+            "explosion 20 m left must pan left (< -0.7), got {}",
+            left.pan
+        );
+
+        // Capital cruiser subsystem explosion: audible across orbit, completely silent from ground
+        let orbital_sub = spatialize_cue(
+            SoundEvent::Explosion,
+            Vec3::new(300.0, 3600.0, -400.0),
+            Vec3::new(0.0, 3600.0, 0.0),
+            listener_right,
+            260.0,
+            1500.0,
+        )
+        .expect("cruiser subsystem explosion 500 m away in orbit must be audible");
+        assert!(orbital_sub.gain > 0.5 && orbital_sub.pan > 0.4);
+        assert!(
+            spatialize_cue(
+                SoundEvent::Explosion,
+                Vec3::new(0.0, 3600.0, 0.0),
+                listener_pos,
+                listener_right,
+                260.0,
+                1500.0,
+            )
+            .is_none(),
+            "cruiser subsystem explosion in orbit must be silent from ground"
+        );
+    }
+
+    #[test]
+    fn distant_tank_firing_emits_zero_full_volume_explosions_and_nearby_shells_spatialize() {
+        let make_isolated_sim = |seed: u64| -> Simulation {
+            let mut sim = Simulation::new(seed);
+            sim.game_phase = GamePhase::Playing;
+            for t in sim.world.troopers.iter_mut().skip(1) {
+                t.alive = false;
+                t.respawn_timer = 999.0;
+            }
+            for s in &mut sim.world.starfighters {
+                s.alive = false;
+                s.respawn_timer = 999.0;
+            }
+            sim.world.projectiles.clear();
+            sim.world.explosions.clear();
+            sim
+        };
+
+        let idle = InputState::default();
+
+        // 1. Live AI Hover Tank firing ~450 m away from player emits ZERO explosion cues!
+        {
+            let mut sim = make_isolated_sim(701);
+            let p_y = sim.world.map.terrain_height(0.0, -450.0);
+            {
+                let p = sim.world.player_mut();
+                p.position = Vec3::new(0.0, p_y, -450.0);
+                p.yaw = 0.0;
+                p.pitch = 0.0;
+            }
+            // Place both Hover Tanks in clear open view of each other ~450 m away from the player
+            let t0_y = sim.world.map.terrain_height(-30.0, 0.0) + 1.45;
+            let t1_y = sim.world.map.terrain_height(30.0, 0.0) + 1.45;
+            sim.world.hover_tanks[0].position = Vec3::new(-30.0, t0_y, 0.0);
+            sim.world.hover_tanks[0].fire_cooldown = 0.0;
+            sim.world.hover_tanks[1].position = Vec3::new(30.0, t1_y, 0.0);
+            sim.world.hover_tanks[1].fire_cooldown = 0.0;
+            // Also seed a direct ground-impacting AI TankShell 450 m away
+            let g0 = sim.world.map.terrain_height(0.0, 0.0);
+            sim.world.spawn_projectile(Projectile {
+                position: Vec3::new(0.0, g0 + 2.0, 0.0),
+                origin: Vec3::new(0.0, g0 + 10.0, 0.0),
+                velocity: Vec3::new(0.0, -260.0, 0.0),
+                faction: Faction::Dominion,
+                kind: ProjectileKind::TankShell,
+                owner_is_player: false,
+                damage: 65.0,
+                splash_radius: 6.5,
+                ttl: 2.0,
+                max_ttl: 2.0,
+                scale: Vec3::ONE,
+                color: [1.0, 0.3, 0.2, 1.0],
+                homing_target: None,
+            });
+
+            let mut tank_fired = false;
+            let mut saw_visual_explosion = false;
+            let mut full_vol_explosions = 0usize;
+            let mut any_explosions = 0usize;
+            for _ in 0..120 {
+                let (cues, _) = sim.step(1.0 / 60.0, &idle);
+                if sim
+                    .world
+                    .projectiles
+                    .iter()
+                    .any(|p| p.kind == ProjectileKind::TankShell)
+                {
+                    tank_fired = true;
+                }
+                if !sim.world.explosions.is_empty() {
+                    saw_visual_explosion = true;
+                }
+                for c in cues {
+                    if c.event == SoundEvent::Explosion {
+                        any_explosions += 1;
+                        if c.gain >= 0.5 {
+                            full_vol_explosions += 1;
+                        }
+                    }
+                }
+            }
+            assert!(
+                tank_fired && saw_visual_explosion,
+                "expected distant Hover Tanks to fire shells and detonate visually"
+            );
+            assert_eq!(
+                full_vol_explosions, 0,
+                "distant Hover Tank fire 450 m away must emit ZERO full-volume explosions"
+            );
+            assert_eq!(
+                any_explosions, 0,
+                "distant Hover Tank fire 450 m away must be completely silent"
+            );
+        }
+
+        // 2. Ground TankShell impact while player is in Low Orbit (3600 m) is completely silent!
+        {
+            let mut sim = make_isolated_sim(702);
+            for t in &mut sim.world.hover_tanks {
+                t.alive = false;
+                t.respawn_timer = 999.0;
+            }
+            sim.world.player_mut().position = Vec3::new(0.0, 3600.0, 0.0);
+            let g0 = sim.world.map.terrain_height(0.0, 0.0);
+            sim.world.spawn_projectile(Projectile {
+                position: Vec3::new(0.0, g0 + 2.0, 0.0),
+                origin: Vec3::new(0.0, g0 + 10.0, 0.0),
+                velocity: Vec3::new(0.0, -260.0, 0.0),
+                faction: Faction::Dominion,
+                kind: ProjectileKind::TankShell,
+                owner_is_player: false,
+                damage: 65.0,
+                splash_radius: 6.5,
+                ttl: 2.0,
+                max_ttl: 2.0,
+                scale: Vec3::ONE,
+                color: [1.0, 0.3, 0.2, 1.0],
+                homing_target: None,
+            });
+            let (cues, _) = sim.step(1.0 / 60.0, &idle);
+            assert!(
+                !cues.iter().any(|c| c.event == SoundEvent::Explosion),
+                "ground tank shell impact must be silent from Low Orbit"
+            );
+        }
+
+        // 3. Nearby & mid-range TankShell impacts attenuate & stereo-pan accurately!
+        {
+            let mut sim = make_isolated_sim(703);
+            for t in &mut sim.world.hover_tanks {
+                t.alive = false;
+                t.respawn_timer = 999.0;
+            }
+            let p_y = sim.world.map.terrain_height(0.0, 0.0);
+            {
+                let p = sim.world.player_mut();
+                p.position = Vec3::new(0.0, p_y, 0.0);
+                p.yaw = 0.0; // Facing North (-Z), right is +X
+                p.pitch = 0.0;
+            }
+
+            // Mid-range 120 m right -> subtle attenuated right-panned cue
+            let r_y = sim.world.map.terrain_height(120.0, 0.0);
+            sim.world.spawn_projectile(Projectile {
+                position: Vec3::new(120.0, r_y + 1.5, 0.0),
+                origin: Vec3::new(120.0, r_y + 10.0, 0.0),
+                velocity: Vec3::new(0.0, -260.0, 0.0),
+                faction: Faction::Dominion,
+                kind: ProjectileKind::TankShell,
+                owner_is_player: false,
+                damage: 65.0,
+                splash_radius: 6.5,
+                ttl: 2.0,
+                max_ttl: 2.0,
+                scale: Vec3::ONE,
+                color: [1.0, 0.3, 0.2, 1.0],
+                homing_target: None,
+            });
+            let (cues_mid, _) = sim.step(1.0 / 60.0, &idle);
+            let mid_exp = cues_mid
+                .iter()
+                .find(|c| c.event == SoundEvent::Explosion)
+                .expect("120 m tank shell must produce attenuated rumble");
+            assert!(
+                mid_exp.gain > 0.015 && mid_exp.gain < 0.25,
+                "120 m shell gain expected in (0.015, 0.25), got {}",
+                mid_exp.gain
+            );
+            assert!(
+                mid_exp.pan > 0.7,
+                "120 m right shell expected pan > 0.7, got {}",
+                mid_exp.pan
+            );
+
+            // Close 20 m left -> full gain (1.0) and strong left pan (< -0.7)
+            let l_y = sim.world.map.terrain_height(-20.0, 0.0);
+            sim.world.spawn_projectile(Projectile {
+                position: Vec3::new(-20.0, l_y + 1.5, 0.0),
+                origin: Vec3::new(-20.0, l_y + 10.0, 0.0),
+                velocity: Vec3::new(0.0, -260.0, 0.0),
+                faction: Faction::Dominion,
+                kind: ProjectileKind::TankShell,
+                owner_is_player: false,
+                damage: 65.0,
+                splash_radius: 6.5,
+                ttl: 2.0,
+                max_ttl: 2.0,
+                scale: Vec3::ONE,
+                color: [1.0, 0.3, 0.2, 1.0],
+                homing_target: None,
+            });
+            let (cues_near, _) = sim.step(1.0 / 60.0, &idle);
+            let near_exp = cues_near
+                .iter()
+                .find(|c| c.event == SoundEvent::Explosion)
+                .expect("20 m tank shell must produce full-gain left-panned explosion");
+            assert_eq!(near_exp.gain, 1.0);
+            assert!(
+                near_exp.pan < -0.7,
+                "20 m left shell expected pan < -0.7, got {}",
+                near_exp.pan
             );
         }
     }

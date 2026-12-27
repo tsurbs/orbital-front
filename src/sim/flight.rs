@@ -1,6 +1,6 @@
 use crate::math::{Mat4, PI, Quat, TAU, Vec2, Vec3, clamp, lerp, smoothstep, world_to_screen};
 use crate::terrain_math::ORBIT_CEILING_Y;
-use crate::types::{Faction, InputState, Key, SoundEvent, SubsystemKind, TargetInfoHud};
+use crate::types::{AudioCue, Faction, InputState, Key, SoundEvent, SubsystemKind, TargetInfoHud};
 use crate::world::{
     BoardingCandidate, BoardingKind, LockTarget, PilotKind, Projectile, ProjectileKind,
     Starfighter, World,
@@ -35,7 +35,7 @@ pub struct FlightControlParams {
 pub fn try_board_starfighter(
     world: &mut World,
     candidate: BoardingCandidate,
-    sounds: &mut Vec<SoundEvent>,
+    sounds: &mut Vec<AudioCue>,
 ) -> bool {
     let player = world.player();
     if !player.alive || player.in_ship_id.is_some() {
@@ -90,7 +90,7 @@ pub fn try_board_starfighter(
         player.velocity = sync_vel;
         player.on_cruiser_hangar = None;
     }
-    sounds.push(SoundEvent::ShipBoard);
+    sounds.push(AudioCue::ui(SoundEvent::ShipBoard));
     true
 }
 
@@ -112,7 +112,7 @@ pub fn disembark_starfighter(
     world: &mut World,
     ship_id: u32,
     hangar_cruiser: Option<usize>,
-    sounds: &mut Vec<SoundEvent>,
+    sounds: &mut Vec<AudioCue>,
 ) -> bool {
     let Some(ship_idx) = world.starfighters.iter().position(|s| s.id == ship_id) else {
         return false;
@@ -175,7 +175,7 @@ pub fn disembark_starfighter(
         player.on_cruiser_hangar = hangar_cruiser;
     }
 
-    sounds.push(SoundEvent::ShipBoard);
+    sounds.push(AudioCue::ui(SoundEvent::ShipBoard));
     true
 }
 
@@ -188,7 +188,7 @@ pub fn step_player_starfighter(
     ship_id: u32,
     input: &InputState,
     ctrl: FlightControlParams,
-    sounds: &mut Vec<SoundEvent>,
+    sounds: &mut Vec<AudioCue>,
     reentry_sound_cooldown: &mut f32,
     fire_bloom: &mut f32,
 ) -> Option<String> {
@@ -507,7 +507,7 @@ pub fn step_player_starfighter(
         ship.reentry_intensity = damp(ship.reentry_intensity, dive_factor, 4.5, dt);
 
         if ship.reentry_intensity > 0.25 && *reentry_sound_cooldown <= 0.0 {
-            sounds.push(SoundEvent::ReentryWhoosh);
+            sounds.push(AudioCue::ui(SoundEvent::ReentryWhoosh));
             *reentry_sound_cooldown = 1.6;
         }
 
@@ -571,7 +571,7 @@ pub fn step_player_starfighter(
             );
         }
         *fire_bloom = (*fire_bloom + 0.18).min(1.0);
-        sounds.push(SoundEvent::HeavyFire);
+        sounds.push(AudioCue::ui(SoundEvent::HeavyFire));
     }
 
     if fire_missile {
@@ -586,7 +586,7 @@ pub fn step_player_starfighter(
             &[1.0, 0.76, 0.22, 1.0],
             lock,
         );
-        sounds.push(SoundEvent::MissileLaunch);
+        sounds.push(AudioCue::ui(SoundEvent::MissileLaunch));
     }
 
     prompt

@@ -153,8 +153,8 @@ fn run_bench_mode(
     for _ in 0..bench_frames {
         let frame_start = Instant::now();
         let sim_start = Instant::now();
-        let (events, engine_state) = sim.step(FIXED_DT, &input);
-        audio.push_events(&events);
+        let (cues, engine_state) = sim.step(FIXED_DT, &input);
+        audio.push_cues(&cues);
         audio.update_engine(&engine_state);
         let snap_telemetry = telemetry.snapshot();
         let snapshot = sim.build_snapshot(&snap_telemetry, aspect);
@@ -212,8 +212,8 @@ fn run_interactive_mode(
         // Consume one-frame key edges & mouse deltas strictly inside the fixed-step loop so
         // high-refresh displays (>=120 Hz) never drop clicks/keys between 60 Hz simulation ticks.
         while accumulator >= FIXED_DT {
-            let (events, engine_state) = sim.step(FIXED_DT, &input);
-            audio.push_events(&events);
+            let (cues, engine_state) = sim.step(FIXED_DT, &input);
+            audio.push_cues(&cues);
             audio.update_engine(&engine_state);
             input.begin_frame();
             accumulator -= FIXED_DT;
