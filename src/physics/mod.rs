@@ -11,8 +11,8 @@ pub use primitives::{Contact, Obb, ray_sphere, sphere_sphere_contact};
 pub use solver::{
     INFANTRY_MAX_SLOPE_COS, MoveResult, TANK_MAX_SLOPE_COS, find_safe_disembark_pos,
     move_and_slide_infantry, move_and_slide_starfighter, move_and_slide_tank,
-    overlaps_any_solid_capsule, raycast_camera_fraction, resolve_static_capsule,
-    starfighter_impact_damage,
+    overlaps_any_solid_capsule, probe_ground_obstacle, raycast_camera_fraction,
+    resolve_static_capsule, starfighter_impact_damage,
 };
 pub use terrain::{
     FootprintSample, TERRAIN_CELL_STEP, TERRAIN_INNER_CELLS, TERRAIN_INNER_HALF, TerrainCollider,
