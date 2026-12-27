@@ -183,6 +183,7 @@ pub fn move_and_slide_infantry(
     let mut grounded = false;
     let mut hit_wall = false;
     let mut hit_ceiling = false;
+    let mut wall_normal = Vec3::Y;
     let mut on_hangar: Option<usize> = None;
 
     for _ in 0..substeps {
@@ -241,6 +242,7 @@ pub fn move_and_slide_infantry(
                         vel.z -= slide_n.z * vn;
                     }
                     hit_wall = true;
+                    wall_normal = slide_n;
                 }
             }
         }
@@ -266,6 +268,12 @@ pub fn move_and_slide_infantry(
                 }
             } else {
                 hit_wall = true;
+                let hn = Vec3::new(c.normal.x, 0.0, c.normal.z);
+                wall_normal = if hn.length_sq() > 1e-4 {
+                    hn.normalize_or_zero()
+                } else {
+                    c.normal
+                };
                 project_velocity_with_crease(&mut vel, c.normal, prev_n, 0.0);
                 prev_n = Some(c.normal);
             }
@@ -335,7 +343,7 @@ pub fn move_and_slide_infantry(
         hit_ceiling,
         on_cruiser_hangar: on_hangar,
         max_impact_speed: 0.0,
-        impact_normal: Vec3::Y,
+        impact_normal: wall_normal,
         slope_pitch: 0.0,
         slope_roll: 0.0,
     }
@@ -1097,4 +1105,213 @@ pub fn resolve_static_capsule(world: &World, pos: Vec3, radius: f32, height: f32
         }
     }
     out
+}
+
+/// Zero-allocation swept horizontal obstacle probe for AI navigation feelers.
+/// Checks `ArchitectureWorld` (walls, window sills, and low roofs for vehicles),
+/// all blocking `StructureProp` OBBs (Bunkers, Towers, Barricades, Boulders),
+/// steep unwalkable terrain (`normal.y < min_slope_cos`), and dynamic Hover Tanks / low Starfighters.
+/// Returns nearest `(hit_dist, outward_horizontal_normal)`.
+#[allow(clippy::too_many_arguments)]
+#[inline(never)]
+pub fn probe_ground_obstacle(
+    world: &World,
+    origin: Vec3,
+    dir_xz: Vec3,
+    max_t: f32,
+    inflate_r: f32,
+    min_slope_cos: f32,
+    ignore_tank: Option<usize>,
+) -> Option<(f32, Vec3)> {
+    let dir = Vec3::new(dir_xz.x, 0.0, dir_xz.z).normalize_or_zero();
+    if dir.length_sq() < 0.5 || max_t <= 0.05 {
+        return None;
+    }
+
+    let is_vehicle = inflate_r > 1.8;
+    let pad_y = if is_vehicle { 1.25 } else { 0.35 };
+    let end = origin + dir * max_t;
+    let rx_min = origin.x.min(end.x) - inflate_r;
+    let rx_max = origin.x.max(end.x) + inflate_r;
+    let rz_min = origin.z.min(end.z) - inflate_r;
+    let rz_max = origin.z.max(end.z) + inflate_r;
+
+    let mut best_t = max_t;
+    let mut best_n = Vec3::Y;
+    let mut hit = false;
+
+    #[inline]
+    fn record_hit(dir: Vec3, t: f32, n: Vec3, best_t: &mut f32, best_n: &mut Vec3, hit: &mut bool) {
+        let hn = Vec3::new(n.x, 0.0, n.z);
+        let wn = if hn.length_sq() > 1e-4 {
+            hn.normalize_or_zero()
+        } else {
+            -dir
+        };
+        if t <= 1e-4 && dir.dot(wn) >= -0.15 {
+            return;
+        }
+        if t < *best_t {
+            *best_t = t;
+            *best_n = wn;
+            *hit = true;
+        }
+    }
+
+    // 1. ArchitectureWorld walls, window sills, and low roofs (for Hover Tanks)
+    for b in &world.arch.buildings {
+        if rx_max < b.world_aabb.min.x
+            || rx_min > b.world_aabb.max.x
+            || rz_max < b.world_aabb.min.z
+            || rz_min > b.world_aabb.max.z
+        {
+            continue;
+        }
+        let lo = b.inv_rot.mul_vec3(origin - b.origin);
+        let ld = b.inv_rot.mul_vec3(dir);
+        let start = b.box_start as usize;
+        let end_idx = start + b.box_len as usize;
+        let Some(boxes) = world.arch.boxes.get(start..end_idx) else {
+            continue;
+        };
+        for bx in boxes {
+            let (ymin, ymax) = match bx.kind {
+                crate::world::ArchBoxKind::FloorDeck => {
+                    if !is_vehicle || bx.max.y <= 0.8 || bx.min.y >= 5.6 {
+                        continue;
+                    }
+                    (bx.min.y - 2.6, bx.max.y + 0.5)
+                }
+                crate::world::ArchBoxKind::SolidWall | crate::world::ArchBoxKind::WindowSlit => {
+                    let lo_hi = if is_vehicle { lo.y + 1.9 } else { lo.y + 1.1 };
+                    let lo_lo = if is_vehicle { lo.y - 1.35 } else { lo.y - 0.45 };
+                    if bx.min.y >= lo_hi || bx.max.y <= lo_lo {
+                        continue;
+                    }
+                    if is_vehicle {
+                        (bx.min.y - 1.35, bx.max.y + 1.25)
+                    } else {
+                        (bx.min.y - 0.5, bx.max.y + 0.45)
+                    }
+                }
+            };
+            let bmin = Vec3::new(bx.min.x - inflate_r, ymin, bx.min.z - inflate_r);
+            let bmax = Vec3::new(bx.max.x + inflate_r, ymax, bx.max.z + inflate_r);
+            if let Some((t, ln)) =
+                crate::world::architecture::ray_aabb_with_normal(bmin, bmax, lo, ld, best_t)
+            {
+                let wn = b.rot.mul_vec3(ln).normalize_or_zero();
+                record_hit(dir, t, wn, &mut best_t, &mut best_n, &mut hit);
+            }
+        }
+    }
+
+    // 2. Solid StructureProps (Bunkers, Command Towers, Barricades, Boulders)
+    for prop in &world.structures {
+        if !prop.blocks_movement {
+            continue;
+        }
+        if rx_max < prop.aabb.min.x - 1.5
+            || rx_min > prop.aabb.max.x + 1.5
+            || rz_max < prop.aabb.min.z - 1.5
+            || rz_min > prop.aabb.max.z + 1.5
+            || origin.y - pad_y > prop.aabb.max.y
+            || origin.y + pad_y < prop.aabb.min.y
+        {
+            continue;
+        }
+        if let Some((t, wn)) =
+            structure_obb(prop).ray_intersect_padded(origin, dir, best_t, inflate_r, pad_y)
+        {
+            record_hit(dir, t, wn, &mut best_t, &mut best_n, &mut hit);
+        }
+    }
+
+    // 3. Dynamic Hover Tanks (parked or patrolling)
+    for (ti, tank) in world.hover_tanks.iter().enumerate() {
+        if !tank.alive || Some(ti) == ignore_tank {
+            continue;
+        }
+        if tank.position.x + 6.0 < rx_min
+            || tank.position.x - 6.0 > rx_max
+            || tank.position.z + 6.0 < rz_min
+            || tank.position.z - 6.0 > rz_max
+        {
+            continue;
+        }
+        if let Some((t, wn)) =
+            hover_tank_obb(tank).ray_intersect_padded(origin, dir, best_t, inflate_r, pad_y)
+        {
+            record_hit(dir, t, wn, &mut best_t, &mut best_n, &mut hit);
+        }
+    }
+
+    // 4. Parked / low-altitude Starfighters
+    for ship in &world.starfighters {
+        if !ship.alive || ship.position.y > origin.y + 6.5 {
+            continue;
+        }
+        if ship.position.x + 7.5 < rx_min
+            || ship.position.x - 7.5 > rx_max
+            || ship.position.z + 7.5 < rz_min
+            || ship.position.z - 7.5 > rz_max
+        {
+            continue;
+        }
+        for obb in &starfighter_obbs(ship) {
+            if let Some((t, wn)) = obb.ray_intersect_padded(origin, dir, best_t, inflate_r, pad_y) {
+                record_hit(dir, t, wn, &mut best_t, &mut best_n, &mut hit);
+            }
+        }
+    }
+
+    // 5. Steep unwalkable terrain faces ahead (starting at capsule/hull edge, with lateral flanks)
+    if min_slope_cos > 0.0 && origin.y < 1400.0 && best_t > 0.4 {
+        let first_t = if is_vehicle { 2.0f32 } else { 0.65f32 };
+        let step = if is_vehicle { 2.8f32 } else { 1.45f32 };
+        let span = (best_t - first_t).max(0.0);
+        let steps = ((span / step).ceil() as usize).clamp(0, 7) + 1;
+        let dt_s = if steps > 1 {
+            span / ((steps - 1) as f32)
+        } else {
+            0.0
+        };
+        let right = Vec3::new(-dir.z, 0.0, dir.x);
+        let flank_off = if is_vehicle {
+            inflate_r * 0.85
+        } else {
+            inflate_r * 0.95
+        };
+
+        'terrain_steps: for i in 0..steps {
+            let t = (first_t + (i as f32) * dt_s).min(best_t);
+            if t >= best_t && i > 0 {
+                break;
+            }
+            let cx = origin.x + dir.x * t;
+            let cz = origin.z + dir.z * t;
+            let samples: [(f32, f32); 3] = [
+                (cx, cz),
+                (cx + right.x * flank_off, cz + right.z * flank_off),
+                (cx - right.x * flank_off, cz - right.z * flank_off),
+            ];
+            for &(sx, sz) in &samples {
+                let (sy, sn) = world.terrain.sample(&world.map, sx, sz);
+                if sn.y < min_slope_cos && (dir.x * sn.x + dir.z * sn.z) < -0.05 {
+                    let on_deck = landing_pad_support_y(world, sx, sz)
+                        .is_some_and(|py| py >= sy - 0.15)
+                        || world
+                            .arch
+                            .ground_floor_y(sx, sz)
+                            .is_some_and(|ay| ay >= sy - 0.15);
+                    if !on_deck {
+                        record_hit(dir, t, sn, &mut best_t, &mut best_n, &mut hit);
+                        break 'terrain_steps;
+                    }
+                }
+            }
+        }
+    }
+
+    hit.then_some((best_t, best_n))
 }

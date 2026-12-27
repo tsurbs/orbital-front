@@ -1,8 +1,12 @@
 use crate::math::{PI, Quat, Rng, TAU, Vec3, clamp, lerp};
-use crate::types::{AudioCue, Faction, InfantryClass};
+use crate::physics::{INFANTRY_MAX_SLOPE_COS, TANK_MAX_SLOPE_COS, probe_ground_obstacle};
+use crate::types::{AudioCue, Faction, InfantryClass, MeshId};
 use crate::world::{
     FighterAiRole, InfantryAiState, LockTarget, PilotKind, Projectile, ProjectileKind, World,
 };
+
+#[cfg(test)]
+mod tests;
 
 type CruiserSubTargets = Vec<(usize, Faction, Vec<(usize, Vec3)>)>;
 
@@ -155,6 +159,10 @@ impl AiController {
                         t.spawn_invuln_timer = 1.2;
                         t.on_cruiser_hangar = None;
                         t.target_cp = self.pick_objective_cp(&cp_info, faction, spawn_pos);
+                        t.detour_side = 0;
+                        t.detour_timer = 0.0;
+                        t.stuck_timer = 0.0;
+                        t.stuck_anchor = spawn_pos;
                         if faction == Faction::Vanguard {
                             outcome.vanguard_spawns += 1;
                         } else {
@@ -172,12 +180,16 @@ impl AiController {
                 pos,
                 target_cp,
                 patrol_offset,
-                strafe_sign,
+                mut strafe_sign,
                 cur_yaw,
                 cur_pitch,
                 cur_fwd,
                 base_move_speed,
                 walk_phase_prev,
+                mut detour_side,
+                mut detour_timer,
+                mut stuck_timer,
+                mut stuck_anchor,
             ) = {
                 let t = &mut world.troopers[idx];
                 t.fire_cooldown = (t.fire_cooldown - dt).max(0.0);
@@ -185,6 +197,7 @@ impl AiController {
                 t.hit_flash = (t.hit_flash - dt).max(0.0);
                 t.spawn_invuln_timer = (t.spawn_invuln_timer - dt).max(0.0);
                 t.cloak_timer = (t.cloak_timer - dt).max(0.0);
+                t.detour_timer = (t.detour_timer - dt).max(0.0);
                 t.decision_timer -= dt;
                 if t.shield_regen_delay > 0.0 {
                     t.shield_regen_delay -= dt;
@@ -215,6 +228,10 @@ impl AiController {
                     t.forward_horizontal(),
                     t.move_speed(),
                     t.walk_phase,
+                    t.detour_side,
+                    t.detour_timer,
+                    t.stuck_timer,
+                    t.stuck_anchor,
                 )
             };
 
@@ -283,8 +300,11 @@ impl AiController {
             let mut desired_aim_target: Option<Vec3> = None;
             let ai_state;
 
+            let mut target_dist = cp_dist_xz;
+
             if let Some((enemy_aim, enemy_dist)) = best_enemy {
                 desired_aim_target = Some(enemy_aim);
+                target_dist = enemy_dist;
                 let to_enemy =
                     Vec3::new(enemy_aim.x - pos.x, 0.0, enemy_aim.z - pos.z).normalize_or_zero();
                 let strafe_right = Vec3::new(-to_enemy.z, 0.0, to_enemy.x);
@@ -309,17 +329,22 @@ impl AiController {
                     let cp_dir = Vec3::new(to_cp.x, 0.0, to_cp.z).normalize_or_zero();
                     desired_move = (desired_move + cp_dir * 0.45).normalize_or_zero();
                 }
-            } else if cp_dist_xz > 10.0 {
-                // Use precomputed NavGraph doorway/corridor portals when advancing across the map!
-                if cp_dist_xz > 18.0
+            } else if cp_dist_xz > 10.0 || world.arch.is_indoors(pos) {
+                // Use doorway-safe NavGraph portals when advancing or exiting indoor buildings
+                // (while actively detouring outdoors around a local obstacle, keep goal steady on
+                // the CP so waypoint visibility flickers never cancel our detour commitment!).
+                let indoors = world.arch.is_indoors(pos);
+                if (indoors || detour_timer <= 0.0)
                     && let Some(wp) = world.arch.next_waypoint(pos, target_cp)
                 {
                     let to_wp = Vec3::new(wp.x - pos.x, 0.0, wp.z - pos.z);
-                    desired_move = if to_wp.length_sq() > 1e-4 {
-                        to_wp.normalize_or_zero()
+                    let wp_dist = to_wp.length();
+                    if wp_dist > 1e-2 {
+                        desired_move = to_wp / wp_dist;
+                        target_dist = wp_dist;
                     } else {
-                        Vec3::new(to_cp.x, 0.0, to_cp.z).normalize_or_zero()
-                    };
+                        desired_move = Vec3::new(to_cp.x, 0.0, to_cp.z).normalize_or_zero();
+                    }
                 } else {
                     desired_move = Vec3::new(to_cp.x, 0.0, to_cp.z).normalize_or_zero();
                 }
@@ -331,31 +356,92 @@ impl AiController {
                 ai_state = InfantryAiState::CapturePost;
             }
 
-            // Local doorway/corner whisker steering at waist height (detects walls & window sills!)
+            // Proactive unified multi-whisker obstacle avoidance, wall-tangent sliding & strafe guard
             if desired_move.length_sq() > 1e-4 {
-                let fwd_d = desired_move.normalize_or_zero();
                 let feel_o = pos + Vec3::new(0.0, 0.72, 0.0);
-                if let Some((hit_c, _)) = world.arch.raycast(feel_o, fwd_d, 3.4, true)
-                    && hit_c < 3.0
+                if let Some((enemy_aim, enemy_dist)) = best_enemy
+                    && has_los
                 {
-                    let right_d = Vec3::new(-fwd_d.z, 0.0, fwd_d.x);
-                    let dl = (fwd_d * 0.65 - right_d * 0.76).normalize_or_zero();
-                    let dr = (fwd_d * 0.65 + right_d * 0.76).normalize_or_zero();
-                    let cl = world
-                        .arch
-                        .raycast(feel_o, dl, 4.8, true)
-                        .map_or(4.8, |(t, _)| t);
-                    let cr = world
-                        .arch
-                        .raycast(feel_o, dr, 4.8, true)
-                        .map_or(4.8, |(t, _)| t);
-                    desired_move = if (cl - cr).abs() < 0.25 {
-                        (fwd_d * 0.2 + right_d * strafe_sign).normalize_or_zero()
-                    } else if cl > cr {
-                        dl
-                    } else {
-                        dr
-                    };
+                    let goal_d = desired_move.normalize_or_zero();
+                    if let Some((hit_t, hit_n)) = probe_ground_obstacle(
+                        world,
+                        feel_o,
+                        goal_d,
+                        4.0,
+                        0.58,
+                        INFANTRY_MAX_SLOPE_COS,
+                        None,
+                    ) && hit_t < 2.8
+                    {
+                        let to_e = Vec3::new(enemy_aim.x - pos.x, 0.0, enemy_aim.z - pos.z)
+                            .normalize_or_zero();
+                        let sr = Vec3::new(-to_e.z, 0.0, to_e.x);
+                        let alt_strafe = (sr * (-strafe_sign)).normalize_or_zero();
+                        let alt_clear = probe_ground_obstacle(
+                            world,
+                            feel_o,
+                            alt_strafe,
+                            4.0,
+                            0.58,
+                            INFANTRY_MAX_SLOPE_COS,
+                            None,
+                        )
+                        .map_or(4.0, |(t, _)| t);
+                        let same_lat = (sr * strafe_sign).normalize_or_zero();
+                        let same_clear = probe_ground_obstacle(
+                            world,
+                            feel_o,
+                            same_lat,
+                            4.0,
+                            0.58,
+                            INFANTRY_MAX_SLOPE_COS,
+                            None,
+                        )
+                        .map_or(4.0, |(t, _)| t);
+                        if alt_clear > hit_t + 0.7 && alt_clear >= same_clear {
+                            strafe_sign = -strafe_sign;
+                            desired_move = alt_strafe;
+                        } else if same_clear > hit_t + 0.7 {
+                            // Backing up into a wall behind us: drop retreat component and slide laterally
+                            desired_move = same_lat;
+                        } else if enemy_dist > ideal_combat_dist + 12.0 {
+                            desired_move = steer_around_obstacles(
+                                world,
+                                pos,
+                                goal_d,
+                                target_dist,
+                                &mut detour_side,
+                                &mut detour_timer,
+                                strafe_sign,
+                                &INFANTRY_STEER,
+                            );
+                        } else {
+                            // Tight corner/embrasure cover: slide gently along wall tangent or hold fire
+                            let tang = wall_tangent(hit_n, strafe_sign, hit_t, 1.2);
+                            let tc = probe_ground_obstacle(
+                                world,
+                                feel_o,
+                                tang,
+                                2.4,
+                                0.58,
+                                INFANTRY_MAX_SLOPE_COS,
+                                None,
+                            )
+                            .map_or(2.4, |(t, _)| t);
+                            desired_move = if tc > 1.3 { tang } else { Vec3::ZERO };
+                        }
+                    }
+                } else {
+                    desired_move = steer_around_obstacles(
+                        world,
+                        pos,
+                        desired_move,
+                        target_dist,
+                        &mut detour_side,
+                        &mut detour_timer,
+                        strafe_sign,
+                        &INFANTRY_STEER,
+                    );
                 }
             }
 
@@ -404,6 +490,68 @@ impl AiController {
             let horiz_speed = mv.velocity.xz().length();
             let walk_phase = walk_phase_prev + horiz_speed * dt * 1.15;
 
+            // Wall-contact feedback + progress-window stuck recovery so troopers never pin on walls!
+            let wants_move = desired_move.length_sq() > 1e-4;
+            let actual_step = Vec3::new(next_pos.x - pos.x, 0.0, next_pos.z - pos.z).length();
+            if wants_move {
+                if mv.hit_wall || actual_step < speed * dt * 0.35 {
+                    if has_los && best_enemy.is_some() {
+                        strafe_sign = -strafe_sign;
+                    } else if detour_side == 0 || detour_timer < 0.35 {
+                        let feel_o = next_pos + Vec3::new(0.0, 0.72, 0.0);
+                        let n = mv.impact_normal;
+                        let tl = wall_tangent(n, -1.0, 0.0, 1.0);
+                        let tr = wall_tangent(n, 1.0, 0.0, 1.0);
+                        let cl = probe_ground_obstacle(
+                            world,
+                            feel_o,
+                            tl,
+                            7.0,
+                            0.58,
+                            INFANTRY_MAX_SLOPE_COS,
+                            None,
+                        )
+                        .map_or(7.0, |(t, _)| t);
+                        let cr = probe_ground_obstacle(
+                            world,
+                            feel_o,
+                            tr,
+                            7.0,
+                            0.58,
+                            INFANTRY_MAX_SLOPE_COS,
+                            None,
+                        )
+                        .map_or(7.0, |(t, _)| t);
+                        detour_side = if cr >= cl { 1 } else { -1 };
+                        detour_timer = 1.5;
+                    }
+                }
+                let net_disp = (next_pos.xz() - stuck_anchor.xz()).length();
+                if net_disp >= 1.1 {
+                    stuck_anchor = next_pos;
+                    stuck_timer = 0.0;
+                } else {
+                    stuck_timer += dt;
+                    if stuck_timer >= 0.65 {
+                        // Flip detour & strafe commitment to escape corners/U-traps cleanly!
+                        detour_side = if detour_side != 0 {
+                            -detour_side
+                        } else if strafe_sign >= 0.0 {
+                            -1
+                        } else {
+                            1
+                        };
+                        detour_timer = 1.85;
+                        strafe_sign = -strafe_sign;
+                        stuck_anchor = next_pos;
+                        stuck_timer = 0.0;
+                    }
+                }
+            } else {
+                stuck_anchor = next_pos;
+                stuck_timer = 0.0;
+            }
+
             let (can_fire, right_h, fwd_h) = {
                 let t = &mut world.troopers[idx];
                 t.ai_state = ai_state;
@@ -413,10 +561,11 @@ impl AiController {
                 t.position = next_pos;
                 t.grounded = mv.grounded;
                 t.walk_phase = walk_phase;
-                // Flip flanking direction cleanly if wedged against a bunker wall corner
-                if !has_los && next_pos.distance_sq(pos) < (speed * dt * 0.25).powi(2) {
-                    t.strafe_sign = -t.strafe_sign;
-                }
+                t.strafe_sign = strafe_sign;
+                t.detour_side = detour_side;
+                t.detour_timer = detour_timer;
+                t.stuck_timer = stuck_timer;
+                t.stuck_anchor = stuck_anchor;
                 (
                     t.fire_cooldown <= 0.0 && t.burst_pause <= 0.0,
                     t.right_horizontal(),
@@ -525,17 +674,40 @@ impl AiController {
             if world.hover_tanks[idx].pilot != PilotKind::Ai {
                 continue;
             }
-            let (alive, faction, phase, pos, cur_yaw) = {
+            let (
+                alive,
+                faction,
+                phase,
+                pos,
+                cur_yaw,
+                mut detour_side,
+                mut detour_timer,
+                mut reverse_timer,
+                mut stuck_timer,
+                mut stuck_anchor,
+            ) = {
                 let tank = &mut world.hover_tanks[idx];
                 if !tank.alive {
                     tank.respawn_timer -= dt;
-                    (false, tank.chassis_faction, 0.0, Vec3::ZERO, 0.0)
+                    (
+                        false,
+                        tank.chassis_faction,
+                        0.0,
+                        Vec3::ZERO,
+                        0.0,
+                        0i8,
+                        0.0,
+                        0.0,
+                        0.0,
+                        Vec3::ZERO,
+                    )
                 } else {
                     tank.fire_cooldown = (tank.fire_cooldown - dt).max(0.0);
                     tank.hit_flash = (tank.hit_flash - dt).max(0.0);
                     tank.recoil_timer = (tank.recoil_timer - dt).max(0.0);
                     tank.muzzle_flash_timer = (tank.muzzle_flash_timer - dt).max(0.0);
-                    tank.patrol_phase += dt * 0.24;
+                    tank.detour_timer = (tank.detour_timer - dt).max(0.0);
+                    tank.reverse_timer = (tank.reverse_timer - dt).max(0.0);
                     if tank.shield_regen_delay > 0.0 {
                         tank.shield_regen_delay -= dt;
                     } else if tank.shield < tank.max_shield {
@@ -547,6 +719,11 @@ impl AiController {
                         tank.patrol_phase,
                         tank.position,
                         tank.yaw,
+                        tank.detour_side,
+                        tank.detour_timer,
+                        tank.reverse_timer,
+                        tank.stuck_timer,
+                        tank.stuck_anchor,
                     )
                 }
             };
@@ -575,11 +752,16 @@ impl AiController {
                     tank.overheated = false;
                     tank.boost = 1.0;
                     tank.boosting = false;
+                    tank.detour_side = 0;
+                    tank.detour_timer = 0.0;
+                    tank.reverse_timer = 0.0;
+                    tank.stuck_timer = 0.0;
+                    tank.stuck_anchor = tank.position;
                 }
                 continue;
             }
 
-            // Smooth patrol loop along faction's seeded corridor waypoints
+            // Smooth patrol loop along faction's seeded corridor waypoints (pausing drift while detouring)
             let lane_idx = usize::from(faction != Faction::Vanguard);
             let lane = &world.map.tank_lanes[lane_idx];
             let seg_f = (phase * 0.45).rem_euclid(4.0);
@@ -589,15 +771,130 @@ impl AiController {
             let (goal_x, goal_z) = (goal.x, goal.y);
 
             let to_goal = Vec3::new(goal_x - pos.x, 0.0, goal_z - pos.z);
-            let move_dir = to_goal.normalize_or_zero();
-            let desired_yaw = (-move_dir.x).atan2(-move_dir.z);
+            let goal_dist = to_goal.length();
+            let goal_dir = to_goal.normalize_or_zero();
+            let phase_rate = if reverse_timer > 0.0 {
+                0.0
+            } else if goal_dist > 55.0 {
+                0.05
+            } else {
+                0.24
+            };
+
+            let tank_steer_cfg = SteerParams {
+                feel_y_offset: 0.0,
+                inflate_r: 3.35,
+                min_slope_cos: TANK_MAX_SLOPE_COS,
+                fwd_look: 18.0,
+                fan_look: 22.0,
+                push_thresh: 5.5,
+                min_side_clear: 6.0,
+                commit_secs: 2.2,
+                ignore_tank: Some(idx),
+            };
+
+            let (steer_dir, drive_speed, desired_yaw) = if reverse_timer > 0.0 {
+                // Reverse-and-turn unstick recovery: back off wall while swinging toward clearer side!
+                let (s, c) = cur_yaw.sin_cos();
+                let fwd = Vec3::new(-s, 0.0, -c);
+                let right = Vec3::new(c, 0.0, -s);
+                let side = if detour_side != 0 {
+                    detour_side as f32
+                } else {
+                    1.0
+                };
+                let back_dir = (-fwd * 0.72 + right * (side * 0.69)).normalize_or_zero();
+                let back_clear = probe_ground_obstacle(
+                    world,
+                    pos,
+                    back_dir,
+                    7.5,
+                    3.2,
+                    TANK_MAX_SLOPE_COS,
+                    Some(idx),
+                )
+                .map_or(7.5, |(t, _)| t);
+                let esc_dir = if back_clear > 3.0 {
+                    back_dir
+                } else {
+                    (right * side).normalize_or_zero()
+                };
+                let turn_dir = (fwd * 0.35 + right * (side * 0.94)).normalize_or_zero();
+                (esc_dir, 11.0, (-turn_dir.x).atan2(-turn_dir.z))
+            } else {
+                let sdir = steer_around_obstacles(
+                    world,
+                    pos,
+                    goal_dir,
+                    goal_dist.max(12.0),
+                    &mut detour_side,
+                    &mut detour_timer,
+                    if idx.is_multiple_of(2) { 1.0 } else { -1.0 },
+                    &tank_steer_cfg,
+                );
+                let yaw_t = (-sdir.x).atan2(-sdir.z);
+                let align = wrap_angle(yaw_t - cur_yaw).abs();
+                let spd = if align > 0.85 {
+                    10.5
+                } else if detour_timer > 0.0 {
+                    14.0
+                } else {
+                    16.5
+                };
+                (sdir, spd, yaw_t)
+            };
+
             let yaw_diff = wrap_angle(desired_yaw - cur_yaw);
-            let new_yaw = cur_yaw + yaw_diff * clamp(dt * 2.4, 0.0, 1.0);
-            let vel = move_dir * 16.5;
+            let new_yaw = cur_yaw + yaw_diff * clamp(dt * 3.1, 0.0, 1.0);
+            let vel = steer_dir * drive_speed;
             let mv = crate::physics::move_and_slide_tank(world, idx, pos, vel, new_yaw, dt, 1080.0);
             let next_pos = mv.position;
             let vel = mv.velocity;
             let (sp, sr) = (mv.slope_pitch, mv.slope_roll);
+
+            // Detect head-on wall pinning or stall -> trigger reverse-and-turn unstick recovery!
+            let tank_step = Vec3::new(next_pos.x - pos.x, 0.0, next_pos.z - pos.z).length();
+            if reverse_timer <= 0.0 && mv.hit_wall && tank_step < drive_speed * dt * 0.35 {
+                let n = mv.impact_normal;
+                let tl = wall_tangent(n, -1.0, 0.0, 4.0);
+                let tr = wall_tangent(n, 1.0, 0.0, 4.0);
+                let cl = probe_ground_obstacle(
+                    world,
+                    next_pos,
+                    tl,
+                    18.0,
+                    3.35,
+                    TANK_MAX_SLOPE_COS,
+                    Some(idx),
+                )
+                .map_or(18.0, |(t, _)| t);
+                let cr = probe_ground_obstacle(
+                    world,
+                    next_pos,
+                    tr,
+                    18.0,
+                    3.35,
+                    TANK_MAX_SLOPE_COS,
+                    Some(idx),
+                )
+                .map_or(18.0, |(t, _)| t);
+                detour_side = if cr >= cl { 1 } else { -1 };
+                detour_timer = 2.4;
+                reverse_timer = 0.75;
+            }
+            if (next_pos.xz() - stuck_anchor.xz()).length() >= 1.8 {
+                stuck_anchor = next_pos;
+                stuck_timer = 0.0;
+            } else {
+                stuck_timer += dt;
+                if stuck_timer >= 0.85 {
+                    detour_side = if detour_side != 0 { -detour_side } else { 1 };
+                    detour_timer = 2.6;
+                    reverse_timer = 0.90;
+                    stuck_anchor = next_pos;
+                    stuck_timer = 0.0;
+                }
+            }
 
             // Find best visible target (prioritize opposing hover tank, then enemy troopers)
             let tank_eye = next_pos + Vec3::new(0.0, 2.35, 0.0);
@@ -631,11 +928,17 @@ impl AiController {
             }
 
             let tank = &mut world.hover_tanks[idx];
+            tank.patrol_phase += dt * phase_rate;
             tank.yaw = new_yaw;
             tank.position = next_pos;
             tank.velocity = vel;
             tank.slope_pitch = lerp(tank.slope_pitch, sp, clamp(dt * 6.0, 0.0, 1.0));
             tank.slope_roll = lerp(tank.slope_roll, sr, clamp(dt * 6.0, 0.0, 1.0));
+            tank.detour_side = detour_side;
+            tank.detour_timer = detour_timer;
+            tank.reverse_timer = reverse_timer;
+            tank.stuck_timer = stuck_timer;
+            tank.stuck_anchor = stuck_anchor;
 
             if let Some((target_pos, dist)) = best_target {
                 let to_t =
@@ -905,16 +1208,52 @@ impl AiController {
                 }
             }
 
-            // Hard terrain & capital cruiser hull collision avoidance
-            let ground_floor = world.map.terrain_height(pos.x, pos.z) + 75.0;
-            if pos.y < ground_floor + 40.0 {
-                target_point.y = target_point.y.max(ground_floor + 110.0);
+            // Proactive forward terrain, tall structure, orbital cruiser, and asteroid avoidance
+            if pos.y < 1200.0 {
+                let fwd_h = Vec3::new(cur_fwd.x, 0.0, cur_fwd.z).normalize_or_zero();
+                let h0 = world.terrain.height(&world.map, pos.x, pos.z);
+                let h1 = world.terrain.height(
+                    &world.map,
+                    pos.x + fwd_h.x * 80.0,
+                    pos.z + fwd_h.z * 80.0,
+                );
+                let h2 = world.terrain.height(
+                    &world.map,
+                    pos.x + fwd_h.x * 165.0,
+                    pos.z + fwd_h.z * 165.0,
+                );
+                let mut ground_floor = h0.max(h1).max(h2) + 85.0;
+                if pos.y < ground_floor + 80.0 {
+                    let ahead = pos + fwd_h * 90.0;
+                    for prop in &world.structures {
+                        if prop.mesh == MeshId::Tower
+                            && (prop.position.x - ahead.x).powi(2)
+                                + (prop.position.z - ahead.z).powi(2)
+                                < 75.0 * 75.0
+                        {
+                            ground_floor = ground_floor.max(prop.aabb.max.y + 55.0);
+                        }
+                    }
+                }
+                if pos.y < ground_floor + 40.0 || pos.y + cur_fwd.y * 110.0 < ground_floor {
+                    target_point.y = target_point.y.max(ground_floor + 115.0);
+                }
             }
-            for ship in &world.capital_ships {
-                let d_ship = pos.distance(ship.position);
-                if d_ship < 245.0 {
-                    let away = (pos - ship.position).normalize_or_zero();
-                    target_point = pos + away * 320.0 + Vec3::new(0.0, 80.0, 0.0);
+            if pos.y > 2200.0 {
+                for ship in &world.capital_ships {
+                    let d_ship = pos.distance(ship.position);
+                    if d_ship < 255.0 {
+                        let away = (pos - ship.position).normalize_or_zero();
+                        target_point = pos + away * 320.0 + Vec3::new(0.0, 80.0, 0.0);
+                    }
+                }
+                for rock in &world.asteroids {
+                    let safe_r = rock.radius + 75.0;
+                    let to_rock = rock.position - pos;
+                    if to_rock.length_sq() < safe_r * safe_r && to_rock.dot(cur_fwd) > 0.0 {
+                        let away = (-to_rock).normalize_or_zero();
+                        target_point = pos + away * 220.0 + Vec3::new(0.0, 40.0, 0.0);
+                    }
                 }
             }
 
@@ -1228,6 +1567,284 @@ pub fn wrap_angle(mut a: f32) -> f32 {
         a += TAU;
     }
     a
+}
+
+struct SteerParams {
+    feel_y_offset: f32,
+    inflate_r: f32,
+    min_slope_cos: f32,
+    fwd_look: f32,
+    fan_look: f32,
+    push_thresh: f32,
+    min_side_clear: f32,
+    commit_secs: f32,
+    ignore_tank: Option<usize>,
+}
+
+const INFANTRY_STEER: SteerParams = SteerParams {
+    feel_y_offset: 0.72,
+    inflate_r: 0.55,
+    min_slope_cos: INFANTRY_MAX_SLOPE_COS,
+    fwd_look: 6.2,
+    fan_look: 7.5,
+    push_thresh: 2.2,
+    min_side_clear: 2.0,
+    commit_secs: 1.5,
+    ignore_tank: None,
+};
+
+#[inline]
+fn rot_xz(dir: Vec3, cos_a: f32, sin_a: f32) -> Vec3 {
+    Vec3::new(
+        dir.x * cos_a - dir.z * sin_a,
+        0.0,
+        dir.z * cos_a + dir.x * sin_a,
+    )
+}
+
+/// Exact Bug-algorithm horizontal wall-following tangent for detouring RIGHT (`side > 0`,
+/// keeping obstacle on left) or LEFT (`side < 0`, keeping obstacle on right), with gentle
+/// outward standoff when close to the surface so units never rub into wall normals.
+#[inline]
+fn wall_tangent(hit_n: Vec3, side: f32, hit_dist: f32, push_thresh: f32) -> Vec3 {
+    let n = Vec3::new(hit_n.x, 0.0, hit_n.z).normalize_or_zero();
+    let s = if side >= 0.0 { 1.0 } else { -1.0 };
+    if n.length_sq() < 0.25 {
+        return Vec3::new(s, 0.0, 0.0);
+    }
+    let mut tang = Vec3::new(n.z * s, 0.0, -n.x * s);
+    if hit_dist < push_thresh && push_thresh > 1e-3 {
+        let sep = clamp(1.0 - hit_dist / push_thresh, 0.0, 1.0) * 0.32;
+        tang = (tang + n * sep).normalize_or_zero();
+    }
+    tang
+}
+
+/// Zero-allocation proactive multi-whisker + wall-tangent + persistent-detour steering shared
+/// by AI Troopers and AI Hover Tanks.
+#[allow(clippy::too_many_arguments)]
+#[inline(never)]
+fn steer_around_obstacles(
+    world: &World,
+    pos: Vec3,
+    goal_dir: Vec3,
+    target_dist: f32,
+    detour_side: &mut i8,
+    detour_timer: &mut f32,
+    pref_sign: f32,
+    p: &SteerParams,
+) -> Vec3 {
+    let goal = Vec3::new(goal_dir.x, 0.0, goal_dir.z).normalize_or_zero();
+    if goal.length_sq() < 0.25 {
+        return Vec3::ZERO;
+    }
+    let feel_o = Vec3::new(pos.x, pos.y + p.feel_y_offset, pos.z);
+    // Never shoot the forward feeler past an intermediate waypoint into a wall behind it!
+    let eff_fwd_look = p.fwd_look.min((target_dist - 0.25).max(1.2));
+    let fwd_hit = probe_ground_obstacle(
+        world,
+        feel_o,
+        goal,
+        eff_fwd_look,
+        p.inflate_r,
+        p.min_slope_cos,
+        p.ignore_tank,
+    );
+
+    // Fast path: clear corridor and not mid-detour (1 probe total!)
+    if fwd_hit.is_none() && *detour_timer <= 0.0 {
+        *detour_side = 0;
+        return goal;
+    }
+
+    // Exiting an active detour once the direct goal corridor clears past the corner
+    if fwd_hit.is_none() {
+        let extra_r = if p.inflate_r > 1.8 { 0.65 } else { 0.28 };
+        let corner_clear = probe_ground_obstacle(
+            world,
+            feel_o,
+            goal,
+            p.fwd_look * 0.65,
+            p.inflate_r + extra_r,
+            p.min_slope_cos,
+            p.ignore_tank,
+        );
+        if corner_clear.is_none() {
+            *detour_timer = 0.0;
+            *detour_side = 0;
+            return goal;
+        }
+        let s = if *detour_side != 0 {
+            *detour_side as f32
+        } else {
+            pref_sign
+        };
+        let peel = rot_xz(goal, 0.866, 0.50 * s);
+        if probe_ground_obstacle(
+            world,
+            feel_o,
+            peel,
+            p.fwd_look * 0.65,
+            p.inflate_r,
+            p.min_slope_cos,
+            p.ignore_tank,
+        )
+        .is_none()
+        {
+            return peel;
+        }
+        return goal;
+    }
+
+    let (hit_t, hit_n) = fwd_hit.unwrap_or((0.0, -goal));
+
+    // Choose and commit to the clearer/shorter detour side when starting a new detour
+    if *detour_side == 0 || *detour_timer <= 0.0 {
+        const FAN: [(f32, f32, f32); 3] = [
+            (0.848, 0.530, 1.35),  // +-32 deg (favors shorter obstacle corner)
+            (0.469, 0.883, 1.05),  // +-62 deg
+            (-0.087, 0.996, 0.85), // +-95 deg
+        ];
+        let mut l_score = 0.0f32;
+        let mut r_score = 0.0f32;
+        for &(ca, sa, w) in &FAN {
+            let dl = rot_xz(goal, ca, -sa);
+            let dr = rot_xz(goal, ca, sa);
+            let cl = probe_ground_obstacle(
+                world,
+                feel_o,
+                dl,
+                p.fan_look,
+                p.inflate_r,
+                p.min_slope_cos,
+                p.ignore_tank,
+            )
+            .map_or(p.fan_look, |(t, _)| t);
+            let cr = probe_ground_obstacle(
+                world,
+                feel_o,
+                dr,
+                p.fan_look,
+                p.inflate_r,
+                p.min_slope_cos,
+                p.ignore_tank,
+            )
+            .map_or(p.fan_look, |(t, _)| t);
+            l_score += cl * w;
+            r_score += cr * w;
+        }
+        let tl = wall_tangent(hit_n, -1.0, hit_t, p.push_thresh);
+        let tr = wall_tangent(hit_n, 1.0, hit_t, p.push_thresh);
+        l_score += probe_ground_obstacle(
+            world,
+            feel_o,
+            tl,
+            p.fan_look,
+            p.inflate_r,
+            p.min_slope_cos,
+            p.ignore_tank,
+        )
+        .map_or(p.fan_look, |(t, _)| t)
+            * 1.2;
+        r_score += probe_ground_obstacle(
+            world,
+            feel_o,
+            tr,
+            p.fan_look,
+            p.inflate_r,
+            p.min_slope_cos,
+            p.ignore_tank,
+        )
+        .map_or(p.fan_look, |(t, _)| t)
+            * 1.2;
+
+        *detour_side = if (r_score - l_score).abs() < 0.45 {
+            if pref_sign >= 0.0 { 1 } else { -1 }
+        } else if r_score > l_score {
+            1
+        } else {
+            -1
+        };
+        *detour_timer = p.commit_secs;
+    } else {
+        // Stay committed while obstacle still blocks the goal corridor
+        *detour_timer = (*detour_timer).max(p.commit_secs * 0.65);
+    }
+
+    let s = *detour_side as f32;
+
+    // 1. Try smooth shallow diagonal clearance on the committed side (cleanly arcs around small cover)
+    const ARC_ANGLES: [(f32, f32); 2] = [(0.848, 0.530), (0.530, 0.848)]; // 32 deg, 58 deg
+    for &(ca, sa) in &ARC_ANGLES {
+        let cand = rot_xz(goal, ca, sa * s);
+        let clear = probe_ground_obstacle(
+            world,
+            feel_o,
+            cand,
+            p.fan_look,
+            p.inflate_r,
+            p.min_slope_cos,
+            p.ignore_tank,
+        )
+        .map_or(p.fan_look, |(t, _)| t);
+        if clear >= p.fan_look * 0.92 {
+            return cand;
+        }
+    }
+
+    // 2. Follow exact wall tangent on committed side around wide bunkers/buildings
+    let tang = wall_tangent(hit_n, s, hit_t, p.push_thresh);
+    let tang_clear = probe_ground_obstacle(
+        world,
+        feel_o,
+        tang,
+        p.fan_look,
+        p.inflate_r,
+        p.min_slope_cos,
+        p.ignore_tank,
+    )
+    .map_or(p.fan_look, |(t, _)| t);
+    if tang_clear >= p.min_side_clear {
+        return tang;
+    }
+
+    // 3. Dead-end / concave corner escape: sweep 8-ray compass fan and commit to widest open exit
+    const ESCAPE: [(f32, f32, i8); 8] = [
+        (0.819, 0.574, 1),   // +35 deg
+        (0.819, -0.574, -1), // -35 deg
+        (0.259, 0.966, 1),   // +75 deg
+        (0.259, -0.966, -1), // -75 deg
+        (-0.423, 0.906, 1),  // +115 deg
+        (-0.423, -0.906, -1),
+        (-0.866, 0.500, 1), // +150 deg
+        (-0.866, -0.500, -1),
+    ];
+    let mut best_dir = tang;
+    let mut best_clear = tang_clear;
+    let mut best_side = *detour_side;
+    for &(ca, sa, side_tag) in &ESCAPE {
+        let cand = rot_xz(goal, ca, sa);
+        let clear = probe_ground_obstacle(
+            world,
+            feel_o,
+            cand,
+            p.fan_look,
+            p.inflate_r,
+            p.min_slope_cos,
+            p.ignore_tank,
+        )
+        .map_or(p.fan_look, |(t, _)| t);
+        // Tiny forward alignment tie-breaker when two directions are both wide open
+        let score = clear + ca * 0.35;
+        if score > best_clear {
+            best_clear = score;
+            best_dir = cand;
+            best_side = side_tag;
+        }
+    }
+    *detour_side = best_side;
+    *detour_timer = p.commit_secs * 1.15;
+    best_dir
 }
 
 #[inline]

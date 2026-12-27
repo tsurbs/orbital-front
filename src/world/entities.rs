@@ -394,6 +394,10 @@ pub struct Trooper {
     pub burst_remaining: u8,
     pub burst_pause: f32,
     pub patrol_offset: Vec3,
+    pub detour_side: i8,
+    pub detour_timer: f32,
+    pub stuck_timer: f32,
+    pub stuck_anchor: Vec3,
 }
 
 impl Trooper {
@@ -461,6 +465,10 @@ impl Trooper {
             burst_remaining: 4,
             burst_pause: 0.0,
             patrol_offset: Vec3::ZERO,
+            detour_side: 0,
+            detour_timer: 0.0,
+            stuck_timer: 0.0,
+            stuck_anchor: pos,
         }
     }
 
@@ -821,6 +829,11 @@ pub struct HoverTank {
     pub muzzle_flash_timer: f32,
     pub patrol_phase: f32,
     pub hit_flash: f32,
+    pub detour_side: i8,
+    pub detour_timer: f32,
+    pub reverse_timer: f32,
+    pub stuck_timer: f32,
+    pub stuck_anchor: Vec3,
 }
 
 impl HoverTank {
@@ -863,6 +876,11 @@ impl HoverTank {
             muzzle_flash_timer: 0.0,
             patrol_phase: 0.0,
             hit_flash: 0.0,
+            detour_side: 0,
+            detour_timer: 0.0,
+            reverse_timer: 0.0,
+            stuck_timer: 0.0,
+            stuck_anchor: pos,
         }
     }
 

@@ -110,6 +110,24 @@ impl Obb {
         let (t, ln) = ray_aabb_with_normal(-ext, ext, lo, ld, max_t)?;
         Some((t, self.rot.mul_vec3(ln).normalize_or_zero()))
     }
+
+    /// Swept ray vs asymmetrically inflated OBB (`pad_xz` horizontal, `pad_y` vertical)
+    /// for AI infantry & Hover Tank obstacle feelers.
+    #[inline(never)]
+    pub fn ray_intersect_padded(
+        &self,
+        origin: Vec3,
+        dir: Vec3,
+        max_t: f32,
+        pad_xz: f32,
+        pad_y: f32,
+    ) -> Option<(f32, Vec3)> {
+        let lo = self.inv_rot.mul_vec3(origin - self.center);
+        let ld = self.inv_rot.mul_vec3(dir);
+        let ext = self.half + Vec3::new(pad_xz, pad_y, pad_xz);
+        let (t, ln) = ray_aabb_with_normal(-ext, ext, lo, ld, max_t)?;
+        Some((t, self.rot.mul_vec3(ln).normalize_or_zero()))
+    }
 }
 
 /// Exact local-space Sphere vs AABB (`[bmin, bmax]`) contact test with minimum-face fallback.

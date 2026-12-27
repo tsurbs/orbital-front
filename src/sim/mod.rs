@@ -7532,7 +7532,7 @@ mod tests {
             .iter()
             .position(|t| t.faction == Faction::Dominion)
             .unwrap();
-        let tank_x = target_base.x - 40.0;
+        let tank_x = target_base.x + 6.0;
         let tank_pos = Vec3::new(
             tank_x,
             sim.world.map.terrain_height(tank_x, target_base.z) + 1.45,
