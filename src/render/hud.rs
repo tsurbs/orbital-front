@@ -9,7 +9,8 @@ use crate::math::{PI, TAU, Vec3, clamp, lerp, saturate};
 use crate::render::font::{GLYPH_ADVANCE, GLYPH_H, GLYPH_W, glyph_uv};
 use crate::types::{
     ActiveCaptureHud, AlertSeverity, AltitudeRegime, Faction, GamePhase, HudState, InfantryClass,
-    OffscreenMarkerKind, RadarBlipKind, SubsystemKind, TargetInfoHud,
+    ORBITAL_SPAWN_ID, OffscreenMarkerKind, RadarBlipKind, SubsystemKind, TargetInfoHud,
+    respawn_layout,
 };
 
 pub const HUD_MODE_RECT: f32 = 0.0;
@@ -32,7 +33,6 @@ const S16: u8 = 13 << 2; // 1.625
 const S17: u8 = 14 << 2; // 1.750
 const S18: u8 = 15 << 2; // 1.875
 const S20: u8 = 16 << 2; // 2.000
-const S25: u8 = 20 << 2; // 2.500
 const S45: u8 = 36 << 2; // 4.500
 const S52: u8 = 42 << 2; // 5.250
 
@@ -2722,86 +2722,362 @@ fn draw_pause_overlay(b: &mut HudBuilder<'_>) {
     );
 }
 
+#[inline(never)]
 fn draw_respawn_overlay(b: &mut HudBuilder<'_>, hud: &HudState) {
-    const OPS: [Op; 2] = [
-        op_rect(F_VW | F_VH, 0.0, 0.0, 0.0, 0.0, DARK_PILL, 122, 0.0),
-        op_panel(
-            -280.0,
-            0.0,
-            560.0,
-            254.0,
-            GLASS_DARK,
-            CYAN_ACCENT,
-            0,
-            BOX_PANEL,
-        ),
-    ];
-    const HDR: [(f32, u8, u32, &str); 2] = [
-        (18.0, S25, TEXT_WHITE, "REDEPLOYMENT"),
-        (52.0, S12, TEXT_MUTED, "SELECT INFANTRY CLASS [1-4]"),
-    ];
-    const LABELS: [&str; 4] = ["[1] TROOPER", "[2] HEAVY", "[3] MARKSMAN", "[4] ENGINEER"];
-    let (cx, py) = (b.vw * 0.5, b.vh * 0.5 - 109.0);
-    b.run_ops(cx, py, 0, &OPS);
-    b.draw_centered_rows(py, &HDR);
+    let layout = respawn_layout::RespawnLayout::from_logical(b.vw, b.vh, b.s);
+    let m = layout.modal;
 
-    let (row_x, row_y) = (cx - 259.0, py + 72.0);
-    for (i, cls) in InfantryClass::ALL.iter().enumerate() {
-        let x = row_x + (i as f32) * 132.0;
-        let (acc, bg, tc) = if *cls == hud.player_class {
-            (CYAN_ACCENT, 0x1A42_70E6, TEXT_WHITE)
+    // Translucent backdrop keeping live preview battle clearly visible behind the map modal
+    b.rect(0.0, 0.0, b.vw, b.vh, ca(DARK_PILL, 116), 0.0);
+    b.box_ui(m.x, m.y, m.w, m.h, GLASS_DARK, CYAN_ACCENT, BOX_PANEL);
+    b.rect(m.x + 16.0, m.y + 2.0, m.w - 32.0, 2.0, CYAN_ACCENT, 1.0);
+    b.txt(m.x + 18.0, m.y + 12.0, TEXT_WHITE, "REDEPLOYMENT", S20);
+
+    // Header sector & archetype metadata (zero heap allocation, pure ASCII)
+    b.buf.len = 0;
+    b.buf.push_bytes(b"SECTOR ");
+    b.buf.push_bytes(hud.sector_code.as_bytes());
+    b.buf.push(b'-');
+    fmt_fixed_bytes(&mut b.buf, hud.sector_num as f32, 0, 0, false, false);
+    b.buf.push_bytes(b" // ");
+    b.buf.push_bytes(hud.archetype_label.as_bytes());
+    b.flush(m.x + m.w - 18.0, m.y + 17.0, CYAN_ACCENT, S10 | ALIGN_RIGHT);
+    b.line(
+        m.x + 16.0,
+        m.y + 42.0,
+        m.x + m.w - 16.0,
+        m.y + 42.0,
+        1.0,
+        ca(CYAN_ACCENT, 85),
+    );
+
+    // -------------------------------------------------------------------------
+    // Left Column: Interactive Holographic Tactical Battlefield Map
+    // -------------------------------------------------------------------------
+    let mp = layout.map_panel;
+    let mc = layout.map_canvas;
+    b.box_ui(
+        mp.x,
+        mp.y,
+        mp.w,
+        mp.h,
+        GLASS_BG,
+        ca(CYAN_ACCENT, 145),
+        BOX_CHIP,
+    );
+    b.t1(mp.x + 10.0, mp.y + 8.0, CYAN_ACCENT, "TACTICAL MAP");
+    b.txt(
+        mp.x + mp.w - 10.0,
+        mp.y + 8.0,
+        TEXT_MUTED,
+        hud.biome_label,
+        S10 | ALIGN_RIGHT,
+    );
+
+    b.rect(mc.x, mc.y, mc.w, mc.h, 0x030A_16EB, 2.5);
+    b.rbox(mc.x, mc.y, mc.w, mc.h, ca(CYAN_ACCENT, 110), 2.5, 1.0);
+
+    // Subtle 4x4 tactical grid hairlines + faint holographic range ring + North tick
+    let grid_col = ca(CYAN_ACCENT, 26);
+    for step in 1..4u32 {
+        let f = (step as f32) * 0.25;
+        let gx = mc.x + mc.w * f;
+        let gy = mc.y + mc.h * f;
+        b.line(gx, mc.y + 2.0, gx, mc.y + mc.h - 2.0, 1.0, grid_col);
+        b.line(mc.x + 2.0, gy, mc.x + mc.w - 2.0, gy, 1.0, grid_col);
+    }
+    b.circle(
+        mc.x + mc.w * 0.5,
+        mc.y + mc.h * 0.5,
+        118.0,
+        ca(CYAN_ACCENT, 24),
+        0.985,
+    );
+    let ncx = mc.x + mc.w * 0.5;
+    b.chevron(ncx, mc.y + 4.0, 0.0, -1.0, 3.8, 1.35, AMBER_ACCENT);
+    b.tc1(ncx, mc.y + 11.5, AMBER_ACCENT, "N");
+
+    // 6 Carved Battlefield Corridor Routes
+    for &(a, b_pt) in &hud.respawn_corridors {
+        if (b_pt - a).length_sq() > 1e-4 {
+            let pa = layout.map_point(a);
+            let pb = layout.map_point(b_pt);
+            b.line(pa.x, pa.y, pb.x, pb.y, 4.5, ca(CYAN_ACCENT, 34));
+            b.line(pa.x, pa.y, pb.x, pb.y, 1.5, ca(CYAN_ACCENT, 102));
+        }
+    }
+
+    // Live Battlefield Dots: Landing Pads (^), Troopers (dots), Hover Tanks (squares)
+    for dot in &hud.respawn_dots {
+        let p = layout.map_point(dot.map_pos);
+        let col = faction_col(dot.faction);
+        match dot.kind {
+            RadarBlipKind::Starfighter => {
+                let pcol = if dot.faction == Faction::Vanguard {
+                    CYAN_ACCENT
+                } else {
+                    ca(col, 195)
+                };
+                b.chevron(p.x, p.y - 2.5, 0.0, -1.0, 5.2, 1.55, pcol);
+            }
+            RadarBlipKind::HoverTank => {
+                b.rect(p.x - 4.0, p.y - 4.0, 8.0, 8.0, DARK_PILL, 1.0);
+                b.rect(p.x - 3.0, p.y - 3.0, 6.0, 6.0, col, 1.0);
+            }
+            _ => {
+                b.circle(p.x, p.y, 3.4, DARK_PILL, 0.0);
+                b.circle(p.x, p.y, 2.4, col, 0.0);
+            }
+        }
+    }
+
+    // 5 Command Post Nodes (A..E) at their true seeded normalized positions
+    for cp in hud.command_posts.iter().take(5) {
+        let idx = cp.id.min(4);
+        let p = layout.map_point(hud.respawn_cp_map_pos[idx]);
+        let is_friendly = cp.owner == Faction::Vanguard;
+        let is_sel = hud.selected_spawn_cp == idx;
+        let is_hov = hud.hovered_spawn_id == Some(idx);
+        let col = faction_col(cp.owner);
+
+        if cp.contested {
+            b.circle(p.x, p.y, 14.5 + b.pulse * 3.0, AMBER_ACCENT, 0.84);
+        }
+        if is_hov && !is_sel {
+            b.circle(p.x, p.y, 15.5, ca(TEXT_WHITE, 215), 0.86);
+        }
+        if is_sel {
+            let sel_col = b.pulse_col(CYAN_ACCENT, false);
+            b.circle(p.x, p.y, 17.5 + b.pulse * 2.5, sel_col, 0.85);
+            b.box_ui(p.x - 16.0, p.y - 16.0, 32.0, 32.0, 0, sel_col, BOX_BRACKETS);
+        }
+        if is_friendly {
+            b.diamond(p.x, p.y, 13.0, ca(VANGUARD_LABEL, 128), 0.84, false);
+        }
+        let rad = if is_sel {
+            11.5
+        } else if is_friendly {
+            10.5
         } else {
-            (GLASS_BORDER, TRACK_BG, TEXT_MUTED)
+            9.5
         };
-        b.box_ui(x, row_y, 122.0, 54.0, bg, acc, BOX_PANEL);
-        b.txt(x + 61.0, row_y + 12.0, tc, LABELS[i], S12 | ALIGN_CENTER);
-        b.fmt_txt(
-            x + 61.0,
-            row_y + 32.0,
+        b.diamond(p.x, p.y, rad, col, 0.0, true);
+        b.tc1(p.x, p.y - 3.5, DARK_PILL, CP_LABELS[idx]);
+    }
+
+    // VCS RESOLUTE [ORBIT] Selectable Orbital Hangar Badge (top-right inside map canvas)
+    let ob = layout.orbital_badge;
+    let orb_sel = hud.selected_spawn_cp == ORBITAL_SPAWN_ID;
+    let orb_hov = hud.hovered_spawn_id == Some(ORBITAL_SPAWN_ID);
+    if hud.orbital_spawn_available {
+        let (ob_bg, ob_bd, ob_style) = if orb_sel {
+            (0x1642_74EB, b.pulse_col(CYAN_ACCENT, false), BOX_PANEL)
+        } else if orb_hov {
+            (0x102E_54EB, TEXT_WHITE, BOX_CHIP)
+        } else {
+            (0x0817_2CE0, VANGUARD_BLUE, BOX_CHIP)
+        };
+        b.box_ui(ob.x, ob.y, ob.w, ob.h, ob_bg, ob_bd, ob_style);
+        b.chevron(ob.x + 12.0, ob.y + 14.0, 0.0, -1.0, 6.0, 1.8, CYAN_ACCENT);
+        b.t1(
+            ob.x + 22.0,
+            ob.y + 6.5,
+            if orb_sel { TEXT_WHITE } else { VANGUARD_LABEL },
+            "VCS RESOLUTE",
+        );
+        b.t1(
+            ob.x + 22.0,
+            ob.y + 19.5,
+            if orb_sel { GREEN_ACCENT } else { CYAN_ACCENT },
+            if orb_sel {
+                "[ORBIT] ACTIVE"
+            } else {
+                "[ORBIT] HANGAR"
+            },
+        );
+    } else {
+        b.box_ui(
+            ob.x,
+            ob.y,
+            ob.w,
+            ob.h,
+            GLASS_DARK,
+            ca(DOMINION_RED, 110),
+            BOX_CHIP,
+        );
+        b.t1(ob.x + 12.0, ob.y + 6.5, TEXT_MUTED, "VCS RESOLUTE");
+        b.t1(ob.x + 12.0, ob.y + 19.5, DOMINION_RED, "[ORBIT LOST]");
+    }
+
+    // Bottom Map Legend
+    b.tc1(
+        mp.x + mp.w * 0.5,
+        mp.y + mp.h - 17.5,
+        TEXT_MUTED,
+        "BLUE:SPAWN  RED:FOE  ^:PAD  CLICK NODE / A-D",
+    );
+
+    // -------------------------------------------------------------------------
+    // Right Column: Selected Zone Info + 4 Clickable Class Cards + Deploy CTA
+    // -------------------------------------------------------------------------
+    let zi = layout.zone_info;
+    let is_orbital_sel = hud.selected_spawn_cp == ORBITAL_SPAWN_ID && hud.orbital_spawn_available;
+    let sel_cp = hud.command_posts.get(hud.selected_spawn_cp);
+    let (badge_txt, badge_col, zone_name) = if is_orbital_sel {
+        ("ORBITAL HANGAR", CYAN_ACCENT, "VCS RESOLUTE HANGAR")
+    } else if let Some(cp) = sel_cp {
+        if cp.contested {
+            ("CONTESTED", AMBER_ACCENT, cp.name)
+        } else {
+            ("READY", GREEN_ACCENT, cp.name)
+        }
+    } else {
+        ("READY", GREEN_ACCENT, "VANGUARD FORWARD BASE")
+    };
+
+    b.box_ui(zi.x, zi.y, zi.w, zi.h, GLASS_BG, badge_col, BOX_PANEL);
+    b.t1(zi.x + 10.0, zi.y + 9.0, TEXT_MUTED, "DEPLOY ZONE");
+    b.set_str(badge_txt);
+    b.text_box(
+        zi.x + zi.w - 10.0,
+        zi.y + 6.0,
+        14.0,
+        12.0,
+        GLASS_DARK,
+        badge_col,
+        badge_col,
+        tb_meta(BOX_CHIP, ALIGN_RIGHT, 8),
+    );
+    b.txt(zi.x + 10.0, zi.y + 29.0, TEXT_WHITE, zone_name, S12);
+    if is_orbital_sel {
+        b.t1(
+            zi.x + 10.0,
+            zi.y + 52.0,
             CYAN_ACCENT,
-            S10 | ALIGN_CENTER,
-            "HP ~00 SHD ~00",
-            &[cls.max_health(), cls.max_shield()],
-            "",
+            "HANGAR DECK // STARFIGHTER READY",
+        );
+    } else {
+        let cp_letter = CP_LABELS[hud.selected_spawn_cp.min(4)];
+        b.fmt_txt(
+            zi.x + 10.0,
+            zi.y + 52.0,
+            VANGUARD_LABEL,
+            S10,
+            "CP ~s // CLICK MAP NODE OR A-D",
+            &[],
+            cp_letter,
         );
     }
 
-    let cp_name = hud
-        .command_posts
-        .get(hud.selected_spawn_cp)
-        .map(|cp| cp.name)
-        .unwrap_or("VANGUARD FORWARD BASE");
-    b.fmt_txt(
-        cx,
-        py + 146.0,
-        VANGUARD_BLUE,
-        S12 | ALIGN_CENTER,
-        "SPAWN ZONE [LEFT/RIGHT]: ~s",
-        &[],
-        cp_name,
+    b.t1(
+        zi.x + 2.0,
+        zi.y + zi.h + 10.0,
+        TEXT_MUTED,
+        "INFANTRY CLASS [1-4]",
     );
 
-    let cta_y = py + 186.0;
+    for (i, (&cls, &card)) in InfantryClass::ALL
+        .iter()
+        .zip(layout.class_cards.iter())
+        .enumerate()
+    {
+        let active = cls == hud.player_class;
+        let (bg, bd, style, tc) = if active {
+            (0x163A_66E6, CYAN_ACCENT, BOX_PANEL, TEXT_WHITE)
+        } else {
+            (GLASS_DARK, GLASS_BORDER, BOX_CHIP, TEXT_MUTED)
+        };
+        b.box_ui(card.x, card.y, card.w, card.h, bg, bd, style);
+        if active {
+            b.rect(
+                card.x + 2.0,
+                card.y + 4.0,
+                3.0,
+                card.h - 8.0,
+                CYAN_ACCENT,
+                1.0,
+            );
+        }
+        let role = match cls {
+            InfantryClass::Trooper => "ASSAULT",
+            InfantryClass::Heavy => "ANTI-ARMOR",
+            InfantryClass::Marksman => "LONG RANGE",
+            InfantryClass::Engineer => "REPAIR / CQB",
+        };
+        b.fmt_txt(
+            card.x + 11.0,
+            card.y + 10.0,
+            tc,
+            S12,
+            "[~00] ~s",
+            &[(i + 1) as f32],
+            cls.name(),
+        );
+        b.txt(
+            card.x + card.w - 10.0,
+            card.y + 10.0,
+            if active { CYAN_ACCENT } else { TEXT_MUTED },
+            role,
+            S10 | ALIGN_RIGHT,
+        );
+        b.fmt_txt(
+            card.x + 11.0,
+            card.y + 27.0,
+            GREEN_ACCENT,
+            S10,
+            "HP ~00  SHD ~00",
+            &[cls.max_health(), cls.max_shield()],
+            "",
+        );
+        b.txt(
+            card.x + card.w - 10.0,
+            card.y + 27.0,
+            if active { VANGUARD_LABEL } else { TEXT_MUTED },
+            cls.secondary_name(),
+            S10 | ALIGN_RIGHT,
+        );
+        // Compact durability gauge (green HP + cyan SHD out of 215 max Heavy EHP)
+        let bar_x = card.x + 11.0;
+        let bar_y = card.y + 43.0;
+        let bar_w = card.w - 22.0;
+        let hp_w = bar_w * saturate(cls.max_health() / 215.0);
+        let sh_w = bar_w * saturate(cls.max_shield() / 215.0);
+        b.rect(bar_x, bar_y, bar_w, 4.0, TRACK_BG, 1.5);
+        b.rect(bar_x, bar_y, hp_w, 4.0, GREEN_ACCENT, 1.5);
+        b.rect(bar_x + hp_w + 1.0, bar_y, sh_w, 4.0, CYAN_ACCENT, 1.5);
+    }
+
+    // Bottom Deploy CTA Button
+    let db = layout.deploy_btn;
     if hud.respawn_timer > 0.05 {
+        b.box_ui(db.x, db.y, db.w, db.h, GLASS_DARK, AMBER_ACCENT, BOX_PANEL);
         b.num1(
-            cx,
-            cta_y + 8.0,
+            db.x + db.w * 0.5,
+            db.y + 15.0,
             AMBER_ACCENT,
-            S17 | ALIGN_CENTER,
+            S12 | ALIGN_CENTER,
             "REDEPLOY READY IN ~01S",
             hud.respawn_timer,
         );
+        b.bar(
+            db.x + 12.0,
+            db.y + db.h - 10.0,
+            db.w - 24.0,
+            3.5,
+            saturate(1.0 - hud.respawn_timer / 3.5),
+            AMBER_ACCENT,
+            0,
+        );
     } else {
-        b.set_str("[ENTER / SPACE] DEPLOY");
-        b.text_box(
-            cx,
-            cta_y,
-            36.0,
-            98.0,
-            0x143D_6BE6,
-            CYAN_ACCENT,
+        let cta_col = b.pulse_col(CYAN_ACCENT, false);
+        b.box_ui(db.x, db.y, db.w, db.h, 0x123C_6AE8, cta_col, BOX_PANEL);
+        b.rbox(db.x, db.y, db.w, db.h, cta_col, 3.0, 1.5);
+        b.txt(
+            db.x + db.w * 0.5,
+            db.y + 20.5,
             TEXT_WHITE,
-            tb_meta(BOX_PANEL, ALIGN_CENTER, 12),
+            "[ENTER / CLICK] DEPLOY",
+            S13 | ALIGN_CENTER,
         );
     }
 }
@@ -3512,5 +3788,124 @@ mod tests {
         let mut q_ready = Vec::new();
         build_hud_quads(&hud, Vec3::ZERO, 1280.0, 720.0, 1.5, &mut q_ready);
         assert!(q_ready.len() > 140 && q_ready.len() < 1800);
+    }
+
+    #[test]
+    fn respawn_tactical_map_overlay_renders_cleanly_for_ground_and_orbital_selection() {
+        use crate::types::RespawnMapDot;
+
+        let cp_pos = [
+            Vec2::new(0.50, 0.18),
+            Vec2::new(0.22, 0.42),
+            Vec2::new(0.50, 0.50),
+            Vec2::new(0.78, 0.58),
+            Vec2::new(0.50, 0.82),
+        ];
+        let mut hud = HudState {
+            game_phase: GamePhase::Respawn,
+            selected_spawn_cp: 2,
+            hovered_spawn_id: Some(1),
+            orbital_spawn_available: true,
+            respawn_timer: 1.6,
+            respawn_cp_map_pos: cp_pos,
+            respawn_corridors: [
+                (cp_pos[0], cp_pos[2]),
+                (cp_pos[2], cp_pos[4]),
+                (cp_pos[0], cp_pos[1]),
+                (cp_pos[1], cp_pos[2]),
+                (cp_pos[4], cp_pos[3]),
+                (cp_pos[3], cp_pos[2]),
+            ],
+            ..HudState::default()
+        };
+        let owners = [
+            Faction::Vanguard,
+            Faction::Vanguard,
+            Faction::Vanguard,
+            Faction::Dominion,
+            Faction::Dominion,
+        ];
+        for (i, &owner) in owners.iter().enumerate() {
+            hud.command_posts.push(CommandPostHud {
+                id: i,
+                name: "CENTRAL CITADEL",
+                world_pos: Vec3::ZERO,
+                screen_pos: None,
+                owner,
+                capture_progress: 0.0,
+                contested: i == 2,
+            });
+        }
+        hud.respawn_dots = vec![
+            RespawnMapDot {
+                map_pos: Vec2::new(0.46, 0.48),
+                faction: Faction::Vanguard,
+                kind: RadarBlipKind::Infantry,
+            },
+            RespawnMapDot {
+                map_pos: Vec2::new(0.54, 0.52),
+                faction: Faction::Dominion,
+                kind: RadarBlipKind::HoverTank,
+            },
+            RespawnMapDot {
+                map_pos: Vec2::new(0.42, 0.15),
+                faction: Faction::Vanguard,
+                kind: RadarBlipKind::Starfighter,
+            },
+        ];
+
+        for &(w, h) in &[(1280.0f32, 720.0f32), (1920.0, 1080.0)] {
+            let layout = respawn_layout::RespawnLayout::from_screen(w, h);
+            let s = layout.scale;
+            let mut q_ground = Vec::new();
+            build_hud_quads(&hud, Vec3::ZERO, w, h, 2.0, &mut q_ground);
+            assert!(
+                q_ground.len() > 260 && q_ground.len() < 1800,
+                "unexpected respawn quad count {} at {w}x{h}",
+                q_ground.len()
+            );
+            for q in &q_ground {
+                assert!(q.rect.iter().all(|v| v.is_finite()));
+                assert!(q.color.iter().all(|v| v.is_finite()));
+                assert!(q.params.iter().all(|v| v.is_finite()));
+            }
+            // Verify every modal glyph fits cleanly inside modal bounds without horizontal/vertical overflow
+            let mx0 = layout.modal.x * s;
+            let my0 = layout.modal.y * s;
+            let mx1 = (layout.modal.x + layout.modal.w) * s;
+            let my1 = (layout.modal.y + layout.modal.h) * s;
+            let mut modal_glyphs = 0usize;
+            for q in &q_ground {
+                if q.params[0] == HUD_MODE_GLYPH && q.rect[1] >= my0 - 1.0 {
+                    modal_glyphs += 1;
+                    assert!(
+                        q.rect[0] >= mx0 + 4.0 * s && q.rect[0] + q.rect[2] <= mx1 - 4.0 * s,
+                        "respawn modal glyph X {:?} overflowed [{mx0}..{mx1}] at {w}x{h}",
+                        q.rect
+                    );
+                    assert!(
+                        q.rect[1] + q.rect[3] <= my1 - 4.0 * s,
+                        "respawn modal glyph Y {:?} overflowed bottom {my1} at {w}x{h}",
+                        q.rect
+                    );
+                }
+            }
+            assert!(modal_glyphs >= 180);
+
+            // Orbital selection with timer == 0 and destroyed cruiser fallback also render cleanly
+            let mut hud_orb = hud.clone();
+            hud_orb.selected_spawn_cp = ORBITAL_SPAWN_ID;
+            hud_orb.hovered_spawn_id = Some(ORBITAL_SPAWN_ID);
+            hud_orb.respawn_timer = 0.0;
+            let mut q_orb = Vec::new();
+            build_hud_quads(&hud_orb, Vec3::ZERO, w, h, 2.5, &mut q_orb);
+            assert!(q_orb.len() > 260 && q_orb.len() < 1800);
+
+            hud_orb.orbital_spawn_available = false;
+            hud_orb.selected_spawn_cp = 0;
+            let mut q_lost = Vec::new();
+            build_hud_quads(&hud_orb, Vec3::ZERO, w, h, 2.5, &mut q_lost);
+            assert!(q_lost.len() > 240 && q_lost.len() < 1800);
+        }
     }
 }
