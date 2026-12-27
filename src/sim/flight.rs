@@ -1,7 +1,17 @@
-use crate::math::{Mat4, PI, Quat, Vec2, Vec3, clamp, lerp, world_to_screen};
+use crate::math::{Mat4, PI, Quat, TAU, Vec2, Vec3, clamp, lerp, smoothstep, world_to_screen};
 use crate::terrain_math::ORBIT_CEILING_Y;
 use crate::types::{Faction, InputState, Key, SoundEvent, SubsystemKind, TargetInfoHud};
 use crate::world::{LockTarget, PilotKind, Projectile, ProjectileKind, Starfighter, World};
+
+/// Pre-processed trackpad/mouse/keyboard flight control inputs passed from `Simulation`.
+#[derive(Debug, Clone, Copy)]
+pub struct FlightControlParams {
+    pub mouse_delta: Vec2,
+    pub kb_axis: Vec2,
+    pub look_sensitivity: f32,
+    pub invert_pitch: bool,
+    pub has_precise_scroll: bool,
+}
 
 /// Attempts to board a nearby friendly/neutral parked starfighter (`E`).
 pub fn try_board_starfighter(world: &mut World, sounds: &mut Vec<SoundEvent>) -> bool {
@@ -28,6 +38,9 @@ pub fn try_board_starfighter(world: &mut World, sounds: &mut Vec<SoundEvent>) ->
         ship.boost = 1.0;
         ship.reentry_intensity = 0.0;
         ship.visual_bank = 0.0;
+        ship.yaw_rate = 0.0;
+        ship.pitch_rate = 0.0;
+        ship.muzzle_flash_timer = 0.0;
         let fwd = ship.rotation.forward();
         ship.yaw = (-fwd.x).atan2(-fwd.z);
         ship.pitch = clamp(fwd.y.asin(), -1.25, 1.25);
@@ -97,6 +110,9 @@ pub fn disembark_starfighter(
         ship.throttle = 0.0;
         ship.boosting = false;
         ship.visual_bank = 0.0;
+        ship.yaw_rate = 0.0;
+        ship.pitch_rate = 0.0;
+        ship.muzzle_flash_timer = 0.0;
         ship.reentry_intensity = 0.0;
         ship.pitch = 0.0;
         ship.roll = 0.0;
@@ -112,8 +128,13 @@ pub fn disembark_starfighter(
         player.position = exit_pos;
         player.velocity = Vec3::ZERO;
         player.yaw = ship_yaw;
+        player.legs_yaw = ship_yaw;
         player.pitch = 0.0;
         player.grounded = true;
+        player.coyote_timer = 0.12;
+        player.jump_buffer = 0.0;
+        player.air_time = 0.0;
+        player.jet_active = false;
         player.on_cruiser_hangar = hangar_cruiser;
     }
 
@@ -122,11 +143,14 @@ pub fn disembark_starfighter(
 }
 
 /// Steps continuous space-to-ground starfighter flight physics, weapons, and missile lock.
+#[allow(clippy::too_many_arguments)]
+#[inline(never)]
 pub fn step_player_starfighter(
     dt: f32,
     world: &mut World,
     ship_id: u32,
     input: &InputState,
+    ctrl: FlightControlParams,
     sounds: &mut Vec<SoundEvent>,
     reentry_sound_cooldown: &mut f32,
     fire_bloom: &mut f32,
@@ -178,32 +202,82 @@ pub fn step_player_starfighter(
     let agl = (world.starfighters[ship_idx].position.y - ground_y).max(0.0);
     let near_surface = agl < 35.0 || hangar_opt.is_some();
 
-    // Mouse steering & roll/strafe controls
-    let mouse_sens = 0.0024;
-    let yaw_input = -input.mouse_delta.x * mouse_sens
-        + (if input.is_down(Key::Left) {
-            1.6 * dt
+    // Skill-respecting starfighter aim-assist (friction + gentle magnetism + soft convergence)
+    let ship_ref = &world.starfighters[ship_idx];
+    let (friction, assist_yaw_rate, assist_pitch_rate, soft_converge_pos) = {
+        let pos = ship_ref.position;
+        let fwd = ship_ref.rotation.forward();
+        let best = locked_target_pos(world, ship_ref.locked_target)
+            .and_then(|tp| {
+                let d = tp - pos;
+                let dist = d.length();
+                let a = (d / dist.max(1e-4)).dot(fwd);
+                ((20.0..=1100.0).contains(&dist) && a > 0.9936).then_some((tp, a))
+            })
+            .or_else(|| {
+                find_best_aim_target(
+                    world,
+                    pos,
+                    fwd,
+                    ship_ref.faction,
+                    (20.0, 1100.0),
+                    0.9936,
+                    false,
+                    true,
+                    Some(ship_idx),
+                )
+            });
+        if let Some((tpos, align)) = best {
+            let soft = (align > 0.9969 && pos.distance(tpos) <= 950.0).then_some(tpos);
+            let boost = if ctrl.has_precise_scroll { 1.15 } else { 1.0 };
+            let (fr, py, pp) = compute_aim_pull(
+                pos,
+                tpos,
+                ship_ref.yaw,
+                ship_ref.pitch,
+                align,
+                0.9936,
+                0.24,
+                0.28 * boost,
+                ctrl.mouse_delta,
+                ctrl.kb_axis,
+                input.primary_fire_down(),
+                ctrl.invert_pitch,
+            );
+            (fr, py, pp, soft)
         } else {
-            0.0
-        })
-        - (if input.is_down(Key::Right) {
-            1.6 * dt
-        } else {
-            0.0
-        });
-    let pitch_input = -input.mouse_delta.y * mouse_sens
-        + (if input.is_down(Key::Up) {
-            1.4 * dt
-        } else {
-            0.0
-        })
-        - (if input.is_down(Key::Down) {
-            1.4 * dt
-        } else {
-            0.0
-        });
-    let strafe_input = (if input.is_down(Key::D) { 1.0 } else { 0.0 })
+            (1.0, 0.0, 0.0, None)
+        }
+    };
+
+    // Critically damped mouse/trackpad + keyboard steering rates (`Arrows` / `I/J/K/L`)
+    let mdx = if ctrl.has_precise_scroll && ctrl.mouse_delta.x.abs() < 0.15 {
+        0.0
+    } else {
+        ctrl.mouse_delta.x
+    };
+    let mdy = if ctrl.has_precise_scroll && ctrl.mouse_delta.y.abs() < 0.15 {
+        0.0
+    } else {
+        ctrl.mouse_delta.y
+    };
+    let sens = ctrl.look_sensitivity;
+    let pitch_sign = if ctrl.invert_pitch { -1.0 } else { 1.0 };
+    let desired_yaw_rate = clamp(
+        (-mdx * 0.0024 * sens * friction) / dt - ctrl.kb_axis.x * 1.75 * sens,
+        -4.8,
+        4.8,
+    );
+    let desired_pitch_rate = clamp(
+        ((-mdy * 0.0024 * sens * friction) / dt + ctrl.kb_axis.y * 1.55 * sens) * pitch_sign,
+        -4.2,
+        4.2,
+    );
+
+    let key_strafe = (if input.is_down(Key::D) { 1.0 } else { 0.0 })
         - (if input.is_down(Key::A) { 1.0 } else { 0.0 });
+    let scroll_strafe = clamp(input.scroll_delta_x * 0.35, -1.0, 1.0);
+    let strafe_input = clamp(key_strafe + scroll_strafe, -1.0, 1.0);
 
     let mut fire_lasers = false;
     let mut fire_missile = false;
@@ -214,6 +288,7 @@ pub fn step_player_starfighter(
         ship.fire_cooldown = (ship.fire_cooldown - dt).max(0.0);
         ship.missile_cooldown = (ship.missile_cooldown - dt).max(0.0);
         ship.hit_flash = (ship.hit_flash - dt).max(0.0);
+        ship.muzzle_flash_timer = (ship.muzzle_flash_timer - dt).max(0.0);
 
         if ship.shield_regen_delay > 0.0 {
             ship.shield_regen_delay -= dt;
@@ -228,9 +303,42 @@ pub fn step_player_starfighter(
             ship.overheated = false;
         }
 
-        // Yaw/pitch orientation (clamped pitch avoids gimbal lock while allowing steep climbs/dives!)
-        ship.yaw += yaw_input;
-        ship.pitch = clamp(ship.pitch + pitch_input, -1.36, 1.36);
+        // Critically damped angular velocity smoothing
+        let yaw_resp = if desired_yaw_rate.abs() > 0.02 {
+            18.0
+        } else {
+            12.0
+        };
+        let pitch_resp = if desired_pitch_rate.abs() > 0.02 {
+            18.0
+        } else {
+            12.0
+        };
+        ship.yaw_rate = lerp(
+            ship.yaw_rate,
+            desired_yaw_rate,
+            clamp(dt * yaw_resp, 0.0, 1.0),
+        );
+        ship.pitch_rate = lerp(
+            ship.pitch_rate,
+            desired_pitch_rate,
+            clamp(dt * pitch_resp, 0.0, 1.0),
+        );
+
+        // Apply angular rates + subtle aim-assist (clamped pitch prevents gimbal lock)
+        ship.yaw += (ship.yaw_rate + assist_yaw_rate) * dt;
+        ship.pitch = clamp(
+            ship.pitch + (ship.pitch_rate + assist_pitch_rate) * dt,
+            -1.36,
+            1.36,
+        );
+
+        // Low-altitude hover auto-level assist for effortless landing pads & hangar approaches
+        let low_hover = (agl < 30.0 || hangar_opt.is_some()) && ship.speed < 48.0;
+        if low_hover && desired_pitch_rate.abs() < 0.15 {
+            ship.pitch = lerp(ship.pitch, 0.0, clamp(dt * 3.8, 0.0, 1.0));
+            ship.pitch_rate = lerp(ship.pitch_rate, 0.0, clamp(dt * 6.0, 0.0, 1.0));
+        }
 
         // Barrel-roll dodge on Space at cruising speed, or vertical VTOL lift near ground/hangar
         let vtol_vertical = if near_surface && ship.speed < 55.0 {
@@ -260,18 +368,23 @@ pub fn step_player_starfighter(
             up - down
         };
 
-        // Throttle & Afterburner boost (`cruise ~145 m/s`, `boost ~380 m/s`)
+        // Throttle (`W`/`S` + precision two-finger trackpad scroll!) & Boost auto-spool (`Shift`)
+        if input.scroll_delta.abs() > 1e-4 {
+            ship.throttle = clamp(ship.throttle + input.scroll_delta * 0.08, 0.0, 1.0);
+        }
         if input.is_down(Key::W) {
             ship.throttle = clamp(ship.throttle + 0.95 * dt, 0.0, 1.0);
         } else if input.is_down(Key::S) {
             ship.throttle = clamp(ship.throttle - 1.15 * dt, 0.0, 1.0);
-        } else if !near_surface && ship.throttle < 0.35 {
+        } else if !near_surface && ship.throttle < 0.35 && input.scroll_delta.abs() <= 1e-4 {
             // Gentle flight sustain in open air
             ship.throttle = lerp(ship.throttle, 0.35, clamp(dt * 0.6, 0.0, 1.0));
         }
 
-        let wants_boost = input.is_down(Key::Shift) && ship.boost > 0.04 && ship.throttle > 0.2;
+        let wants_boost = input.is_down(Key::Shift) && ship.boost > 0.04;
         if wants_boost {
+            // Auto-spool throttle immediately even from hover/parked!
+            ship.throttle = clamp(ship.throttle.max(0.75) + 0.85 * dt, 0.75, 1.0);
             ship.boosting = true;
             ship.boost = (ship.boost - 0.082 * dt).max(0.0);
         } else {
@@ -279,16 +392,25 @@ pub fn step_player_starfighter(
             ship.boost = (ship.boost + 0.22 * dt).min(1.0);
         }
 
-        // Visual banking roll into turns and strafe + barrel-roll animation
-        let turn_bank = clamp(-yaw_input * 14.0 - strafe_input * 0.62, -0.92, 0.92);
-        ship.visual_bank = lerp(ship.visual_bank, turn_bank, clamp(dt * 7.0, 0.0, 1.0));
-
-        let extra_roll = if ship.dodge_roll_timer > 0.0 {
-            ship.dodge_roll_timer = (ship.dodge_roll_timer - dt).max(0.0);
-            let t = 1.0 - (ship.dodge_roll_timer / 0.65);
-            t * 2.0 * PI * ship.dodge_roll_dir
-        } else {
+        // Visual banking roll into turns and strafe + smoothstep-eased 360 deg barrel roll
+        let turn_bank = if low_hover && strafe_input.abs() < 0.05 && desired_yaw_rate.abs() < 0.15 {
             0.0
+        } else {
+            clamp(-ship.yaw_rate * 0.34 - strafe_input * 0.62, -0.92, 0.92)
+        };
+        let bank_rate = if low_hover { 5.5 } else { 7.0 };
+        ship.visual_bank = lerp(ship.visual_bank, turn_bank, clamp(dt * bank_rate, 0.0, 1.0));
+
+        let (extra_roll, dodge_lateral) = if ship.dodge_roll_timer > 0.0 {
+            ship.dodge_roll_timer = (ship.dodge_roll_timer - dt).max(0.0);
+            let t = clamp(1.0 - (ship.dodge_roll_timer / 0.65), 0.0, 1.0);
+            let eased = smoothstep(0.0, 1.0, t);
+            (
+                eased * TAU * ship.dodge_roll_dir,
+                ship.dodge_roll_dir * 72.0 * (t * PI).sin(),
+            )
+        } else {
+            (0.0, 0.0)
         };
 
         ship.roll = ship.visual_bank + extra_roll;
@@ -320,11 +442,6 @@ pub fn step_player_starfighter(
             46.0
         };
         let vertical_speed = if near_surface { 28.0 } else { 48.0 };
-        let dodge_lateral = if ship.dodge_roll_timer > 0.0 {
-            ship.dodge_roll_dir * 62.0
-        } else {
-            0.0
-        };
 
         let desired_vel = fwd * ship.speed
             + right * (strafe_input * lateral_speed + dodge_lateral)
@@ -333,6 +450,9 @@ pub fn step_player_starfighter(
         // Reduced aerodynamic drag in low orbit (>2600m) for crisp space feel
         let blend = if ship.position.y > 2600.0 { 4.2 } else { 6.5 };
         ship.velocity = ship.velocity.lerp(desired_vel, clamp(dt * blend, 0.0, 1.0));
+        if low_hover && vtol_vertical.abs() < 0.05 && ship.pitch.abs() < 0.12 {
+            ship.velocity.y = lerp(ship.velocity.y, 0.0, clamp(dt * 6.5, 0.0, 1.0));
+        }
         ship.position += ship.velocity * dt;
 
         // World boundary & smooth ground/hangar floor clamping
@@ -369,18 +489,19 @@ pub fn step_player_starfighter(
             *reentry_sound_cooldown = 1.6;
         }
 
-        // Primary twin converging lasers (LMB)
-        if input.mouse_left_down && !ship.overheated && ship.fire_cooldown <= 0.0 {
+        // Primary twin converging lasers (LMB or clickless F)
+        if input.primary_fire_down() && !ship.overheated && ship.fire_cooldown <= 0.0 {
             fire_lasers = true;
             ship.fire_cooldown = 0.13;
+            ship.muzzle_flash_timer = 0.055;
             ship.weapon_heat = (ship.weapon_heat + 0.075).min(1.0);
             if ship.weapon_heat >= 0.99 {
                 ship.overheated = true;
             }
         }
 
-        // Secondary lock-on missiles (RMB)
-        if input.mouse_right_pressed && ship.missile_cooldown <= 0.0 {
+        // Secondary lock-on missiles (RMB or clickless Q/G)
+        if input.secondary_missile_pressed() && ship.missile_cooldown <= 0.0 {
             fire_missile = true;
             ship.missile_cooldown = 2.4;
             locked_target_for_missile = ship.locked_target;
@@ -403,6 +524,7 @@ pub fn step_player_starfighter(
     if fire_lasers {
         let convergence_point =
             locked_target_pos(world, world.starfighters[ship_idx].locked_target)
+                .or(soft_converge_pos)
                 .unwrap_or(ship_pos + ship_fwd * 420.0);
         let color = if ship_fac == Faction::Vanguard {
             [0.24, 0.90, 1.0, 1.0]
@@ -452,6 +574,125 @@ pub fn step_player_starfighter(
     }
 
     prompt
+}
+
+/// Shared enemy-cone target finder used by infantry aim-assist, bolt magnetism, and starfighter assist.
+#[allow(clippy::too_many_arguments)]
+#[inline(never)]
+pub(crate) fn find_best_aim_target(
+    world: &World,
+    origin: Vec3,
+    aim: Vec3,
+    faction: Faction,
+    dist_range: (f32, f32),
+    min_align: f32,
+    include_infantry: bool,
+    include_subsystems: bool,
+    skip_ship_idx: Option<usize>,
+) -> Option<(Vec3, f32)> {
+    let mut best: Option<(Vec3, f32)> = None;
+    let mut consider = |tpos: Vec3| {
+        let delta = tpos - origin;
+        let dist = delta.length();
+        if dist < dist_range.0 || dist > dist_range.1 {
+            return;
+        }
+        let align = (delta / dist).dot(aim);
+        if align > min_align && best.is_none_or(|(_, ba)| align > ba) {
+            best = Some((tpos, align));
+        }
+    };
+
+    if include_infantry {
+        for t in &world.troopers {
+            if t.alive && !t.is_player && t.in_ship_id.is_none() && t.faction != faction {
+                consider(t.position + Vec3::new(0.0, 1.14, 0.0));
+            }
+        }
+    }
+    for tank in &world.hover_tanks {
+        if tank.alive && tank.faction != faction {
+            consider(tank.position + Vec3::new(0.0, 1.45, 0.0));
+        }
+    }
+    for (i, ship) in world.starfighters.iter().enumerate() {
+        if Some(i) == skip_ship_idx
+            || !ship.alive
+            || ship.faction == faction
+            || ship.faction == Faction::Neutral
+        {
+            continue;
+        }
+        if include_infantry && ship.position.y >= 320.0 {
+            continue;
+        }
+        consider(ship.position);
+    }
+    if include_subsystems {
+        for cruiser in &world.capital_ships {
+            if cruiser.faction == faction {
+                continue;
+            }
+            for (si, sub) in cruiser.subsystems.iter().enumerate() {
+                if !sub.destroyed {
+                    consider(cruiser.subsystem_world_pos(si));
+                }
+            }
+        }
+    }
+    best
+}
+
+/// Shared two-layer aim-assist response: pointer friction slowdown + bounded angular magnetism
+/// that yields immediately when the player flicks away.
+#[allow(clippy::too_many_arguments)]
+#[inline(never)]
+pub(crate) fn compute_aim_pull(
+    origin: Vec3,
+    target_pos: Vec3,
+    cur_yaw: f32,
+    cur_pitch: f32,
+    align: f32,
+    min_align: f32,
+    max_friction: f32,
+    max_rate: f32,
+    mouse_delta: Vec2,
+    kb_axis: Vec2,
+    firing: bool,
+    invert_pitch: bool,
+) -> (f32, f32, f32) {
+    let strength = clamp((align - min_align) / (1.0 - min_align), 0.0, 1.0);
+    let friction = 1.0 - max_friction * strength;
+    if !(mouse_delta.length_sq() > 0.01 || kb_axis.length_sq() > 0.01 || firing) {
+        return (friction, 0.0, 0.0);
+    }
+
+    let to_dir = (target_pos - origin).normalize_or_zero();
+    let target_yaw = (-to_dir.x).atan2(-to_dir.z);
+    let target_pitch = clamp(to_dir.y.asin(), -1.30, 1.30);
+    let mut dyaw = target_yaw - cur_yaw;
+    while dyaw > PI {
+        dyaw -= TAU;
+    }
+    while dyaw < -PI {
+        dyaw += TAU;
+    }
+    let dpitch = target_pitch - cur_pitch;
+
+    let user_yaw = -mouse_delta.x - kb_axis.x * 12.0;
+    let pitch_sign = if invert_pitch { -1.0 } else { 1.0 };
+    let user_pitch = (-mouse_delta.y + kb_axis.y * 12.0) * pitch_sign;
+    let pull_yaw = if user_yaw * dyaw < -1.5 {
+        0.0
+    } else {
+        clamp(dyaw * 2.9, -max_rate, max_rate) * strength
+    };
+    let pull_pitch = if user_pitch * dpitch < -1.5 {
+        0.0
+    } else {
+        clamp(dpitch * 2.9, -max_rate, max_rate) * strength
+    };
+    (friction, pull_yaw, pull_pitch)
 }
 
 fn update_target_lock(dt: f32, world: &mut World, ship_idx: usize) {

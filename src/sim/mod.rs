@@ -3,7 +3,7 @@ pub mod combat;
 pub mod flight;
 
 use crate::ai::AiController;
-use crate::math::{Mat4, PI, Quat, Vec2, Vec3, clamp, deg_to_rad, lerp, world_to_screen};
+use crate::math::{Mat4, PI, Quat, TAU, Vec2, Vec3, clamp, deg_to_rad, lerp, world_to_screen};
 use crate::terrain_math::terrain_height;
 use crate::types::{
     ActiveCaptureHud, AlertSeverity, AltitudeRegime, CapitalShipHud, CaptureShot, CombatAlert,
@@ -18,14 +18,72 @@ use crate::world::{
 
 use combat::{MatchState, step_conquest, step_projectiles_and_explosions};
 use flight::{
-    build_target_info, compute_locked_target_info, compute_target_screen_pips, locked_target_pos,
-    step_player_starfighter, try_board_starfighter,
+    FlightControlParams, build_target_info, compute_aim_pull, compute_locked_target_info,
+    compute_target_screen_pips, find_best_aim_target, locked_target_pos, step_player_starfighter,
+    try_board_starfighter,
 };
 
 pub const INITIAL_TICKETS: i32 = 150;
 pub const DAMAGE_INDICATOR_DURATION: f32 = 1.4;
 pub const SCORE_POPUP_DURATION: f32 = 2.4;
 const CAPTURE_ZONE_RADIUS: f32 = 28.0;
+
+const SENS_LABELS: [&str; 10] = [
+    "SENS 40%",
+    "SENS 60%",
+    "SENS 80%",
+    "SENS 100%",
+    "SENS 120%",
+    "SENS 140%",
+    "SENS 160%",
+    "SENS 180%",
+    "SENS 200%",
+    "SENS 220%",
+];
+
+/// Spring-damped stateful camera rig for silky infantry & starfighter feel (PRD 008).
+#[derive(Debug, Clone, Copy)]
+struct CameraRig {
+    initialized: bool,
+    eye: Vec3,
+    target: Vec3,
+    up: Vec3,
+    fov_deg: f32,
+    shoulder_back: f32,
+    shoulder_right: f32,
+    chase_dist: f32,
+    chase_bank: f32,
+    landing_dip: f32,
+    recoil_pitch: f32,
+    was_in_ship: bool,
+    was_first_person: bool,
+    last_anchor_pos: Vec3,
+    last_anchor_yaw: f32,
+    last_anchor_pitch: f32,
+}
+
+impl Default for CameraRig {
+    fn default() -> Self {
+        Self {
+            initialized: false,
+            eye: Vec3::ZERO,
+            target: Vec3::NEG_Z,
+            up: Vec3::UP,
+            fov_deg: 65.0,
+            shoulder_back: 4.2,
+            shoulder_right: 1.15,
+            chase_dist: 20.5,
+            chase_bank: 0.0,
+            landing_dip: 0.0,
+            recoil_pitch: 0.0,
+            was_in_ship: false,
+            was_first_person: false,
+            last_anchor_pos: Vec3::ZERO,
+            last_anchor_yaw: 0.0,
+            last_anchor_pitch: 0.0,
+        }
+    }
+}
 
 /// Stored world-space directional damage source so HUD arcs dynamically track camera rotation.
 #[derive(Debug, Clone, Copy)]
@@ -72,6 +130,16 @@ pub struct Simulation {
     pub stamina: f32,
     pub ads_factor: f32,
     pub cursor_locked: bool,
+    pub look_sensitivity: f32,
+    pub invert_flight_pitch: bool,
+    pub cam_zoom_offset: f32,
+    sens_step: i8,
+    control_alert_text: &'static str,
+    control_alert_timer: f32,
+    smooth_mouse_delta: Vec2,
+    kb_look_ramp: f32,
+    scroll_class_accum: f32,
+    cam_rig: CameraRig,
     orbit_achieved_timer: f32,
     prev_altitude_regime: AltitudeRegime,
     ticket_bleed_accum: f32,
@@ -106,6 +174,16 @@ impl Simulation {
             stamina: 1.0,
             ads_factor: 0.0,
             cursor_locked: false,
+            look_sensitivity: 1.0,
+            invert_flight_pitch: false,
+            cam_zoom_offset: 0.0,
+            sens_step: 3,
+            control_alert_text: "",
+            control_alert_timer: 0.0,
+            smooth_mouse_delta: Vec2::ZERO,
+            kb_look_ramp: 0.0,
+            scroll_class_accum: 0.0,
+            cam_rig: CameraRig::default(),
             orbit_achieved_timer: 0.0,
             prev_altitude_regime: AltitudeRegime::Ground,
             ticket_bleed_accum: 0.0,
@@ -117,8 +195,14 @@ impl Simulation {
     pub fn reset_match(&mut self) {
         let seed = self.world.seed.wrapping_add(1);
         let show_tel = self.show_telemetry;
+        let sens_step = self.sens_step;
+        let look_sens = self.look_sensitivity;
+        let invert_pitch = self.invert_flight_pitch;
         *self = Self::new(seed);
         self.show_telemetry = show_tel;
+        self.sens_step = sens_step;
+        self.look_sensitivity = look_sens;
+        self.invert_flight_pitch = invert_pitch;
         self.game_phase = GamePhase::Playing;
     }
 
@@ -134,6 +218,40 @@ impl Simulation {
         if input.just_pressed(Key::V) {
             self.first_person = !self.first_person;
         }
+        if input.just_pressed(Key::BracketLeft) {
+            self.sens_step = (self.sens_step - 1).max(0);
+            self.look_sensitivity = 0.4 + (self.sens_step as f32) * 0.2;
+            self.control_alert_text = SENS_LABELS[self.sens_step as usize];
+            self.control_alert_timer = 1.6;
+        } else if input.just_pressed(Key::BracketRight) {
+            self.sens_step = (self.sens_step + 1).min(9);
+            self.look_sensitivity = 0.4 + (self.sens_step as f32) * 0.2;
+            self.control_alert_text = SENS_LABELS[self.sens_step as usize];
+            self.control_alert_timer = 1.6;
+        }
+        if input.just_pressed(Key::T) {
+            self.invert_flight_pitch = !self.invert_flight_pitch;
+            self.control_alert_text = if self.invert_flight_pitch {
+                "FLIGHT PITCH INVERT ON"
+            } else {
+                "FLIGHT PITCH NORMAL"
+            };
+            self.control_alert_timer = 1.8;
+        }
+
+        // Gentle trackpad look smoothing + ramped keyboard look axis (Arrows / I,J,K,L)
+        let md_alpha = if input.has_precise_scroll { 0.72 } else { 0.86 };
+        self.smooth_mouse_delta = self.smooth_mouse_delta.lerp(input.mouse_delta, md_alpha);
+        if input.mouse_delta.length_sq() < 1e-6 && self.smooth_mouse_delta.length_sq() < 1e-4 {
+            self.smooth_mouse_delta = Vec2::ZERO;
+        }
+        let raw_kb = input.look_keyboard_axis();
+        if raw_kb.length_sq() > 1e-4 {
+            self.kb_look_ramp = (self.kb_look_ramp + dt / 0.14).min(1.0);
+        } else {
+            self.kb_look_ramp = 0.0;
+        }
+        let kb_axis = raw_kb * lerp(0.38, 1.0, self.kb_look_ramp);
 
         // Decay transient UI & feedback timers
         self.cursor_locked = input.cursor_locked;
@@ -141,6 +259,7 @@ impl Simulation {
         self.kill_marker = (self.kill_marker - dt).max(0.0);
         self.damage_flash = (self.damage_flash - dt).max(0.0);
         self.fire_bloom = (self.fire_bloom - dt * 2.4).max(0.0);
+        self.control_alert_timer = (self.control_alert_timer - dt).max(0.0);
         self.orbit_achieved_timer = (self.orbit_achieved_timer - dt).max(0.0);
         self.reentry_sound_cooldown = (self.reentry_sound_cooldown - dt).max(0.0);
         for entry in &mut self.kill_feed {
@@ -181,7 +300,7 @@ impl Simulation {
         match self.game_phase {
             GamePhase::Title => {
                 if input.just_pressed(Key::Enter)
-                    || input.mouse_left_pressed
+                    || input.primary_fire_pressed()
                     || input.just_pressed(Key::Space)
                 {
                     self.game_phase = GamePhase::Playing;
@@ -190,7 +309,7 @@ impl Simulation {
             GamePhase::Victory | GamePhase::Defeat => {
                 if input.just_pressed(Key::R)
                     || input.just_pressed(Key::Enter)
-                    || input.mouse_left_pressed
+                    || input.primary_fire_pressed()
                 {
                     self.reset_match();
                     return (sounds, self.build_engine_audio_state());
@@ -214,7 +333,7 @@ impl Simulation {
                 if timer <= 0.0
                     && (input.just_pressed(Key::Enter)
                         || input.just_pressed(Key::Space)
-                        || input.mouse_left_pressed)
+                        || input.primary_fire_pressed())
                 {
                     self.respawn_player();
                 }
@@ -223,17 +342,25 @@ impl Simulation {
                 if let Some(ship_id) = self.world.player().in_ship_id {
                     self.ads_factor = lerp(self.ads_factor, 0.0, clamp(dt * 12.0, 0.0, 1.0));
                     self.stamina = (self.stamina + 0.34 * dt).min(1.0);
+                    let ctrl = FlightControlParams {
+                        mouse_delta: self.smooth_mouse_delta,
+                        kb_axis,
+                        look_sensitivity: self.look_sensitivity,
+                        invert_pitch: self.invert_flight_pitch,
+                        has_precise_scroll: input.has_precise_scroll,
+                    };
                     self.interact_prompt = step_player_starfighter(
                         dt,
                         &mut self.world,
                         ship_id,
                         input,
+                        ctrl,
                         &mut sounds,
                         &mut self.reentry_sound_cooldown,
                         &mut self.fire_bloom,
                     );
                 } else if self.world.player().alive {
-                    self.step_player_infantry(dt, input, &mut sounds);
+                    self.step_player_infantry(dt, input, kb_axis, &mut sounds);
                 }
 
                 // Trigger transient "ORBIT ACHIEVED" banner when crossing upward into Low Orbit (>=3000m)
@@ -332,10 +459,20 @@ impl Simulation {
             }
         }
 
+        // Update spring-damped camera state after movement & flight integration
+        self.update_camera_spring(dt);
+
         (sounds, self.build_engine_audio_state())
     }
 
-    fn step_player_infantry(&mut self, dt: f32, input: &InputState, sounds: &mut Vec<SoundEvent>) {
+    #[inline(never)]
+    fn step_player_infantry(
+        &mut self,
+        dt: f32,
+        input: &InputState,
+        kb_axis: Vec2,
+        sounds: &mut Vec<SoundEvent>,
+    ) {
         // Check seamless starfighter boarding within 18m
         let boardable = self.world.find_nearest_boardable_ship(
             self.world.player().position,
@@ -351,29 +488,94 @@ impl Simulation {
             return;
         }
 
-        let mouse_sens = 0.0026;
-        let yaw_delta = -input.mouse_delta.x * mouse_sens
-            + (if input.is_down(Key::Left) {
-                2.0 * dt
-            } else {
-                0.0
-            })
-            - (if input.is_down(Key::Right) {
-                2.0 * dt
-            } else {
-                0.0
+        // Two-finger trackpad scroll on foot: cycle class at friendly CP/hangar, else smooth 3P zoom
+        if input.scroll_delta.abs() > 1e-4 {
+            let p = self.world.player();
+            let near_friendly_cp = self.world.command_posts.iter().any(|cp| {
+                cp.owner == p.faction && {
+                    let dx = p.position.x - cp.position.x;
+                    let dz = p.position.z - cp.position.z;
+                    dx * dx + dz * dz <= 34.0 * 34.0
+                }
             });
-        let pitch_delta = -input.mouse_delta.y * mouse_sens
-            + (if input.is_down(Key::Up) {
-                1.6 * dt
+            let in_friendly_hangar = p
+                .on_cruiser_hangar
+                .and_then(|ci| self.world.capital_ships.get(ci))
+                .is_some_and(|c| c.faction == p.faction);
+            if near_friendly_cp || in_friendly_hangar {
+                self.scroll_class_accum += input.scroll_delta;
+                if self.scroll_class_accum.abs() >= 1.0 {
+                    let step_dir = if self.scroll_class_accum > 0.0 { 1 } else { -1 };
+                    self.scroll_class_accum = 0.0;
+                    let idx = InfantryClass::ALL
+                        .iter()
+                        .position(|&c| c == self.selected_class)
+                        .unwrap_or(0) as i32;
+                    let next = InfantryClass::ALL[(idx + step_dir).rem_euclid(4) as usize];
+                    self.selected_class = next;
+                    self.world.player_mut().apply_class(next);
+                }
+            } else if !self.first_person {
+                self.cam_zoom_offset =
+                    clamp(self.cam_zoom_offset - input.scroll_delta * 0.28, -1.2, 2.4);
+            }
+        }
+
+        // Skill-respecting infantry aim-assist (friction slowdown + gentle rotational magnetism)
+        let (friction, assist_yaw_rate, assist_pitch_rate) = {
+            let p = self.world.player();
+            let origin = p.eye_pos();
+            if let Some((tpos, align)) = find_best_aim_target(
+                &self.world,
+                origin,
+                p.aim_dir(),
+                p.faction,
+                (2.0, 160.0),
+                0.9954,
+                true,
+                false,
+                None,
+            ) {
+                let boost = if p.aiming || input.has_precise_scroll {
+                    1.18
+                } else {
+                    1.0
+                };
+                compute_aim_pull(
+                    origin,
+                    tpos,
+                    p.yaw,
+                    p.pitch,
+                    align,
+                    0.9954,
+                    0.28,
+                    0.35 * boost,
+                    self.smooth_mouse_delta,
+                    kb_axis,
+                    input.primary_fire_down(),
+                    false,
+                )
             } else {
-                0.0
-            })
-            - (if input.is_down(Key::Down) {
-                1.6 * dt
-            } else {
-                0.0
-            });
+                (1.0, 0.0, 0.0)
+            }
+        };
+
+        let mdx = if input.has_precise_scroll && self.smooth_mouse_delta.x.abs() < 0.12 {
+            0.0
+        } else {
+            self.smooth_mouse_delta.x
+        };
+        let mdy = if input.has_precise_scroll && self.smooth_mouse_delta.y.abs() < 0.12 {
+            0.0
+        } else {
+            self.smooth_mouse_delta.y
+        };
+        let ads_scale = lerp(1.0, 0.58, self.ads_factor);
+        let sens = self.look_sensitivity * ads_scale;
+        let yaw_delta =
+            -mdx * 0.0026 * sens * friction - kb_axis.x * 2.0 * sens * dt + assist_yaw_rate * dt;
+        let pitch_delta =
+            -mdy * 0.0026 * sens * friction + kb_axis.y * 1.6 * sens * dt + assist_pitch_rate * dt;
 
         let fwd_in = (if input.is_down(Key::W) { 1.0 } else { 0.0 })
             - (if input.is_down(Key::S) { 1.0 } else { 0.0 });
@@ -382,19 +584,28 @@ impl Simulation {
 
         let mut fire_primary = false;
         let mut fire_secondary = false;
-
-        let pos_before = self.world.player().position;
-        let (support_y, hangar_idx) = self.world.support_surface_y(pos_before);
         let mut did_dodge = false;
+        let mut landing_impact = 0.0f32;
         let is_sprinting_now;
         let is_dodging_now;
         let is_aiming_now;
+        let wants_aim = input.secondary_aim_down();
+        let wants_fire = input.primary_fire_down();
+
+        let (pre_hangar, prev_grounded, pre_land_vy) = {
+            let p = self.world.player();
+            let (_, h) = self.world.support_surface_y(p.position);
+            (h, p.grounded, p.velocity.y)
+        };
 
         {
             let p = self.world.player_mut();
             p.fire_cooldown = (p.fire_cooldown - dt).max(0.0);
             p.secondary_cooldown = (p.secondary_cooldown - dt).max(0.0);
             p.hit_flash = (p.hit_flash - dt).max(0.0);
+            p.recoil_timer = (p.recoil_timer - dt).max(0.0);
+            p.muzzle_flash_timer = (p.muzzle_flash_timer - dt).max(0.0);
+            p.landing_squash = (p.landing_squash - dt * 4.5).max(0.0);
 
             if p.shield_regen_delay > 0.0 {
                 p.shield_regen_delay -= dt;
@@ -410,7 +621,7 @@ impl Simulation {
 
             p.yaw += yaw_delta;
             p.pitch = clamp(p.pitch + pitch_delta, -1.28, 1.28);
-            p.aiming = input.mouse_right_down;
+            p.aiming = wants_aim;
             p.sprinting =
                 input.is_down(Key::Shift) && fwd_in > 0.1 && !p.aiming && self.stamina > 0.02;
             is_aiming_now = p.aiming;
@@ -420,7 +631,7 @@ impl Simulation {
             let right = p.right_horizontal();
             let move_wish = (fwd * fwd_in + right * right_in).normalize_or_zero();
 
-            // Dodge roll on C
+            // Combat dodge roll on C (eased sin-shaped velocity burst + 360 deg visual roll)
             if input.just_pressed(Key::C) && p.dodge_timer <= 0.0 && p.grounded {
                 p.dodge_timer = 0.42;
                 did_dodge = true;
@@ -432,33 +643,66 @@ impl Simulation {
             }
             is_dodging_now = p.dodge_timer > 0.0;
 
-            let horiz_vel = if p.dodge_timer > 0.0 {
+            let (horiz_vel, accel_rate) = if p.dodge_timer > 0.0 {
                 p.dodge_timer = (p.dodge_timer - dt).max(0.0);
-                p.dodge_dir * 20.5
+                let u = clamp(1.0 - p.dodge_timer / 0.42, 0.0, 1.0);
+                let burst = 11.0 + 13.5 * (u * PI).sin();
+                (p.dodge_dir * burst, 22.0)
             } else {
-                move_wish * p.move_speed()
+                let rate = if p.grounded {
+                    if move_wish.length_sq() > 1e-4 {
+                        18.0
+                    } else {
+                        14.5
+                    }
+                } else {
+                    4.8
+                };
+                (move_wish * p.move_speed(), rate)
             };
 
-            p.velocity.x = lerp(p.velocity.x, horiz_vel.x, clamp(dt * 12.0, 0.0, 1.0));
-            p.velocity.z = lerp(p.velocity.z, horiz_vel.z, clamp(dt * 12.0, 0.0, 1.0));
+            let h_blend = clamp(dt * accel_rate, 0.0, 1.0);
+            p.velocity.x = lerp(p.velocity.x, horiz_vel.x, h_blend);
+            p.velocity.z = lerp(p.velocity.z, horiz_vel.z, h_blend);
 
-            // Jump & short jet-hop (Space)
-            if input.just_pressed(Key::Space) && p.grounded {
+            // Coyote time (0.12s) + Jump buffer (0.12s) + Jet-hop (`Space`)
+            if p.grounded {
+                p.coyote_timer = 0.12;
+                p.air_time = 0.0;
+            } else {
+                p.coyote_timer = (p.coyote_timer - dt).max(0.0);
+                p.air_time += dt;
+            }
+            if input.just_pressed(Key::Space) {
+                p.jump_buffer = 0.12;
+            } else {
+                p.jump_buffer = (p.jump_buffer - dt).max(0.0);
+            }
+
+            p.jet_active = false;
+            if p.jump_buffer > 0.0 && p.coyote_timer > 0.0 {
                 p.velocity.y = 10.5;
                 p.grounded = false;
-            } else if input.is_down(Key::Space) && !p.grounded && p.jet_fuel > 0.05 {
+                p.coyote_timer = 0.0;
+                p.jump_buffer = 0.0;
+                p.air_time = 0.0;
+            } else if input.is_down(Key::Space)
+                && !p.grounded
+                && (p.velocity.y < 6.0 || p.air_time > 0.14)
+                && p.jet_fuel > 0.05
+            {
                 p.velocity.y = (p.velocity.y + 34.0 * dt).min(12.5);
                 p.jet_fuel = (p.jet_fuel - 0.85 * dt).max(0.0);
+                p.jet_active = true;
             } else if p.grounded {
                 p.jet_fuel = (p.jet_fuel + 0.55 * dt).min(1.0);
             }
 
-            // Gravity
+            // Gravity & movement integration
             p.velocity.y -= 24.0 * dt;
             p.position += p.velocity * dt;
 
-            // Clamp horizontal battlefield bounds unless inside a cruiser hangar
-            if let Some(ci) = hangar_idx {
+            if let Some(ci) = pre_hangar {
                 p.on_cruiser_hangar = Some(ci);
             } else {
                 p.on_cruiser_hangar = None;
@@ -466,23 +710,8 @@ impl Simulation {
                 p.position.z = clamp(p.position.z, -1150.0, 1150.0);
             }
 
-            if p.position.y <= support_y {
-                p.position.y = support_y;
-                if p.velocity.y < 0.0 {
-                    p.velocity.y = 0.0;
-                }
-                p.grounded = true;
-            } else if p.position.y > support_y + 0.25 {
-                p.grounded = false;
-            }
-
-            let horiz_speed = Vec3::new(p.velocity.x, 0.0, p.velocity.z).length();
-            if p.grounded {
-                p.walk_phase += horiz_speed * dt * 1.15;
-            }
-
-            // Primary weapon fire (LMB)
-            if input.mouse_left_down && !p.overheated && p.fire_cooldown <= 0.0 {
+            // Primary weapon fire (LMB or clickless F)
+            if wants_fire && !p.overheated && p.fire_cooldown <= 0.0 {
                 fire_primary = true;
                 let (cd, heat) = match p.class {
                     InfantryClass::Trooper => (0.14, 0.075),
@@ -491,6 +720,8 @@ impl Simulation {
                     InfantryClass::Engineer => (0.24, 0.11),
                 };
                 p.fire_cooldown = cd;
+                p.recoil_timer = 0.12;
+                p.muzzle_flash_timer = 0.055;
                 p.weapon_heat = (p.weapon_heat + heat).min(1.0);
                 if p.weapon_heat >= 0.99 {
                     p.overheated = true;
@@ -513,6 +744,52 @@ impl Simulation {
             }
         }
 
+        // Resolve fortification collisions & evaluate updated support surface for downhill slope-sticking
+        let clamped_pos =
+            self.world
+                .resolve_structure_collision(self.world.player().position, 0.65, 1.85);
+        let (final_support, final_hangar) = self.world.support_surface_y(clamped_pos);
+        {
+            let p = self.world.player_mut();
+            p.position.x = clamped_pos.x;
+            p.position.z = clamped_pos.z;
+            p.on_cruiser_hangar = final_hangar;
+
+            if p.position.y <= final_support {
+                p.position.y = final_support;
+                if !prev_grounded && pre_land_vy < -3.5 {
+                    landing_impact = clamp((-pre_land_vy - 3.5) / 14.0, 0.15, 1.0);
+                    p.landing_squash = p.landing_squash.max(landing_impact);
+                }
+                if p.velocity.y < 0.0 {
+                    p.velocity.y = 0.0;
+                }
+                p.grounded = true;
+                p.air_time = 0.0;
+            } else if prev_grounded && p.velocity.y <= 0.5 && (p.position.y - final_support) <= 0.85
+            {
+                // Downhill slope sticking: zero bounce/stutter running down canyon ramps!
+                p.position.y = final_support;
+                if p.velocity.y < 0.0 {
+                    p.velocity.y = 0.0;
+                }
+                p.grounded = true;
+                p.air_time = 0.0;
+            } else if p.position.y > final_support + 0.25 {
+                p.grounded = false;
+            }
+
+            let horiz_speed = Vec2::new(p.velocity.x, p.velocity.z).length();
+            if p.grounded {
+                p.walk_phase += horiz_speed * dt * 1.15;
+            }
+            update_trooper_legs_yaw(p, dt);
+        }
+
+        if landing_impact > 0.0 {
+            self.cam_rig.landing_dip = self.cam_rig.landing_dip.max(landing_impact * 0.18);
+        }
+
         // Update infantry stamina and ADS transition smoothly outside mutable player borrow
         if did_dodge {
             self.stamina = (self.stamina - 0.32).max(0.0);
@@ -525,35 +802,40 @@ impl Simulation {
         let target_ads = if is_aiming_now { 1.0 } else { 0.0 };
         self.ads_factor = lerp(self.ads_factor, target_ads, clamp(dt * 12.0, 0.0, 1.0));
 
-        // Resolve fortification collisions outside mutable player borrow
-        let clamped_pos =
-            self.world
-                .resolve_structure_collision(self.world.player().position, 0.65, 1.85);
-        let (final_support, _) = self.world.support_surface_y(clamped_pos);
-        {
-            let p = self.world.player_mut();
-            p.position.x = clamped_pos.x;
-            p.position.z = clamped_pos.z;
-            if p.position.y < final_support {
-                p.position.y = final_support;
-            }
-        }
-
         if fire_primary {
-            let (class, faction, aim, right_h, muzzle) = {
+            let (class, faction, base_aim, right_h, muzzle) = {
                 let p = self.world.player();
                 let aim = p.aim_dir();
                 let right_h = p.right_horizontal();
                 let muzzle = p.eye_pos() + right_h * 0.24 + aim * 0.7;
                 (p.class, p.faction, aim, right_h, muzzle)
             };
-            let bloom_kick = match class {
-                InfantryClass::Trooper => 0.26,
-                InfantryClass::Heavy => 0.22,
-                InfantryClass::Marksman => 0.48,
-                InfantryClass::Engineer => 0.34,
+            // Subtle 2.4-deg bolt magnetism toward enemy chest center within 140m (zero camera snap!)
+            let aim = if let Some((tpos, _)) = find_best_aim_target(
+                &self.world,
+                muzzle,
+                base_aim,
+                faction,
+                (3.0, 140.0),
+                0.9991,
+                true,
+                false,
+                None,
+            ) {
+                base_aim
+                    .lerp((tpos - muzzle).normalize_or_zero(), 0.72)
+                    .normalize_or_zero()
+            } else {
+                base_aim
+            };
+            let (bloom_kick, recoil_kick) = match class {
+                InfantryClass::Trooper => (0.26, 0.016),
+                InfantryClass::Heavy => (0.22, 0.014),
+                InfantryClass::Marksman => (0.48, 0.036),
+                InfantryClass::Engineer => (0.34, 0.022),
             };
             self.fire_bloom = (self.fire_bloom + bloom_kick).min(1.0);
+            self.cam_rig.recoil_pitch = (self.cam_rig.recoil_pitch + recoil_kick).min(0.085);
 
             match class {
                 InfantryClass::Engineer => {
@@ -816,13 +1098,23 @@ impl Simulation {
         p.position = spawn;
         p.velocity = Vec3::ZERO;
         p.yaw = PI;
+        p.legs_yaw = PI;
         p.pitch = 0.0;
+        p.grounded = true;
+        p.recoil_timer = 0.0;
+        p.muzzle_flash_timer = 0.0;
+        p.landing_squash = 0.0;
+        p.jet_active = false;
+        p.air_time = 0.0;
+        p.coyote_timer = 0.12;
+        p.jump_buffer = 0.0;
         p.weapon_heat = 0.0;
         p.overheated = false;
         p.apply_class(class);
         self.stamina = 1.0;
         self.ads_factor = 0.0;
         self.fire_bloom = 0.0;
+        self.cam_rig = CameraRig::default();
         self.damage_sources.clear();
         self.orbit_achieved_timer = 0.0;
         self.prev_altitude_regime = AltitudeRegime::from_altitude(spawn.y);
@@ -1256,7 +1548,119 @@ impl Simulation {
         snap
     }
 
-    fn compute_active_camera(&self) -> (Vec3, Vec3, Vec3, f32, f32, f32, f32) {
+    #[inline(never)]
+    fn update_camera_spring(&mut self, dt: f32) {
+        self.cam_rig.landing_dip = lerp(self.cam_rig.landing_dip, 0.0, clamp(dt * 11.0, 0.0, 1.0));
+        self.cam_rig.recoil_pitch =
+            lerp(self.cam_rig.recoil_pitch, 0.0, clamp(dt * 12.0, 0.0, 1.0));
+
+        if self.game_phase == GamePhase::Title {
+            self.cam_rig.initialized = false;
+            return;
+        }
+
+        let in_ship = self.world.player().in_ship_id.is_some();
+        let mode_changed = !self.cam_rig.initialized
+            || self.cam_rig.was_in_ship != in_ship
+            || self.cam_rig.was_first_person != self.first_person;
+
+        let (anchor_pos, anchor_yaw, anchor_pitch) = if let Some(ship_id) =
+            self.world.player().in_ship_id
+            && let Some(ship) = self.world.fighter_by_id(ship_id)
+        {
+            (ship.position, ship.yaw, ship.pitch)
+        } else {
+            let p = self.world.player();
+            (p.position, p.yaw, p.pitch)
+        };
+
+        // Smooth shoulder / chase offsets
+        if let Some(ship_id) = self.world.player().in_ship_id
+            && let Some(ship) = self.world.fighter_by_id(ship_id)
+        {
+            let speed_factor = clamp((ship.speed - 140.0) / 240.0, 0.0, 1.0);
+            let want_dist = 20.5 + speed_factor * 6.0;
+            let want_bank = ship.visual_bank * 0.22;
+            if mode_changed {
+                self.cam_rig.chase_dist = want_dist;
+                self.cam_rig.chase_bank = want_bank;
+            } else {
+                self.cam_rig.chase_dist = lerp(
+                    self.cam_rig.chase_dist,
+                    want_dist,
+                    clamp(dt * 6.5, 0.0, 1.0),
+                );
+                self.cam_rig.chase_bank = lerp(
+                    self.cam_rig.chase_bank,
+                    want_bank,
+                    clamp(dt * 9.0, 0.0, 1.0),
+                );
+            }
+        } else {
+            let want_back = lerp(4.2 + self.cam_zoom_offset, 2.7, self.ads_factor);
+            let want_right = lerp(1.15, 0.85, self.ads_factor);
+            if mode_changed {
+                self.cam_rig.shoulder_back = want_back;
+                self.cam_rig.shoulder_right = want_right;
+            } else {
+                self.cam_rig.shoulder_back = lerp(
+                    self.cam_rig.shoulder_back,
+                    want_back,
+                    clamp(dt * 10.0, 0.0, 1.0),
+                );
+                self.cam_rig.shoulder_right = lerp(
+                    self.cam_rig.shoulder_right,
+                    want_right,
+                    clamp(dt * 10.0, 0.0, 1.0),
+                );
+            }
+        }
+
+        let (want_eye, want_target, want_up, want_fov, _, _, _) = self.compute_instant_camera();
+        if mode_changed {
+            self.cam_rig.eye = want_eye;
+            self.cam_rig.target = want_target;
+            self.cam_rig.up = want_up;
+            self.cam_rig.fov_deg = want_fov;
+        } else if in_ship {
+            let eye_k = clamp(dt * (if self.first_person { 40.0 } else { 15.0 }), 0.0, 1.0);
+            self.cam_rig.eye = self.cam_rig.eye.lerp(want_eye, eye_k);
+            self.cam_rig.target = self
+                .cam_rig
+                .target
+                .lerp(want_target, clamp(dt * 20.0, 0.0, 1.0));
+            self.cam_rig.up = self
+                .cam_rig
+                .up
+                .lerp(want_up, clamp(dt * 10.0, 0.0, 1.0))
+                .normalize_or_zero();
+            self.cam_rig.fov_deg = lerp(self.cam_rig.fov_deg, want_fov, clamp(dt * 8.0, 0.0, 1.0));
+        } else {
+            let xz_k = clamp(dt * (if self.first_person { 45.0 } else { 26.0 }), 0.0, 1.0);
+            let y_k = clamp(dt * (if self.first_person { 36.0 } else { 16.0 }), 0.0, 1.0);
+            self.cam_rig.eye.x = lerp(self.cam_rig.eye.x, want_eye.x, xz_k);
+            self.cam_rig.eye.z = lerp(self.cam_rig.eye.z, want_eye.z, xz_k);
+            self.cam_rig.eye.y = lerp(self.cam_rig.eye.y, want_eye.y, y_k);
+            if self.world.player().on_cruiser_hangar.is_none() {
+                let min_y = terrain_height(self.cam_rig.eye.x, self.cam_rig.eye.z) + 0.65;
+                if self.cam_rig.eye.y < min_y {
+                    self.cam_rig.eye.y = min_y;
+                }
+            }
+            self.cam_rig.target = want_target;
+            self.cam_rig.up = Vec3::UP;
+            self.cam_rig.fov_deg = lerp(self.cam_rig.fov_deg, want_fov, clamp(dt * 10.0, 0.0, 1.0));
+        }
+
+        self.cam_rig.initialized = true;
+        self.cam_rig.was_in_ship = in_ship;
+        self.cam_rig.was_first_person = self.first_person;
+        self.cam_rig.last_anchor_pos = anchor_pos;
+        self.cam_rig.last_anchor_yaw = anchor_yaw;
+        self.cam_rig.last_anchor_pitch = anchor_pitch;
+    }
+
+    fn compute_instant_camera(&self) -> (Vec3, Vec3, Vec3, f32, f32, f32, f32) {
         if self.game_phase == GamePhase::Title {
             let a = self.time * 0.14 - 2.25;
             let eye = Vec3::new(
@@ -1273,9 +1677,10 @@ impl Simulation {
             && let Some(ship) = self.world.fighter_by_id(ship_id)
         {
             let fwd = ship.rotation.forward();
+            let right = ship.rotation.right();
             let up = ship.rotation.up();
             let speed_factor = clamp((ship.speed - 140.0) / 240.0, 0.0, 1.0);
-            let fov = 66.0 + speed_factor * 10.0;
+            let fov = 66.0 + speed_factor * 12.0;
             if self.first_person {
                 let eye = ship.position + fwd * 2.2 + up * 1.15;
                 let target = eye + fwd * 200.0;
@@ -1289,8 +1694,19 @@ impl Simulation {
                     self.damage_flash,
                 );
             }
-            let chase_dist = 21.0 + speed_factor * 5.0;
-            let mut eye = ship.position - fwd * chase_dist + Vec3::UP * 5.6;
+            let chase_dist = if self.cam_rig.initialized {
+                self.cam_rig.chase_dist
+            } else {
+                20.5 + speed_factor * 6.0
+            };
+            let bank_follow = if self.cam_rig.initialized {
+                self.cam_rig.chase_bank
+            } else {
+                ship.visual_bank * 0.22
+            };
+            let chase_up = Quat::from_euler_yxz(ship.yaw, ship.pitch * 0.4, bank_follow).up();
+            let mut eye = ship.position - fwd * chase_dist + Vec3::UP * 5.6
+                - right * (ship.visual_bank * 2.2);
             let min_cam_y = terrain_height(eye.x, eye.z) + 3.0;
             if eye.y < min_cam_y {
                 eye.y = min_cam_y;
@@ -1299,7 +1715,7 @@ impl Simulation {
             return (
                 eye,
                 target,
-                Vec3::UP,
+                chase_up,
                 fov,
                 ship.reentry_intensity,
                 speed_factor,
@@ -1309,20 +1725,37 @@ impl Simulation {
 
         // On foot (infantry 1st/3rd person)
         let p = self.world.player();
-        let aim = p.aim_dir();
+        let aim_pitch = clamp(p.pitch + self.cam_rig.recoil_pitch, -1.32, 1.32);
+        let aim = Quat::from_euler_yxz(p.yaw, aim_pitch, 0.0).forward();
         let right = p.right_horizontal();
-        let fov = if p.aiming {
-            if p.class == InfantryClass::Marksman {
-                32.0
-            } else {
-                48.0
-            }
+        let ads_fov = if p.class == InfantryClass::Marksman {
+            32.0
+        } else {
+            48.0
+        };
+        let move_fov = if p.sprinting {
+            70.5
+        } else if p.dodge_timer > 0.0 {
+            69.0
         } else {
             65.0
         };
+        let fov = lerp(move_fov, ads_fov, self.ads_factor);
+
+        let horiz_speed = Vec2::new(p.velocity.x, p.velocity.z).length();
+        let (bob_x, bob_y) = if p.grounded && horiz_speed > 0.5 && p.dodge_timer <= 0.0 {
+            let amp = clamp(horiz_speed / 12.0, 0.0, 1.35) * (1.0 - self.ads_factor * 0.85);
+            (
+                p.walk_phase.cos() * 0.02 * amp,
+                (p.walk_phase * 2.0).sin().abs() * 0.035 * amp,
+            )
+        } else {
+            (0.0, 0.0)
+        };
+        let dip = self.cam_rig.landing_dip;
 
         if self.first_person {
-            let eye = p.eye_pos();
+            let eye = p.eye_pos() + right * bob_x + Vec3::new(0.0, bob_y - dip, 0.0);
             return (
                 eye,
                 eye + aim * 120.0,
@@ -1334,10 +1767,18 @@ impl Simulation {
             );
         }
 
-        let shoulder_back = if p.aiming { 2.7 } else { 4.2 };
-        let shoulder_right = if p.aiming { 0.85 } else { 1.15 };
-        let mut eye =
-            p.position + Vec3::new(0.0, 2.05, 0.0) - aim * shoulder_back + right * shoulder_right;
+        let shoulder_back = if self.cam_rig.initialized {
+            self.cam_rig.shoulder_back
+        } else {
+            lerp(4.2 + self.cam_zoom_offset, 2.7, self.ads_factor)
+        };
+        let shoulder_right = if self.cam_rig.initialized {
+            self.cam_rig.shoulder_right
+        } else {
+            lerp(1.15, 0.85, self.ads_factor)
+        };
+        let mut eye = p.position + Vec3::new(0.0, 2.05 + bob_y - dip, 0.0) - aim * shoulder_back
+            + right * (shoulder_right + bob_x);
         if p.on_cruiser_hangar.is_none() {
             let min_y = terrain_height(eye.x, eye.z) + 0.65;
             if eye.y < min_y {
@@ -1346,6 +1787,43 @@ impl Simulation {
         }
         let target = p.eye_pos() + aim * 90.0;
         (eye, target, Vec3::UP, fov, 0.0, 0.0, self.damage_flash)
+    }
+
+    fn compute_active_camera(&self) -> (Vec3, Vec3, Vec3, f32, f32, f32, f32) {
+        let inst = self.compute_instant_camera();
+        if self.game_phase == GamePhase::Title || !self.cam_rig.initialized {
+            return inst;
+        }
+        let in_ship = self.world.player().in_ship_id.is_some();
+        if self.cam_rig.was_in_ship != in_ship || self.cam_rig.was_first_person != self.first_person
+        {
+            return inst;
+        }
+        let (anchor_pos, anchor_yaw, anchor_pitch) = if let Some(ship_id) =
+            self.world.player().in_ship_id
+            && let Some(ship) = self.world.fighter_by_id(ship_id)
+        {
+            (ship.position, ship.yaw, ship.pitch)
+        } else {
+            let p = self.world.player();
+            (p.position, p.yaw, p.pitch)
+        };
+        let synced = anchor_pos.distance_sq(self.cam_rig.last_anchor_pos) < 1e-4
+            && (anchor_yaw - self.cam_rig.last_anchor_yaw).abs() < 1e-4
+            && (anchor_pitch - self.cam_rig.last_anchor_pitch).abs() < 1e-4;
+        if synced {
+            (
+                self.cam_rig.eye,
+                self.cam_rig.target,
+                self.cam_rig.up,
+                self.cam_rig.fov_deg,
+                inst.4,
+                inst.5,
+                inst.6,
+            )
+        } else {
+            inst
+        }
     }
 
     fn populate_hud(
@@ -1752,6 +2230,13 @@ impl Simulation {
                     pulse: clamp(self.orbit_achieved_timer / 3.2, 0.20, 1.0),
                 });
             }
+            if self.control_alert_timer > 0.0 && !self.control_alert_text.is_empty() {
+                hud.combat_alerts.push(CombatAlert {
+                    text: self.control_alert_text,
+                    severity: AlertSeverity::Info,
+                    pulse: clamp(self.control_alert_timer / 1.8, 0.25, 1.0),
+                });
+            }
             hud.combat_alerts.truncate(3);
         }
 
@@ -1994,6 +2479,39 @@ fn emit_trooper_instances(t: &Trooper, opaque: &mut Vec<RenderInstance>) {
         [0.55, 0.36, 0.0, 2.0],
         true,
     ));
+}
+
+#[inline]
+fn wrap_angle_rad(mut a: f32) -> f32 {
+    while a > PI {
+        a -= TAU;
+    }
+    while a < -PI {
+        a += TAU;
+    }
+    a
+}
+
+/// Smoothly aligns a trooper's lower-body `legs_yaw` toward horizontal movement direction
+/// (clamped within `+-0.95 rad` of upper-body `yaw`) and returns to `yaw` when stationary.
+#[inline(never)]
+fn update_trooper_legs_yaw(t: &mut Trooper, dt: f32) {
+    let horiz = Vec2::new(t.velocity.x, t.velocity.z);
+    let desired = if horiz.length_sq() > 0.25 {
+        let move_yaw = (-horiz.x).atan2(-horiz.y);
+        let rel = wrap_angle_rad(move_yaw - t.yaw);
+        // If backpedaling (> 115 deg off aim), keep hips facing forward-mirrored rather than twisting 180
+        let clamped_rel = if rel.abs() > 2.0 {
+            clamp(wrap_angle_rad(rel + PI), -0.85, 0.85)
+        } else {
+            clamp(rel, -0.95, 0.95)
+        };
+        t.yaw + clamped_rel
+    } else {
+        t.yaw
+    };
+    let diff = wrap_angle_rad(desired - t.legs_yaw);
+    t.legs_yaw = wrap_angle_rad(t.legs_yaw + diff * clamp(dt * 11.0, 0.0, 1.0));
 }
 
 #[inline]

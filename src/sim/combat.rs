@@ -23,6 +23,7 @@ pub struct MatchState<'a> {
 }
 
 impl MatchState<'_> {
+    #[inline(never)]
     pub fn push_feed(&mut self, text: String, faction: Faction) {
         self.kill_feed.push(KillFeedEntry {
             text,
@@ -32,6 +33,16 @@ impl MatchState<'_> {
         while self.kill_feed.len() > 4 {
             self.kill_feed.remove(0);
         }
+    }
+
+    #[inline(never)]
+    pub fn push_feed_parts(&mut self, parts: &[&str], faction: Faction) {
+        let len: usize = parts.iter().map(|s| s.len()).sum();
+        let mut s = String::with_capacity(len);
+        for &p in parts {
+            s.push_str(p);
+        }
+        self.push_feed(s, faction);
     }
 
     pub fn push_damage_direction(&mut self, from_world_dir: Vec3) {
@@ -88,6 +99,7 @@ impl MatchState<'_> {
 }
 
 /// Integrates all active projectiles, resolves hits, splash damage, explosions, and subsystem kills.
+#[inline(never)]
 pub fn step_projectiles_and_explosions(dt: f32, world: &mut World, state: &mut MatchState<'_>) {
     // Advance and expire explosions
     for exp in &mut world.explosions {
@@ -297,17 +309,18 @@ pub fn step_projectiles_and_explosions(dt: f32, world: &mut World, state: &mut M
                         *state.player_kills += 1;
                         *state.kill_marker = 0.45;
                         state.push_score("STARFIGHTER DOWN", 150, proj.faction);
-                        state.push_feed(
-                            format!("PLAYER DOWNED {} STARFIGHTER", victim_fac.name()),
+                        state.push_feed_parts(
+                            &["PLAYER DOWNED ", victim_fac.name(), " STARFIGHTER"],
                             proj.faction,
                         );
                     } else {
-                        state.push_feed(
-                            format!(
-                                "{} FIGHTER DESTROYED {} SHIP",
+                        state.push_feed_parts(
+                            &[
                                 proj.faction.name(),
-                                victim_fac.name()
-                            ),
+                                " FIGHTER DESTROYED ",
+                                victim_fac.name(),
+                                " SHIP",
+                            ],
                             proj.faction,
                         );
                     }
@@ -348,8 +361,8 @@ pub fn step_projectiles_and_explosions(dt: f32, world: &mut World, state: &mut M
                         *state.player_kills += 1;
                         *state.kill_marker = 0.45;
                         state.push_score("ARMOR DESTROYED", 175, proj.faction);
-                        state.push_feed(
-                            format!("PLAYER DESTROYED {} HOVER TANK", victim_fac.name()),
+                        state.push_feed_parts(
+                            &["PLAYER DESTROYED ", victim_fac.name(), " HOVER TANK"],
                             proj.faction,
                         );
                     }
@@ -401,8 +414,8 @@ pub fn step_projectiles_and_explosions(dt: f32, world: &mut World, state: &mut M
                             *state.player_kills += 1;
                             *state.kill_marker = 0.4;
                             state.push_score("ELIMINATION", 100, proj.faction);
-                            state.push_feed(
-                                format!("PLAYER ELIMINATED {} {}", victim_fac.name(), victim_class),
+                            state.push_feed_parts(
+                                &["PLAYER ELIMINATED ", victim_fac.name(), " ", victim_class],
                                 proj.faction,
                             );
                         }
@@ -479,6 +492,7 @@ pub fn step_projectiles_and_explosions(dt: f32, world: &mut World, state: &mut M
     }
 }
 
+#[inline(never)]
 pub fn damage_cruiser_subsystem(
     world: &mut World,
     cruiser_idx: usize,
@@ -544,8 +558,8 @@ pub fn damage_cruiser_subsystem(
             *state.kill_marker = 0.65;
             state.push_score("SUBSYSTEM DESTROYED", 250, ship_faction.enemy());
         }
-        state.push_feed(
-            format!("{ship_name} {sub_label} DESTROYED (-25)"),
+        state.push_feed_parts(
+            &[ship_name, " ", sub_label, " DESTROYED (-25)"],
             ship_faction.enemy(),
         );
 
@@ -561,8 +575,8 @@ pub fn damage_cruiser_subsystem(
             if by_player {
                 state.push_score("CRUISER CRIPPLED", 500, ship_faction.enemy());
             }
-            state.push_feed(
-                format!("{ship_name} CRIPPLED (-40 TICKETS)"),
+            state.push_feed_parts(
+                &[ship_name, " CRIPPLED (-40 TICKETS)"],
                 ship_faction.enemy(),
             );
         }
@@ -606,8 +620,8 @@ fn apply_splash_damage(
                     *state.player_kills += 1;
                     *state.kill_marker = 0.42;
                     state.push_score("ELIMINATION", 100, attacker_faction);
-                    state.push_feed(
-                        format!("PLAYER BLASTED {} TROOPER", victim_fac.name()),
+                    state.push_feed_parts(
+                        &["PLAYER BLASTED ", victim_fac.name(), " TROOPER"],
                         attacker_faction,
                     );
                 }
@@ -628,6 +642,7 @@ fn apply_splash_damage(
 }
 
 /// Updates Conquest Command Post capture progress and majority ticket bleed.
+#[inline(never)]
 pub fn step_conquest(
     dt: f32,
     world: &mut World,
@@ -699,10 +714,7 @@ pub fn step_conquest(
                     *state.player_captures += 1;
                     state.push_score("CP CAPTURED", 150, Faction::Vanguard);
                 }
-                state.push_feed(
-                    format!("{} CAPTURED {}", cp.owner.name(), cp.spec.name),
-                    cp.owner,
-                );
+                state.push_feed_parts(&[cp.owner.name(), " CAPTURED ", cp.spec.name], cp.owner);
             }
         }
     }
