@@ -1040,17 +1040,25 @@ impl ArchitectureWorld {
         best.map(|(i, _)| i)
     }
 
-    /// Steps all timed motorized `BlastDoor`s against alive trooper positions.
-    /// Returns `(door_pos, opening)` events for spatial pneumatic audio cues.
+    /// Steps all timed motorized `BlastDoor`s against alive trooper positions with zero heap alloc.
+    /// Writes `(door_pos, opening)` audio cue events into `out_events` and returns the event count.
     #[inline(never)]
-    pub fn step_blast_doors(&mut self, dt: f32, trooper_positions: &[Vec3]) -> Vec<(Vec3, bool)> {
-        let mut events = Vec::new();
+    pub fn step_blast_doors(
+        &mut self,
+        dt: f32,
+        trooper_positions: &[Vec3],
+        out_events: &mut [(Vec3, bool); 8],
+    ) -> usize {
+        let mut count = 0usize;
         for door in &mut self.blast_doors {
-            if let Some(opening) = door.step(dt, trooper_positions) {
-                events.push((door.center + Vec3::new(0.0, 2.5, 0.0), opening));
+            if let Some(opening) = door.step(dt, trooper_positions)
+                && count < out_events.len()
+            {
+                out_events[count] = (door.center + Vec3::new(0.0, 2.5, 0.0), opening);
+                count += 1;
             }
         }
-        events
+        count
     }
 }
 

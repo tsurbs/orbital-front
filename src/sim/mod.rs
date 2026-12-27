@@ -10,11 +10,11 @@ use crate::math::{
 use crate::terrain_math::{MapOverrides, MapSpec};
 use crate::types::{
     ActiveCaptureHud, AlertSeverity, AltitudeRegime, AudioCue, CapitalShipHud, CaptureShot,
-    CombatAlert, CommandPostHud, DamageIndicator, EngineAudioState, Faction, GamePhase, IffMarker,
-    InfantryClass, InputState, Key, KillFeedEntry, MeshId, ORBITAL_SPAWN_ID, OffscreenMarker,
-    OffscreenMarkerKind, PointLight, RadarBlip, RadarBlipKind, RenderInstance, RespawnMapDot,
-    SceneSnapshot, ScorePopup, SoundEvent, SubsystemHud, TargetInfoHud, TelemetrySnapshot,
-    respawn_layout,
+    CombatAlert, CommandPostHud, DamageIndicator, EngineAudioState, Faction, FloorplanMapRect,
+    GamePhase, IffMarker, InfantryClass, InputState, Key, KillFeedEntry, MeshId, ORBITAL_SPAWN_ID,
+    OffscreenMarker, OffscreenMarkerKind, PointLight, RadarBlip, RadarBlipKind, RenderInstance,
+    RespawnMapDot, SceneSnapshot, ScorePopup, SoundEvent, SubsystemHud, TargetInfoHud,
+    TelemetrySnapshot, respawn_layout,
 };
 use crate::world::{
     BoardingKind, HoverTank, MAX_SECONDARY_AMMO, PLANET_CENTER, PLANET_RADIUS, PilotKind,
@@ -234,7 +234,14 @@ impl Simulation {
 
     pub fn reset_match(&mut self) {
         let seed = self.world.seed.wrapping_add(1);
+        let keep_indoor = if self.world.map.archetype == crate::terrain_math::MapArchetype::IndoorBase
+        {
+            Some(crate::terrain_math::MapArchetype::IndoorBase)
+        } else {
+            None
+        };
         let ovr = MapOverrides {
+            archetype: keep_indoor,
             symmetry: self.map_overrides.symmetry,
             building_density: self.map_overrides.building_density,
             ..MapOverrides::default()
@@ -470,7 +477,15 @@ impl Simulation {
                         .wrapping_add(1_442_695_040_888_963_407)
                         % 99_999
                         + 1;
+                    let keep_indoor =
+                        if self.world.map.archetype == crate::terrain_math::MapArchetype::IndoorBase
+                        {
+                            Some(crate::terrain_math::MapArchetype::IndoorBase)
+                        } else {
+                            None
+                        };
                     let ovr = MapOverrides {
+                        archetype: keep_indoor,
                         symmetry: self.map_overrides.symmetry,
                         building_density: self.map_overrides.building_density,
                         ..MapOverrides::default()
@@ -480,6 +495,9 @@ impl Simulation {
                 } else if input.just_pressed(Key::B) {
                     let mut ovr = self.map_overrides;
                     ovr.biome = Some(self.world.map.biome.next());
+                    if self.world.map.archetype == crate::terrain_math::MapArchetype::IndoorBase {
+                        ovr.archetype = Some(crate::terrain_math::MapArchetype::IndoorBase);
+                    }
                     self.rebuild_map(self.world.seed, ovr, GamePhase::Title);
                     return (sounds, self.build_engine_audio_state());
                 } else if input.just_pressed(Key::M) {
@@ -636,6 +654,34 @@ impl Simulation {
             }
         }
 
+        // Step timed motorized Blast Doors (zero per-frame heap allocation) + spatial pneumatic cues
+        if !self.world.arch.blast_doors.is_empty() {
+            let mut t_pos = [Vec3::ZERO; 48];
+            let mut t_n = 0usize;
+            for t in &self.world.troopers {
+                if t.alive && !t.in_vehicle() && t_n < t_pos.len() {
+                    t_pos[t_n] = t.position;
+                    t_n += 1;
+                }
+            }
+            let mut door_ev = [(Vec3::ZERO, false); 8];
+            let ev_n = self
+                .world
+                .arch
+                .step_blast_doors(dt, &t_pos[..t_n], &mut door_ev);
+            if self.game_phase == GamePhase::Playing && ev_n > 0 {
+                let (lpos, lright) = self.listener_frame();
+                for &(dpos, opening) in &door_ev[..ev_n] {
+                    if let Some(mut cue) =
+                        spatialize_cue(SoundEvent::BlastDoor, dpos, lpos, lright, 10.0, 68.0)
+                    {
+                        cue.pitch_mul = if opening { 1.05 } else { 0.88 };
+                        sounds.push(cue);
+                    }
+                }
+            }
+        }
+
         // Step autonomous combined-arms AI (runs even during Title for living background battle!)
         let ai_outcome = self.ai.tick(
             dt,
@@ -780,8 +826,18 @@ impl Simulation {
         };
         self.interact_prompt = if pick_tank {
             tank_cand.map(|c| c.kind.tank_prompt().to_string())
+        } else if let Some(c) = ship_cand {
+            Some(c.kind.prompt().to_string())
+        } else if !self.world.arch.blast_doors.is_empty()
+            && self
+                .world
+                .arch
+                .nearest_triggerable_door(self.world.player().position, 10.5)
+                .is_some()
+        {
+            Some("[E] CYCLE BLAST DOOR".to_string())
         } else {
-            ship_cand.map(|c| c.kind.prompt().to_string())
+            None
         };
         if input.just_pressed(Key::E) {
             if pick_tank
@@ -806,6 +862,13 @@ impl Simulation {
                 }
                 self.interact_prompt = None;
                 return;
+            } else if let Some(d_idx) = self
+                .world
+                .arch
+                .nearest_triggerable_door(self.world.player().position, 10.5)
+                && self.world.arch.blast_doors[d_idx].trigger_open()
+            {
+                AudioCue::push_ui_pitched(sounds, SoundEvent::BlastDoor, 1.05);
             }
         }
 
@@ -1470,6 +1533,7 @@ impl Simulation {
             if self.world.starfighters[idx].respawn_timer <= 0.0 {
                 let home_pad = self.world.starfighters[idx].home_pad;
                 let home_cruiser = self.world.starfighters[idx].home_cruiser;
+                let home_indoor_bay = self.world.starfighters[idx].home_indoor_bay;
                 if let Some(pad_idx) = home_pad {
                     let pad = &self.world.landing_pads[pad_idx];
                     let owner = self.world.command_posts[pad.spec.owner_cp].owner;
@@ -1483,6 +1547,22 @@ impl Simulation {
                     s.shield = s.max_shield;
                     s.position = pad.position + Vec3::new(0.0, 2.4, 0.0);
                     s.rotation = Quat::looking_to(to_center, Vec3::UP);
+                } else if let Some(bay_idx) = home_indoor_bay
+                    && let Some(bay) = self.world.arch.hangar_bays.get(bay_idx).copied().flatten()
+                {
+                    let rot = Quat::looking_to(bay.launch_dir, Vec3::UP);
+                    let s = &mut self.world.starfighters[idx];
+                    s.alive = true;
+                    s.faction = bay.faction;
+                    s.chassis_faction = bay.faction;
+                    s.health = s.max_health;
+                    s.shield = s.max_shield;
+                    s.position = bay.ship_spawn;
+                    s.rotation = rot;
+                    let fwd = rot.forward();
+                    s.yaw = (-fwd.x).atan2(-fwd.z);
+                    s.pitch = 0.0;
+                    s.roll = 0.0;
                 } else if let Some(ci) = home_cruiser {
                     let pos = self.world.capital_ships[ci].hangar_center_world();
                     let exit_dir = self.world.capital_ships[ci].rotation.right();
@@ -1553,6 +1633,9 @@ impl Simulation {
     /// Deterministic world-to-map half-extent derived from the 5 Command Posts (`>= 420.0 m`).
     #[inline(never)]
     pub fn respawn_map_extent(&self) -> f32 {
+        if self.world.arch.is_indoor_base {
+            return 134.0;
+        }
         let mut max_abs = 0.0f32;
         for cp in &self.world.map.command_posts {
             max_abs = max_abs.max(cp.x.abs()).max(cp.z.abs());
@@ -1800,7 +1883,11 @@ impl Simulation {
             sun_dir: self.world.map.sun_dir,
             sun_color: self.world.map.sun_color,
             biome_uniforms: self.world.map.biome_uniforms(),
-            weather_params: self.world.weather.shader_params(cam.eye.y),
+            weather_params: if self.world.arch.is_indoors(cam.eye) {
+                [0.0; 4]
+            } else {
+                self.world.weather.shader_params(cam.eye.y)
+            },
             opaque: Vec::with_capacity(440 + self.world.arch.visuals.len()),
             additive: Vec::with_capacity(240),
             lights: Vec::with_capacity(32),
@@ -1884,12 +1971,17 @@ impl Simulation {
             };
             let bc = [color[0], color[1], color[2], 0.64 * pulse];
             let bm = [0.0, 1.0, 2.15 * pulse, 3.0];
+            let beacon_scale = if self.world.arch.is_indoor_base {
+                [0.42, 0.14, 0.42]
+            } else {
+                [0.58, 1.45, 0.58]
+            };
             push_inst(
                 &mut snap.additive,
                 MeshId::CommandPostBeacon,
                 &cp.position,
                 &Quat::IDENTITY,
-                &[0.58, 1.45, 0.58],
+                &beacon_scale,
                 &bc,
                 &bm,
                 false,
@@ -1939,8 +2031,14 @@ impl Simulation {
             );
         }
 
-        // 5b. Procedural Walk-In Architecture & Interior Room Lights (single batched Cube draw call)
+        // 5b. Procedural Walk-In Architecture, Animated Blast Doors, Mag-Con Hangar Shields & Lights
         snap.opaque.extend_from_slice(&self.world.arch.visuals);
+        emit_blast_door_and_hangar_visuals(
+            &self.world.arch,
+            self.time,
+            &mut snap.opaque,
+            &mut snap.additive,
+        );
         for light in &self.world.arch.lights {
             let lp = Vec3::new(
                 light.pos_radius[0],
@@ -2510,6 +2608,23 @@ impl Simulation {
     fn compute_instant_camera(&self) -> CameraOverride {
         if self.game_phase == GamePhase::Title {
             let cp2 = self.world.command_posts[2].position;
+            if self.world.arch.is_indoor_base {
+                // Orbit smoothly inside the soaring Central Reactor Atrium so the player
+                // immediately sees the procedural indoor base architecture & live firefight!
+                let a = self.time * 0.24 - 0.6;
+                let ex = cp2.x + a.cos() * 10.4;
+                let ez = cp2.z + a.sin() * 10.4;
+                let ey = cp2.y + 6.4 + (self.time * 0.45).sin() * 1.1;
+                return CameraOverride {
+                    eye: Vec3::new(ex, ey, ez),
+                    target: Vec3::new(cp2.x, cp2.y + 2.4, cp2.z),
+                    up: Vec3::UP,
+                    fov_deg: 72.0,
+                    reentry_intensity: 0.0,
+                    speed_factor: 0.0,
+                    damage_flash: 0.0,
+                };
+            }
             let a = self.time * 0.14 - 2.25 + self.world.map.axis_yaw;
             let ex = cp2.x + a.cos() * 340.0;
             let ez = cp2.z + a.sin() * 340.0;
@@ -2553,6 +2668,20 @@ impl Simulation {
                 .get(self.selected_spawn_cp)
                 .or_else(|| self.world.command_posts.first())
                 .map_or(Vec3::ZERO, |c| c.position);
+            if self.world.arch.is_indoor_base {
+                let ex = cp.x + a.cos() * 7.2;
+                let ez = cp.z + a.sin() * 7.2;
+                let ey = cp.y + 4.8 + (self.time * 0.35).sin() * 0.6;
+                return CameraOverride {
+                    eye: Vec3::new(ex, ey, ez),
+                    target: cp + Vec3::new(0.0, 1.8, 0.0),
+                    up: Vec3::UP,
+                    fov_deg: 68.0,
+                    reentry_intensity: 0.0,
+                    speed_factor: 0.0,
+                    damage_flash: 0.0,
+                };
+            }
             let ex = cp.x + a.cos() * 135.0;
             let ez = cp.z + a.sin() * 135.0;
             let clear_y = self.world.map.terrain_height(ex, ez) + 38.0;
@@ -2808,11 +2937,22 @@ impl Simulation {
 
         // Interactive Tactical Respawn Map state (populated strictly during GamePhase::Respawn)
         hud.respawn_dots.clear();
+        hud.respawn_floorplan.clear();
+        hud.is_indoor_base = self.world.arch.is_indoor_base;
         hud.hovered_spawn_id = None;
         hud.orbital_spawn_available = false;
         if self.game_phase == GamePhase::Respawn {
             let ext = self.respawn_map_extent();
             hud.respawn_cp_map_pos = self.compute_respawn_cp_map_pos();
+            if self.world.arch.is_indoor_base {
+                for r in &self.world.arch.floorplan_rects {
+                    hud.respawn_floorplan.push(FloorplanMapRect {
+                        min: Self::project_world_to_map(r.min_x, r.min_z, ext),
+                        max: Self::project_world_to_map(r.max_x, r.max_z, ext),
+                        kind: r.kind,
+                    });
+                }
+            }
             for (slot, corr) in hud
                 .respawn_corridors
                 .iter_mut()
@@ -4190,6 +4330,121 @@ fn spawn_weapon_proj(
         color: s.color,
         homing_target: None,
     });
+}
+
+#[inline(never)]
+fn emit_blast_door_and_hangar_visuals(
+    arch: &crate::world::ArchitectureWorld,
+    time: f32,
+    opaque: &mut Vec<RenderInstance>,
+    additive: &mut Vec<RenderInstance>,
+) {
+    const LEAF_COL: [f32; 4] = [0.32, 0.35, 0.40, 1.0];
+    const LEAF_MAT: [f32; 4] = [0.68, 0.34, 0.0, 2.0];
+    const GLOW_MAT: [f32; 4] = [0.0, 0.9, 2.6, 3.0];
+
+    for door in &arch.blast_doors {
+        let hw = door.opening_width * 0.5;
+        let retract = smoothstep(0.0, 1.0, door.open_frac);
+        let clear_half = hw * retract;
+        let leaf_w = (hw - clear_half).max(0.0);
+        let y_mid = door.center.y + door.door_height * 0.5;
+
+        // Animated left & right armored sliding leaves tucking into jambs
+        if leaf_w > 0.06 {
+            for &side in &[-1.0f32, 1.0] {
+                let offset = side * (clear_half + leaf_w * 0.5);
+                let (pos, scale) = if door.axis_x {
+                    (
+                        Vec3::new(door.center.x + offset, y_mid, door.center.z),
+                        [leaf_w, door.door_height - 0.08, door.thickness],
+                    )
+                } else {
+                    (
+                        Vec3::new(door.center.x, y_mid, door.center.z + offset),
+                        [door.thickness, door.door_height - 0.08, leaf_w],
+                    )
+                };
+                push_inst(
+                    opaque,
+                    MeshId::Cube,
+                    &pos,
+                    &Quat::IDENTITY,
+                    &scale,
+                    &LEAF_COL,
+                    &LEAF_MAT,
+                    true,
+                );
+            }
+        }
+
+        // Dynamic status bar: Red (closed) -> Pulsing Amber (opening/closing) -> Cyan/Green (open)
+        let pulse = 0.65 + 0.35 * (time * 12.0).sin();
+        let status_col = match door.state {
+            crate::world::BlastDoorState::Closed => [1.0, 0.18, 0.14, 1.0],
+            crate::world::BlastDoorState::Opening | crate::world::BlastDoorState::Closing => {
+                [1.0 * pulse, 0.72 * pulse, 0.12 * pulse, 1.0]
+            }
+            crate::world::BlastDoorState::Open => [0.20, 0.96, 0.78, 1.0],
+        };
+        let lintel_pos = Vec3::new(
+            door.center.x,
+            door.center.y + door.door_height - 0.10,
+            door.center.z,
+        );
+        let lintel_scale = if door.axis_x {
+            [door.opening_width - 0.35, 0.22, door.thickness + 0.32]
+        } else {
+            [door.thickness + 0.32, 0.22, door.opening_width - 0.35]
+        };
+        push_inst(
+            opaque,
+            MeshId::Cube,
+            &lintel_pos,
+            &Quat::IDENTITY,
+            &lintel_scale,
+            &status_col,
+            &GLOW_MAT,
+            false,
+        );
+
+        // Glowing central blast interlock seam bar while sealed (`open_frac < 0.72`)
+        if !door.is_passable() {
+            let seam_scale = if door.axis_x {
+                [0.24, door.door_height - 0.55, door.thickness + 0.16]
+            } else {
+                [door.thickness + 0.16, door.door_height - 0.55, 0.24]
+            };
+            push_inst(
+                opaque,
+                MeshId::Cube,
+                &Vec3::new(door.center.x, y_mid, door.center.z),
+                &Quat::IDENTITY,
+                &seam_scale,
+                &status_col,
+                &GLOW_MAT,
+                false,
+            );
+        }
+    }
+
+    // Translucent glowing Mag-Con Containment Shields across Launch Hangar Bay mouths
+    for bay in arch.hangar_bays.iter().flatten() {
+        let fc = bay.faction.color();
+        let sh_col = [fc[0], fc[1], fc[2], 0.24];
+        let sh_mat = [0.0, 0.2, 1.65, 3.0];
+        let sc = [bay.mouth_half_w * 2.0, bay.mouth_half_h * 2.0, 0.26];
+        push_inst(
+            additive,
+            MeshId::Cube,
+            &bay.mouth_center,
+            &Quat::IDENTITY,
+            &sc,
+            &sh_col,
+            &sh_mat,
+            false,
+        );
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -7045,7 +7300,7 @@ mod tests {
         assert_eq!(sim.world.map.biome, biome0.next());
         assert_eq!(sim.map_generation_rev, rev0 + 1);
 
-        // [M] cycles terrain archetype live on Title screen
+        // [M] cycles terrain archetype live on Title screen (MountainPass -> IndoorBase -> CanyonCitadel)
         inp.begin_frame();
         inp.set_key(Key::B, false);
         inp.set_key(Key::M, true);
@@ -7053,21 +7308,51 @@ mod tests {
         assert_eq!(sim.world.map.archetype, arch0.next());
         assert_eq!(sim.map_generation_rev, rev0 + 2);
 
-        // [N] rolls a brand-new seed and clears manual biome/archetype overrides
+        // If cycling reached IndoorBase, [N] stays in IndoorBase and rolls a fresh floorplan seed;
+        // cycling [M] once more to an outdoor archetype lets [N] clear manual overrides cleanly.
+        let mut expected_rev = rev0 + 2;
+        if sim.world.map.archetype == crate::terrain_math::MapArchetype::IndoorBase {
+            let pre_indoor_seed = sim.world.seed;
+            inp.begin_frame();
+            inp.set_key(Key::M, false);
+            inp.set_key(Key::N, true);
+            sim.step(1.0 / 60.0, &inp);
+            expected_rev += 1;
+            assert_ne!(sim.world.seed, pre_indoor_seed);
+            assert_eq!(
+                sim.world.map.archetype,
+                crate::terrain_math::MapArchetype::IndoorBase
+            );
+            assert_eq!(sim.map_generation_rev, expected_rev);
+
+            inp.begin_frame();
+            inp.set_key(Key::N, false);
+            inp.set_key(Key::M, true);
+            sim.step(1.0 / 60.0, &inp);
+            expected_rev += 1;
+            assert_ne!(
+                sim.world.map.archetype,
+                crate::terrain_math::MapArchetype::IndoorBase
+            );
+        }
+
+        // [N] rolls a brand-new seed and clears manual outdoor biome/archetype overrides
+        let pre_outdoor_seed = sim.world.seed;
         inp.begin_frame();
         inp.set_key(Key::M, false);
         inp.set_key(Key::N, true);
         sim.step(1.0 / 60.0, &inp);
-        assert_ne!(sim.world.seed, 42);
+        expected_rev += 1;
+        assert_ne!(sim.world.seed, pre_outdoor_seed);
         assert!(sim.map_overrides.biome.is_none());
         assert!(sim.map_overrides.archetype.is_none());
-        assert_eq!(sim.map_generation_rev, rev0 + 3);
+        assert_eq!(sim.map_generation_rev, expected_rev);
 
         // Rematch via reset_match advances seed & bumps revision for GPU hot-swap
         let pre_seed = sim.world.seed;
         sim.reset_match();
         assert_eq!(sim.world.seed, pre_seed.wrapping_add(1));
-        assert_eq!(sim.map_generation_rev, rev0 + 4);
+        assert_eq!(sim.map_generation_rev, expected_rev + 1);
         assert_eq!(sim.game_phase, GamePhase::Playing);
     }
 
@@ -9680,24 +9965,40 @@ mod tests {
                         .all(|(a, b)| (*b - *a).length_sq() > 1e-4),
                     "all 6 corridors must project as non-degenerate segments"
                 );
-                assert!(
-                    snap_resp
-                        .hud
-                        .respawn_dots
-                        .iter()
-                        .any(|d| d.kind == RadarBlipKind::Infantry)
-                        && snap_resp
+                if arch == MapArchetype::IndoorBase {
+                    assert!(snap_resp.hud.is_indoor_base);
+                    assert!(
+                        !snap_resp.hud.respawn_floorplan.is_empty(),
+                        "IndoorBase respawn map must emit procedural floorplan rects"
+                    );
+                    assert!(
+                        snap_resp
                             .hud
                             .respawn_dots
                             .iter()
-                            .any(|d| d.kind == RadarBlipKind::HoverTank)
-                        && snap_resp
+                            .any(|d| d.kind == RadarBlipKind::Infantry),
+                        "IndoorBase respawn map dots must include indoor infantry"
+                    );
+                } else {
+                    assert!(
+                        snap_resp
                             .hud
                             .respawn_dots
                             .iter()
-                            .any(|d| d.kind == RadarBlipKind::Starfighter),
-                    "respawn map dots must include infantry, hover tanks, and landing pads"
-                );
+                            .any(|d| d.kind == RadarBlipKind::Infantry)
+                            && snap_resp
+                                .hud
+                                .respawn_dots
+                                .iter()
+                                .any(|d| d.kind == RadarBlipKind::HoverTank)
+                            && snap_resp
+                                .hud
+                                .respawn_dots
+                                .iter()
+                                .any(|d| d.kind == RadarBlipKind::Starfighter),
+                        "respawn map dots must include infantry, hover tanks, and landing pads"
+                    );
+                }
             }
         }
     }
