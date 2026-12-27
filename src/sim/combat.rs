@@ -388,13 +388,16 @@ pub fn step_projectiles_and_explosions(dt: f32, world: &mut World, state: &mut M
                     let is_player_victim = t.is_player;
                     let victim_fac = t.faction;
                     let victim_class = t.class.name();
+                    let was_protected = t.spawn_invuln_timer > 0.0;
                     let (shield_hit, killed) = t.take_damage(proj.damage);
 
-                    if is_player_victim {
-                        state.on_player_damaged(0.36, -proj.velocity, shield_hit);
-                    }
-                    if proj.owner_is_player {
-                        state.on_player_hit(shield_hit, 0.22);
+                    if !was_protected {
+                        if is_player_victim {
+                            state.on_player_damaged(0.36, -proj.velocity, shield_hit);
+                        }
+                        if proj.owner_is_player {
+                            state.on_player_hit(shield_hit, 0.22);
+                        }
                     }
 
                     if killed {
@@ -597,18 +600,21 @@ fn apply_splash_damage(
             let is_player_victim = t.is_player;
             let victim_pos = t.position;
             let victim_fac = t.faction;
+            let was_protected = t.spawn_invuln_timer > 0.0;
             let (_, killed) = t.take_damage(dmg);
-            if is_player_victim {
-                state.on_player_damaged(0.35, center - victim_pos, false);
-            }
-            if by_player {
-                *state.hit_marker = 0.25;
-                if killed {
-                    state.on_player_kill(0.42, "ELIMINATION", 100, attacker_faction);
-                    state.push_feed_parts(
-                        &["PLAYER BLASTED ", victim_fac.name(), " TROOPER"],
-                        attacker_faction,
-                    );
+            if !was_protected {
+                if is_player_victim {
+                    state.on_player_damaged(0.35, center - victim_pos, false);
+                }
+                if by_player {
+                    *state.hit_marker = 0.25;
+                    if killed {
+                        state.on_player_kill(0.42, "ELIMINATION", 100, attacker_faction);
+                        state.push_feed_parts(
+                            &["PLAYER BLASTED ", victim_fac.name(), " TROOPER"],
+                            attacker_faction,
+                        );
+                    }
                 }
             }
         }

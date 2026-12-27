@@ -96,11 +96,26 @@ impl AiController {
                     };
                     if can_spawn {
                         let cp_idx = self.pick_spawn_cp(&cp_info, faction);
-                        let angle = self.rng.range_f32(0.0, TAU);
-                        let radius = self.rng.range_f32(12.0, 28.0);
-                        let spawn_pos = world.spawn_point_for_cp(
+                        let focus = if cp_idx == 2 {
+                            if faction == Faction::Vanguard {
+                                cp_info[4].0
+                            } else {
+                                cp_info[0].0
+                            }
+                        } else {
+                            cp_info[2].0
+                        };
+                        let pref_dir = Vec3::new(
+                            focus.x - cp_info[cp_idx].0.x,
+                            0.0,
+                            focus.z - cp_info[cp_idx].0.z,
+                        )
+                        .normalize_or_zero();
+                        let spawn_pos = world.safe_spawn_point_for_cp(
                             cp_idx,
-                            Vec3::new(angle.cos() * radius, 0.0, angle.sin() * radius),
+                            pref_dir,
+                            faction,
+                            self.rng.range_f32(0.0, TAU),
                         );
                         let t = &mut world.troopers[idx];
                         t.alive = true;
@@ -110,6 +125,8 @@ impl AiController {
                         t.shield = t.max_shield;
                         t.weapon_heat = 0.0;
                         t.overheated = false;
+                        t.spawn_invuln_timer = 1.2;
+                        t.resupply_timer = 0.0;
                         t.on_cruiser_hangar = None;
                         t.target_cp = self.pick_objective_cp(&cp_info, faction, spawn_pos);
                         if faction == Faction::Vanguard {
@@ -133,6 +150,7 @@ impl AiController {
                 t.fire_cooldown = (t.fire_cooldown - dt).max(0.0);
                 t.burst_pause = (t.burst_pause - dt).max(0.0);
                 t.hit_flash = (t.hit_flash - dt).max(0.0);
+                t.spawn_invuln_timer = (t.spawn_invuln_timer - dt).max(0.0);
                 t.decision_timer -= dt;
                 if t.shield_regen_delay > 0.0 {
                     t.shield_regen_delay -= dt;
@@ -318,6 +336,7 @@ impl AiController {
                 });
 
                 let t = &mut world.troopers[idx];
+                t.spawn_invuln_timer = 0.0;
                 t.fire_cooldown = cooldown;
                 if t.burst_remaining <= 1 {
                     t.burst_remaining = self.rng.range_usize(3, 7) as u8;
