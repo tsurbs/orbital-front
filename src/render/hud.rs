@@ -1376,6 +1376,7 @@ fn draw_world_markers(b: &mut HudBuilder<'_>, hud: &HudState, camera_eye: Vec3) 
         .unwrap_or((vw * 0.5, vh * 0.5));
     let locked_is_sub = hud.target_info.is_some_and(|ti| ti.is_subsystem);
 
+    let in_cruiser_on_foot = hud.in_hangar && !hud.in_ship;
     let mut placed = [(0.0f32, 0.0f32); 8];
     let mut pcount = 0usize;
     for side in 0..2u8 {
@@ -1385,7 +1386,14 @@ fn draw_world_markers(b: &mut HudBuilder<'_>, hud: &HudState, camera_eye: Vec3) 
             &hud.vanguard_cruiser
         };
         for sub in &ship.subsystems {
-            if sub.destroyed {
+            let dist = (sub.world_pos - camera_eye).length();
+            if in_cruiser_on_foot && dist > 260.0 {
+                continue;
+            }
+            let can_revive = in_cruiser_on_foot
+                && sub.faction == Faction::Vanguard
+                && hud.player_class == InfantryClass::Engineer;
+            if sub.destroyed && !can_revive {
                 continue;
             }
             let Some((px, py)) = sub
@@ -1394,17 +1402,14 @@ fn draw_world_markers(b: &mut HudBuilder<'_>, hud: &HudState, camera_eye: Vec3) 
             else {
                 continue;
             };
-            let col = faction_col(sub.faction);
-            b.diamond(px, py, 6.25, col, 0.625, true);
-            b.bar(
-                px - 14.0,
-                py + 8.5,
-                28.0,
-                2.75,
-                sub.health / sub.max_health.max(1.0),
-                col,
-                0,
-            );
+            let hp_frac = sub.health / sub.max_health.max(1.0);
+            let col = if in_cruiser_on_foot && sub.faction == Faction::Vanguard && hp_frac < 0.99 {
+                ALLY_TEAL
+            } else {
+                faction_col(sub.faction)
+            };
+            b.diamond(px, py, 6.25, col, 0.625, !sub.destroyed);
+            b.bar(px - 14.0, py + 8.5, 28.0, 2.75, hp_frac, col, 0);
 
             let (dfx, dfy) = (px - focus_px.0, py - focus_px.1);
             let fd2 = dfx * dfx + dfy * dfy;
@@ -1412,16 +1417,6 @@ fn draw_world_markers(b: &mut HudBuilder<'_>, hud: &HudState, camera_eye: Vec3) 
                 continue;
             }
             let is_focus = !locked_is_sub && fd2 < 6400.0;
-            let lbl = if is_focus {
-                sub.kind.label()
-            } else {
-                match sub.kind {
-                    SubsystemKind::ShieldGenerator => "SHD",
-                    SubsystemKind::Bridge => "BRG",
-                    SubsystemKind::Engines => "ENG",
-                    SubsystemKind::Turrets => "TUR",
-                }
-            };
             let mut cy0 = py - 20.0;
             for &(ox, oy) in &placed[..pcount.min(8)] {
                 if (px - ox).abs() < 34.0 && (cy0 - oy).abs() < 13.5 {
@@ -1433,15 +1428,45 @@ fn draw_world_markers(b: &mut HudBuilder<'_>, hud: &HudState, camera_eye: Vec3) 
                 placed[pcount] = (px, cy0);
                 pcount += 1;
             }
-            b.set_str(lbl);
-            b.pill(px, cy0, faction_label_col(sub.faction), -1.0);
-            if is_focus {
+            if in_cruiser_on_foot {
+                if sub.destroyed {
+                    b.fmt_buf("$ REPAIR", &[], sub.kind.core_label());
+                } else {
+                    b.fmt_buf("$ ~00%", &[hp_frac * 100.0], sub.kind.core_label());
+                }
+                let lbl_col = if sub.faction == Faction::Vanguard && hp_frac < 0.99 {
+                    ALLY_TEAL
+                } else {
+                    faction_label_col(sub.faction)
+                };
+                b.pill(px, cy0, lbl_col, -1.0);
                 b.pill(
                     px,
                     if cy0 < py { cy0 - 12.5 } else { cy0 + 13.5 },
                     TEXT_WHITE,
-                    (sub.world_pos - camera_eye).length(),
+                    dist,
                 );
+            } else {
+                let lbl = if is_focus {
+                    sub.kind.label()
+                } else {
+                    match sub.kind {
+                        SubsystemKind::ShieldGenerator => "SHD",
+                        SubsystemKind::Bridge => "BRG",
+                        SubsystemKind::Engines => "ENG",
+                        SubsystemKind::Turrets => "TUR",
+                    }
+                };
+                b.set_str(lbl);
+                b.pill(px, cy0, faction_label_col(sub.faction), -1.0);
+                if is_focus {
+                    b.pill(
+                        px,
+                        if cy0 < py { cy0 - 12.5 } else { cy0 + 13.5 },
+                        TEXT_WHITE,
+                        dist,
+                    );
+                }
             }
         }
     }

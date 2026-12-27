@@ -149,6 +149,7 @@ pub struct Simulation {
     cam_rig: CameraRig,
     orbit_achieved_timer: f32,
     prev_altitude_regime: AltitudeRegime,
+    boarded_enemy_cruiser_alerted: bool,
     ticket_bleed_accum: f32,
     reentry_sound_cooldown: f32,
     match_end_sound_played: bool,
@@ -205,6 +206,7 @@ impl Simulation {
             cam_rig: CameraRig::default(),
             orbit_achieved_timer: 0.0,
             prev_altitude_regime: AltitudeRegime::Ground,
+            boarded_enemy_cruiser_alerted: false,
             ticket_bleed_accum: 0.0,
             reentry_sound_cooldown: 0.0,
             match_end_sound_played: false,
@@ -640,6 +642,17 @@ impl Simulation {
             self.dominion_tickets = (self.dominion_tickets - ai_outcome.dominion_spawns).max(0);
         }
         sounds.extend(ai_outcome.sounds);
+
+        // Step interior Cruiser Marine Defenders (patrol doorways/chambers, engage boarders)
+        let (ml_pos, ml_right) = self.listener_frame();
+        step_cruiser_marines(
+            dt,
+            self.time,
+            &mut self.world,
+            ml_pos,
+            ml_right,
+            &mut sounds,
+        );
 
         // Sync procedural animation timers & facing for AI troopers, AI starfighters, and hover tanks
         self.sync_ai_animations(dt);
@@ -1087,6 +1100,25 @@ impl Simulation {
             update_trooper_legs_yaw(p, dt);
         }
 
+        // One-shot CombatAlert upon boarding the enemy Capital Cruiser (PRD 024)
+        if let Some(ci) = mv.on_cruiser_hangar {
+            let p_fac = self.world.player().faction;
+            if !self.boarded_enemy_cruiser_alerted
+                && self
+                    .world
+                    .capital_ships
+                    .get(ci)
+                    .is_some_and(|c| c.faction != p_fac)
+            {
+                self.boarded_enemy_cruiser_alerted = true;
+                self.control_alert_text = "BOARDED IDS SOVEREIGN // SABOTAGE CORES";
+                self.control_alert_timer = 4.0;
+                AudioCue::push_ui_pitched(sounds, SoundEvent::CaptureComplete, 1.12);
+            }
+        } else {
+            self.boarded_enemy_cruiser_alerted = false;
+        }
+
         if landing_impact > 0.0 {
             self.cam_rig.landing_dip = self.cam_rig.landing_dip.max(landing_impact * 0.18);
         }
@@ -1220,6 +1252,49 @@ impl Simulation {
                         t.health = (t.health + 55.0).min(t.max_health);
                         t.shield = t.max_shield;
                     }
+                }
+                // Friendly Engineer interior subsystem core repair (PRD 024)
+                let mut repaired_core: Option<Vec3> = None;
+                if let Some(ci) = self.world.player().on_cruiser_hangar
+                    && let Some(cruiser) = self.world.capital_ships.get_mut(ci)
+                    && cruiser.faction == faction
+                {
+                    for si in 0..cruiser.subsystems.len() {
+                        let cpos = cruiser.internal_subsystem_world_pos_idx(si);
+                        if cpos.distance(pos) <= 13.5 {
+                            let sub = &mut cruiser.subsystems[si];
+                            if !sub.destroyed && sub.health < sub.max_health {
+                                sub.health = (sub.health + 220.0).min(sub.max_health);
+                                cruiser.hull = (cruiser.hull + 120.0).min(cruiser.max_hull);
+                                if si == 0 {
+                                    cruiser.shield =
+                                        (cruiser.shield + 120.0).min(cruiser.max_shield);
+                                }
+                                repaired_core = Some(cpos);
+                            } else if sub.destroyed {
+                                sub.destroyed = false;
+                                sub.health = sub.max_health * 0.35;
+                                cruiser.destroyed_notified = false;
+                                cruiser.hull = (cruiser.hull + 200.0).min(cruiser.max_hull);
+                                repaired_core = Some(cpos);
+                            }
+                        }
+                    }
+                }
+                if let Some(cpos) = repaired_core {
+                    self.player_score = self.player_score.saturating_add(50);
+                    self.score_popups.push(ScorePopup {
+                        text: "CORE REPAIRED",
+                        points: 50,
+                        age_sec: 0.0,
+                        faction,
+                    });
+                    while self.score_popups.len() > 5 {
+                        self.score_popups.remove(0);
+                    }
+                    self.world
+                        .spawn_explosion(cpos, 5.5, [0.22, 1.0, 0.78, 1.0], 0.55);
+                    AudioCue::push_ui_pitched(sounds, SoundEvent::CaptureComplete, 1.26);
                 }
                 self.world.spawn_explosion(
                     pos + Vec3::new(0.0, 1.2, 0.0),
@@ -2014,6 +2089,17 @@ impl Simulation {
                     false,
                 );
             }
+
+            // Distance-gated procedural interior corridors, cover, doorway beacons & subsystem cores
+            emit_cruiser_interior_instances(
+                ship,
+                self.time,
+                &eye,
+                &mut snap.opaque,
+                &mut snap.additive,
+                &mut snap.lights,
+                &mut light_scores,
+            );
         }
 
         // 8. Orbiting Asteroids
@@ -2804,12 +2890,17 @@ impl Simulation {
         hud.dominion_ticket_bleed = van_maj || (!dom_maj && dom_bridge_down && !van_bridge_down);
         hud.vanguard_ticket_bleed = dom_maj || (!van_maj && van_bridge_down && !dom_bridge_down);
 
-        // Capital Cruiser HUD & projected subsystem markers
+        // Capital Cruiser HUD & projected subsystem markers (switch to internal cores when boarded on foot)
+        let boarded_ci = if self.world.player().in_ship_id.is_none() {
+            self.world.player().on_cruiser_hangar
+        } else {
+            None
+        };
         if let Some(van) = self.world.capital_ships.first() {
-            hud.vanguard_cruiser = build_capital_ship_hud(van, view_proj);
+            hud.vanguard_cruiser = build_capital_ship_hud(van, view_proj, boarded_ci == Some(0));
         }
         if let Some(dom) = self.world.capital_ships.get(1) {
-            hud.dominion_cruiser = build_capital_ship_hud(dom, view_proj);
+            hud.dominion_cruiser = build_capital_ship_hud(dom, view_proj, boarded_ci == Some(1));
         }
 
         // Player / Ship HUD vitals & flight telemetry
@@ -3162,14 +3253,25 @@ impl Simulation {
             }
         }
 
-        // Dynamic auto-scaling Tactical Radar (`360m` on ground, `2200m` in orbit/upper-atmo)
+        // Dynamic auto-scaling Tactical Radar (`140m` cruiser interior, `360m` ground, `2200m` orbit)
         let ref_pos = if !hud.in_ship && self.game_phase == GamePhase::Title {
             cam_eye
         } else {
             player.position
         };
-        let orbital_mode = ref_pos.y > 1800.0;
-        let radar_range = if orbital_mode { 2200.0 } else { 360.0 };
+        let interior_ci = if !hud.in_ship {
+            player.on_cruiser_hangar
+        } else {
+            None
+        };
+        let orbital_mode = interior_ci.is_none() && ref_pos.y > 1800.0;
+        let radar_range = if interior_ci.is_some() {
+            140.0
+        } else if orbital_mode {
+            2200.0
+        } else {
+            360.0
+        };
         hud.radar_range = radar_range;
         let radar_ctx = RadarCtx {
             ref_pos,
@@ -3179,7 +3281,50 @@ impl Simulation {
         };
 
         hud.radar_blips.clear();
-        if orbital_mode {
+        if let Some(ci) = interior_ci
+            && let Some(ship) = self.world.capital_ships.get(ci)
+        {
+            for (si, sub) in ship.subsystems.iter().enumerate() {
+                if !sub.destroyed {
+                    let cpos = ship.internal_subsystem_world_pos_idx(si);
+                    push_radar_blip(
+                        &mut hud.radar_blips,
+                        &radar_ctx,
+                        &cpos,
+                        ship.faction,
+                        RadarBlipKind::Subsystem,
+                    );
+                }
+            }
+            for t in &self.world.troopers {
+                if t.alive
+                    && !t.is_player
+                    && !t.in_vehicle()
+                    && t.on_cruiser_hangar == Some(ci)
+                    && (t.faction == player.faction
+                        || !t.is_hidden_from_at(t.position.distance(ref_pos)))
+                {
+                    push_radar_blip(
+                        &mut hud.radar_blips,
+                        &radar_ctx,
+                        &t.position,
+                        t.faction,
+                        RadarBlipKind::Infantry,
+                    );
+                }
+            }
+            for f in &self.world.starfighters {
+                if f.alive && f.pilot != PilotKind::Player && ship.is_in_hangar(f.position) {
+                    push_radar_blip(
+                        &mut hud.radar_blips,
+                        &radar_ctx,
+                        &f.position,
+                        f.faction,
+                        RadarBlipKind::Starfighter,
+                    );
+                }
+            }
+        } else if orbital_mode {
             for ship in &self.world.capital_ships {
                 push_radar_blip(
                     &mut hud.radar_blips,
@@ -3275,10 +3420,18 @@ impl Simulation {
     }
 }
 
-fn build_capital_ship_hud(ship: &crate::world::CapitalShip, view_proj: &Mat4) -> CapitalShipHud {
+fn build_capital_ship_hud(
+    ship: &crate::world::CapitalShip,
+    view_proj: &Mat4,
+    internal_cores: bool,
+) -> CapitalShipHud {
     let mut subsystems = Vec::with_capacity(ship.subsystems.len());
     for (si, sub) in ship.subsystems.iter().enumerate() {
-        let world_pos = ship.subsystem_world_pos(si);
+        let world_pos = if internal_cores {
+            ship.internal_subsystem_world_pos_idx(si)
+        } else {
+            ship.subsystem_world_pos(si)
+        };
         subsystems.push(SubsystemHud {
             kind: sub.kind,
             faction: sub.faction,
@@ -3298,6 +3451,548 @@ fn build_capital_ship_hud(ship: &crate::world::CapitalShip, view_proj: &Mat4) ->
         shield: ship.shield,
         max_shield: ship.max_shield,
         subsystems,
+    }
+}
+
+/// Steps shipboard Cruiser Marine Defenders inside `VCS RESOLUTE` and `IDS SOVEREIGN` (PRD 024).
+/// Marines patrol hangar doorways and Fore/Aft corridors, engage boarding intruders with interior
+/// wall LOS checks (respecting Infiltrator Optical Camo > 8m), and respawn while cruiser lives.
+#[inline(never)]
+fn step_cruiser_marines(
+    dt: f32,
+    time: f32,
+    world: &mut World,
+    listener_pos: Vec3,
+    listener_right: Vec3,
+    sounds: &mut Vec<AudioCue>,
+) {
+    const PATROL_PAIRS: [([f32; 3], [f32; 3]); 3] = [
+        ([-12.0, -15.5, -12.0], [12.0, -15.5, -12.0]),
+        ([0.0, -15.5, -40.0], [0.0, -15.5, -72.0]),
+        ([-9.0, -15.5, 96.0], [9.0, -15.5, 96.0]),
+    ];
+    let count = world.troopers.len();
+    for idx in 1..count {
+        let Some(ci) = world.troopers[idx].cruiser_home else {
+            continue;
+        };
+        let slot = world.troopers[idx].target_cp % PATROL_PAIRS.len();
+        let ship_alive = world.capital_ships.get(ci).is_some_and(|c| c.hull > 0.0);
+
+        if !world.troopers[idx].alive {
+            world.troopers[idx].respawn_timer -= dt;
+            if world.troopers[idx].respawn_timer <= 0.0 && ship_alive {
+                let spawn_pos =
+                    world.capital_ships[ci].local_to_world(Vec3::from_array(PATROL_PAIRS[slot].0));
+                let cls = world.troopers[idx].class;
+                let t = &mut world.troopers[idx];
+                t.apply_class(cls);
+                t.alive = true;
+                t.position = spawn_pos;
+                t.velocity = Vec3::ZERO;
+                t.grounded = true;
+                t.on_cruiser_hangar = Some(ci);
+                t.spawn_invuln_timer = 1.0;
+            }
+            continue;
+        }
+
+        let (faction, class, pos, cur_yaw, fire_cd, strafe_sign) = {
+            let t = &mut world.troopers[idx];
+            t.fire_cooldown = (t.fire_cooldown - dt).max(0.0);
+            t.hit_flash = (t.hit_flash - dt).max(0.0);
+            t.spawn_invuln_timer = (t.spawn_invuln_timer - dt).max(0.0);
+            if t.shield_regen_delay > 0.0 {
+                t.shield_regen_delay -= dt;
+            } else if t.shield < t.max_shield {
+                t.shield = (t.shield + 8.0 * dt).min(t.max_shield);
+            }
+            (
+                t.faction,
+                t.class,
+                t.position,
+                t.yaw,
+                t.fire_cooldown,
+                t.strafe_sign,
+            )
+        };
+        let eye = pos + Vec3::new(0.0, 1.58, 0.0);
+
+        // Scan for visible enemy boarders inside the same cruiser (respects Optical Camo > 8m!)
+        let mut target: Option<(Vec3, f32, bool)> = None;
+        for (oi, other) in world.troopers.iter().enumerate() {
+            if oi == idx
+                || !other.alive
+                || other.in_vehicle()
+                || other.faction == faction
+                || other.on_cruiser_hangar != Some(ci)
+            {
+                continue;
+            }
+            let d = pos.distance(other.position);
+            if d > 110.0 || other.is_hidden_from_at(d) {
+                continue;
+            }
+            let enemy_eye = other.position + Vec3::new(0.0, 1.35, 0.0);
+            let los = world.has_line_of_sight(eye, enemy_eye);
+            if target.is_none_or(|(_, bd, blos)| (los && !blos) || (los == blos && d < bd)) {
+                target = Some((enemy_eye, d, los));
+            }
+        }
+
+        let (p_a, p_b) = PATROL_PAIRS[slot];
+        let phase = 0.5 + 0.5 * (time * 0.42 + (idx as f32) * 1.7).sin();
+        let patrol_local = Vec3::from_array(p_a).lerp(Vec3::from_array(p_b), phase);
+        let patrol_world = world.capital_ships[ci].local_to_world(patrol_local);
+
+        let (move_dir, look_dir, want_fire) = if let Some((tgt_pos, dist, los)) = target {
+            let to_t = (tgt_pos - eye).normalize_or_zero();
+            let flat = Vec3::new(to_t.x, 0.0, to_t.z).normalize_or_zero();
+            let right = Vec3::new(-flat.z, 0.0, flat.x);
+            let md = if !los || dist > 26.0 {
+                flat
+            } else if dist < 10.0 {
+                (-flat * 0.5 + right * strafe_sign).normalize_or_zero()
+            } else {
+                right * strafe_sign
+            };
+            (md, to_t, los && dist <= 85.0)
+        } else {
+            let to_p = patrol_world - pos;
+            let flat = Vec3::new(to_p.x, 0.0, to_p.z);
+            if flat.length_sq() > 2.25 {
+                let d = flat.normalize_or_zero();
+                (d, d, false)
+            } else {
+                (Vec3::ZERO, Vec3::ZERO, false)
+            }
+        };
+
+        let speed = if target.is_some() { 7.5 } else { 5.2 };
+        let desired_vel = Vec3::new(
+            move_dir.x * speed,
+            world.troopers[idx].velocity.y - 24.0 * dt,
+            move_dir.z * speed,
+        );
+        let mv = crate::physics::move_and_slide_infantry(
+            world,
+            pos,
+            desired_vel,
+            dt,
+            0.62,
+            1.85,
+            true,
+            1150.0,
+        );
+        let next_yaw = if look_dir.length_sq() > 0.01 {
+            let ty = (-look_dir.x).atan2(-look_dir.z);
+            wrap_angle_rad(cur_yaw + wrap_angle_rad(ty - cur_yaw) * clamp(dt * 9.0, 0.0, 1.0))
+        } else {
+            cur_yaw
+        };
+        let next_pitch = if look_dir.length_sq() > 0.01 {
+            clamp(look_dir.y, -0.65, 0.65).asin()
+        } else {
+            0.0
+        };
+
+        {
+            let t = &mut world.troopers[idx];
+            t.position = mv.position;
+            t.velocity = mv.velocity;
+            t.grounded = mv.grounded;
+            t.on_cruiser_hangar = mv.on_cruiser_hangar.or(Some(ci));
+            t.yaw = next_yaw;
+            t.pitch = next_pitch;
+            t.walk_phase += Vec2::new(mv.velocity.x, mv.velocity.z).length() * dt * 1.15;
+        }
+
+        if want_fire && fire_cd <= 0.0 {
+            let (cd, dmg, kind, col) = if class == InfantryClass::Heavy {
+                (
+                    0.22,
+                    11.0,
+                    ProjectileKind::HeavyBolt,
+                    if faction == Faction::Vanguard {
+                        [0.24, 0.86, 1.0, 1.0]
+                    } else {
+                        [1.0, 0.30, 0.22, 1.0]
+                    },
+                )
+            } else {
+                (
+                    0.34,
+                    14.0,
+                    ProjectileKind::InfantryBlaster,
+                    if faction == Faction::Vanguard {
+                        [0.26, 0.90, 1.0, 1.0]
+                    } else {
+                        [1.0, 0.34, 0.24, 1.0]
+                    },
+                )
+            };
+            world.troopers[idx].fire_cooldown = cd;
+            let muzzle = mv.position + Vec3::new(0.0, 1.52, 0.0) + look_dir * 0.75;
+            world.spawn_projectile(Projectile {
+                position: muzzle,
+                origin: muzzle,
+                velocity: look_dir * 220.0,
+                faction,
+                kind,
+                owner_is_player: false,
+                damage: dmg,
+                splash_radius: 0.0,
+                ttl: 1.2,
+                max_ttl: 1.2,
+                scale: Vec3::new(0.68, 0.68, 1.45),
+                color: col,
+                homing_target: None,
+            });
+            if let Some(cue) = spatialize_cue(
+                SoundEvent::BlasterFire,
+                muzzle,
+                listener_pos,
+                listener_right,
+                16.0,
+                130.0,
+            ) {
+                sounds.push(cue);
+            }
+        }
+    }
+}
+
+/// Emits procedural Capital Cruiser interior corridors, cover barriers, doorway frame beacons,
+/// overhead lighting, and 4 distinct pulsing Internal Subsystem Cores when near the ship (`< 320m`).
+/// Uses zero new Metal shaders/pipelines and zero heap allocations!
+#[inline(never)]
+fn emit_cruiser_interior_instances(
+    ship: &crate::world::CapitalShip,
+    time: f32,
+    eye: &Vec3,
+    opaque: &mut Vec<RenderInstance>,
+    additive: &mut Vec<RenderInstance>,
+    lights: &mut Vec<PointLight>,
+    light_scores: &mut [f32; 32],
+) {
+    if eye.distance_sq(ship.position) > 320.0 * 320.0 {
+        return;
+    }
+    const MAT_FLOOR: [f32; 4] = [0.58, 0.36, 0.0, 2.0];
+    const MAT_WALL: [f32; 4] = [0.46, 0.44, 0.0, 2.0];
+    const MAT_COVER: [f32; 4] = [0.54, 0.38, 0.0, 2.0];
+    const FLOOR_COL: [f32; 4] = [0.16, 0.19, 0.24, 1.0];
+    const CEIL_COL: [f32; 4] = [0.13, 0.16, 0.20, 1.0];
+    const WALL_COL: [f32; 4] = [0.24, 0.28, 0.34, 1.0];
+    const COVER_COL: [f32; 4] = [0.30, 0.34, 0.40, 1.0];
+    const CHARRED_COL: [f32; 4] = [0.14, 0.13, 0.13, 1.0];
+
+    let fc = ship.faction.color();
+    let rot = ship.rotation;
+
+    // 1. Interior floor plates, ceiling slabs, and corridor/chamber walls (skipping hangar bulkheads 0..6)
+    for &(mn, mx) in &crate::physics::CRUISER_INTERIOR_WALLS[6..] {
+        let (y0, y1, col, mat) = if mx[1] <= -15.4 {
+            (-16.7f32, -15.5f32, FLOOR_COL, MAT_FLOOR)
+        } else if mn[1] >= -7.6 {
+            (-7.5f32, -6.5f32, CEIL_COL, MAT_WALL)
+        } else {
+            (mn[1], mx[1], WALL_COL, MAT_WALL)
+        };
+        let center = Vec3::new(
+            (mn[0] + mx[0]) * 0.5,
+            (y0 + y1) * 0.5,
+            (mn[2] + mx[2]) * 0.5,
+        );
+        let size = [mx[0] - mn[0], y1 - y0, mx[2] - mn[2]];
+        let wpos = ship.local_to_world(center);
+        push_inst(opaque, MeshId::Cube, &wpos, &rot, &size, &col, &mat, false);
+    }
+
+    // 2. Waist-high tactical cover barriers + glowing faction trim strip
+    let trim_mat = [0.0, 1.0, 1.8, 3.0];
+    let trim_col = [fc[0], fc[1], fc[2], 0.85];
+    for &(mn, mx) in &crate::physics::CRUISER_INTERIOR_COVER {
+        let center = Vec3::new(
+            (mn[0] + mx[0]) * 0.5,
+            (mn[1] + mx[1]) * 0.5,
+            (mn[2] + mx[2]) * 0.5,
+        );
+        let size = [mx[0] - mn[0], mx[1] - mn[1], mx[2] - mn[2]];
+        let wpos = ship.local_to_world(center);
+        push_inst(
+            opaque,
+            MeshId::Cube,
+            &wpos,
+            &rot,
+            &size,
+            &COVER_COL,
+            &MAT_COVER,
+            false,
+        );
+        let tpos = ship.local_to_world(Vec3::new(center.x, mx[1] + 0.06, center.z));
+        push_inst(
+            additive,
+            MeshId::Cube,
+            &tpos,
+            &rot,
+            &[size[0] * 0.88, 0.12, 0.16],
+            &trim_col,
+            &trim_mat,
+            false,
+        );
+    }
+
+    // 3. Illuminated Doorway Frame Beacons + Overhead Corridor Strip Lights
+    const DOOR_BEACONS: [([f32; 3], [f32; 3]); 8] = [
+        ([-5.0, -12.0, -22.0], [0.35, 7.0, 0.45]),
+        ([5.0, -12.0, -22.0], [0.35, 7.0, 0.45]),
+        ([0.0, -8.5, -22.0], [10.4, 0.35, 0.45]),
+        ([-5.0, -12.0, 66.0], [0.35, 7.0, 0.45]),
+        ([5.0, -12.0, 66.0], [0.35, 7.0, 0.45]),
+        ([0.0, -8.5, 66.0], [10.4, 0.35, 0.45]),
+        ([-10.0, -8.5, -55.0], [0.45, 0.35, 10.2]),
+        ([10.0, -8.5, -55.0], [0.45, 0.35, 10.2]),
+    ];
+    let door_mat = [0.0, 1.0, 2.4, 3.0];
+    for &(lp, ls) in &DOOR_BEACONS {
+        let wp = ship.local_to_world(Vec3::from_array(lp));
+        push_inst(
+            additive,
+            MeshId::Cube,
+            &wp,
+            &rot,
+            &ls,
+            &trim_col,
+            &door_mat,
+            false,
+        );
+    }
+
+    // 4. Overhead Corridor Strip Lights & Ambient Interior Point Lights
+    const STRIP_LOCALS: [([f32; 3], [f32; 3]); 6] = [
+        ([0.0, -7.7, -36.0], [1.4, 0.18, 12.0]),
+        ([0.0, -7.7, -64.0], [1.4, 0.18, 12.0]),
+        ([0.0, -7.7, -92.0], [8.0, 0.18, 1.4]),
+        ([-22.0, -7.7, -55.0], [1.4, 0.18, 12.0]),
+        ([22.0, -7.7, -55.0], [1.4, 0.18, 12.0]),
+        ([0.0, -7.7, 82.0], [1.4, 0.18, 14.0]),
+    ];
+    let strip_col = [
+        lerp(fc[0], 1.0, 0.45),
+        lerp(fc[1], 1.0, 0.45),
+        lerp(fc[2], 1.0, 0.45),
+        0.9,
+    ];
+    let strip_mat = [0.0, 1.0, 2.1, 3.0];
+    for &(lp, ls) in &STRIP_LOCALS {
+        let wp = ship.local_to_world(Vec3::from_array(lp));
+        push_inst(
+            additive,
+            MeshId::Cube,
+            &wp,
+            &rot,
+            &ls,
+            &strip_col,
+            &strip_mat,
+            false,
+        );
+        push_light(lights, light_scores, eye, &wp, 34.0, &strip_col, 2.6, 0.7);
+    }
+
+    // 5. Four Distinct Pulsing Internal Subsystem Cores (charred + red emergency blink when destroyed)
+    for (si, sub) in ship.subsystems.iter().enumerate() {
+        let c_loc = crate::world::CapitalShip::internal_subsystem_local_pos(sub.kind);
+        let base_p = ship.local_to_world(Vec3::new(c_loc.x, -14.85, c_loc.z));
+        let cap_p = ship.local_to_world(Vec3::new(c_loc.x, -8.15, c_loc.z));
+        let mid_p = ship.local_to_world(c_loc);
+        let plinth_w = if sub.kind == crate::types::SubsystemKind::Engines {
+            7.6
+        } else {
+            5.0
+        };
+        let house_col = if sub.destroyed {
+            CHARRED_COL
+        } else {
+            COVER_COL
+        };
+        push_inst(
+            opaque,
+            MeshId::Cube,
+            &base_p,
+            &rot,
+            &[plinth_w, 1.3, 5.4],
+            &house_col,
+            &MAT_COVER,
+            false,
+        );
+        push_inst(
+            opaque,
+            MeshId::Cube,
+            &cap_p,
+            &rot,
+            &[plinth_w, 1.3, 5.4],
+            &house_col,
+            &MAT_COVER,
+            false,
+        );
+
+        if sub.destroyed {
+            push_inst(
+                opaque,
+                MeshId::Cylinder,
+                &mid_p,
+                &rot,
+                &[2.2, 5.4, 2.2],
+                &CHARRED_COL,
+                &MAT_WALL,
+                false,
+            );
+            if (time * 7.0 + si as f32).sin() > 0.0 {
+                let red = [1.0, 0.16, 0.12, 0.92];
+                let em = [0.0, 1.0, 3.6, 3.0];
+                let warn_p = ship.local_to_world(Vec3::new(c_loc.x, -9.2, c_loc.z));
+                push_inst(
+                    additive,
+                    MeshId::ExplosionSphere,
+                    &warn_p,
+                    &rot,
+                    &[0.8, 0.8, 0.8],
+                    &red,
+                    &em,
+                    false,
+                );
+                push_light(lights, light_scores, eye, &mid_p, 26.0, &red, 3.2, 0.5);
+            }
+            continue;
+        }
+
+        let pulse = 1.0 + 0.28 * (time * 4.2 + si as f32).sin();
+        let hf = clamp(sub.hit_flash * 3.0, 0.0, 1.0);
+        let core_rgb = match sub.kind {
+            crate::types::SubsystemKind::ShieldGenerator => [0.18, 0.86, 1.0],
+            crate::types::SubsystemKind::Turrets => [1.0, 0.68, 0.16],
+            crate::types::SubsystemKind::Bridge => [0.24, 0.96, 0.90],
+            crate::types::SubsystemKind::Engines => [1.0, 0.46, 0.14],
+        };
+        let glow = [
+            lerp(core_rgb[0], 1.0, hf),
+            lerp(core_rgb[1], 1.0, hf),
+            lerp(core_rgb[2], 1.0, hf),
+            0.92,
+        ];
+        let em = [0.0, 1.0, 2.8 * pulse + hf * 3.5, 3.0];
+        let body_mat = [0.55, 0.30, 1.3 * pulse + hf * 2.5, 2.0];
+
+        match sub.kind {
+            crate::types::SubsystemKind::ShieldGenerator => {
+                push_inst(
+                    opaque,
+                    MeshId::Cylinder,
+                    &mid_p,
+                    &rot,
+                    &[2.2, 5.6, 2.2],
+                    &glow,
+                    &body_mat,
+                    false,
+                );
+                push_inst(
+                    additive,
+                    MeshId::Cylinder,
+                    &mid_p,
+                    &rot,
+                    &[2.7, 5.2, 2.7],
+                    &glow,
+                    &em,
+                    false,
+                );
+            }
+            crate::types::SubsystemKind::Turrets => {
+                for dy in [-1.6f32, 0.0, 1.6] {
+                    let bp = ship.local_to_world(Vec3::new(c_loc.x, c_loc.y + dy, c_loc.z));
+                    push_inst(
+                        opaque,
+                        MeshId::Cube,
+                        &bp,
+                        &rot,
+                        &[3.8, 1.05, 3.8],
+                        &glow,
+                        &body_mat,
+                        false,
+                    );
+                }
+                push_inst(
+                    additive,
+                    MeshId::Cube,
+                    &mid_p,
+                    &rot,
+                    &[4.2, 4.6, 1.4],
+                    &glow,
+                    &em,
+                    false,
+                );
+            }
+            crate::types::SubsystemKind::Bridge => {
+                let s = 2.4 + 0.18 * (time * 3.5).sin();
+                push_inst(
+                    opaque,
+                    MeshId::Cylinder,
+                    &mid_p,
+                    &rot,
+                    &[1.2, 5.5, 1.2],
+                    &COVER_COL,
+                    &MAT_COVER,
+                    false,
+                );
+                push_inst(
+                    additive,
+                    MeshId::ExplosionSphere,
+                    &mid_p,
+                    &rot,
+                    &[s, s, s],
+                    &glow,
+                    &em,
+                    false,
+                );
+            }
+            crate::types::SubsystemKind::Engines => {
+                let blue_core = [0.26, 0.84, 1.0, 0.90];
+                for &ox in &[-2.1f32, 2.1f32] {
+                    let col_p = ship.local_to_world(Vec3::new(c_loc.x + ox, c_loc.y, c_loc.z));
+                    push_inst(
+                        opaque,
+                        MeshId::Cylinder,
+                        &col_p,
+                        &rot,
+                        &[1.9, 5.6, 1.9],
+                        &glow,
+                        &body_mat,
+                        false,
+                    );
+                    push_inst(
+                        additive,
+                        MeshId::Cylinder,
+                        &col_p,
+                        &rot,
+                        &[2.3, 5.1, 2.3],
+                        &glow,
+                        &em,
+                        false,
+                    );
+                }
+                push_inst(
+                    additive,
+                    MeshId::Cube,
+                    &mid_p,
+                    &rot,
+                    &[5.2, 1.2, 1.2],
+                    &blue_core,
+                    &em,
+                    false,
+                );
+            }
+        }
+        push_light(lights, light_scores, eye, &mid_p, 42.0, &glow, 5.2, 0.35);
     }
 }
 
@@ -4507,6 +5202,44 @@ fn compute_infantry_target_info(
             );
         }
     }
+    if let Some(ci) = player.on_cruiser_hangar
+        && let Some(cruiser) = world.capital_ships.get(ci)
+    {
+        for (si, sub) in cruiser.subsystems.iter().enumerate() {
+            if sub.destroyed {
+                continue;
+            }
+            let cpos = cruiser.internal_subsystem_world_pos_idx(si);
+            let delta = cpos - cam_eye;
+            let dist = delta.length();
+            if dist > 1.0 && dist <= 110.0 {
+                let align = (delta / dist).dot(cam_fwd);
+                if align > 0.94 {
+                    let score = align * 3.0 - dist * 0.0018
+                        + if cruiser.faction != player.faction {
+                            0.05
+                        } else {
+                            0.0
+                        };
+                    if best.is_none_or(|(bs, _)| score > bs) {
+                        best = Some((
+                            score,
+                            build_target_info(
+                                &player.position,
+                                &player.velocity,
+                                &cpos,
+                                &Vec3::ZERO,
+                                sub.kind.core_label(),
+                                cruiser.faction,
+                                &[sub.health, sub.max_health, 0.0, 0.0],
+                                true,
+                            ),
+                        ));
+                    }
+                }
+            }
+        }
+    }
     best.map(|(_, info)| info)
 }
 
@@ -4680,8 +5413,8 @@ mod tests {
             "expected 25-35 asteroids, got {}",
             sim.world.asteroids.len()
         );
-        // 1 player + 28 AI infantry = 29 troopers
-        assert_eq!(sim.world.troopers.len(), 29);
+        // 1 player + 28 ground AI + 6 cruiser marine defenders = 35 troopers
+        assert_eq!(sim.world.troopers.len(), 35);
         assert_eq!(sim.world.hover_tanks.len(), 4);
         // 6 ground pad ships + 2 cruiser hangar ships + 12 AI starfighters = 20 starfighters
         assert_eq!(sim.world.starfighters.len(), 20);

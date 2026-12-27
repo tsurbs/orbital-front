@@ -283,13 +283,30 @@ pub fn step_projectiles_and_explosions(dt: f32, world: &mut World, state: &mut M
         let next_pos = prev_pos + proj.velocity * dt;
         proj.position = next_pos;
 
-        // Precompute nearest solid architectural/fortification hit along [prev_pos, next_pos]
-        // so fast bolts never tunnel through thin interior walls or hit enemies behind cover.
-        let solid_hit = if prev_pos.y < 300.0 || next_pos.y < 300.0 {
+        // Precompute nearest solid architectural/fortification OR cruiser interior wall hit along
+        // [prev_pos, next_pos] so fast bolts never tunnel through thin walls or cruiser bulkheads.
+        let mut solid_hit = if prev_pos.y < 300.0 || next_pos.y < 300.0 {
             world.raycast_solid_hit(prev_pos, next_pos)
         } else {
             None
         };
+        if solid_hit.is_none() && (prev_pos.y > 2800.0 || next_pos.y > 2800.0) {
+            let delta = next_pos - prev_pos;
+            let dist = delta.length();
+            if dist > 1e-5 {
+                let dir = delta / dist;
+                for ship in &world.capital_ships {
+                    if (ship.is_in_interior(prev_pos) || ship.is_in_interior(next_pos))
+                        && let Some((t, n)) = crate::physics::raycast_cruiser_interior(
+                            ship, prev_pos, dir, dist, 0.0, false,
+                        )
+                    {
+                        solid_hit = Some((prev_pos + dir * t, n));
+                        break;
+                    }
+                }
+            }
+        }
         let seg_end = solid_hit.map_or(next_pos, |(hp, _)| hp);
 
         // 1. Check terrain impact (only if terrain is hit before an overhead roof or wall)
@@ -320,23 +337,47 @@ pub fn step_projectiles_and_explosions(dt: f32, world: &mut World, state: &mut M
             }
         }
 
-        // 2. Check Capital Cruiser Subsystems & Hull/Shields (orbital band)
-        if next_pos.y > 2800.0 {
-            let mut hit_sub: Option<(usize, usize)> = None;
+        // 2. Check Capital Cruiser Subsystems (Internal Cores & External Hardpoints) + Hull/Shields
+        if next_pos.y > 2800.0 || prev_pos.y > 2800.0 {
+            let mut hit_sub: Option<(usize, usize, Vec3, bool)> = None;
             let mut hit_cruiser = false;
             for (ci, ship) in world.capital_ships.iter_mut().enumerate() {
+                let inside_ship = ship.is_in_interior(prev_pos) || ship.is_in_interior(next_pos);
                 if ship.faction == proj.faction {
                     continue;
                 }
 
-                // Check destructible subsystems first (direct precision hits!)
+                if inside_ship {
+                    // Inside enemy cruiser: check walkable Internal Subsystem Cores directly!
+                    // Completely bypasses the external shield dome (classic Battlefront II boarding).
+                    for (si, sub) in ship.subsystems.iter().enumerate() {
+                        if sub.destroyed {
+                            continue;
+                        }
+                        let core_pos = ship.internal_subsystem_world_pos_idx(si);
+                        let core_r =
+                            crate::world::CapitalShip::internal_subsystem_hit_radius(sub.kind);
+                        if segment_sphere_hit(prev_pos, seg_end, core_pos, core_r) {
+                            hit_sub = Some((ci, si, core_pos, true));
+                            break;
+                        }
+                    }
+                    if hit_sub.is_some() {
+                        hit_cruiser = true;
+                        break;
+                    }
+                    // Never let the exterior shield ellipsoid swallow infantry fire inside the ship!
+                    continue;
+                }
+
+                // Exterior orbital attack: check external destructible subsystems first
                 for (si, sub) in ship.subsystems.iter().enumerate() {
                     if sub.destroyed {
                         continue;
                     }
                     let sub_pos = ship.subsystem_world_pos(si);
                     if segment_sphere_hit(prev_pos, next_pos, sub_pos, sub.radius + 4.5) {
-                        hit_sub = Some((ci, si));
+                        hit_sub = Some((ci, si, sub_pos, false));
                         break;
                     }
                 }
@@ -345,17 +386,14 @@ pub fn step_projectiles_and_explosions(dt: f32, world: &mut World, state: &mut M
                     break;
                 }
 
-                // Check Capital Ship shield bubble / main hull
+                // Exterior Capital Ship shield bubble / main hull
                 let local = ship.world_to_local(next_pos);
                 let in_shield = ship.shield > 0.0
                     && (local.x / 115.0).powi(2)
                         + (local.y / 70.0).powi(2)
                         + (local.z / 235.0).powi(2)
                         <= 1.0;
-                let in_hull = local.x.abs() < 86.0
-                    && local.y.abs() < 46.0
-                    && local.z.abs() < 212.0
-                    && !ship.is_in_hangar(next_pos);
+                let in_hull = local.x.abs() < 86.0 && local.y.abs() < 46.0 && local.z.abs() < 212.0;
 
                 if in_shield {
                     ship.shield = (ship.shield - proj.damage * proj.shield_multiplier()).max(0.0);
@@ -393,7 +431,7 @@ pub fn step_projectiles_and_explosions(dt: f32, world: &mut World, state: &mut M
                     break;
                 }
             }
-            if let Some((ci, si)) = hit_sub {
+            if let Some((ci, si, impact_pos, is_internal)) = hit_sub {
                 let mut sub_mul = proj.subsystem_multiplier();
                 if proj.owner_is_player
                     && player_is_infiltrator
@@ -401,8 +439,29 @@ pub fn step_projectiles_and_explosions(dt: f32, world: &mut World, state: &mut M
                 {
                     sub_mul *= 1.35;
                 }
-                let sub_dmg = proj.damage * sub_mul;
-                damage_cruiser_subsystem(world, ci, si, sub_dmg, proj.owner_is_player, state);
+                let sub_dmg = proj.effective_damage(impact_pos) * sub_mul;
+                damage_cruiser_subsystem_at(
+                    world,
+                    ci,
+                    si,
+                    sub_dmg,
+                    proj.owner_is_player,
+                    impact_pos,
+                    is_internal,
+                    state,
+                );
+                if is_internal && proj.splash_radius > 0.0 {
+                    detonate_splash(
+                        world,
+                        &proj,
+                        next_pos,
+                        0.65,
+                        proj.splash_radius,
+                        0.50,
+                        true,
+                        state,
+                    );
+                }
             }
             if hit_cruiser {
                 continue;
@@ -700,11 +759,42 @@ pub fn damage_cruiser_subsystem(
     by_player: bool,
     state: &mut MatchState<'_>,
 ) {
+    let Some(sub_pos) = world
+        .capital_ships
+        .get(cruiser_idx)
+        .map(|s| s.subsystem_world_pos(sub_idx))
+    else {
+        return;
+    };
+    damage_cruiser_subsystem_at(
+        world,
+        cruiser_idx,
+        sub_idx,
+        damage,
+        by_player,
+        sub_pos,
+        false,
+        state,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+#[inline(never)]
+fn damage_cruiser_subsystem_at(
+    world: &mut World,
+    cruiser_idx: usize,
+    sub_idx: usize,
+    damage: f32,
+    by_player: bool,
+    impact_pos: Vec3,
+    is_internal: bool,
+    state: &mut MatchState<'_>,
+) {
     const SUB_ORANGE: [f32; 4] = [1.0, 0.56, 0.14, 1.0];
     let Some(ship) = world.capital_ships.get_mut(cruiser_idx) else {
         return;
     };
-    let sub_pos = ship.subsystem_world_pos(sub_idx);
+    let ext_pos = ship.subsystem_world_pos(sub_idx);
     let ship_name = ship.name;
     let ship_faction = ship.faction;
     let ship_center = ship.position;
@@ -745,23 +835,29 @@ pub fn damage_cruiser_subsystem(
     }
 
     if just_destroyed {
-        // Multi-burst colossal subsystem explosion!
-        let offsets = [
-            Vec3::ZERO,
-            Vec3::new(14.0, 9.0, -10.0),
-            Vec3::new(-12.0, 6.0, 12.0),
-        ];
-        for (i, off) in offsets.into_iter().enumerate() {
-            let p = sub_pos + off;
-            push_exp(
-                &mut world.explosions,
-                &p,
-                34.0 + (i as f32) * 8.0,
-                &SUB_ORANGE,
-                1.35 + (i as f32) * 0.22,
-            );
+        if is_internal {
+            // Crisp internal reactor blowout + exterior hull rupture
+            push_exp(&mut world.explosions, &impact_pos, 11.5, &SUB_ORANGE, 1.15);
+            push_exp(&mut world.explosions, &ext_pos, 32.0, &SUB_ORANGE, 1.35);
+        } else {
+            // Multi-burst colossal exterior subsystem explosion
+            let offsets = [
+                Vec3::ZERO,
+                Vec3::new(14.0, 9.0, -10.0),
+                Vec3::new(-12.0, 6.0, 12.0),
+            ];
+            for (i, off) in offsets.into_iter().enumerate() {
+                let p = ext_pos + off;
+                push_exp(
+                    &mut world.explosions,
+                    &p,
+                    34.0 + (i as f32) * 8.0,
+                    &SUB_ORANGE,
+                    1.35 + (i as f32) * 0.22,
+                );
+            }
         }
-        state.push_spatial_sound(SoundEvent::Explosion, sub_pos, 260.0, 1500.0);
+        state.push_spatial_sound(SoundEvent::Explosion, impact_pos, 260.0, 1500.0);
         state.penalize_faction(ship_faction, 25);
 
         if by_player {
@@ -790,7 +886,8 @@ pub fn damage_cruiser_subsystem(
         if by_player {
             state.push_score("SUBSYSTEM HIT", 25, ship_faction.enemy());
         }
-        push_exp(&mut world.explosions, &sub_pos, 7.5, &SUB_ORANGE, 0.35);
+        let r = if is_internal { 3.2 } else { 7.5 };
+        push_exp(&mut world.explosions, &impact_pos, r, &SUB_ORANGE, 0.30);
     }
 }
 
@@ -812,7 +909,9 @@ fn detonate_splash(
     let tank_mul = proj.armor_multiplier_tank();
     let attacker_faction = proj.faction;
     let by_player = proj.owner_is_player;
+    let player_is_infiltrator = world.player().class == crate::types::InfantryClass::Infiltrator;
     let arch = &world.arch;
+    let ship_count = world.capital_ships.len();
 
     let mut best_pitch = 0.0f32;
     let mut best_event = SoundEvent::HitConfirm;
@@ -834,14 +933,29 @@ fn detonate_splash(
         let victim_chest = t.position + Vec3::new(0.0, 1.0, 0.0);
         let d = victim_chest.distance(center);
         if d <= radius {
-            // Solid roofs and interior walls shield sheltered troopers from outside blast splash!
+            // Solid roofs, interior walls, and cruiser bulkheads shield sheltered troopers from blast splash!
             let dir = (victim_chest - center) / d.max(1e-4);
-            if d > 0.6
-                && arch
-                    .raycast(center + dir * 0.25, dir, d - 0.35, false)
-                    .is_some()
-            {
-                continue;
+            if d > 0.6 {
+                let blocked = if center.y > 2800.0 {
+                    world.capital_ships.iter().any(|s| {
+                        s.is_in_interior(center)
+                            && crate::physics::raycast_cruiser_interior(
+                                s,
+                                center + dir * 0.25,
+                                dir,
+                                d - 0.35,
+                                0.0,
+                                false,
+                            )
+                            .is_some()
+                    })
+                } else {
+                    arch.raycast(center + dir * 0.25, dir, d - 0.35, false)
+                        .is_some()
+                };
+                if blocked {
+                    continue;
+                }
             }
             let falloff = 1.0 - (d / radius) * 0.7;
             let dmg = max_damage * falloff;
@@ -909,6 +1023,53 @@ fn detonate_splash(
                     );
                 }
             }
+        }
+    }
+
+    if center.y > 2800.0 {
+        let mut sub_hits: [(usize, usize, f32, Vec3); 4] = [(0, 0, 0.0, Vec3::ZERO); 4];
+        let mut sub_hit_n = 0usize;
+        let mut sub_mul = proj.subsystem_multiplier();
+        if by_player && player_is_infiltrator && proj.kind != ProjectileKind::SuppressedBolt {
+            sub_mul *= 1.35;
+        }
+        for ci in 0..ship_count {
+            let ship = &world.capital_ships[ci];
+            if ship.faction == attacker_faction || !ship.is_in_interior(center) {
+                continue;
+            }
+            for (si, sub) in ship.subsystems.iter().enumerate() {
+                if sub.destroyed || sub_hit_n >= 4 {
+                    continue;
+                }
+                let core_pos = ship.internal_subsystem_world_pos_idx(si);
+                let core_r = crate::world::CapitalShip::internal_subsystem_hit_radius(sub.kind);
+                let reach = radius + core_r;
+                let d = core_pos.distance(center);
+                if d <= reach {
+                    let dir = (core_pos - center) / d.max(1e-4);
+                    let wall_span = (d - core_r).max(0.0);
+                    if wall_span > 0.4
+                        && crate::physics::raycast_cruiser_interior(
+                            ship,
+                            center + dir * 0.25,
+                            dir,
+                            wall_span - 0.25,
+                            0.0,
+                            false,
+                        )
+                        .is_some()
+                    {
+                        continue;
+                    }
+                    let falloff = 1.0 - (d / reach) * 0.55;
+                    sub_hits[sub_hit_n] = (ci, si, max_damage * falloff * sub_mul, core_pos);
+                    sub_hit_n += 1;
+                }
+            }
+        }
+        for &(ci, si, dmg, core_pos) in &sub_hits[..sub_hit_n] {
+            damage_cruiser_subsystem_at(world, ci, si, dmg, by_player, core_pos, true, state);
         }
     }
 
