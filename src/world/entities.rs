@@ -129,11 +129,14 @@ pub struct CapitalShip {
     pub name: &'static str,
     pub faction: Faction,
     pub position: Vec3,
+    pub base_rotation: Quat,
     pub rotation: Quat,
+    pub list_angle: f32,
     pub hull: f32,
     pub max_hull: f32,
     pub shield: f32,
     pub max_shield: f32,
+    pub shield_regen_rate: f32,
     pub shield_regen_delay: f32,
     pub shield_flash: f32,
     pub subsystems: [SubsystemState; 4],
@@ -143,6 +146,12 @@ pub struct CapitalShip {
     pub hangar_deck_local_y: f32,
     pub broadside_cooldown: f32,
     pub flak_cooldown: f32,
+    pub scramble_cooldown: f32,
+    pub hull_breakup_timer: f32,
+    pub breakup_stage_accum: f32,
+    pub engine_smoke_timer: f32,
+    pub prev_sub_alive_mask: u8,
+    pub player_contributed: bool,
     pub destroyed_notified: bool,
 }
 
@@ -156,28 +165,23 @@ impl CapitalShip {
     ) -> Self {
         let mut flat_dir = target - position;
         flat_dir.y = 0.0;
-        let rotation = Quat::looking_to(flat_dir.normalize_or_zero(), Vec3::Y);
+        let base_rotation = Quat::looking_to(flat_dir.normalize_or_zero(), Vec3::Y);
+        let profile = crate::sim::cruiser_ops::FlagshipProfile::for_faction(faction);
 
-        const SUB_CFG: [(SubsystemKind, [f32; 3], f32, f32, f32); 4] = [
+        const SUB_CFG: [(SubsystemKind, [f32; 3], f32, f32); 4] = [
             (
                 SubsystemKind::ShieldGenerator,
                 [0.0, 36.0, 26.0],
                 1.15,
                 22.0,
-                700.0,
             ),
-            (SubsystemKind::Bridge, [0.0, 56.0, 104.0], 1.25, 24.0, 760.0),
-            (SubsystemKind::Engines, [0.0, 4.0, 198.0], 1.35, 28.0, 720.0),
-            (
-                SubsystemKind::Turrets,
-                [0.0, 24.0, -76.0],
-                1.05,
-                22.0,
-                650.0,
-            ),
+            (SubsystemKind::Bridge, [0.0, 56.0, 104.0], 1.25, 24.0),
+            (SubsystemKind::Engines, [0.0, 4.0, 198.0], 1.35, 28.0),
+            (SubsystemKind::Turrets, [0.0, 24.0, -76.0], 1.05, 22.0),
         ];
         let subsystems = core::array::from_fn(|i| {
-            let (kind, off, sc, radius, hp) = SUB_CFG[i];
+            let (kind, off, sc, radius) = SUB_CFG[i];
+            let hp = profile.subsystem_hp[i];
             SubsystemState {
                 kind,
                 faction,
@@ -192,69 +196,28 @@ impl CapitalShip {
             }
         });
 
-        const TURRET_CFG: [(ExteriorTurretKind, [f32; 3], [f32; 3]); EXTERIOR_TURRET_COUNT] = [
-            // 6 Heavy Turbolaser Flak Batteries
-            (
-                ExteriorTurretKind::HeavyTurbolaser,
-                [0.0, 20.0, -132.0],
-                [0.0, 1.0, 0.0],
-            ),
-            (
-                ExteriorTurretKind::HeavyTurbolaser,
-                [0.0, 42.2, 74.0],
-                [0.0, 1.0, 0.0],
-            ),
-            (
-                ExteriorTurretKind::HeavyTurbolaser,
-                [-74.0, 25.0, 134.0],
-                [-0.78, 0.62, 0.0],
-            ),
-            (
-                ExteriorTurretKind::HeavyTurbolaser,
-                [74.0, 25.0, 134.0],
-                [0.78, 0.62, 0.0],
-            ),
-            (
-                ExteriorTurretKind::HeavyTurbolaser,
-                [0.0, -21.5, -86.0],
-                [0.0, -1.0, 0.0],
-            ),
-            (
-                ExteriorTurretKind::HeavyTurbolaser,
-                [0.0, -28.0, 122.0],
-                [0.0, -1.0, 0.0],
-            ),
-            // 4 Rapid Point-Defense Twin-Laser Turrets
-            (
-                ExteriorTurretKind::PointDefense,
-                [-24.0, 33.1, 44.0],
-                [0.0, 1.0, 0.0],
-            ),
-            (
-                ExteriorTurretKind::PointDefense,
-                [25.0, 58.3, 128.0],
-                [0.0, 1.0, 0.0],
-            ),
-            (
-                ExteriorTurretKind::PointDefense,
-                [-34.0, 24.2, 184.0],
-                [-0.22, 0.72, 0.66],
-            ),
-            (
-                ExteriorTurretKind::PointDefense,
-                [46.0, 24.25, -2.0],
-                [0.55, 0.835, 0.0],
-            ),
+        const TURRET_MOUNTS: [([f32; 3], [f32; 3]); EXTERIOR_TURRET_COUNT] = [
+            ([0.0, 20.0, -132.0], [0.0, 1.0, 0.0]),
+            ([0.0, 42.2, 74.0], [0.0, 1.0, 0.0]),
+            ([-74.0, 25.0, 134.0], [-0.78, 0.62, 0.0]),
+            ([74.0, 25.0, 134.0], [0.78, 0.62, 0.0]),
+            ([0.0, -21.5, -86.0], [0.0, -1.0, 0.0]),
+            ([0.0, -28.0, 122.0], [0.0, -1.0, 0.0]),
+            ([-24.0, 33.1, 44.0], [0.0, 1.0, 0.0]),
+            ([25.0, 58.3, 128.0], [0.0, 1.0, 0.0]),
+            ([-34.0, 24.2, 184.0], [-0.22, 0.72, 0.66]),
+            ([46.0, 24.25, -2.0], [0.55, 0.835, 0.0]),
         ];
         let turrets = core::array::from_fn(|i| {
-            let (kind, pos, norm) = TURRET_CFG[i];
+            let kind = profile.turret_kinds[i];
+            let (pos, norm) = TURRET_MOUNTS[i];
             let local_normal = Vec3::from_array(norm).normalize_or_zero();
             let max_health = kind.max_health();
             ExteriorTurret {
                 kind,
                 local_pos: Vec3::from_array(pos),
                 local_normal,
-                aim_dir: rotation.mul_vec3(local_normal).normalize_or_zero(),
+                aim_dir: base_rotation.mul_vec3(local_normal).normalize_or_zero(),
                 health: max_health,
                 max_health,
                 destroyed: false,
@@ -271,11 +234,14 @@ impl CapitalShip {
             name,
             faction,
             position,
-            rotation,
-            hull: CAPITAL_HULL_MAX,
-            max_hull: CAPITAL_HULL_MAX,
-            shield: CAPITAL_SHIELD_MAX,
-            max_shield: CAPITAL_SHIELD_MAX,
+            base_rotation,
+            rotation: base_rotation,
+            list_angle: 0.0,
+            hull: profile.max_hull,
+            max_hull: profile.max_hull,
+            shield: profile.max_shield,
+            max_shield: profile.max_shield,
+            shield_regen_rate: profile.shield_regen_rate,
             shield_regen_delay: 0.0,
             shield_flash: 0.0,
             subsystems,
@@ -285,6 +251,12 @@ impl CapitalShip {
             hangar_deck_local_y: -15.5,
             broadside_cooldown: 0.6 + (id as f32) * 0.45,
             flak_cooldown: 1.2,
+            scramble_cooldown: crate::sim::cruiser_ops::SCRAMBLE_INITIAL_GRACE_SEC,
+            hull_breakup_timer: 0.0,
+            breakup_stage_accum: 0.0,
+            engine_smoke_timer: 0.0,
+            prev_sub_alive_mask: 0x0F,
+            player_contributed: false,
             destroyed_notified: false,
         }
     }
@@ -396,6 +368,18 @@ impl CapitalShip {
             || Self::is_in_interior_wing_local(self.world_to_local(world_pos))
     }
 
+    /// Exact world Y of a cruiser-local horizontal plane (`y = plane_local_y`) at `world_pos`,
+    /// staying mathematically exact even when `list_angle` tilts the damaged hull.
+    #[inline]
+    fn plane_world_y(&self, plane_local_y: f32, world_pos: Vec3) -> f32 {
+        let n = self.rotation.mul_vec3(Vec3::Y);
+        if n.y.abs() < 1e-4 {
+            return self.position.y + plane_local_y;
+        }
+        let plane_pt = self.local_to_world(Vec3::new(0.0, plane_local_y, 0.0));
+        plane_pt.y - (n.x * (world_pos.x - plane_pt.x) + n.z * (world_pos.z - plane_pt.z)) / n.y
+    }
+
     #[inline]
     pub fn hangar_deck_world_y(&self, world_pos: Vec3) -> Option<f32> {
         let local = self.world_to_local(world_pos);
@@ -406,7 +390,7 @@ impl CapitalShip {
             && local.y >= self.hangar_deck_local_y - 6.0
             && local.y <= self.hangar_local_max.y + 4.0
         {
-            Some(self.position.y + self.hangar_deck_local_y)
+            Some(self.plane_world_y(self.hangar_deck_local_y, world_pos))
         } else {
             None
         }
@@ -423,7 +407,7 @@ impl CapitalShip {
             && local.y <= -6.0
             && Self::is_in_interior_wing_local(Vec3::new(local.x, -12.0, local.z))
         {
-            Some(self.position.y + self.hangar_deck_local_y)
+            Some(self.plane_world_y(self.hangar_deck_local_y, world_pos))
         } else {
             None
         }
@@ -437,12 +421,12 @@ impl CapitalShip {
             return None;
         }
         if Self::is_in_interior_wing_local(Vec3::new(local.x, -12.0, local.z)) {
-            Some(self.position.y - 7.5)
+            Some(self.plane_world_y(-7.5, world_pos))
         } else if local.x.abs() <= self.hangar_local_max.x
             && local.z >= self.hangar_local_min.z
             && local.z <= self.hangar_local_max.z
         {
-            Some(self.position.y + self.hangar_local_max.y)
+            Some(self.plane_world_y(self.hangar_local_max.y, world_pos))
         } else {
             None
         }
