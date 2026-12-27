@@ -256,13 +256,53 @@ impl AiController {
                     desired_move = (desired_move + cp_dir * 0.45).normalize_or_zero();
                 }
             } else if cp_dist_xz > 10.0 {
-                desired_move = Vec3::new(to_cp.x, 0.0, to_cp.z).normalize_or_zero();
+                // Use precomputed NavGraph doorway/corridor portals when advancing across the map!
+                if cp_dist_xz > 18.0
+                    && let Some(wp) = world.arch.next_waypoint(pos, target_cp)
+                {
+                    let to_wp = Vec3::new(wp.x - pos.x, 0.0, wp.z - pos.z);
+                    desired_move = if to_wp.length_sq() > 1e-4 {
+                        to_wp.normalize_or_zero()
+                    } else {
+                        Vec3::new(to_cp.x, 0.0, to_cp.z).normalize_or_zero()
+                    };
+                } else {
+                    desired_move = Vec3::new(to_cp.x, 0.0, to_cp.z).normalize_or_zero();
+                }
                 ai_state = InfantryAiState::AdvanceToObjective;
             } else {
                 // Guarding / capturing the Command Post
                 let orbit = Vec3::new(-to_cp.z, 0.0, to_cp.x).normalize_or_zero();
                 desired_move = orbit * 0.35 * strafe_sign;
                 ai_state = InfantryAiState::CapturePost;
+            }
+
+            // Local doorway/corner whisker steering at waist height (detects walls & window sills!)
+            if desired_move.length_sq() > 1e-4 {
+                let fwd_d = desired_move.normalize_or_zero();
+                let feel_o = pos + Vec3::new(0.0, 0.72, 0.0);
+                if let Some((hit_c, _)) = world.arch.raycast(feel_o, fwd_d, 3.4, true)
+                    && hit_c < 3.0
+                {
+                    let right_d = Vec3::new(-fwd_d.z, 0.0, fwd_d.x);
+                    let dl = (fwd_d * 0.65 - right_d * 0.76).normalize_or_zero();
+                    let dr = (fwd_d * 0.65 + right_d * 0.76).normalize_or_zero();
+                    let cl = world
+                        .arch
+                        .raycast(feel_o, dl, 4.8, true)
+                        .map_or(4.8, |(t, _)| t);
+                    let cr = world
+                        .arch
+                        .raycast(feel_o, dr, 4.8, true)
+                        .map_or(4.8, |(t, _)| t);
+                    desired_move = if (cl - cr).abs() < 0.25 {
+                        (fwd_d * 0.2 + right_d * strafe_sign).normalize_or_zero()
+                    } else if cl > cr {
+                        dl
+                    } else {
+                        dr
+                    };
+                }
             }
 
             // Compute desired yaw/pitch
@@ -933,8 +973,51 @@ impl AiController {
             let bridge_alive = ship.bridge_alive();
             let cd_mul = if turrets_alive { 1.0 } else { 4.0 };
 
+            // Defensive flak against nearby enemy starfighters (4.0x slower when Turrets destroyed!)
+            if ship.flak_cooldown <= 0.0 {
+                let ship_pos = ship.position;
+                if let Some(&(_, fpos, _, _)) = fighter_snap.iter().find(|&&(ff, fp, alive, pk)| {
+                    alive
+                        && pk != PilotKind::Parked
+                        && ff != faction
+                        && fp.distance(ship_pos) < 680.0
+                }) {
+                    let origin = ship.local_to_world(Vec3::new(0.0, 30.0, -55.0));
+                    let jitter = if bridge_alive { 0.05 } else { 0.14 };
+                    let dir = ((fpos - origin).normalize_or_zero()
+                        + Vec3::new(
+                            self.rng.range_f32(-jitter, jitter),
+                            self.rng.range_f32(-jitter, jitter),
+                            self.rng.range_f32(-jitter, jitter),
+                        ))
+                    .normalize_or_zero();
+                    let color = if faction == Faction::Vanguard {
+                        [0.32, 0.90, 1.0, 1.0]
+                    } else {
+                        [1.0, 0.36, 0.22, 1.0]
+                    };
+                    let vel = dir * 480.0;
+                    push_ai_proj(
+                        &mut spawned,
+                        &origin,
+                        &vel,
+                        faction,
+                        ProjectileKind::Turbolaser,
+                        16.0,
+                        6.0,
+                        1.9,
+                        1.9,
+                        &[2.8, 2.8, 7.5],
+                        &color,
+                        None,
+                    );
+                    ship.flak_cooldown = self.rng.range_f32(0.75, 1.35) * cd_mul;
+                }
+            }
+
             // Dramatic long-range Turbolaser Broadside volleys across orbit!
             if ship.broadside_cooldown <= 0.0 {
+                ship.broadside_cooldown = self.rng.range_f32(0.85, 1.45) * cd_mul;
                 let volley = if turrets_alive { 3 } else { 1 };
                 let color = if faction == Faction::Vanguard {
                     [0.24, 0.85, 1.0, 1.0]
@@ -978,50 +1061,6 @@ impl AiController {
                         &color,
                         None,
                     );
-                }
-
-                ship.broadside_cooldown = self.rng.range_f32(0.85, 1.45) * cd_mul;
-            }
-
-            // Defensive flak against nearby enemy starfighters (4.0x slower when Turrets destroyed!)
-            if ship.flak_cooldown <= 0.0 {
-                let ship_pos = ship.position;
-                if let Some(&(_, fpos, _, _)) = fighter_snap.iter().find(|&&(ff, fp, alive, pk)| {
-                    alive
-                        && pk != PilotKind::Parked
-                        && ff != faction
-                        && fp.distance(ship_pos) < 680.0
-                }) {
-                    let origin = ship.local_to_world(Vec3::new(0.0, 30.0, -55.0));
-                    let jitter = if bridge_alive { 0.05 } else { 0.14 };
-                    let dir = ((fpos - origin).normalize_or_zero()
-                        + Vec3::new(
-                            self.rng.range_f32(-jitter, jitter),
-                            self.rng.range_f32(-jitter, jitter),
-                            self.rng.range_f32(-jitter, jitter),
-                        ))
-                    .normalize_or_zero();
-                    let color = if faction == Faction::Vanguard {
-                        [0.32, 0.90, 1.0, 1.0]
-                    } else {
-                        [1.0, 0.36, 0.22, 1.0]
-                    };
-                    let vel = dir * 480.0;
-                    push_ai_proj(
-                        &mut spawned,
-                        &origin,
-                        &vel,
-                        faction,
-                        ProjectileKind::Turbolaser,
-                        16.0,
-                        6.0,
-                        1.9,
-                        1.9,
-                        &[2.8, 2.8, 7.5],
-                        &color,
-                        None,
-                    );
-                    ship.flak_cooldown = self.rng.range_f32(0.75, 1.35) * cd_mul;
                 }
             }
         }
