@@ -14,7 +14,7 @@ use crate::types::{
     FloorplanRect, GamePhase, IffMarker, InfantryClass, InputState, Key, KillFeedEntry, MeshId,
     MinimapBox, ORBITAL_SPAWN_ID, OffscreenMarker, OffscreenMarkerKind, PointLight, RadarBlip,
     RadarBlipKind, RenderInstance, RespawnMapDot, SceneSnapshot, ScorePopup, SoundEvent,
-    SubsystemHud, TargetInfoHud, TelemetrySnapshot, respawn_layout,
+    SubsystemHud, TargetInfoHud, TelemetrySnapshot, menu_layout, respawn_layout,
 };
 use crate::world::{
     BlastDoorState, BoardingKind, HoverTank, MAX_SECONDARY_AMMO, PLANET_CENTER, PLANET_RADIUS,
@@ -119,6 +119,7 @@ pub struct Simulation {
     pub selected_class: InfantryClass,
     pub selected_spawn_cp: usize,
     pub hovered_spawn_id: Option<usize>,
+    pub hovered_menu_btn: Option<u8>,
     pub first_person: bool,
     pub map_expanded: bool,
     pub interact_prompt: Option<String>,
@@ -177,6 +178,7 @@ impl Simulation {
             selected_class: InfantryClass::Trooper,
             selected_spawn_cp: 0,
             hovered_spawn_id: None,
+            hovered_menu_btn: None,
             first_person: false,
             map_expanded: false,
             interact_prompt: None,
@@ -243,6 +245,16 @@ impl Simulation {
             ..MapOverrides::default()
         };
         self.rebuild_map(seed, ovr, GamePhase::Playing);
+    }
+
+    /// Returns cleanly to `GamePhase::Title` while preserving the active seed, map overrides
+    /// (mode/size/biome/terrain/layout/weather), look sensitivity, pitch invert, and telemetry
+    /// preference, clearing match overlays, unlocking the cursor, and muting audio (PRD 030).
+    #[inline(never)]
+    pub fn return_to_title(&mut self) {
+        let seed = self.world.seed;
+        let ovr = self.map_overrides;
+        self.rebuild_map(seed, ovr, GamePhase::Title);
     }
 
     #[inline]
@@ -369,12 +381,39 @@ impl Simulation {
                 self.game_phase = GamePhase::Paused;
                 self.map_expanded = false;
                 self.interact_prompt = None;
-            } else if input.just_pressed(Key::R) {
-                self.reset_match();
-            } else if pause_key || input.just_pressed(Key::Enter) || input.mouse_left_pressed {
-                self.game_phase = GamePhase::Playing;
-                self.suppress_lmb_until_release = input.mouse_left_down;
-                self.apply_resume_fire_guard(0.15);
+                self.hovered_menu_btn = None;
+            } else {
+                let layout = menu_layout::PauseMenuLayout::from_screen(
+                    input.window_width as f32,
+                    input.window_height as f32,
+                );
+                let hovered = layout.hit_test(layout.to_logical(input.mouse_pos));
+                self.hovered_menu_btn = hovered.map(|b| b as u8);
+                if input.just_pressed(Key::M)
+                    || (input.mouse_left_pressed
+                        && hovered == Some(menu_layout::PauseButton::MainMenu))
+                {
+                    self.return_to_title();
+                } else if input.just_pressed(Key::R)
+                    || (input.mouse_left_pressed
+                        && hovered == Some(menu_layout::PauseButton::Restart))
+                {
+                    let clicked = input.mouse_left_pressed;
+                    self.reset_match();
+                    if clicked {
+                        self.suppress_lmb_until_release = input.mouse_left_down;
+                        self.apply_resume_fire_guard(0.15);
+                    }
+                } else if pause_key
+                    || input.just_pressed(Key::Enter)
+                    || (input.mouse_left_pressed
+                        && hovered == Some(menu_layout::PauseButton::Resume))
+                {
+                    self.game_phase = GamePhase::Playing;
+                    self.hovered_menu_btn = None;
+                    self.suppress_lmb_until_release = input.mouse_left_down;
+                    self.apply_resume_fire_guard(0.15);
+                }
             }
             self.smooth_mouse_delta = Vec2::ZERO;
             self.kb_look_ramp = 0.0;
@@ -525,17 +564,44 @@ impl Simulation {
                     || input.primary_fire_pressed()
                     || input.just_pressed(Key::Space)
                 {
-                    self.game_phase = GamePhase::Playing;
+                    let clicked = input.mouse_left_pressed;
+                    let seed = self.world.seed;
+                    let ovr = self.map_overrides;
+                    self.rebuild_map(seed, ovr, GamePhase::Playing);
+                    if clicked {
+                        self.suppress_lmb_until_release = input.mouse_left_down;
+                        self.apply_resume_fire_guard(0.15);
+                    }
+                    return (Vec::new(), self.build_engine_audio_state());
                 }
             }
             GamePhase::Paused => {}
             GamePhase::Victory | GamePhase::Defeat => {
-                if input.just_pressed(Key::R)
-                    || input.just_pressed(Key::Enter)
-                    || input.primary_fire_pressed()
+                let layout = menu_layout::EndgameLayout::from_screen(
+                    input.window_width as f32,
+                    input.window_height as f32,
+                );
+                let hovered = layout.hit_test(layout.to_logical(input.mouse_pos));
+                self.hovered_menu_btn = hovered.map(|b| b as u8);
+                if input.just_pressed(Key::M)
+                    || esc_key
+                    || (input.mouse_left_pressed
+                        && hovered == Some(menu_layout::EndgameButton::MainMenu))
                 {
+                    self.return_to_title();
+                    return (Vec::new(), self.build_engine_audio_state());
+                } else if input.just_pressed(Key::R)
+                    || input.just_pressed(Key::Enter)
+                    || (input.mouse_left_pressed
+                        && hovered == Some(menu_layout::EndgameButton::Rematch))
+                {
+                    let clicked = input.mouse_left_pressed;
                     self.reset_match();
-                    return (sounds, self.build_engine_audio_state());
+                    if clicked {
+                        self.suppress_lmb_until_release = input.mouse_left_down;
+                        self.apply_resume_fire_guard(0.15);
+                    }
+                    return (Vec::new(), self.build_engine_audio_state());
                 }
             }
             GamePhase::Respawn => {
@@ -3078,6 +3144,14 @@ impl Simulation {
         hud.hangar_mouths = [None, None];
         hud.is_indoor_base = self.world.arch.is_indoor_base;
         hud.hovered_spawn_id = None;
+        hud.hovered_menu_btn = if matches!(
+            self.game_phase,
+            GamePhase::Paused | GamePhase::Victory | GamePhase::Defeat
+        ) {
+            self.hovered_menu_btn
+        } else {
+            None
+        };
         hud.orbital_spawn_available = false;
         hud.respawn_cp_count = self.world.command_posts.len().min(MAX_CPS);
         hud.respawn_corridor_count = self.world.map.corridor_count.min(MAX_CORRIDORS);
@@ -7523,7 +7597,7 @@ mod tests {
             assert_eq!(sim.world.projectiles.len(), proj_before);
         }
 
-        // Click-to-resume (held across multiple frames) must NEVER fire a stray infantry shot
+        // Click-to-resume on the RESUME button (held across multiple frames) must NEVER fire a stray infantry shot
         let mut pause_in = InputState::default();
         pause_in.set_key(Key::P, true);
         sim.step(1.0 / 60.0, &pause_in);
@@ -7531,7 +7605,13 @@ mod tests {
         sim.world.player_mut().fire_cooldown = 0.0;
         let heat_before = sim.world.player().weapon_heat;
 
-        let mut click = InputState::default();
+        let pause_layout = menu_layout::PauseMenuLayout::from_screen(1280.0, 720.0);
+        let mut click = InputState {
+            window_width: 1280,
+            window_height: 720,
+            mouse_pos: pause_layout.button_center_px(menu_layout::PauseButton::Resume),
+            ..InputState::default()
+        };
         click.set_mouse_left(true);
         let (ev0, eng0) = sim.step(1.0 / 60.0, &click);
         assert_eq!(sim.game_phase, GamePhase::Playing);
@@ -7581,7 +7661,12 @@ mod tests {
         assert_eq!(sim.game_phase, GamePhase::Paused);
         assert!(eng_ship_paused.muted);
 
-        let mut ship_click = InputState::default();
+        let mut ship_click = InputState {
+            window_width: 1280,
+            window_height: 720,
+            mouse_pos: pause_layout.button_center_px(menu_layout::PauseButton::Resume),
+            ..InputState::default()
+        };
         ship_click.set_mouse_left(true);
         sim.step(1.0 / 60.0, &ship_click);
         assert_eq!(sim.game_phase, GamePhase::Playing);
@@ -8629,8 +8714,10 @@ mod tests {
                 .map(|t| t.health + t.shield)
                 .collect();
 
-            // Step 20 seconds of autonomous combined-arms warfare (1200 ticks at 60 Hz)
-            for _ in 0..1200 {
+            // Step 45 seconds of autonomous combined-arms warfare (2700 ticks at 60 Hz)
+            // so CP-anchored starting squads have realistic march time across up to 400+ m gaps
+            // from their owned starting Command Posts to mid-field neutral CPs.
+            for _ in 0..2700 {
                 // Keep idle test player out of ticket skew during autonomous AI audit
                 sim.world.player_mut().spawn_invuln_timer = 1.0;
                 sim.step(1.0 / 60.0, &idle);
@@ -13374,6 +13461,415 @@ mod tests {
                 let meshes = crate::procgen::build_all_meshes(&sim_ref.world.map);
                 let mut renderer = crate::render::Renderer::new(1920, 1080, true).unwrap();
                 renderer.upload_meshes(&meshes);
+                renderer.render_to_png(snap, &dir_path.join(name)).unwrap();
+            }
+        }
+    }
+
+    #[test]
+    fn pause_and_endgame_main_menu_navigation_hotkeys_and_button_clicks_work() {
+        use crate::terrain_math::{BiomeId, BuildingDensity, MapArchetype, MapSize, WeatherKind};
+        let custom_ovr = MapOverrides {
+            biome: Some(BiomeId::CryoTundra),
+            archetype: Some(MapArchetype::CalderaBasin),
+            building_density: Some(BuildingDensity::Outdoor),
+            map_size: Some(MapSize::Large),
+            weather: Some(WeatherKind::Blizzard),
+            ..MapOverrides::default()
+        };
+        let mut sim = Simulation::new_with_overrides(731, custom_ovr);
+        sim.look_sensitivity = 1.6;
+        sim.sens_step = 6;
+        sim.invert_flight_pitch = true;
+        sim.show_telemetry = true;
+
+        // Deploy into Playing, dirty state, pause, then press [M] -> Title
+        sim.game_phase = GamePhase::Playing;
+        sim.map_expanded = true;
+        sim.selected_spawn_cp = 2;
+        sim.player_score = 450;
+        sim.vanguard_tickets = 92;
+        sim.control_alert_text = "TEST ALERT";
+        sim.control_alert_timer = 2.0;
+
+        let mut pause = InputState::default();
+        pause.set_key(Key::P, true);
+        sim.step(1.0 / 60.0, &pause);
+        assert_eq!(sim.game_phase, GamePhase::Paused);
+        assert!(!sim.map_expanded);
+
+        // Clicking outside all Pause buttons does NOT accidentally unpause
+        let mut stray_click = InputState {
+            window_width: 2560,
+            window_height: 1440,
+            mouse_pos: Vec2::new(20.0, 20.0),
+            ..InputState::default()
+        };
+        stray_click.set_mouse_left(true);
+        sim.step(1.0 / 60.0, &stray_click);
+        assert_eq!(sim.game_phase, GamePhase::Paused);
+        assert_eq!(sim.hovered_menu_btn, None);
+
+        // [M] hotkey in Paused -> Title preserving seed, overrides & user preferences
+        let mut press_m = InputState::default();
+        press_m.set_key(Key::M, true);
+        let (cues, eng) = sim.step(1.0 / 60.0, &press_m);
+        assert_eq!(sim.game_phase, GamePhase::Title);
+        assert!(cues.is_empty());
+        assert!(eng.muted, "Title phase must mute continuous combat audio");
+        assert!(!sim.cursor_locked);
+        assert!(!sim.map_expanded);
+        assert_eq!(sim.selected_spawn_cp, 0);
+        assert_eq!(sim.player_score, 0);
+        assert_eq!(sim.vanguard_tickets, INITIAL_TICKETS);
+        assert_eq!(sim.dominion_tickets, INITIAL_TICKETS);
+        assert_eq!(sim.control_alert_timer, 0.0);
+        assert_eq!(sim.world.seed, 731);
+        assert_eq!(sim.world.map.biome, BiomeId::CryoTundra);
+        assert_eq!(sim.world.map.archetype, MapArchetype::CalderaBasin);
+        assert_eq!(sim.world.map.building_density, BuildingDensity::Outdoor);
+        assert_eq!(sim.world.map.map_size, MapSize::Large);
+        assert_eq!(sim.world.map.weather, WeatherKind::Blizzard);
+        assert!((sim.look_sensitivity - 1.6).abs() < 1e-4);
+        assert!(sim.invert_flight_pitch);
+        assert!(sim.show_telemetry);
+
+        // Mouse hover + click on Pause MAIN MENU button at Retina 2560x1440
+        sim.game_phase = GamePhase::Paused;
+        let pl = menu_layout::PauseMenuLayout::from_screen(2560.0, 1440.0);
+        let hover_menu = InputState {
+            window_width: 2560,
+            window_height: 1440,
+            mouse_pos: pl.button_center_px(menu_layout::PauseButton::MainMenu),
+            ..InputState::default()
+        };
+        sim.step(1.0 / 60.0, &hover_menu);
+        assert_eq!(
+            sim.hovered_menu_btn,
+            Some(menu_layout::PauseButton::MainMenu as u8)
+        );
+        let mut click_menu = hover_menu;
+        click_menu.set_mouse_left(true);
+        let (_, eng_title) = sim.step(1.0 / 60.0, &click_menu);
+        assert_eq!(sim.game_phase, GamePhase::Title);
+        assert!(eng_title.muted);
+        assert_eq!(sim.world.seed, 731);
+
+        // Mouse click on Pause RESTART MATCH button -> Playing with incremented seed & click fire guard
+        sim.game_phase = GamePhase::Paused;
+        let pre_seed = sim.world.seed;
+        let mut click_restart = InputState {
+            window_width: 2560,
+            window_height: 1440,
+            mouse_pos: pl.button_center_px(menu_layout::PauseButton::Restart),
+            ..InputState::default()
+        };
+        click_restart.set_mouse_left(true);
+        sim.step(1.0 / 60.0, &click_restart);
+        assert_eq!(sim.game_phase, GamePhase::Playing);
+        assert_eq!(sim.world.seed, pre_seed.wrapping_add(1));
+        assert!(sim.world.player().fire_cooldown >= 0.14);
+
+        // End-of-Match (Victory AND Defeat): [M], [Esc], click MAIN MENU -> Title; [Enter], [R], click REMATCH -> Playing
+        let el = menu_layout::EndgameLayout::from_screen(2560.0, 1440.0);
+        for end_phase in [GamePhase::Victory, GamePhase::Defeat] {
+            // Clicking outside buttons stays in endgame
+            sim.game_phase = end_phase;
+            let mut dead_click = InputState {
+                window_width: 2560,
+                window_height: 1440,
+                mouse_pos: Vec2::new(16.0, 16.0),
+                ..InputState::default()
+            };
+            dead_click.set_mouse_left(true);
+            sim.step(1.0 / 60.0, &dead_click);
+            assert_eq!(sim.game_phase, end_phase);
+
+            // [M] -> Title
+            sim.game_phase = end_phase;
+            let seed_keep = sim.world.seed;
+            let mut k_m = InputState::default();
+            k_m.set_key(Key::M, true);
+            let (_, eng_m) = sim.step(1.0 / 60.0, &k_m);
+            assert_eq!(sim.game_phase, GamePhase::Title);
+            assert!(eng_m.muted);
+            assert_eq!(sim.world.seed, seed_keep);
+
+            // [Esc] -> Title
+            sim.game_phase = end_phase;
+            let mut k_esc = InputState::default();
+            k_esc.set_key(Key::Escape, true);
+            sim.step(1.0 / 60.0, &k_esc);
+            assert_eq!(sim.game_phase, GamePhase::Title);
+
+            // Hover & click MAIN MENU button -> Title
+            sim.game_phase = end_phase;
+            let hov_end_menu = InputState {
+                window_width: 2560,
+                window_height: 1440,
+                mouse_pos: el.button_center_px(menu_layout::EndgameButton::MainMenu),
+                ..InputState::default()
+            };
+            sim.step(1.0 / 60.0, &hov_end_menu);
+            assert_eq!(
+                sim.hovered_menu_btn,
+                Some(menu_layout::EndgameButton::MainMenu as u8)
+            );
+            let mut clk_end_menu = hov_end_menu;
+            clk_end_menu.set_mouse_left(true);
+            sim.step(1.0 / 60.0, &clk_end_menu);
+            assert_eq!(sim.game_phase, GamePhase::Title);
+
+            // [Enter] -> fresh Rematch
+            sim.game_phase = end_phase;
+            let s0 = sim.world.seed;
+            let mut k_ent = InputState::default();
+            k_ent.set_key(Key::Enter, true);
+            sim.step(1.0 / 60.0, &k_ent);
+            assert_eq!(sim.game_phase, GamePhase::Playing);
+            assert_eq!(sim.world.seed, s0.wrapping_add(1));
+
+            // [R] -> fresh Rematch
+            sim.game_phase = end_phase;
+            let s1 = sim.world.seed;
+            let mut k_r = InputState::default();
+            k_r.set_key(Key::R, true);
+            sim.step(1.0 / 60.0, &k_r);
+            assert_eq!(sim.game_phase, GamePhase::Playing);
+            assert_eq!(sim.world.seed, s1.wrapping_add(1));
+
+            // Hover & click REMATCH button -> fresh Rematch with click fire guard
+            sim.game_phase = end_phase;
+            let s2 = sim.world.seed;
+            let hov_rem = InputState {
+                window_width: 2560,
+                window_height: 1440,
+                mouse_pos: el.button_center_px(menu_layout::EndgameButton::Rematch),
+                ..InputState::default()
+            };
+            sim.step(1.0 / 60.0, &hov_rem);
+            assert_eq!(
+                sim.hovered_menu_btn,
+                Some(menu_layout::EndgameButton::Rematch as u8)
+            );
+            let mut clk_rem = hov_rem;
+            clk_rem.set_mouse_left(true);
+            sim.step(1.0 / 60.0, &clk_rem);
+            assert_eq!(sim.game_phase, GamePhase::Playing);
+            assert_eq!(sim.world.seed, s2.wrapping_add(1));
+            assert!(sim.world.player().fire_cooldown >= 0.14);
+        }
+    }
+
+    #[test]
+    fn title_deploy_resets_match_cleanly_with_fresh_cp_anchored_ai_spawns() {
+        use crate::terrain_math::{
+            BiomeId, BuildingDensity, IndoorLayoutKind, MapArchetype, MapSize, WeatherKind,
+        };
+        let configs = [
+            (
+                42u64,
+                MapOverrides {
+                    biome: Some(BiomeId::CryoTundra),
+                    archetype: Some(MapArchetype::TwinRidges),
+                    building_density: Some(BuildingDensity::Mixed),
+                    map_size: Some(MapSize::Medium),
+                    weather: Some(WeatherKind::Blizzard),
+                    ..MapOverrides::default()
+                },
+                false,
+            ),
+            (
+                909u64,
+                MapOverrides {
+                    building_density: Some(BuildingDensity::Indoor),
+                    indoor_layout: Some(IndoorLayoutKind::RingComplex),
+                    map_size: Some(MapSize::Medium),
+                    ..MapOverrides::default()
+                },
+                true,
+            ),
+        ];
+
+        for (seed, ovr, click_deploy) in configs {
+            let mut sim = Simulation::new_with_overrides(seed, ovr);
+            assert_eq!(sim.game_phase, GamePhase::Title);
+            let preview_biome = sim.world.map.biome;
+            let preview_arch = sim.world.map.archetype;
+            let preview_dens = sim.world.map.building_density;
+            let preview_size = sim.world.map.map_size;
+            let preview_weather = sim.world.map.weather;
+            let preview_layout = sim.world.map.indoor_layout;
+
+            // Advance live Title screen preview for 12 seconds (720 ticks) so AIs run away & fight
+            let idle = InputState::default();
+            for _ in 0..720 {
+                sim.step(1.0 / 60.0, &idle);
+            }
+            assert_eq!(sim.game_phase, GamePhase::Title);
+            assert!(sim.time >= 11.9);
+
+            // Confirm preview AIs actually marched far away from their owned CPs during Title
+            let max_preview_dist = sim
+                .world
+                .troopers
+                .iter()
+                .filter(|t| !t.is_player && t.alive && t.cruiser_home.is_none())
+                .map(|t| {
+                    sim.world
+                        .command_posts
+                        .iter()
+                        .filter(|cp| cp.spec.initial_faction == t.faction)
+                        .map(|cp| (t.position - cp.position).xz().length())
+                        .fold(f32::INFINITY, f32::min)
+                })
+                .fold(0.0f32, f32::max);
+            assert!(
+                max_preview_dist > 25.0,
+                "seed {seed}: preview battle on Title must advance AIs away from home CPs (max={max_preview_dist:.1}m)"
+            );
+
+            // Deploy from Title -> Playing (Enter or Click)
+            let mut deploy = InputState::default();
+            if click_deploy {
+                deploy.set_mouse_left(true);
+            } else {
+                deploy.set_key(Key::Enter, true);
+            }
+            let (cues, eng) = sim.step(1.0 / 60.0, &deploy);
+            assert_eq!(sim.game_phase, GamePhase::Playing);
+            assert!(cues.is_empty());
+            assert!(!eng.muted);
+
+            // Exact previewed seed & map config preserved; match state freshly reset
+            assert_eq!(sim.world.seed, seed);
+            assert_eq!(sim.world.map.biome, preview_biome);
+            assert_eq!(sim.world.map.archetype, preview_arch);
+            assert_eq!(sim.world.map.building_density, preview_dens);
+            assert_eq!(sim.world.map.map_size, preview_size);
+            assert_eq!(sim.world.map.weather, preview_weather);
+            assert_eq!(sim.world.map.indoor_layout, preview_layout);
+            assert_eq!(sim.vanguard_tickets, INITIAL_TICKETS);
+            assert_eq!(sim.dominion_tickets, INITIAL_TICKETS);
+            assert_eq!(sim.player_score, 0);
+            assert_eq!(sim.time, 0.0);
+
+            for cp in &sim.world.command_posts {
+                assert_eq!(cp.owner, cp.spec.initial_faction);
+            }
+
+            // Every alive ground AI trooper starts freshly within <= 16m of one of its faction's
+            // owned starting Command Posts with zero structure overlap!
+            let mut ground_ai_count = 0usize;
+            let mut marine_count = 0usize;
+            let mut cp_spawn_hits = vec![0usize; sim.world.command_posts.len()];
+            for (ti, t) in sim.world.troopers.iter().enumerate() {
+                if t.is_player {
+                    continue;
+                }
+                if t.cruiser_home.is_some() {
+                    marine_count += 1;
+                    assert!(t.alive);
+                    continue;
+                }
+                ground_ai_count += 1;
+                assert!(
+                    t.alive,
+                    "seed {seed}: ground AI trooper {ti} must start alive"
+                );
+                assert!(
+                    !sim.world.overlaps_any_structure(t.position, 0.35, 1.85),
+                    "seed {seed}: ground AI trooper {ti} overlaps structure at {:?}",
+                    t.position
+                );
+                let mut best_cp = None;
+                let mut best_d = f32::INFINITY;
+                for (ci, cp) in sim.world.command_posts.iter().enumerate() {
+                    if cp.owner == t.faction {
+                        let d = (t.position - cp.position).xz().length();
+                        if d < best_d {
+                            best_d = d;
+                            best_cp = Some(ci);
+                        }
+                    }
+                }
+                let ci = best_cp.expect("faction must own at least one starting CP");
+                cp_spawn_hits[ci] += 1;
+                assert!(
+                    best_d <= 16.0,
+                    "seed {seed}: ground AI trooper {ti} ({:?}) spawned {:.1}m from nearest owned CP (expected <= 16m)",
+                    t.faction,
+                    best_d
+                );
+            }
+            assert!(ground_ai_count >= 28);
+            assert_eq!(marine_count, 6);
+            // Verify every faction-owned starting CP received troopers (round-robin distribution)
+            for (ci, cp) in sim.world.command_posts.iter().enumerate() {
+                if cp.owner != Faction::Neutral {
+                    assert!(
+                        cp_spawn_hits[ci] > 0,
+                        "seed {seed}: owned starting CP {ci} ({:?}) must receive initial AI troopers",
+                        cp.owner
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn prd030_visual_verification_pause_and_endgame_overlays() {
+        let tel = TelemetrySnapshot::default();
+        let idle = InputState::default();
+        let out_dir = std::env::var("PRD030_CAPTURE_DIR").ok();
+
+        let mut sim = Simulation::new(42);
+        sim.game_phase = GamePhase::Playing;
+        for _ in 0..90 {
+            sim.step(1.0 / 60.0, &idle);
+        }
+        sim.vanguard_tickets = 124;
+        sim.dominion_tickets = 98;
+        sim.player_kills = 11;
+        sim.player_captures = 3;
+        sim.player_subsystems_destroyed = 2;
+
+        // 1. Pause Menu with MAIN MENU hovered
+        sim.game_phase = GamePhase::Paused;
+        sim.hovered_menu_btn = Some(menu_layout::PauseButton::MainMenu as u8);
+        let snap_pause = sim.build_snapshot(&tel, 16.0 / 9.0);
+        assert_eq!(snap_pause.hud.game_phase, GamePhase::Paused);
+        assert_eq!(
+            snap_pause.hud.hovered_menu_btn,
+            Some(menu_layout::PauseButton::MainMenu as u8)
+        );
+
+        // 2. Victory End Screen with REMATCH hovered
+        sim.game_phase = GamePhase::Victory;
+        sim.dominion_tickets = 0;
+        sim.hovered_menu_btn = Some(menu_layout::EndgameButton::Rematch as u8);
+        let snap_victory = sim.build_snapshot(&tel, 16.0 / 9.0);
+        assert_eq!(snap_victory.hud.game_phase, GamePhase::Victory);
+
+        // 3. Defeat End Screen with MAIN MENU hovered
+        sim.game_phase = GamePhase::Defeat;
+        sim.vanguard_tickets = 0;
+        sim.dominion_tickets = 47;
+        sim.hovered_menu_btn = Some(menu_layout::EndgameButton::MainMenu as u8);
+        let snap_defeat = sim.build_snapshot(&tel, 16.0 / 9.0);
+        assert_eq!(snap_defeat.hud.game_phase, GamePhase::Defeat);
+
+        if let Some(dir) = out_dir {
+            let dir_path = std::path::Path::new(&dir);
+            let _ = std::fs::create_dir_all(dir_path);
+            let meshes = crate::procgen::build_all_meshes(&sim.world.map);
+            let mut renderer = crate::render::Renderer::new(1920, 1080, true).unwrap();
+            renderer.upload_meshes(&meshes);
+            for (name, snap) in [
+                ("01_pause_menu_hover_main_menu.png", &snap_pause),
+                ("02_victory_endscreen_hover_rematch.png", &snap_victory),
+                ("03_defeat_endscreen_hover_main_menu.png", &snap_defeat),
+            ] {
                 renderer.render_to_png(snap, &dir_path.join(name)).unwrap();
             }
         }
