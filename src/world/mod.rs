@@ -1,9 +1,13 @@
+pub mod architecture;
 pub mod entities;
 
 use crate::math::{Aabb, PI, Quat, Rng, TAU, Vec2, Vec3, clamp};
 use crate::terrain_math::{AsteroidPattern, MapOverrides, MapSpec};
 use crate::types::{Faction, InfantryClass, MeshId};
 
+pub use architecture::{
+    ArchBox, ArchBoxKind, ArchitectureWorld, BuildingInstance, NavGraph, NavNode,
+};
 pub use entities::*;
 
 /// Giant curved planet backdrop centered beneath the sculpted terrain apron.
@@ -16,6 +20,7 @@ pub struct World {
     pub map: MapSpec,
     pub command_posts: Vec<CommandPostState>,
     pub landing_pads: Vec<LandingPadState>,
+    pub arch: ArchitectureWorld,
     pub structures: Vec<StructureProp>,
     pub clouds: Vec<CloudBank>,
     pub asteroids: Vec<AsteroidProp>,
@@ -67,7 +72,8 @@ impl World {
             });
         }
 
-        let structures = build_fortifications(&map, &command_posts, &mut rng_props);
+        let arch = architecture::build_architecture(&map, &mut rng_props);
+        let structures = build_fortifications(&map, &command_posts, &arch, &mut rng_props);
         let clouds = build_cloud_deck(&map, &mut rng_props);
         let capital_ships = vec![
             CapitalShip::new(
@@ -92,6 +98,7 @@ impl World {
             map,
             command_posts,
             landing_pads,
+            arch,
             structures,
             clouds,
             asteroids,
@@ -388,7 +395,7 @@ impl World {
         Vec3::new(x, self.ground_support_y(x, z), z)
     }
 
-    /// Returns `true` if a standing trooper cylinder at `pos` overlaps any solid `StructureProp` AABB.
+    /// Returns `true` if a cylinder at `pos` overlaps any solid `StructureProp` or architectural wall.
     #[inline(never)]
     pub fn overlaps_any_structure(&self, pos: Vec3, pad: f32, height: f32) -> bool {
         for prop in &self.structures {
@@ -406,7 +413,7 @@ impl World {
                 return true;
             }
         }
-        false
+        self.arch.overlaps_solid(pos, pad, height)
     }
 
     #[inline(never)]
@@ -544,7 +551,7 @@ impl World {
         resolved
     }
 
-    /// Fast slab ray-vs-AABB + midpoint terrain crest visibility test between `a` and `b`.
+    /// Fast slab ray-vs-AABB + local-OBB architecture + midpoint terrain crest visibility test.
     #[inline(never)]
     pub fn has_line_of_sight(&self, a: Vec3, b: Vec3) -> bool {
         let delta = b - a;
@@ -555,6 +562,9 @@ impl World {
         let dir = delta / dist;
 
         if a.y < 320.0 || b.y < 320.0 {
+            if self.arch.raycast(a, dir, dist - 0.05, false).is_some() {
+                return false;
+            }
             for prop in &self.structures {
                 if !prop.blocks_movement || (prop.aabb.max.y - prop.aabb.min.y) < 1.1 {
                     continue;
@@ -579,7 +589,82 @@ impl World {
         true
     }
 
-    /// Ground elevation including flat landing pad decks (`y + 0.8m`).
+    /// Swept segment impact test against all architectural walls/roofs/sills and solid structures.
+    /// Returns the nearest `(hit_point, world_normal)` along segment `[a, b]`.
+    #[inline(never)]
+    pub fn raycast_solid_hit(&self, a: Vec3, b: Vec3) -> Option<(Vec3, Vec3)> {
+        let delta = b - a;
+        let dist = delta.length();
+        if dist < 1e-5 {
+            return None;
+        }
+        let dir = delta / dist;
+        let mut best_t = dist;
+        let mut best_n = Vec3::Y;
+        let mut hit = false;
+
+        if let Some((t, n)) = self.arch.raycast(a, dir, best_t, true) {
+            best_t = t;
+            best_n = n;
+            hit = true;
+        }
+        for prop in &self.structures {
+            if !prop.blocks_movement {
+                continue;
+            }
+            if let Some((t, n)) =
+                architecture::ray_aabb_with_normal(prop.aabb.min, prop.aabb.max, a, dir, best_t)
+                && t <= best_t
+            {
+                best_t = t;
+                best_n = n;
+                hit = true;
+            }
+        }
+        hit.then_some((a + dir * best_t, best_n))
+    }
+
+    /// Spring-arm camera occlusion pullback fraction in `[0.12..1.0]` from `pivot` to `desired_eye`.
+    #[inline(never)]
+    pub fn raycast_camera_fraction(&self, pivot: Vec3, desired_eye: Vec3) -> f32 {
+        let delta = desired_eye - pivot;
+        let dist = delta.length();
+        if dist < 0.25 {
+            return 1.0;
+        }
+        let dir = delta / dist;
+        let mut best_t = dist;
+        let mut hit = false;
+
+        if let Some((t, _)) = self.arch.raycast(pivot, dir, best_t, false) {
+            best_t = t;
+            hit = true;
+        }
+        for prop in &self.structures {
+            if !prop.blocks_movement || (prop.aabb.max.y - prop.aabb.min.y) < 1.8 {
+                continue;
+            }
+            if let Some(t) = prop.aabb.ray_intersect(pivot, dir, best_t)
+                && t < best_t
+            {
+                best_t = t;
+                hit = true;
+            }
+        }
+        if hit {
+            clamp((best_t - 0.36).max(0.42) / dist, 0.12, 1.0)
+        } else {
+            1.0
+        }
+    }
+
+    /// Lowest architectural ceiling underside directly above `pos`, if sheltered indoors.
+    #[inline]
+    pub fn ceiling_limit_y(&self, pos: Vec3, radius: f32) -> Option<f32> {
+        self.arch.ceiling_limit_y(pos, radius)
+    }
+
+    /// Ground elevation including flat landing pad decks (`y + 0.8m`) and single-level interior floors.
     pub fn ground_support_y(&self, x: f32, z: f32) -> f32 {
         let mut h = self.map.terrain_height(x, z);
         for pad in &self.landing_pads {
@@ -588,6 +673,9 @@ impl World {
             if dx * dx + dz * dz <= (pad.spec.radius * 0.92).powi(2) {
                 h = h.max(pad.position.y + 0.8);
             }
+        }
+        if let Some(floor_y) = self.arch.ground_floor_y(x, z) {
+            h = h.max(floor_y);
         }
         h
     }
@@ -604,45 +692,47 @@ impl World {
         (self.ground_support_y(pos.x, pos.z), None)
     }
 
-    /// Resolves horizontal AABB overlap against tactical fortifications (bunkers, towers, barricades).
+    /// Resolves horizontal AABB & rotated-OBB overlap against fortifications and indoor architecture.
     pub fn resolve_structure_collision(&self, pos: Vec3, radius: f32, height: f32) -> Vec3 {
         let mut out = pos;
-        for prop in &self.structures {
-            if !prop.blocks_movement {
-                continue;
-            }
-            if out.y > prop.aabb.max.y || out.y + height < prop.aabb.min.y {
-                continue;
-            }
-            let closest_x = clamp(out.x, prop.aabb.min.x, prop.aabb.max.x);
-            let closest_z = clamp(out.z, prop.aabb.min.z, prop.aabb.max.z);
-            let dx = out.x - closest_x;
-            let dz = out.z - closest_z;
-            let dist_sq = dx * dx + dz * dz;
-            if dist_sq < radius * radius {
-                if dist_sq > 1e-6 {
-                    let dist = dist_sq.sqrt();
-                    let push = radius - dist;
-                    out.x += (dx / dist) * push;
-                    out.z += (dz / dist) * push;
-                } else {
-                    // Inside box: push out along nearest horizontal face
-                    let left = (out.x - prop.aabb.min.x).abs();
-                    let right = (prop.aabb.max.x - out.x).abs();
-                    let back = (out.z - prop.aabb.min.z).abs();
-                    let front = (prop.aabb.max.z - out.z).abs();
-                    let min_pen = left.min(right).min(back).min(front);
-                    if (min_pen - left).abs() < 1e-4 {
-                        out.x = prop.aabb.min.x - radius;
-                    } else if (min_pen - right).abs() < 1e-4 {
-                        out.x = prop.aabb.max.x + radius;
-                    } else if (min_pen - back).abs() < 1e-4 {
-                        out.z = prop.aabb.min.z - radius;
+        for _ in 0..2 {
+            for prop in &self.structures {
+                if !prop.blocks_movement {
+                    continue;
+                }
+                if out.y > prop.aabb.max.y || out.y + height < prop.aabb.min.y {
+                    continue;
+                }
+                let closest_x = clamp(out.x, prop.aabb.min.x, prop.aabb.max.x);
+                let closest_z = clamp(out.z, prop.aabb.min.z, prop.aabb.max.z);
+                let dx = out.x - closest_x;
+                let dz = out.z - closest_z;
+                let dist_sq = dx * dx + dz * dz;
+                if dist_sq < radius * radius {
+                    if dist_sq > 1e-6 {
+                        let dist = dist_sq.sqrt();
+                        let push = radius - dist;
+                        out.x += (dx / dist) * push;
+                        out.z += (dz / dist) * push;
                     } else {
-                        out.z = prop.aabb.max.z + radius;
+                        let left = (out.x - prop.aabb.min.x).abs();
+                        let right = (prop.aabb.max.x - out.x).abs();
+                        let back = (out.z - prop.aabb.min.z).abs();
+                        let front = (prop.aabb.max.z - out.z).abs();
+                        let min_pen = left.min(right).min(back).min(front);
+                        if (min_pen - left).abs() < 1e-4 {
+                            out.x = prop.aabb.min.x - radius;
+                        } else if (min_pen - right).abs() < 1e-4 {
+                            out.x = prop.aabb.max.x + radius;
+                        } else if (min_pen - back).abs() < 1e-4 {
+                            out.z = prop.aabb.min.z - radius;
+                        } else {
+                            out.z = prop.aabb.max.z + radius;
+                        }
                     }
                 }
             }
+            out = self.arch.resolve_collision(out, radius, height);
         }
         out
     }
@@ -855,9 +945,11 @@ pub fn push_explosion(
 }
 
 // Structure kinds: 0 = Bunker, 1 = Tower, 2 = Barricade.
+#[allow(clippy::too_many_arguments)]
 #[inline(never)]
 fn push_struct(
     map: &MapSpec,
+    arch: &ArchitectureWorld,
     out: &mut Vec<StructureProp>,
     kind: u8,
     x: f32,
@@ -865,8 +957,16 @@ fn push_struct(
     yaw: f32,
     tint: &[f32; 4],
 ) {
-    // Reject placements colliding with any landing pad apron or inner CP capture plinth
+    // Reject placements colliding with any landing pad apron, inner CP plinth, or walk-in building
     let pad_margin = if kind == 2 { 5.0 } else { 10.0 };
+    let arch_margin = match kind {
+        0 => 8.5,
+        1 => 5.5,
+        _ => 3.5,
+    };
+    if arch.overlaps_footprint(x, z, arch_margin) {
+        return;
+    }
     for pad in &map.landing_pads {
         let d = ((x - pad.x).powi(2) + (z - pad.z).powi(2)).sqrt();
         if d < pad.radius + pad_margin {
@@ -933,29 +1033,19 @@ fn push_struct(
 fn build_fortifications(
     map: &MapSpec,
     command_posts: &[CommandPostState],
+    arch: &ArchitectureWorld,
     rng: &mut Rng,
 ) -> Vec<StructureProp> {
     type FortEntry = (u8, f32, f32, f32);
-    const CITADEL: [FortEntry; 6] = [
-        (0, -34.0, -30.0, -0.78),
-        (0, 34.0, -30.0, 0.78),
-        (0, -34.0, 30.0, -2.35),
-        (0, 34.0, 30.0, 2.35),
-        (1, -44.0, 0.0, 0.0),
-        (1, 44.0, 0.0, PI),
-    ];
-    const BASE: [FortEntry; 5] = [
-        (0, -34.0, 30.0, -0.25),
-        (0, 34.0, 30.0, 0.25),
+    // Frontline & CP 2 solid bunkers are upgraded to walk-in indoor buildings in `arch`;
+    // keep perimeter watchtowers and rear home-base command bunkers for silhouette & defense.
+    const CITADEL: [FortEntry; 2] = [(1, -48.0, 0.0, 0.0), (1, 48.0, 0.0, PI)];
+    const BASE: [FortEntry; 3] = [
         (0, 0.0, -38.0, 0.0),
-        (1, -44.0, 6.0, 0.0),
-        (1, 44.0, 6.0, 0.0),
+        (1, -46.0, 6.0, 0.0),
+        (1, 46.0, 6.0, 0.0),
     ];
-    const FLANK: [FortEntry; 3] = [
-        (0, 26.0, -20.0, -0.35),
-        (0, 26.0, 20.0, 0.35),
-        (1, -30.0, 0.0, 0.0),
-    ];
+    const FLANK: [FortEntry; 1] = [(1, -32.0, 0.0, 0.0)];
     const PERIM_ANGLES: [f32; 4] = [0.65, -0.65, 2.25, -2.25];
 
     let mut props = Vec::with_capacity(128);
@@ -985,7 +1075,16 @@ fn build_fortifications(
         };
         for &(k, ox, oz, dyaw) in layout {
             let (rx, rz) = rot_offset(ox, oz, frame_yaw);
-            push_struct(map, &mut props, k, cx + rx, cz + rz, yaw_base + dyaw, &tint);
+            push_struct(
+                map,
+                arch,
+                &mut props,
+                k,
+                cx + rx,
+                cz + rz,
+                yaw_base + dyaw,
+                &tint,
+            );
         }
         if cp.spec.id == 2 {
             for k in 0..6 {
@@ -993,10 +1092,11 @@ fn build_fortifications(
                 let (sa, ca) = a.sin_cos();
                 push_struct(
                     map,
+                    arch,
                     &mut props,
                     2,
-                    cx + ca * 21.0,
-                    cz + sa * 21.0,
+                    cx + ca * 19.5,
+                    cz + sa * 19.5,
                     -a + PI * 0.5,
                     &tint,
                 );
@@ -1013,6 +1113,7 @@ fn build_fortifications(
                 let (sa, ca) = a.sin_cos();
                 push_struct(
                     map,
+                    arch,
                     &mut props,
                     2,
                     cx + ca * ring_r,
@@ -1050,6 +1151,7 @@ fn build_fortifications(
             let p1 = base_pt + perp * (side * near_lat);
             push_struct(
                 map,
+                arch,
                 &mut props,
                 2,
                 p1.x,
@@ -1060,6 +1162,7 @@ fn build_fortifications(
             let p2 = c.a.lerp(c.b, (t + 0.04).min(0.84)) - perp * (side * far_lat);
             push_struct(
                 map,
+                arch,
                 &mut props,
                 2,
                 p2.x,
@@ -1067,22 +1170,6 @@ fn build_fortifications(
                 dir_yaw - side * 0.18,
                 &valley_tint,
             );
-        }
-
-        if is_main {
-            let mid = c.a.lerp(c.b, 0.50);
-            for &side in &[-1.0f32, 1.0] {
-                let bp = mid + perp * (side * 38.0);
-                push_struct(
-                    map,
-                    &mut props,
-                    0,
-                    bp.x,
-                    bp.y,
-                    dir_yaw + side * 0.32,
-                    &valley_tint,
-                );
-            }
         }
     }
 
@@ -1098,7 +1185,10 @@ fn build_fortifications(
             continue;
         }
         let r = rng.range_f32(3.6, 7.6);
-        if map.min_corridor_dist(x, z) < 14.0 + r || map.terrain_normal(x, z).y < 0.85 {
+        if map.min_corridor_dist(x, z) < 14.0 + r
+            || map.terrain_normal(x, z).y < 0.85
+            || arch.overlaps_footprint(x, z, r + 3.0)
+        {
             continue;
         }
         let near_cp = map

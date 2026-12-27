@@ -278,26 +278,40 @@ pub fn step_projectiles_and_explosions(dt: f32, world: &mut World, state: &mut M
         let next_pos = prev_pos + proj.velocity * dt;
         proj.position = next_pos;
 
-        // 1. Check terrain impact
+        // Precompute nearest solid architectural/fortification hit along [prev_pos, next_pos]
+        // so fast bolts never tunnel through thin interior walls or hit enemies behind cover.
+        let solid_hit = if prev_pos.y < 300.0 || next_pos.y < 300.0 {
+            world.raycast_solid_hit(prev_pos, next_pos)
+        } else {
+            None
+        };
+        let seg_end = solid_hit.map_or(next_pos, |(hp, _)| hp);
+
+        // 1. Check terrain impact (only if terrain is hit before an overhead roof or wall)
         if next_pos.y < 1400.0 {
             let ground_y = world.map.terrain_height(next_pos.x, next_pos.z);
             if next_pos.y <= ground_y {
                 let hit_pos = Vec3::new(next_pos.x, ground_y + 0.35, next_pos.z);
-                if proj.splash_radius > 0.0 {
-                    detonate_splash(
-                        world,
-                        &proj,
-                        hit_pos,
-                        1.0,
-                        proj.splash_radius.max(4.5),
-                        0.65,
-                        proj.owner_is_player || proj.splash_radius >= 6.0,
-                        state,
-                    );
-                } else {
-                    push_exp(&mut world.explosions, &hit_pos, 1.1, &proj.color, 0.22);
+                let solid_earlier = solid_hit.is_some_and(|(hp, _)| {
+                    hp.distance_sq(prev_pos) + 1e-3 < hit_pos.distance_sq(prev_pos)
+                });
+                if !solid_earlier {
+                    if proj.splash_radius > 0.0 {
+                        detonate_splash(
+                            world,
+                            &proj,
+                            hit_pos,
+                            1.0,
+                            proj.splash_radius.max(4.5),
+                            0.65,
+                            proj.owner_is_player || proj.splash_radius >= 6.0,
+                            state,
+                        );
+                    } else {
+                        push_exp(&mut world.explosions, &hit_pos, 1.1, &proj.color, 0.22);
+                    }
+                    continue;
                 }
-                continue;
             }
         }
 
@@ -459,7 +473,7 @@ pub fn step_projectiles_and_explosions(dt: f32, world: &mut World, state: &mut M
                 continue;
             }
             let center = tank.position + Vec3::new(0.0, 1.4, 0.0);
-            if segment_sphere_hit(prev_pos, next_pos, center, 5.2) {
+            if segment_sphere_hit(prev_pos, seg_end, center, 5.2) {
                 let is_player_tank = tank.pilot == PilotKind::Player;
                 let victim_fac = tank.faction;
                 let tank_dmg = proj.effective_damage(center) * proj.armor_multiplier_tank();
@@ -509,8 +523,8 @@ pub fn step_projectiles_and_explosions(dt: f32, world: &mut World, state: &mut M
                 let head = t.position + Vec3::new(0.0, 1.62, 0.0);
                 let chest = t.position + Vec3::new(0.0, 1.05, 0.0);
                 let headshot =
-                    proj.can_headshot() && segment_sphere_hit(prev_pos, next_pos, head, 0.36);
-                if headshot || segment_sphere_hit(prev_pos, next_pos, chest, hit_r) {
+                    proj.can_headshot() && segment_sphere_hit(prev_pos, seg_end, head, 0.36);
+                if headshot || segment_sphere_hit(prev_pos, seg_end, chest, hit_r) {
                     let hit_pt = if headshot { head } else { chest };
                     let mut dmg = proj.effective_damage(hit_pt);
                     if headshot {
@@ -596,32 +610,31 @@ pub fn step_projectiles_and_explosions(dt: f32, world: &mut World, state: &mut M
             }
         }
 
-        // 6. Check Tactical Fortification Structures
-        if next_pos.y < 300.0 {
-            let mut hit_prop = false;
-            for prop in &world.structures {
-                if prop.aabb.contains_point(next_pos) {
-                    hit_prop = true;
-                    break;
-                }
-            }
-            if hit_prop {
-                if proj.splash_radius > 0.0 {
-                    detonate_splash(
-                        world,
-                        &proj,
-                        next_pos,
-                        1.0,
-                        proj.splash_radius,
-                        0.55,
-                        proj.owner_is_player || proj.splash_radius >= 6.0,
-                        state,
-                    );
-                } else {
-                    push_exp(&mut world.explosions, &next_pos, 1.0, &proj.color, 0.18);
-                }
+        // 6. Swept Fortification & Indoor Architecture Wall/Roof Hits (plus Grenade corner-banking!)
+        if let Some((hit_point, hit_normal)) = solid_hit {
+            if proj.kind == ProjectileKind::Grenade && hit_normal.y.abs() < 0.65 && proj.ttl > 0.15
+            {
+                proj.velocity = proj.velocity.reflect(hit_normal) * 0.46;
+                proj.position = hit_point + hit_normal * 0.16;
+                survivors.push(proj);
                 continue;
             }
+            if proj.splash_radius > 0.0 {
+                let blast_pt = hit_point + hit_normal * 0.12;
+                detonate_splash(
+                    world,
+                    &proj,
+                    blast_pt,
+                    1.0,
+                    proj.splash_radius,
+                    0.55,
+                    proj.owner_is_player || proj.splash_radius >= 6.0,
+                    state,
+                );
+            } else {
+                push_exp(&mut world.explosions, &hit_point, 1.0, &proj.color, 0.18);
+            }
+            continue;
         }
 
         survivors.push(proj);
@@ -779,6 +792,7 @@ fn detonate_splash(
     let tank_mul = proj.armor_multiplier_tank();
     let attacker_faction = proj.faction;
     let by_player = proj.owner_is_player;
+    let arch = &world.arch;
 
     let mut best_pitch = 0.0f32;
     let mut best_event = SoundEvent::HitConfirm;
@@ -793,13 +807,22 @@ fn detonate_splash(
             };
         }
     };
-
     for t in &mut world.troopers {
         if !t.alive || t.in_vehicle() || t.faction == attacker_faction {
             continue;
         }
-        let d = (t.position + Vec3::new(0.0, 1.0, 0.0)).distance(center);
+        let victim_chest = t.position + Vec3::new(0.0, 1.0, 0.0);
+        let d = victim_chest.distance(center);
         if d <= radius {
+            // Solid roofs and interior walls shield sheltered troopers from outside blast splash!
+            let dir = (victim_chest - center) / d.max(1e-4);
+            if d > 0.6
+                && arch
+                    .raycast(center + dir * 0.25, dir, d - 0.35, false)
+                    .is_some()
+            {
+                continue;
+            }
             let falloff = 1.0 - (d / radius) * 0.7;
             let dmg = max_damage * falloff;
             let is_player_victim = t.is_player;

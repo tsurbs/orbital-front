@@ -944,16 +944,26 @@ impl Simulation {
             }
         }
 
-        // Resolve fortification collisions & evaluate updated support surface for downhill slope-sticking
+        // Resolve fortification & interior collisions, ceiling clamp, and updated support surface
         let clamped_pos =
             self.world
                 .resolve_structure_collision(self.world.player().position, 0.65, 1.85);
         let (final_support, final_hangar) = self.world.support_surface_y(clamped_pos);
+        let ceiling_y = self.world.ceiling_limit_y(clamped_pos, 0.65);
         {
             let p = self.world.player_mut();
             p.position.x = clamped_pos.x;
             p.position.z = clamped_pos.z;
             p.on_cruiser_hangar = final_hangar;
+
+            if let Some(cy) = ceiling_y
+                && p.position.y + 1.80 > cy
+            {
+                p.position.y = (cy - 1.80).max(final_support);
+                if p.velocity.y > 0.0 {
+                    p.velocity.y = 0.0;
+                }
+            }
 
             if p.position.y <= final_support {
                 p.position.y = final_support;
@@ -1711,6 +1721,26 @@ impl Simulation {
             );
         }
 
+        // 5b. Procedural Walk-In Architecture & Interior Room Lights (single batched Cube draw call)
+        snap.opaque.extend_from_slice(&self.world.arch.visuals);
+        for light in &self.world.arch.lights {
+            let lp = Vec3::new(
+                light.pos_radius[0],
+                light.pos_radius[1],
+                light.pos_radius[2],
+            );
+            push_light(
+                &mut snap.lights,
+                &mut light_scores,
+                &eye,
+                &lp,
+                light.pos_radius[3],
+                &light.color_intensity,
+                light.color_intensity[3],
+                1.15,
+            );
+        }
+
         // 6. Volumetric Cloud Deck (`detail_id = 5.0` in `snapshot.additive` for alpha blending)
         for cloud in &self.world.clouds {
             let sc = cloud.scale.to_array();
@@ -2138,15 +2168,27 @@ impl Simulation {
             self.cam_rig.up = Vec3::UP;
             self.cam_rig.fov_deg = damp(self.cam_rig.fov_deg, want.fov_deg, 9.0, dt);
         } else {
+            let p = self.world.player();
+            let pivot = p.eye_pos() + p.right_horizontal() * 0.22;
+            let pulling_in = !self.first_person
+                && want.eye.distance_sq(pivot) < self.cam_rig.eye.distance_sq(pivot);
             let (xz_r, y_r) = if self.first_person {
                 (45.0, 36.0)
+            } else if pulling_in {
+                (42.0, 32.0)
             } else {
-                (22.0, 15.0)
+                (16.0, 12.0)
             };
             self.cam_rig.eye.x = damp(self.cam_rig.eye.x, want.eye.x, xz_r, dt);
             self.cam_rig.eye.z = damp(self.cam_rig.eye.z, want.eye.z, xz_r, dt);
             self.cam_rig.eye.y = damp(self.cam_rig.eye.y, want.eye.y, y_r, dt);
-            if self.world.player().on_cruiser_hangar.is_none() {
+            if p.on_cruiser_hangar.is_none() {
+                if !self.first_person {
+                    let frac = self.world.raycast_camera_fraction(pivot, self.cam_rig.eye);
+                    if frac < 0.999 {
+                        self.cam_rig.eye = pivot.lerp(self.cam_rig.eye, frac);
+                    }
+                }
                 let min_y = self
                     .world
                     .map
@@ -2282,9 +2324,14 @@ impl Simulation {
                     tank.position + Vec3::new(0.0, 2.85, 0.0) + aim * (2.2 - recoil_back * 0.35);
                 (e, e + aim * 160.0, 58.0 + speed_factor * 4.0)
             } else {
+                let pivot = tank.position + Vec3::new(0.0, 2.85, 0.0);
                 let mut e = tank.position + Vec3::new(0.0, 5.55, 0.0)
                     - aim * (12.2 + speed_factor * 1.8 + recoil_back)
                     + right * 0.70;
+                let frac = self.world.raycast_camera_fraction(pivot, e);
+                if frac < 0.999 {
+                    e = pivot.lerp(e, frac);
+                }
                 e.y = e.y.max(self.world.map.terrain_height(e.x, e.z) + 1.45);
                 (
                     e,
@@ -2335,10 +2382,15 @@ impl Simulation {
             let e = p.eye_pos() + right * bob_x + Vec3::new(0.0, bob_y - dip, 0.0);
             (e, e + aim * 120.0)
         } else {
+            let pivot = p.eye_pos() + right * 0.22;
             let mut e = p.position + Vec3::new(0.0, 2.05 + bob_y - dip, 0.0)
                 - aim * lerp(4.2 + self.cam_zoom_offset, 2.7, self.ads_factor)
                 + right * (lerp(1.15, 0.85, self.ads_factor) + bob_x);
             if p.on_cruiser_hangar.is_none() {
+                let frac = self.world.raycast_camera_fraction(pivot, e);
+                if frac < 0.999 {
+                    e = pivot.lerp(e, frac);
+                }
                 e.y = e.y.max(self.world.map.terrain_height(e.x, e.z) + 0.65);
             }
             (e, p.eye_pos() + aim * 90.0)
@@ -5899,7 +5951,7 @@ mod tests {
                 MapOverrides {
                     biome: Some(biome),
                     archetype: Some(arch),
-                    symmetry: None,
+                    ..MapOverrides::default()
                 },
             );
             let shots = sim.build_capture_tour(1280.0 / 720.0);
@@ -6088,6 +6140,17 @@ mod tests {
         sim.game_phase = GamePhase::Playing;
         for t in sim.world.troopers.iter_mut().skip(1) {
             t.alive = false;
+            t.respawn_timer = 999.0;
+        }
+        for s in &mut sim.world.starfighters {
+            if s.pilot == PilotKind::Ai {
+                s.alive = false;
+                s.respawn_timer = 999.0;
+            }
+        }
+        for tank in &mut sim.world.hover_tanks {
+            tank.alive = false;
+            tank.respawn_timer = 999.0;
         }
         // Stand inside friendly Vanguard CP0 with damaged HP and expended ordnance
         let cp0 = sim.world.command_posts[0].position;
@@ -8712,6 +8775,296 @@ mod tests {
         assert!(
             cand.is_some(),
             "player spawning in orbital hangar must immediately be able to board the Starfighter"
+        );
+    }
+
+    #[test]
+    fn swept_projectiles_prevent_wall_tunneling_block_air_strikes_and_bank_grenades() {
+        let mut sim = Simulation::new(42);
+        sim.game_phase = GamePhase::Playing;
+        for t in sim.world.troopers.iter_mut().skip(1) {
+            t.alive = false;
+            t.respawn_timer = 999.0;
+        }
+        for s in &mut sim.world.starfighters {
+            s.alive = false;
+            s.respawn_timer = 999.0;
+        }
+        for tank in &mut sim.world.hover_tanks {
+            tank.alive = false;
+            tank.respawn_timer = 999.0;
+        }
+        sim.world.projectiles.clear();
+
+        // Pick a roofed building (CornerBastion / WalkInBunker) with solid walls and ceiling
+        let b = sim
+            .world
+            .arch
+            .buildings
+            .iter()
+            .find(|b| {
+                b.is_roofed
+                    && sim
+                        .world
+                        .arch
+                        .ceiling_limit_y(b.origin + Vec3::new(0.0, 0.2, 0.0), 0.5)
+                        .is_some()
+            })
+            .expect("map must contain roofed walk-in buildings")
+            .clone();
+        let floor_y = sim.world.ground_support_y(b.origin.x, b.origin.z);
+        let inside = Vec3::new(b.origin.x, floor_y, b.origin.z);
+        let ceil_y = sim
+            .world
+            .ceiling_limit_y(inside, 0.5)
+            .expect("building center must be under roof");
+
+        // 1. Place a Dominion trooper inside beneath the roof & fire a high-explosive aerial rocket onto the roof!
+        let victim_idx = sim
+            .world
+            .troopers
+            .iter()
+            .position(|t| t.faction == Faction::Dominion)
+            .unwrap();
+        {
+            let v = &mut sim.world.troopers[victim_idx];
+            v.alive = true;
+            v.position = inside;
+            v.health = 100.0;
+            v.shield = 50.0;
+            v.spawn_invuln_timer = 0.0;
+        }
+        sim.world.spawn_projectile(Projectile {
+            position: Vec3::new(inside.x, ceil_y + 2.0, inside.z),
+            origin: Vec3::new(inside.x, ceil_y + 40.0, inside.z),
+            velocity: Vec3::new(0.0, -240.0, 0.0),
+            faction: Faction::Vanguard,
+            kind: ProjectileKind::Rocket,
+            owner_is_player: true,
+            damage: 120.0,
+            splash_radius: 9.0,
+            ttl: 2.0,
+            max_ttl: 2.0,
+            scale: Vec3::ONE,
+            color: [1.0, 0.6, 0.2, 1.0],
+            homing_target: None,
+        });
+        let idle = InputState::default();
+        sim.step(1.0 / 60.0, &idle);
+        assert!(
+            sim.world.projectiles.is_empty(),
+            "overhead rocket must detonate against the roof slab"
+        );
+        assert_eq!(
+            sim.world.troopers[victim_idx].health, 100.0,
+            "roofed interior must shelter trooper from aerial rocket direct hit and blast splash"
+        );
+        assert_eq!(sim.world.troopers[victim_idx].shield, 50.0);
+
+        // 2. Find an exterior SolidWall box of the building and test fast-bolt non-tunneling + grenade bounce
+        let start = b.box_start as usize;
+        let end = start + b.box_len as usize;
+        let wall_box = sim.world.arch.boxes[start..end]
+            .iter()
+            .find(|bx| {
+                bx.kind == crate::world::ArchBoxKind::SolidWall
+                    && bx.min.y <= 0.1
+                    && bx.max.y >= 3.5
+                    && (bx.max.x - bx.min.x).min(bx.max.z - bx.min.z) <= 1.2
+            })
+            .expect("building must have a thin solid wall");
+        let w_center_local = (wall_box.min + wall_box.max) * 0.5;
+        let normal_local = if (wall_box.max.x - wall_box.min.x) < (wall_box.max.z - wall_box.min.z)
+        {
+            Vec3::X
+        } else {
+            Vec3::Z
+        };
+        let w_center = b.origin
+            + b.rot
+                .mul_vec3(Vec3::new(w_center_local.x, 1.4, w_center_local.z));
+        let n_world = b.rot.mul_vec3(normal_local).normalize_or_zero();
+
+        // Fast 240 m/s blaster bolt crossing the wall toward a trooper standing just behind it
+        let behind_pt = w_center - n_world * 1.4;
+        let behind_y = sim.world.ground_support_y(behind_pt.x, behind_pt.z);
+        {
+            let v = &mut sim.world.troopers[victim_idx];
+            v.position = Vec3::new(behind_pt.x, behind_y, behind_pt.z);
+            v.health = 100.0;
+            v.shield = 50.0;
+        }
+        sim.world.spawn_projectile(Projectile {
+            position: w_center + n_world * 1.8,
+            origin: w_center + n_world * 10.0,
+            velocity: -n_world * 240.0,
+            faction: Faction::Vanguard,
+            kind: ProjectileKind::InfantryBlaster,
+            owner_is_player: true,
+            damage: 40.0,
+            splash_radius: 0.0,
+            ttl: 1.0,
+            max_ttl: 1.0,
+            scale: Vec3::ONE,
+            color: [0.3, 0.85, 1.0, 1.0],
+            homing_target: None,
+        });
+        sim.step(1.0 / 60.0, &idle);
+        assert_eq!(
+            sim.world.troopers[victim_idx].shield, 50.0,
+            "fast blaster bolt must not tunnel through a thin interior wall"
+        );
+
+        // 3. Thermal grenade thrown obliquely into the wall must bank/reflect instead of vanishing!
+        let tangent = Vec3::new(-n_world.z, 0.0, n_world.x);
+        let init_vel = -n_world * 24.0 + tangent * 12.0 + Vec3::new(0.0, 2.0, 0.0);
+        sim.world.spawn_projectile(Projectile {
+            position: w_center + n_world * 0.8,
+            origin: w_center + n_world * 4.0,
+            velocity: init_vel,
+            faction: Faction::Vanguard,
+            kind: ProjectileKind::Grenade,
+            owner_is_player: true,
+            damage: 90.0,
+            splash_radius: 8.0,
+            ttl: 1.4,
+            max_ttl: 1.4,
+            scale: Vec3::ONE,
+            color: [1.0, 0.5, 0.1, 1.0],
+            homing_target: None,
+        });
+        for _ in 0..3 {
+            sim.step(1.0 / 60.0, &idle);
+        }
+        assert_eq!(
+            sim.world.projectiles.len(),
+            1,
+            "thermal grenade must survive wall impact by banking off the corner"
+        );
+        assert!(
+            sim.world.projectiles[0].velocity.dot(n_world) > 0.0,
+            "bounced grenade velocity must reflect outward along the wall normal"
+        );
+    }
+
+    #[test]
+    fn indoor_ceiling_clamps_jump_and_3p_camera_spring_arm_pulls_inside_room() {
+        let mut sim = Simulation::new(42);
+        sim.game_phase = GamePhase::Playing;
+        sim.first_person = false;
+        for t in sim.world.troopers.iter_mut().skip(1) {
+            t.alive = false;
+            t.respawn_timer = 999.0;
+        }
+
+        // Put player inside a roofed building with low 4.5m ceiling
+        let b = sim
+            .world
+            .arch
+            .buildings
+            .iter()
+            .find(|b| {
+                b.is_roofed
+                    && sim
+                        .world
+                        .arch
+                        .ceiling_limit_y(b.origin + Vec3::new(0.0, 0.2, 0.0), 0.65)
+                        .is_some_and(|cy| cy - b.origin.y < 5.0)
+            })
+            .expect("roofed room")
+            .clone();
+        let floor_y = sim.world.ground_support_y(b.origin.x, b.origin.z);
+        let inside = Vec3::new(b.origin.x, floor_y, b.origin.z);
+        let ceil_y = sim.world.ceiling_limit_y(inside, 0.65).unwrap();
+        {
+            let p = sim.world.player_mut();
+            p.position = inside;
+            p.velocity = Vec3::ZERO;
+            p.grounded = true;
+            p.pitch = -0.35; // look slightly downward so 3P chase arm wants to rise toward ceiling
+        }
+
+        // Hold Space (jump + jetpack) indoors -> head height must never clip through ceiling!
+        let mut jump_in = InputState::default();
+        jump_in.set_key(Key::Space, true);
+        for _ in 0..40 {
+            sim.step(1.0 / 60.0, &jump_in);
+            let py = sim.world.player().position.y;
+            assert!(
+                py + 1.80 <= ceil_y + 0.05,
+                "player head (y+1.8={}) must stay clamped beneath indoor ceiling ({ceil_y})",
+                py + 1.80
+            );
+        }
+
+        // Verify 3P camera spring-arm pulls cleanly inside the room without crossing solid walls/roofs
+        let p = sim.world.player();
+        let pivot = p.eye_pos() + p.right_horizontal() * 0.22;
+        let snap = sim.build_snapshot(&TelemetrySnapshot::default(), 16.0 / 9.0);
+        let frac = sim.world.raycast_camera_fraction(pivot, snap.camera_eye);
+        assert!(
+            frac > 0.92,
+            "3P spring-arm camera inside room must remain unobstructed from pivot (frac={frac})"
+        );
+        assert!(
+            snap.camera_eye.y <= ceil_y + 0.05,
+            "3P camera eye (y={}) must not clip above indoor ceiling ({ceil_y})",
+            snap.camera_eye.y
+        );
+    }
+
+    #[test]
+    fn ai_infantry_navigates_indoor_doorways_and_corners() {
+        let mut sim = Simulation::new(42);
+        sim.game_phase = GamePhase::Playing;
+        // Silence enemies so AI trooper focuses purely on advancing via NavGraph toward CP 2
+        for t in sim.world.troopers.iter_mut() {
+            if t.faction != Faction::Vanguard || t.is_player {
+                t.alive = false;
+                t.respawn_timer = 999.0;
+            }
+        }
+        for tank in &mut sim.world.hover_tanks {
+            tank.alive = false;
+            tank.respawn_timer = 999.0;
+        }
+        for s in &mut sim.world.starfighters {
+            s.alive = false;
+            s.respawn_timer = 999.0;
+        }
+
+        // Place Vanguard trooper #1 inside a roofed building near CP 0 or mid-lane and target CP 2
+        let cp2 = sim.world.command_posts[2].position;
+        let b = sim
+            .world
+            .arch
+            .buildings
+            .iter()
+            .find(|b| b.is_roofed && b.origin.distance(cp2) > 90.0)
+            .expect("non-CP2 roofed building")
+            .clone();
+        let start = Vec3::new(
+            b.origin.x,
+            sim.world.ground_support_y(b.origin.x, b.origin.z),
+            b.origin.z,
+        );
+        {
+            let ai = &mut sim.world.troopers[1];
+            ai.alive = true;
+            ai.position = start;
+            ai.target_cp = 2;
+            ai.decision_timer = 10.0;
+            ai.patrol_offset = Vec3::ZERO;
+        }
+        let idle = InputState::default();
+        for _ in 0..180 {
+            sim.step(1.0 / 60.0, &idle);
+        }
+        let end = sim.world.troopers[1].position;
+        let moved = (end.xz() - start.xz()).length();
+        assert!(
+            moved >= 10.0,
+            "AI trooper starting inside a building must navigate out through doorways (moved={moved:.2}m)"
         );
     }
 }

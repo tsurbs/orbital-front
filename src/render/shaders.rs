@@ -122,7 +122,7 @@ return float4(surf*(sc*max(nl,0.0)*2.05+float3(0.012,0.024,0.055))+sc*ospec+rlim
 float sh=sample_shadow_pcf(shadow_tex,in.shadow_pos,in.world_pos,N,Ls,u.sun_dir.w);
 float3 Lo=eval_pbr_light(N,V,Ls,sc*3.4,alb,met,rgh)*sh;
 float st=smoothstep(900.0,2700.0,ca);
-float3 samb=mix(u.b_zen.rgb*0.68+u.b_hor.rgb*0.36,float3(0.016,0.028,0.062),st);
+float3 samb=mix(u.b_zen.rgb*0.68+u.b_hor.rgb*0.36,float3(0.016,0.028,0.062),st)*mix(mix(0.46,1.0,sh),1.0,st);
 float3 gamb=mix(to_linear(u.b_pol.rgb)*0.24,float3(0.04,0.12,0.28),st);
 Lo+=mix(gamb,samb,N.y*0.5+0.5)*alb*(1.0-met*0.7)*ao;
 float3 R=reflect(-V,N),F0=mix(float3(0.04),alb,met);
