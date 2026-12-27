@@ -1,5 +1,4 @@
 use crate::math::{PI, Quat, Rng, TAU, Vec3, clamp, lerp};
-use crate::terrain_math::terrain_height;
 use crate::types::{Faction, InfantryClass, SoundEvent};
 use crate::world::{
     FighterAiRole, InfantryAiState, LockTarget, PilotKind, Projectile, ProjectileKind, World,
@@ -354,21 +353,14 @@ impl AiController {
                 world.hover_tanks[idx].respawn_timer -= dt;
                 if world.hover_tanks[idx].respawn_timer <= 0.0 {
                     let faction = world.hover_tanks[idx].faction;
-                    let sx = if faction == Faction::Vanguard {
-                        -38.0
-                    } else {
-                        38.0
-                    };
-                    let sz = if faction == Faction::Vanguard {
-                        -380.0
-                    } else {
-                        380.0
-                    };
+                    let lane_idx = usize::from(faction != Faction::Vanguard);
+                    let start = world.map.tank_lanes[lane_idx][0];
+                    let gy = world.map.terrain_height(start.x, start.y);
                     let tank = &mut world.hover_tanks[idx];
                     tank.alive = true;
                     tank.health = tank.max_health;
                     tank.shield = tank.max_shield;
-                    tank.position = Vec3::new(sx, terrain_height(sx, sz) + 1.35, sz);
+                    tank.position = Vec3::new(start.x, gy + 1.35, start.y);
                 }
                 continue;
             }
@@ -386,19 +378,15 @@ impl AiController {
                 }
             }
 
-            // Smooth patrol figure along central canyon valley approaching Central Citadel
+            // Smooth patrol loop along faction's seeded corridor waypoints
             let phase = world.hover_tanks[idx].patrol_phase;
-            let (goal_x, goal_z) = if faction == Faction::Vanguard {
-                (
-                    phase.sin() * 68.0 - 18.0,
-                    -245.0 + (phase * 0.7).cos() * 115.0,
-                )
-            } else {
-                (
-                    phase.sin() * 68.0 + 18.0,
-                    245.0 - (phase * 0.7).cos() * 115.0,
-                )
-            };
+            let lane_idx = usize::from(faction != Faction::Vanguard);
+            let lane = &world.map.tank_lanes[lane_idx];
+            let seg_f = (phase * 0.45).rem_euclid(4.0);
+            let wi = (seg_f as usize) % 4;
+            let wn = (wi + 1) % 4;
+            let goal = lane[wi].lerp(lane[wn], seg_f.fract());
+            let (goal_x, goal_z) = (goal.x, goal.y);
 
             let pos = world.hover_tanks[idx].position;
             let to_goal = Vec3::new(goal_x - pos.x, 0.0, goal_z - pos.z);
@@ -408,7 +396,7 @@ impl AiController {
             let new_yaw = world.hover_tanks[idx].yaw + yaw_diff * clamp(dt * 2.4, 0.0, 1.0);
             let vel = move_dir * 16.5;
             let mut next_pos = pos + vel * dt;
-            next_pos.y = terrain_height(next_pos.x, next_pos.z) + 1.45;
+            next_pos.y = world.map.terrain_height(next_pos.x, next_pos.z) + 1.45;
 
             // Find best target (prioritize opposing hover tank, then enemy troopers)
             let mut best_target: Option<(Vec3, f32)> = None;
@@ -612,10 +600,13 @@ impl AiController {
                             fire_target = Some((predicted, Some(LockTarget::Starfighter(oid))));
                         }
                     } else {
+                        let orb_mid = (world.capital_ships[0].position
+                            + world.capital_ships[1].position)
+                            * 0.5;
                         target_point = Vec3::new(
-                            orbit_a.cos() * 440.0,
-                            3600.0 + (orbit_a * 1.7).sin() * 140.0,
-                            orbit_a.sin() * 440.0,
+                            orb_mid.x + orbit_a.cos() * 440.0,
+                            orb_mid.y + (orbit_a * 1.7).sin() * 140.0,
+                            orb_mid.z + orbit_a.sin() * 440.0,
                         );
                     }
                 }
@@ -669,7 +660,7 @@ impl AiController {
             }
 
             // Hard terrain & capital cruiser hull collision avoidance
-            let ground_floor = terrain_height(pos.x, pos.z) + 75.0;
+            let ground_floor = world.map.terrain_height(pos.x, pos.z) + 75.0;
             if pos.y < ground_floor + 40.0 {
                 target_point.y = target_point.y.max(ground_floor + 110.0);
             }
@@ -703,7 +694,7 @@ impl AiController {
                 clamp(dt * 2.0, 0.0, 1.0),
             );
             let mut new_pos = pos + new_fwd * (new_speed * dt);
-            let safe_y = terrain_height(new_pos.x, new_pos.z) + 52.0;
+            let safe_y = world.map.terrain_height(new_pos.x, new_pos.z) + 52.0;
             if new_pos.y < safe_y {
                 new_pos.y = safe_y;
             }

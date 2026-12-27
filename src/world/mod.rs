@@ -1,9 +1,7 @@
 pub mod entities;
 
-use crate::math::{Aabb, PI, Quat, Rng, TAU, Vec3, clamp};
-use crate::terrain_math::{
-    CLOUD_DECK_MAX_Y, CLOUD_DECK_MIN_Y, command_post_coords, landing_pad_coords, terrain_height,
-};
+use crate::math::{Aabb, PI, Quat, Rng, TAU, Vec2, Vec3, clamp};
+use crate::terrain_math::{AsteroidPattern, MapOverrides, MapSpec};
 use crate::types::{Faction, InfantryClass, MeshId};
 
 pub use entities::*;
@@ -12,13 +10,10 @@ pub use entities::*;
 pub const PLANET_CENTER: Vec3 = Vec3::new(0.0, -12_060.0, 0.0);
 pub const PLANET_RADIUS: f32 = 12_000.0;
 
-/// Orbital Capital Cruiser anchor coordinates (`y ~ 3550..3650m`).
-pub const VANGUARD_CRUISER_POS: Vec3 = Vec3::new(-420.0, 3550.0, -480.0);
-pub const DOMINION_CRUISER_POS: Vec3 = Vec3::new(420.0, 3650.0, 480.0);
-
 /// Core unified continuous space-to-ground world state.
 pub struct World {
     pub seed: u64,
+    pub map: MapSpec,
     pub command_posts: Vec<CommandPostState>,
     pub landing_pads: Vec<LandingPadState>,
     pub structures: Vec<StructureProp>,
@@ -35,11 +30,18 @@ pub struct World {
 
 impl World {
     pub fn new(seed: u64) -> Self {
-        let mut rng = Rng::from_seed(seed ^ 0x574F_524C_445F_3031);
+        Self::from_map(MapSpec::generate(seed, MapOverrides::default()))
+    }
+
+    #[inline(never)]
+    pub fn from_map(map: MapSpec) -> Self {
+        let seed = map.seed;
+        let mut rng_props = Rng::from_seed(seed ^ 0x574F_524C_445F_3031);
+        let mut rng_units = Rng::from_seed(seed ^ 0x574F_524C_445F_554E);
 
         let mut command_posts = Vec::with_capacity(5);
-        for spec in command_post_coords() {
-            let y = terrain_height(spec.x, spec.z);
+        for spec in map.command_posts {
+            let y = map.terrain_height(spec.x, spec.z);
             let progress = match spec.initial_faction {
                 Faction::Vanguard => 1.0,
                 Faction::Dominion => -1.0,
@@ -56,8 +58,8 @@ impl World {
         }
 
         let mut landing_pads = Vec::with_capacity(6);
-        for spec in landing_pad_coords() {
-            let y = terrain_height(spec.x, spec.z);
+        for spec in map.landing_pads {
+            let y = map.terrain_height(spec.x, spec.z);
             landing_pads.push(LandingPadState {
                 spec,
                 position: Vec3::new(spec.x, y, spec.z),
@@ -65,28 +67,29 @@ impl World {
             });
         }
 
-        let structures = build_fortifications(&command_posts);
-        let clouds = build_cloud_deck(&mut rng);
+        let structures = build_fortifications(&map, &command_posts, &mut rng_props);
+        let clouds = build_cloud_deck(&map, &mut rng_props);
         let capital_ships = vec![
             CapitalShip::new(
                 0,
                 "VCS RESOLUTE",
                 Faction::Vanguard,
-                VANGUARD_CRUISER_POS,
-                DOMINION_CRUISER_POS,
+                map.orbital.vanguard_pos,
+                map.orbital.dominion_pos,
             ),
             CapitalShip::new(
                 1,
                 "IDS SOVEREIGN",
                 Faction::Dominion,
-                DOMINION_CRUISER_POS,
-                VANGUARD_CRUISER_POS,
+                map.orbital.dominion_pos,
+                map.orbital.vanguard_pos,
             ),
         ];
-        let asteroids = build_asteroids(&mut rng, &capital_ships);
+        let asteroids = build_asteroids(&map, &mut rng_props, &capital_ships);
 
         let mut world = Self {
             seed,
+            map,
             command_posts,
             landing_pads,
             structures,
@@ -101,7 +104,7 @@ impl World {
             next_entity_id: 1,
         };
 
-        world.populate_initial_units(&mut rng);
+        world.populate_initial_units(&mut rng_units);
         world
     }
 
@@ -112,8 +115,21 @@ impl World {
     }
 
     fn populate_initial_units(&mut self, rng: &mut Rng) {
-        // 1. Player Trooper (index 0): spawns at Vanguard Forward Base overlooking the canyon & pads
-        let player_spawn = self.spawn_point_for_cp(0, Vec3::new(-18.0, 0.0, -34.0));
+        let cp0 = self.command_posts[0].position;
+        let cp1 = self.command_posts[1].position;
+        let cp2 = self.command_posts[2].position;
+        let cp3 = self.command_posts[3].position;
+        let cp4 = self.command_posts[4].position;
+
+        let van_to_center = Vec3::new(cp2.x - cp0.x, 0.0, cp2.z - cp0.z).normalize_or_zero();
+        let van_right = Vec3::new(-van_to_center.z, 0.0, van_to_center.x);
+        let van_yaw = (-van_to_center.x).atan2(-van_to_center.z);
+        let dom_to_center = Vec3::new(cp2.x - cp4.x, 0.0, cp2.z - cp4.z).normalize_or_zero();
+        let dom_yaw = (-dom_to_center.x).atan2(-dom_to_center.z);
+
+        // 1. Player Trooper (index 0): spawns at Vanguard Home Base overlooking frontline & pads
+        let player_offset = van_right * -16.0 - van_to_center * 24.0;
+        let player_spawn = self.spawn_point_for_cp(0, player_offset);
         let mut player = Trooper::new(
             self.alloc_id(),
             true,
@@ -121,60 +137,49 @@ impl World {
             InfantryClass::Trooper,
             player_spawn,
         );
-        // Face inward toward Central Citadel (+Z is PI in our -Z forward convention)
-        player.yaw = PI;
-        player.legs_yaw = PI;
+        player.yaw = van_yaw;
+        player.legs_yaw = van_yaw;
         self.troopers.push(player);
 
-        // 2. 28 Autonomous AI Infantry (14 Vanguard, 14 Dominion)
-        let classes = [
+        // 2. 28 Autonomous AI Infantry (14 Vanguard, 14 Dominion) anchored dynamically to MapSpec
+        const CLASSES: [InfantryClass; 5] = [
             InfantryClass::Trooper,
             InfantryClass::Trooper,
             InfantryClass::Heavy,
             InfantryClass::Marksman,
             InfantryClass::Engineer,
         ];
-        for f_idx in 0..2 {
-            let (faction, sign, yaw) = if f_idx == 0 {
-                (Faction::Vanguard, -1.0f32, PI)
+        for side in 0..2 {
+            let (fac, home, flank, fwd_dir, yaw, home_target) = if side == 0 {
+                (Faction::Vanguard, cp0, cp1, van_to_center, van_yaw, 1usize)
             } else {
-                (Faction::Dominion, 1.0f32, 0.0)
+                (Faction::Dominion, cp4, cp3, dom_to_center, dom_yaw, 3usize)
             };
+            let right_dir = Vec3::new(-fwd_dir.z, 0.0, fwd_dir.x);
             for i in 0..14 {
-                let class = classes[i % classes.len()];
-                let (base_x, base_z, target_cp) = match i {
+                let class = CLASSES[i % CLASSES.len()];
+                let (anchor, target_cp) = match i {
                     0..=5 => (
-                        rng.range_f32(-48.0, 48.0),
-                        if f_idx == 0 {
-                            rng.range_f32(-95.0, -28.0)
-                        } else {
-                            rng.range_f32(28.0, 95.0)
-                        },
+                        cp2 - fwd_dir * rng.range_f32(32.0, 92.0)
+                            + right_dir * rng.range_f32(-46.0, 46.0),
                         2,
                     ),
                     6..=9 => (
-                        sign * 520.0
-                            + if f_idx == 0 {
-                                rng.range_f32(-42.0, 52.0)
-                            } else {
-                                rng.range_f32(-52.0, 42.0)
-                            },
-                        sign * 140.0 + rng.range_f32(-42.0, 42.0),
+                        flank
+                            + fwd_dir * rng.range_f32(-36.0, 44.0)
+                            + right_dir * rng.range_f32(-38.0, 38.0),
                         2,
                     ),
                     _ => (
-                        rng.range_f32(-54.0, 54.0),
-                        sign * 680.0
-                            + if f_idx == 0 {
-                                rng.range_f32(-36.0, 46.0)
-                            } else {
-                                rng.range_f32(-46.0, 36.0)
-                            },
-                        if f_idx == 0 { 1 } else { 3 },
+                        home + fwd_dir * rng.range_f32(-32.0, 44.0)
+                            + right_dir * rng.range_f32(-48.0, 48.0),
+                        home_target,
                     ),
                 };
-                let pos = Vec3::new(base_x, terrain_height(base_x, base_z), base_z);
-                let mut t = Trooper::new(self.alloc_id(), false, faction, class, pos);
+                let bx = clamp(anchor.x, -1080.0, 1080.0);
+                let bz = clamp(anchor.z, -1080.0, 1080.0);
+                let pos = Vec3::new(bx, self.map.terrain_height(bx, bz), bz);
+                let mut t = Trooper::new(self.alloc_id(), false, fac, class, pos);
                 t.target_cp = target_cp;
                 t.yaw = yaw;
                 t.legs_yaw = yaw;
@@ -184,12 +189,13 @@ impl World {
             }
         }
 
-        // 3. Parked flyable starfighters on all 6 ground Landing Pads (facing inward toward (0,0))
+        // 3. Parked flyable starfighters on all 6 ground Landing Pads (facing inward toward CP2)
         for pad_idx in 0..self.landing_pads.len() {
             let pad_pos = self.landing_pads[pad_idx].position;
             let owner_cp = self.landing_pads[pad_idx].spec.owner_cp;
             let faction = self.command_posts[owner_cp].owner;
-            let to_center = Vec3::new(-pad_pos.x, 0.0, -pad_pos.z).normalize_or_zero();
+            let to_center =
+                Vec3::new(cp2.x - pad_pos.x, 0.0, cp2.z - pad_pos.z).normalize_or_zero();
             let rot = Quat::looking_to(to_center, Vec3::UP);
             let ship_pos = pad_pos + Vec3::new(0.0, 2.4, 0.0);
             let id = self.alloc_id();
@@ -207,7 +213,6 @@ impl World {
         for ship_idx in 0..self.capital_ships.len() {
             let faction = self.capital_ships[ship_idx].faction;
             let pos = self.capital_ships[ship_idx].hangar_center_world();
-            // Point nose out toward open starboard/forward approach
             let rot = self.capital_ships[ship_idx].rotation;
             let id = self.alloc_id();
             self.starfighters.push(Starfighter::new_parked(
@@ -220,8 +225,8 @@ impl World {
             ));
         }
 
-        // 4. 12 Autonomous AI Starfighters (6 Vanguard, 6 Dominion):
-        //    8 dogfighting/assaulting in low orbit + 4 flying low-atmo ground strafing runs!
+        // 4. 12 Autonomous AI Starfighters (6 Vanguard, 6 Dominion) anchored to orbital midpoint & CP2
+        let orb_mid = (self.capital_ships[0].position + self.capital_ships[1].position) * 0.5;
         for f_idx in 0..2 {
             let faction = if f_idx == 0 {
                 Faction::Vanguard
@@ -239,17 +244,17 @@ impl World {
                     FighterAiRole::OrbitalDogfight | FighterAiRole::CruiserAssault => {
                         let r = 280.0 + (i as f32) * 55.0;
                         Vec3::new(
-                            angle.cos() * r,
-                            3560.0 + ((i as f32) - 1.5) * 75.0,
-                            angle.sin() * r,
+                            orb_mid.x + angle.cos() * r,
+                            orb_mid.y + ((i as f32) - 1.5) * 70.0,
+                            orb_mid.z + angle.sin() * r,
                         )
                     }
                     FighterAiRole::GroundStrafe => {
                         let r = 340.0 + ((i % 2) as f32) * 140.0;
                         Vec3::new(
-                            angle.cos() * r,
-                            310.0 + (f_idx as f32) * 45.0,
-                            angle.sin() * r,
+                            cp2.x + angle.cos() * r,
+                            cp2.y + 260.0 + (f_idx as f32) * 45.0,
+                            cp2.z + angle.sin() * r,
                         )
                     }
                 };
@@ -268,12 +273,17 @@ impl World {
             }
         }
 
-        // 5. 2 Patrol Hover Tanks (1 Vanguard, 1 Dominion) rumbling through the central valley
-        for &(fac, x, z, phase) in &[
-            (Faction::Vanguard, -38.0f32, -240.0f32, 0.0f32),
-            (Faction::Dominion, 38.0, 240.0, PI),
-        ] {
-            let pos = Vec3::new(x, terrain_height(x, z) + 1.35, z);
+        // 5. 2 Patrol Hover Tanks (1 Vanguard, 1 Dominion) anchored to seeded corridor tank lanes
+        for (idx, (fac, phase)) in [(Faction::Vanguard, 0.0f32), (Faction::Dominion, PI)]
+            .into_iter()
+            .enumerate()
+        {
+            let start = self.map.tank_lanes[idx][0];
+            let pos = Vec3::new(
+                start.x,
+                self.map.terrain_height(start.x, start.y) + 1.35,
+                start.y,
+            );
             let id = self.alloc_id();
             self.hover_tanks.push(HoverTank::new(id, fac, pos, phase));
         }
@@ -288,7 +298,7 @@ impl World {
 
     /// Ground elevation including flat landing pad decks (`y + 0.8m`).
     pub fn ground_support_y(&self, x: f32, z: f32) -> f32 {
-        let mut h = terrain_height(x, z);
+        let mut h = self.map.terrain_height(x, z);
         for pad in &self.landing_pads {
             let dx = x - pad.position.x;
             let dz = z - pad.position.z;
@@ -456,8 +466,34 @@ pub fn push_explosion(
 
 // Structure kinds: 0 = Bunker, 1 = Tower, 2 = Barricade.
 #[inline(never)]
-fn push_struct(out: &mut Vec<StructureProp>, kind: u8, x: f32, z: f32, yaw: f32, tint: &[f32; 4]) {
-    let y = terrain_height(x, z);
+fn push_struct(
+    map: &MapSpec,
+    out: &mut Vec<StructureProp>,
+    kind: u8,
+    x: f32,
+    z: f32,
+    yaw: f32,
+    tint: &[f32; 4],
+) {
+    // Reject placements colliding with any landing pad apron or inner CP capture plinth
+    let pad_margin = if kind == 2 { 5.0 } else { 10.0 };
+    for pad in &map.landing_pads {
+        let d = ((x - pad.x).powi(2) + (z - pad.z).powi(2)).sqrt();
+        if d < pad.radius + pad_margin {
+            return;
+        }
+    }
+    for cp in &map.command_posts {
+        let d = ((x - cp.x).powi(2) + (z - cp.z).powi(2)).sqrt();
+        if d < 15.0 {
+            return;
+        }
+    }
+    if map.terrain_normal(x, z).y < 0.84 {
+        return;
+    }
+
+    let y = map.terrain_height(x, z);
     let (mesh, y_off, scale, half, aabb_y, material) = match kind {
         0 => (
             MeshId::Bunker,
@@ -485,6 +521,10 @@ fn push_struct(out: &mut Vec<StructureProp>, kind: u8, x: f32, z: f32, yaw: f32,
         ),
     };
     let pos = Vec3::new(x, y + y_off, z);
+    let aabb = Aabb::from_center_half_extents(pos + Vec3::new(0.0, aabb_y, 0.0), half);
+    if out.iter().any(|p| p.aabb.intersects(aabb)) {
+        return;
+    }
     out.push(StructureProp {
         mesh,
         position: pos,
@@ -492,12 +532,17 @@ fn push_struct(out: &mut Vec<StructureProp>, kind: u8, x: f32, z: f32, yaw: f32,
         scale,
         color: *tint,
         material,
-        aabb: Aabb::from_center_half_extents(pos + Vec3::new(0.0, aabb_y, 0.0), half),
+        aabb,
         blocks_movement: true,
     });
 }
 
-fn build_fortifications(command_posts: &[CommandPostState]) -> Vec<StructureProp> {
+#[inline(never)]
+fn build_fortifications(
+    map: &MapSpec,
+    command_posts: &[CommandPostState],
+    rng: &mut Rng,
+) -> Vec<StructureProp> {
     const CITADEL: [(u8, f32, f32, f32); 6] = [
         (0, -38.0, -34.0, -0.78),
         (0, 38.0, -34.0, 0.78),
@@ -523,16 +568,14 @@ fn build_fortifications(command_posts: &[CommandPostState]) -> Vec<StructureProp
         (2, 0.0, -20.0, 1.2),
         (2, 0.0, 20.0, -1.2),
     ];
-    const VALLEY: [(u8, f32, f32, f32); 6] = [
-        (0, -68.0, -310.0, PI - 0.35),
-        (0, 68.0, -310.0, PI + 0.35),
-        (0, -68.0, 310.0, 0.35),
-        (0, 68.0, 310.0, -0.35),
-        (2, -22.0, -185.0, PI),
-        (2, 22.0, 185.0, 0.0),
-    ];
 
-    let mut props = Vec::with_capacity(72);
+    let mut props = Vec::with_capacity(96);
+    let cp2 = command_posts[2].position;
+    let axis_yaw = map.axis_yaw;
+    let rot_offset = |ox: f32, oz: f32, yaw: f32| -> (f32, f32) {
+        let (s, c) = yaw.sin_cos();
+        (ox * c + oz * s, -ox * s + oz * c)
+    };
 
     for cp in command_posts {
         let tint = match cp.owner {
@@ -544,12 +587,14 @@ fn build_fortifications(command_posts: &[CommandPostState]) -> Vec<StructureProp
 
         match cp.spec.id {
             2 => {
-                for &(k, ox, oz, yaw) in &CITADEL {
-                    push_struct(&mut props, k, cx + ox, cz + oz, yaw, &tint);
+                for &(k, ox, oz, dyaw) in &CITADEL {
+                    let (rx, rz) = rot_offset(ox, oz, axis_yaw);
+                    push_struct(map, &mut props, k, cx + rx, cz + rz, axis_yaw + dyaw, &tint);
                 }
                 for k in 0..6 {
-                    let a = (k as f32) * (TAU / 6.0) + 0.3;
+                    let a = (k as f32) * (TAU / 6.0) + 0.3 + axis_yaw;
                     push_struct(
+                        map,
                         &mut props,
                         2,
                         cx + a.cos() * 23.0,
@@ -560,28 +605,26 @@ fn build_fortifications(command_posts: &[CommandPostState]) -> Vec<StructureProp
                 }
             }
             0 | 4 => {
-                let sign = if cp.spec.id == 0 { 1.0 } else { -1.0 };
-                let face_yaw = if cp.spec.id == 0 { PI } else { 0.0 };
+                let to_c = Vec2::new(cp2.x - cx, cp2.z - cz).normalize_or_zero();
+                let fwd_yaw = (-to_c.x).atan2(-to_c.y);
+                let frame_yaw = fwd_yaw + PI;
                 for &(k, ox, oz, dyaw) in &BASE {
-                    push_struct(
-                        &mut props,
-                        k,
-                        cx + ox,
-                        cz + sign * oz,
-                        face_yaw + dyaw,
-                        &tint,
-                    );
+                    let (rx, rz) = rot_offset(ox, oz, frame_yaw);
+                    push_struct(map, &mut props, k, cx + rx, cz + rz, fwd_yaw + dyaw, &tint);
                 }
             }
             _ => {
-                let to_center_yaw = (-cx).atan2(-cz) + PI;
-                let sign_x = if cx < 0.0 { 1.0 } else { -1.0 };
+                let to_c = Vec2::new(cp2.x - cx, cp2.z - cz).normalize_or_zero();
+                let to_center_yaw = (-to_c.x).atan2(-to_c.y);
+                let frame_yaw = (-to_c.y).atan2(to_c.x);
                 for &(k, ox, oz, dyaw) in &FLANK {
+                    let (rx, rz) = rot_offset(ox, oz, frame_yaw);
                     push_struct(
+                        map,
                         &mut props,
                         k,
-                        cx + sign_x * ox,
-                        cz + oz,
+                        cx + rx,
+                        cz + rz,
                         to_center_yaw + dyaw,
                         &tint,
                     );
@@ -590,130 +633,210 @@ fn build_fortifications(command_posts: &[CommandPostState]) -> Vec<StructureProp
         }
     }
 
+    // Corridor mid-lane bunkers & cover flanking the two primary assault corridors
     let valley_tint = [0.74, 0.70, 0.65, 1.0];
-    for &(k, x, z, yaw) in &VALLEY {
-        push_struct(&mut props, k, x, z, yaw, &valley_tint);
+    for c_idx in 0..2 {
+        let c = map.corridors[c_idx];
+        let dir = (c.b - c.a).normalize_or_zero();
+        let perp = Vec2::new(-dir.y, dir.x);
+        let dir_yaw = (-dir.x).atan2(-dir.y);
+        let mid = c.a.lerp(c.b, 0.48);
+        let bar = c.a.lerp(c.b, 0.72);
+        for &side in &[-1.0f32, 1.0] {
+            let bp = mid + perp * (side * 66.0);
+            push_struct(
+                map,
+                &mut props,
+                0,
+                bp.x,
+                bp.y,
+                dir_yaw + side * 0.35,
+                &valley_tint,
+            );
+        }
+        let cp_bar = bar + perp * (if c_idx == 0 { -22.0 } else { 22.0 });
+        push_struct(
+            map,
+            &mut props,
+            2,
+            cp_bar.x,
+            cp_bar.y,
+            dir_yaw,
+            &valley_tint,
+        );
+    }
+
+    // Biome-tinted natural rock outcrops / boulder cover across open battlefield flanks
+    let bcol = map.biome.def().boulder;
+    let mut boulders = 0usize;
+    let mut attempts = 0usize;
+    while boulders < 22 && attempts < 180 {
+        attempts += 1;
+        let x = rng.range_f32(-920.0, 920.0);
+        let z = rng.range_f32(-920.0, 920.0);
+        if (x * x + z * z).sqrt() > 960.0 {
+            continue;
+        }
+        if map.min_corridor_dist(x, z) < 32.0 || map.terrain_normal(x, z).y < 0.85 {
+            continue;
+        }
+        let near_cp = map
+            .command_posts
+            .iter()
+            .any(|cp| ((x - cp.x).powi(2) + (z - cp.z).powi(2)).sqrt() < cp.flat_radius + 16.0);
+        let near_pad = map
+            .landing_pads
+            .iter()
+            .any(|p| ((x - p.x).powi(2) + (z - p.z).powi(2)).sqrt() < p.radius + 18.0);
+        if near_cp || near_pad {
+            continue;
+        }
+        let r = rng.range_f32(4.2, 8.8);
+        let y = map.terrain_height(x, z);
+        let pos = Vec3::new(x, y + r * 0.42, z);
+        let aabb = Aabb::from_center_half_extents(pos, Vec3::new(r * 0.78, r * 0.65, r * 0.78));
+        if props.iter().any(|p| p.aabb.intersects(aabb)) {
+            continue;
+        }
+        let shade = rng.range_f32(0.84, 1.14);
+        props.push(StructureProp {
+            mesh: MeshId::Asteroid,
+            position: pos,
+            rotation: Quat::from_euler_yxz(
+                rng.range_f32(0.0, TAU),
+                rng.range_f32(-0.3, 0.3),
+                rng.range_f32(-0.3, 0.3),
+            ),
+            scale: Vec3::new(
+                r * rng.range_f32(0.95, 1.35),
+                r * rng.range_f32(0.62, 1.05),
+                r * rng.range_f32(0.95, 1.35),
+            ),
+            color: [
+                clamp(bcol[0] * shade, 0.08, 0.95),
+                clamp(bcol[1] * shade, 0.08, 0.95),
+                clamp(bcol[2] * shade, 0.08, 0.95),
+                1.0,
+            ],
+            material: [0.06, 0.88, 0.0, 0.0],
+            aabb,
+            blocks_movement: true,
+        });
+        boulders += 1;
     }
 
     props
 }
 
-fn build_cloud_deck(rng: &mut Rng) -> Vec<CloudBank> {
-    struct RingCfg {
-        count: usize,
-        ang_jit: f32,
-        y_lo: f32,
-        y_hi: f32,
-        sx_lo: f32,
-        sx_hi: f32,
-        sy_lo: f32,
-        sy_hi: f32,
-        sz_lo: f32,
-        sz_hi: f32,
-        vx_lo: f32,
-        vx_hi: f32,
-        vz_lo: f32,
-        vz_hi: f32,
-        a_lo: f32,
-        a_hi: f32,
-        rgb: [f32; 3],
-    }
-    const RINGS: [RingCfg; 2] = [
-        RingCfg {
-            count: 18,
-            ang_jit: 0.1,
-            y_lo: 1080.0,
-            y_hi: 1520.0,
-            sx_lo: 130.0,
-            sx_hi: 230.0,
-            sy_lo: 46.0,
-            sy_hi: 78.0,
-            sz_lo: 130.0,
-            sz_hi: 230.0,
-            vx_lo: 2.0,
-            vx_hi: 5.5,
-            vz_lo: -1.5,
-            vz_hi: 2.5,
-            a_lo: 0.72,
-            a_hi: 0.84,
-            rgb: [0.99, 0.98, 0.96],
-        },
-        RingCfg {
-            count: 58,
-            ang_jit: 0.15,
-            y_lo: CLOUD_DECK_MIN_Y + 50.0,
-            y_hi: CLOUD_DECK_MAX_Y - 50.0,
-            sx_lo: 150.0,
-            sx_hi: 320.0,
-            sy_lo: 48.0,
-            sy_hi: 90.0,
-            sz_lo: 145.0,
-            sz_hi: 310.0,
-            vx_lo: 2.5,
-            vx_hi: 6.5,
-            vz_lo: -2.0,
-            vz_hi: 2.0,
-            a_lo: 0.70,
-            a_hi: 0.86,
-            rgb: [0.98, 0.97, 0.95],
-        },
-    ];
+#[inline(never)]
+fn build_cloud_deck(map: &MapSpec, rng: &mut Rng) -> Vec<CloudBank> {
+    let min_y = map.orbital.cloud_min_y;
+    let max_y = map.orbital.cloud_max_y;
+    let span = (max_y - min_y).max(200.0);
+    let rgb = map.biome.def().cloud_color;
     let mut clouds = Vec::with_capacity(78);
-    for (ring, cfg) in RINGS.iter().enumerate() {
-        for i in 0..cfg.count {
+
+    for ring in 0..2 {
+        let count = if ring == 0 { 18 } else { 58 };
+        let (y_lo, y_hi) = if ring == 0 {
+            (min_y + span * 0.22, min_y + span * 0.78)
+        } else {
+            (min_y + 45.0, max_y - 45.0)
+        };
+        for i in 0..count {
             let fi = i as f32;
-            let (a, r) = if ring == 0 {
+            let (a, r, sx_hi, sy_hi) = if ring == 0 {
                 (
-                    fi * (TAU / 18.0) + rng.range_f32(-cfg.ang_jit, cfg.ang_jit),
+                    fi * (TAU / 18.0) + rng.range_f32(-0.1, 0.1),
                     rng.range_f32(230.0, 620.0),
+                    230.0,
+                    78.0,
                 )
             } else {
                 (
-                    fi * 2.399_963 + rng.range_f32(-cfg.ang_jit, cfg.ang_jit),
+                    fi * 2.399_963 + rng.range_f32(-0.15, 0.15),
                     640.0 + ((fi + 0.5) / 58.0).sqrt() * 2650.0,
+                    320.0,
+                    90.0,
                 )
             };
-            let y = rng.range_f32(cfg.y_lo, cfg.y_hi);
+            let y = rng.range_f32(y_lo, y_hi);
             let scale = Vec3::new(
-                rng.range_f32(cfg.sx_lo, cfg.sx_hi),
-                rng.range_f32(cfg.sy_lo, cfg.sy_hi),
-                rng.range_f32(cfg.sz_lo, cfg.sz_hi),
+                rng.range_f32(135.0, sx_hi),
+                rng.range_f32(46.0, sy_hi),
+                rng.range_f32(135.0, sx_hi),
             );
-            let drift_vel = Vec3::new(
-                rng.range_f32(cfg.vx_lo, cfg.vx_hi),
-                0.0,
-                rng.range_f32(cfg.vz_lo, cfg.vz_hi),
-            );
-            let alpha = rng.range_f32(cfg.a_lo, cfg.a_hi);
+            let drift_vel = Vec3::new(rng.range_f32(2.0, 6.2), 0.0, rng.range_f32(-1.8, 2.2));
+            let alpha = rng.range_f32(0.70, 0.86);
             clouds.push(CloudBank {
                 position: Vec3::new(a.cos() * r, y, a.sin() * r),
                 scale,
                 rotation: Quat::from_rotation_y(rng.range_f32(0.0, TAU)),
                 drift_vel,
-                color: [cfg.rgb[0], cfg.rgb[1], cfg.rgb[2], alpha],
+                color: [rgb[0], rgb[1], rgb[2], alpha],
             });
         }
     }
     clouds
 }
 
-fn build_asteroids(rng: &mut Rng, capital_ships: &[CapitalShip]) -> Vec<AsteroidProp> {
+#[inline(never)]
+fn build_asteroids(
+    map: &MapSpec,
+    rng: &mut Rng,
+    capital_ships: &[CapitalShip],
+) -> Vec<AsteroidProp> {
     let mut asteroids = Vec::with_capacity(32);
     let mut attempts = 0;
+    let mid = (map.orbital.vanguard_pos + map.orbital.dominion_pos) * 0.5;
+    let duel_dir = (map.orbital.dominion_pos - map.orbital.vanguard_pos).normalize_or_zero();
+    let duel_perp = Vec3::new(-duel_dir.z, 0.0, duel_dir.x).normalize_or_zero();
 
-    while asteroids.len() < 32 && attempts < 240 {
+    while asteroids.len() < 32 && attempts < 280 {
         attempts += 1;
-        let angle = rng.range_f32(0.0, TAU);
-        let dist = rng.range_f32(340.0, 1280.0);
-        let y = rng.range_f32(3260.0, 4280.0);
-        let pos = Vec3::new(angle.cos() * dist, y, angle.sin() * dist);
+        let pos = match map.orbital.asteroid_pattern {
+            AsteroidPattern::DebrisBelt => {
+                let angle = rng.range_f32(0.0, TAU);
+                let dist = rng.range_f32(340.0, 1280.0);
+                Vec3::new(
+                    mid.x + angle.cos() * dist,
+                    mid.y + rng.range_f32(-340.0, 620.0),
+                    mid.z + angle.sin() * dist,
+                )
+            }
+            AsteroidPattern::TwinClusters => {
+                let side = if asteroids.len().is_multiple_of(2) {
+                    1.0
+                } else {
+                    -1.0
+                };
+                let center = mid + duel_perp * (side * 580.0);
+                center
+                    + Vec3::new(
+                        rng.range_f32(-280.0, 280.0),
+                        rng.range_f32(-220.0, 280.0),
+                        rng.range_f32(-280.0, 280.0),
+                    )
+            }
+            AsteroidPattern::HighOrbitRing => {
+                let angle = rng.range_f32(0.0, TAU);
+                let dist = rng.range_f32(560.0, 1140.0);
+                let tilt_y = angle.sin() * 210.0 + rng.range_f32(-90.0, 160.0);
+                Vec3::new(
+                    mid.x + angle.cos() * dist,
+                    mid.y + 140.0 + tilt_y,
+                    mid.z + angle.sin() * dist,
+                )
+            }
+        };
 
         // Keep asteroids cleanly outside both Capital Cruiser hulls and central combat lane
         let too_close_to_ship = capital_ships
             .iter()
             .any(|s| s.position.distance(pos) < 310.0);
-        let in_center_lane =
-            pos.x.abs() < 160.0 && pos.z.abs() < 160.0 && (pos.y - 3600.0).abs() < 220.0;
+        let in_center_lane = (pos.x - mid.x).abs() < 160.0
+            && (pos.z - mid.z).abs() < 160.0
+            && (pos.y - mid.y).abs() < 220.0;
         if too_close_to_ship || in_center_lane {
             continue;
         }

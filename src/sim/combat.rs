@@ -1,5 +1,4 @@
 use crate::math::{Vec2, Vec3, clamp};
-use crate::terrain_math::terrain_height;
 use crate::types::{Faction, KillFeedEntry, ScorePopup, SoundEvent};
 use crate::world::{PilotKind, ProjectileKind, World, push_explosion as push_exp};
 
@@ -187,7 +186,7 @@ pub fn step_projectiles_and_explosions(dt: f32, world: &mut World, state: &mut M
 
         // 1. Check terrain impact
         if next_pos.y < 1400.0 {
-            let ground_y = terrain_height(next_pos.x, next_pos.z);
+            let ground_y = world.map.terrain_height(next_pos.x, next_pos.z);
             if next_pos.y <= ground_y {
                 let hit_pos = Vec3::new(next_pos.x, ground_y + 0.35, next_pos.z);
                 if proj.splash_radius > 0.0 {

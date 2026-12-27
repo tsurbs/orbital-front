@@ -6,7 +6,7 @@ use crate::ai::AiController;
 use crate::math::{
     Mat4, PI, Quat, TAU, Vec2, Vec3, clamp, deg_to_rad, lerp, smoothstep, world_to_screen,
 };
-use crate::terrain_math::terrain_height;
+use crate::terrain_math::{MapOverrides, MapSpec};
 use crate::types::{
     ActiveCaptureHud, AlertSeverity, AltitudeRegime, CapitalShipHud, CaptureShot, CombatAlert,
     CommandPostHud, DamageIndicator, EngineAudioState, Faction, GamePhase, InfantryClass,
@@ -105,6 +105,8 @@ pub(crate) struct CameraOverride {
 pub struct Simulation {
     pub world: World,
     pub ai: AiController,
+    pub map_overrides: MapOverrides,
+    pub map_generation_rev: u32,
     pub time: f32,
     pub show_telemetry: bool,
     pub game_phase: GamePhase,
@@ -147,9 +149,16 @@ pub struct Simulation {
 
 impl Simulation {
     pub fn new(seed: u64) -> Self {
+        Self::new_with_overrides(seed, MapOverrides::default())
+    }
+
+    pub fn new_with_overrides(seed: u64, map_overrides: MapOverrides) -> Self {
+        let map = MapSpec::generate(seed, map_overrides);
         Self {
-            world: World::new(seed),
+            world: World::from_map(map),
             ai: AiController::new(seed),
+            map_overrides,
+            map_generation_rev: 1,
             time: 0.0,
             show_telemetry: false,
             game_phase: GamePhase::Title,
@@ -191,18 +200,31 @@ impl Simulation {
         }
     }
 
-    pub fn reset_match(&mut self) {
-        let seed = self.world.seed.wrapping_add(1);
+    /// Rebuilds the world with a new seed/overrides and bumps `map_generation_rev` so the renderer
+    /// hot-swaps `Terrain` and `PlanetSphere` GPU meshes cleanly.
+    #[inline(never)]
+    pub fn rebuild_map(&mut self, seed: u64, overrides: MapOverrides, phase: GamePhase) {
+        let rev = self.map_generation_rev.wrapping_add(1);
         let show_tel = self.show_telemetry;
         let sens_step = self.sens_step;
         let look_sens = self.look_sensitivity;
         let invert_pitch = self.invert_flight_pitch;
-        *self = Self::new(seed);
+        *self = Self::new_with_overrides(seed, overrides);
+        self.map_generation_rev = rev;
         self.show_telemetry = show_tel;
         self.sens_step = sens_step;
         self.look_sensitivity = look_sens;
         self.invert_flight_pitch = invert_pitch;
-        self.game_phase = GamePhase::Playing;
+        self.game_phase = phase;
+    }
+
+    pub fn reset_match(&mut self) {
+        let seed = self.world.seed.wrapping_add(1);
+        let ovr = MapOverrides {
+            symmetry: self.map_overrides.symmetry,
+            ..MapOverrides::default()
+        };
+        self.rebuild_map(seed, ovr, GamePhase::Playing);
     }
 
     #[inline(never)]
@@ -334,7 +356,31 @@ impl Simulation {
         // Phase state machine
         match self.game_phase {
             GamePhase::Title => {
-                if input.just_pressed(Key::Enter)
+                if input.just_pressed(Key::N) {
+                    let next_seed = self
+                        .world
+                        .seed
+                        .wrapping_mul(6_364_136_223_846_793_005)
+                        .wrapping_add(1_442_695_040_888_963_407)
+                        % 99_999
+                        + 1;
+                    let ovr = MapOverrides {
+                        symmetry: self.map_overrides.symmetry,
+                        ..MapOverrides::default()
+                    };
+                    self.rebuild_map(next_seed, ovr, GamePhase::Title);
+                    return (sounds, self.build_engine_audio_state());
+                } else if input.just_pressed(Key::B) {
+                    let mut ovr = self.map_overrides;
+                    ovr.biome = Some(self.world.map.biome.next());
+                    self.rebuild_map(self.world.seed, ovr, GamePhase::Title);
+                    return (sounds, self.build_engine_audio_state());
+                } else if input.just_pressed(Key::M) {
+                    let mut ovr = self.map_overrides;
+                    ovr.archetype = Some(self.world.map.archetype.next());
+                    self.rebuild_map(self.world.seed, ovr, GamePhase::Title);
+                    return (sounds, self.build_engine_audio_state());
+                } else if input.just_pressed(Key::Enter)
                     || input.primary_fire_pressed()
                     || input.just_pressed(Key::Space)
                 {
@@ -1027,6 +1073,13 @@ impl Simulation {
         let spawn = self
             .world
             .spawn_point_for_cp(self.selected_spawn_cp, Vec3::new(-16.0, 0.0, -24.0));
+        let cp2 = self.world.command_posts[2].position;
+        let to_c = Vec3::new(cp2.x - spawn.x, 0.0, cp2.z - spawn.z).normalize_or_zero();
+        let spawn_yaw = if to_c.length_sq() > 1e-4 {
+            (-to_c.x).atan2(-to_c.z)
+        } else {
+            PI
+        };
         let class = self.selected_class;
         let p = self.world.player_mut();
         p.alive = true;
@@ -1034,8 +1087,8 @@ impl Simulation {
         p.on_cruiser_hangar = None;
         p.position = spawn;
         p.velocity = Vec3::ZERO;
-        p.yaw = PI;
-        p.legs_yaw = PI;
+        p.yaw = spawn_yaw;
+        p.legs_yaw = spawn_yaw;
         p.pitch = 0.0;
         p.grounded = true;
         p.recoil_timer = 0.0;
@@ -1106,8 +1159,9 @@ impl Simulation {
             camera_up: cam.up,
             camera_fov_deg: cam.fov_deg,
             camera_altitude: cam.eye.y,
-            sun_dir: Vec3::new(0.55, 0.68, -0.48).normalize(),
-            sun_color: [1.0, 0.94, 0.84],
+            sun_dir: self.world.map.sun_dir,
+            sun_color: self.world.map.sun_color,
+            biome_uniforms: self.world.map.biome_uniforms(),
             opaque: Vec::with_capacity(440),
             additive: Vec::with_capacity(240),
             lights: Vec::with_capacity(32),
@@ -1644,7 +1698,11 @@ impl Simulation {
             self.cam_rig.eye.z = damp(self.cam_rig.eye.z, want.eye.z, xz_r, dt);
             self.cam_rig.eye.y = damp(self.cam_rig.eye.y, want.eye.y, y_r, dt);
             if self.world.player().on_cruiser_hangar.is_none() {
-                let min_y = terrain_height(self.cam_rig.eye.x, self.cam_rig.eye.z) + 0.65;
+                let min_y = self
+                    .world
+                    .map
+                    .terrain_height(self.cam_rig.eye.x, self.cam_rig.eye.z)
+                    + 0.65;
                 if self.cam_rig.eye.y < min_y {
                     self.cam_rig.eye.y = min_y;
                 }
@@ -1665,14 +1723,15 @@ impl Simulation {
     #[inline(never)]
     fn compute_instant_camera(&self) -> CameraOverride {
         if self.game_phase == GamePhase::Title {
-            let a = self.time * 0.14 - 2.25;
+            let cp2 = self.world.command_posts[2].position;
+            let a = self.time * 0.14 - 2.25 + self.world.map.axis_yaw;
+            let ex = cp2.x + a.cos() * 340.0;
+            let ez = cp2.z + a.sin() * 340.0;
+            let ground_clear = self.world.map.terrain_height(ex, ez) + 54.0;
+            let ey = (cp2.y + 82.0 + (self.time * 0.3).sin() * 14.0).max(ground_clear);
             return CameraOverride {
-                eye: Vec3::new(
-                    a.cos() * 340.0,
-                    138.0 + (self.time * 0.3).sin() * 14.0,
-                    a.sin() * 340.0,
-                ),
-                target: Vec3::new(0.0, 86.0, 0.0),
+                eye: Vec3::new(ex, ey, ez),
+                target: Vec3::new(cp2.x, cp2.y + 28.0, cp2.z),
                 up: Vec3::UP,
                 fov_deg: 68.0,
                 reentry_intensity: 0.0,
@@ -1698,7 +1757,7 @@ impl Simulation {
                 };
                 let mut e = ship.position - fwd * (20.5 + speed_factor * 6.0) + Vec3::UP * 5.6
                     - ship.rotation.right() * (ship.visual_bank * 2.2);
-                e.y = e.y.max(terrain_height(e.x, e.z) + 3.0);
+                e.y = e.y.max(self.world.map.terrain_height(e.x, e.z) + 3.0);
                 (
                     e,
                     ship.position + fwd * 120.0,
@@ -1752,7 +1811,7 @@ impl Simulation {
                 - aim * lerp(4.2 + self.cam_zoom_offset, 2.7, self.ads_factor)
                 + right * (lerp(1.15, 0.85, self.ads_factor) + bob_x);
             if p.on_cruiser_hangar.is_none() {
-                e.y = e.y.max(terrain_height(e.x, e.z) + 0.65);
+                e.y = e.y.max(self.world.map.terrain_height(e.x, e.z) + 0.65);
             }
             (e, p.eye_pos() + aim * 90.0)
         };
@@ -1840,6 +1899,11 @@ impl Simulation {
         hud.fire_bloom = self.fire_bloom;
         hud.cursor_locked = self.cursor_locked;
         hud.score_popups = self.score_popups.clone();
+        hud.map_seed = self.world.map.seed;
+        hud.sector_code = self.world.map.sector_code;
+        hud.sector_num = self.world.map.sector_num;
+        hud.biome_label = self.world.map.biome.label();
+        hud.archetype_label = self.world.map.archetype.label();
 
         // Command Post markers (normalized [0..1] top-left screen coords) & ticket bleed flags
         hud.command_posts.clear();
@@ -3157,9 +3221,10 @@ mod tests {
 
         // Place player + 3 Vanguard troopers on Central Citadel (initially Neutral) and clear enemies
         let citadel = sim.world.command_posts[2].position;
+        let dom_home = sim.world.command_posts[4].position;
         for t in &mut sim.world.troopers {
             if t.faction == Faction::Dominion {
-                t.position = Vec3::new(0.0, terrain_height(0.0, 680.0), 680.0);
+                t.position = dom_home;
             }
         }
         sim.world.player_mut().position = citadel + Vec3::new(2.0, 0.0, 2.0);
@@ -3435,15 +3500,18 @@ mod tests {
         sim.game_phase = GamePhase::Playing;
 
         // Place player at origin facing straight North (-Z, yaw = 0)
+        let h_origin = sim.world.map.terrain_height(0.0, 0.0);
+        let h_ahead = sim.world.map.terrain_height(0.0, -100.0);
+        let h_right = sim.world.map.terrain_height(80.0, 0.0);
         {
             let p = sim.world.player_mut();
-            p.position = Vec3::new(0.0, terrain_height(0.0, 0.0), 0.0);
+            p.position = Vec3::new(0.0, h_origin, 0.0);
             p.yaw = 0.0;
             p.pitch = 0.0;
         }
         // Place one enemy trooper 100m straight ahead (-Z) and one 80m to the right (+X)
-        sim.world.troopers[1].position = Vec3::new(0.0, terrain_height(0.0, -100.0), -100.0);
-        sim.world.troopers[2].position = Vec3::new(80.0, terrain_height(80.0, 0.0), 0.0);
+        sim.world.troopers[1].position = Vec3::new(0.0, h_ahead, -100.0);
+        sim.world.troopers[2].position = Vec3::new(80.0, h_right, 0.0);
 
         let snap = sim.build_snapshot(&TelemetrySnapshot::default(), 16.0 / 9.0);
         assert!((snap.hud.radar_range - 360.0).abs() < 1.0);
@@ -3552,7 +3620,7 @@ mod tests {
         // Place player in a quiet corner facing North (-Z) so AI crossfire doesn't re-trigger decay
         let px = -900.0;
         let pz = -900.0;
-        let py = terrain_height(px, pz);
+        let py = sim.world.map.terrain_height(px, pz);
         {
             let p = sim.world.player_mut();
             p.position = Vec3::new(px, py, pz);
@@ -3744,7 +3812,7 @@ mod tests {
             .active_capture
             .expect("player inside Central Citadel must populate active_capture");
         assert_eq!(cap.cp_id, 2);
-        assert_eq!(cap.name, "CENTRAL CITADEL");
+        assert_eq!(cap.name, sim.world.command_posts[2].spec.name);
         assert!(cap.friendly_count >= 1);
         assert!(cap.enemy_count >= 1);
         assert!(cap.contested);
@@ -3773,7 +3841,12 @@ mod tests {
 
         // Stand at friendly Vanguard CP 0 -> can_switch_class becomes true
         let van_cp = sim.world.command_posts[0].position;
-        sim.world.player_mut().position = van_cp + Vec3::new(3.0, 0.0, 3.0);
+        {
+            let p = sim.world.player_mut();
+            p.alive = true;
+            p.health = p.max_health;
+            p.position = van_cp + Vec3::new(3.0, 0.0, 3.0);
+        }
         let snap_friendly = sim.build_snapshot(&TelemetrySnapshot::default(), 16.0 / 9.0);
         assert!(snap_friendly.hud.can_switch_class);
     }
@@ -3932,8 +4005,8 @@ mod tests {
         let h2 = &shots[1].snapshot.hud;
         let cap2 = h2
             .active_capture
-            .expect("Shot 2 must showcase active capture of Central Citadel");
-        assert_eq!(cap2.name, "CENTRAL CITADEL");
+            .expect("Shot 2 must showcase active capture of Central CP");
+        assert_eq!(cap2.name, sim.world.command_posts[2].spec.name);
         assert!((cap2.progress - 0.64).abs() < 0.05);
         assert!(cap2.contested);
         assert!(cap2.friendly_count >= 1 && cap2.enemy_count >= 1);
@@ -4115,9 +4188,9 @@ mod tests {
             for iz in -8..=8 {
                 let x = (ix as f32) * 35.0;
                 let z = (iz as f32) * 35.0;
-                let h0 = terrain_height(x, z);
-                let hx = terrain_height(x + 4.0, z);
-                let hz = terrain_height(x, z + 4.0);
+                let h0 = sim.world.map.terrain_height(x, z);
+                let hx = sim.world.map.terrain_height(x + 4.0, z);
+                let hz = sim.world.map.terrain_height(x, z + 4.0);
                 let grad = Vec2::new(hx - h0, hz - h0);
                 if grad.length() > 0.65 && grad.length() < 2.2 {
                     start = (x, z);
@@ -4215,7 +4288,8 @@ mod tests {
         );
 
         // Two-finger scroll on foot adjusts 3P zoom when away from friendly CP
-        sim.world.player_mut().position = Vec3::new(0.0, terrain_height(0.0, 0.0), 0.0);
+        let h_center = sim.world.map.terrain_height(0.0, 0.0);
+        sim.world.player_mut().position = Vec3::new(0.0, h_center, 0.0);
         let zoom_before = sim.cam_zoom_offset;
         let scroll_in = InputState {
             scroll_delta: 2.0,
@@ -4623,11 +4697,13 @@ mod tests {
             );
         }
 
-        // Press R while Paused -> clean reset_match() preserving user preferences
+        // Press R while Paused -> clean reset_match() preserving user preferences & advancing seed/map rev
         sim.show_telemetry = true;
         sim.invert_flight_pitch = true;
         sim.vanguard_tickets = 77;
         sim.dominion_tickets = 42;
+        let pre_restart_seed = sim.world.seed;
+        let pre_restart_rev = sim.map_generation_rev;
         sim.game_phase = GamePhase::Paused;
         let mut restart = InputState::default();
         restart.set_key(Key::R, true);
@@ -4637,7 +4713,98 @@ mod tests {
         assert_eq!(sim.vanguard_tickets, INITIAL_TICKETS);
         assert_eq!(sim.dominion_tickets, INITIAL_TICKETS);
         assert_eq!(sim.time, 0.0);
+        assert_eq!(sim.world.seed, pre_restart_seed.wrapping_add(1));
+        assert_eq!(sim.map_generation_rev, pre_restart_rev + 1);
         assert!(sim.show_telemetry);
         assert!(sim.invert_flight_pitch);
+    }
+
+    #[test]
+    fn title_map_controls_and_rematch_regenerate_seed_and_bump_revision() {
+        let mut sim = Simulation::new(42);
+        assert_eq!(sim.game_phase, GamePhase::Title);
+        let rev0 = sim.map_generation_rev;
+        let biome0 = sim.world.map.biome;
+        let arch0 = sim.world.map.archetype;
+
+        // [B] cycles biome live on Title screen and bumps map_generation_rev
+        let mut inp = InputState::default();
+        inp.set_key(Key::B, true);
+        sim.step(1.0 / 60.0, &inp);
+        assert_eq!(sim.game_phase, GamePhase::Title);
+        assert_eq!(sim.world.map.biome, biome0.next());
+        assert_eq!(sim.map_generation_rev, rev0 + 1);
+
+        // [M] cycles terrain archetype live on Title screen
+        inp.begin_frame();
+        inp.set_key(Key::B, false);
+        inp.set_key(Key::M, true);
+        sim.step(1.0 / 60.0, &inp);
+        assert_eq!(sim.world.map.archetype, arch0.next());
+        assert_eq!(sim.map_generation_rev, rev0 + 2);
+
+        // [N] rolls a brand-new seed and clears manual biome/archetype overrides
+        inp.begin_frame();
+        inp.set_key(Key::M, false);
+        inp.set_key(Key::N, true);
+        sim.step(1.0 / 60.0, &inp);
+        assert_ne!(sim.world.seed, 42);
+        assert!(sim.map_overrides.biome.is_none());
+        assert!(sim.map_overrides.archetype.is_none());
+        assert_eq!(sim.map_generation_rev, rev0 + 3);
+
+        // Rematch via reset_match advances seed & bumps revision for GPU hot-swap
+        let pre_seed = sim.world.seed;
+        sim.reset_match();
+        assert_eq!(sim.world.seed, pre_seed.wrapping_add(1));
+        assert_eq!(sim.map_generation_rev, rev0 + 4);
+        assert_eq!(sim.game_phase, GamePhase::Playing);
+    }
+
+    #[test]
+    fn capture_tour_succeeds_across_diverse_seeds_and_archetypes() {
+        for (seed, biome, arch) in [
+            (
+                101,
+                crate::terrain_math::BiomeId::CryoTundra,
+                crate::terrain_math::MapArchetype::CalderaBasin,
+            ),
+            (
+                777,
+                crate::terrain_math::BiomeId::VolcanicAsh,
+                crate::terrain_math::MapArchetype::TwinRidges,
+            ),
+        ] {
+            let mut sim = Simulation::new_with_overrides(
+                seed,
+                MapOverrides {
+                    biome: Some(biome),
+                    archetype: Some(arch),
+                    symmetry: None,
+                },
+            );
+            let shots = sim.build_capture_tour(1280.0 / 720.0);
+            assert_eq!(shots.len(), 7);
+            // Verify both orbital cruisers project cleanly in Shot 5 on every seed
+            let s5 = &shots[4].snapshot;
+            let v5 = Mat4::look_at_rh(s5.camera_eye, s5.camera_target, s5.camera_up);
+            let p5 = Mat4::perspective_rev_z(
+                deg_to_rad(s5.camera_fov_deg),
+                1280.0 / 720.0,
+                0.25,
+                45_000.0,
+            );
+            let vp5 = p5 * v5;
+            for ship in &sim.world.capital_ships {
+                let sp = world_to_screen(&vp5, ship.position, 1.0, 1.0)
+                    .expect("cruiser must be in frame");
+                assert!((0.05..=0.95).contains(&sp.x) && (0.05..=0.90).contains(&sp.y));
+            }
+            // Verify Central CP projects cleanly in Shot 6 re-entry dive
+            let cp_sp = shots[5].snapshot.hud.command_posts[2]
+                .screen_pos
+                .expect("CP2 visible in dive");
+            assert!((0.20..=0.80).contains(&cp_sp.x) && (0.20..=0.80).contains(&cp_sp.y));
+        }
     }
 }
