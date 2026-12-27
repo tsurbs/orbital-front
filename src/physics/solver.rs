@@ -287,15 +287,30 @@ pub fn move_and_slide_infantry(
             }
         }
 
-        // 3. Final exact ground / hangar deck support clamping + downhill slope sticking
-        let (support_y, hangar_opt) = world.support_surface_y(pos);
+        // 3. Final exact ground / hangar deck support clamping + buoyant water floor + downhill sticking
+        let (raw_support_y, hangar_opt) = world.support_surface_y(pos);
         on_hangar = hangar_opt;
+        // Buoyant wading floor in Water / IceWater keeps head above surface and prevents drowning traps
+        let swim_floor = if hangar_opt.is_none()
+            && matches!(
+                world.map.liquid_kind,
+                crate::terrain_math::LiquidKind::Water | crate::terrain_math::LiquidKind::IceWater
+            ) {
+            world
+                .map
+                .liquid_level
+                .map_or(f32::NEG_INFINITY, |ly| ly - 1.15)
+        } else {
+            f32::NEG_INFINITY
+        };
+        let support_y = raw_support_y.max(swim_floor);
+        let buoyant = swim_floor > raw_support_y + 0.05;
 
         if hangar_opt.is_none() && pos.y < 1400.0 {
             let fp = world
                 .terrain
                 .sample_circle(&world.map, pos.x, pos.z, radius * 0.92);
-            let walkable = fp.center_normal.y >= INFANTRY_MAX_SLOPE_COS;
+            let walkable = buoyant || fp.center_normal.y >= INFANTRY_MAX_SLOPE_COS;
             if pos.y <= support_y {
                 pos.y = support_y;
                 if vel.y < 0.0 {
@@ -469,13 +484,16 @@ pub fn move_and_slide_tank(
         pos.z = clamp(pos.z + vel.z * sub_dt, -xy_bound, xy_bound);
 
         // 1. Multi-point 4-corner terrain footprint & steep-slope (`> 38 deg`) blocking
+        //    Hover Tanks glide amphibiously right over `liquid_level` (Water / IceWater / Lava)!
+        let liq_floor = world.map.liquid_level.unwrap_or(f32::NEG_INFINITY);
         let fp = world
             .terrain
             .sample_oriented_hull(&world.map, pos.x, pos.z, yaw, 3.0, 4.5);
         let pad_y = landing_pad_support_y(world, pos.x, pos.z);
         let on_pad = pad_y.is_some_and(|py| py >= fp.center_y - 0.15);
+        let over_liquid = fp.max_y <= liq_floor + 0.15;
 
-        if !on_pad && fp.steepest_normal.y < TANK_MAX_SLOPE_COS {
+        if !on_pad && !over_liquid && fp.steepest_normal.y < TANK_MAX_SLOPE_COS {
             let slide_n =
                 Vec3::new(fp.steepest_normal.x, 0.0, fp.steepest_normal.z).normalize_or_zero();
             let step_h = Vec3::new(pos.x - prev_pos.x, 0.0, pos.z - prev_pos.z);
@@ -496,8 +514,8 @@ pub fn move_and_slide_tank(
             }
         }
 
-        // Compute multi-point hover elevation so prow & skirts stay strictly above terrain!
-        let base_g = world.ground_support_y(pos.x, pos.z);
+        // Compute multi-point hover elevation so prow & skirts stay strictly above terrain & liquid!
+        let base_g = world.ground_support_y(pos.x, pos.z).max(liq_floor);
         let lift_y = base_g.max(fp.avg_y).max(fp.max_y - 0.55) + 1.45;
         pos.y = clamp(lift_y, base_g + 1.35, base_g + 2.05);
 
@@ -576,10 +594,12 @@ pub fn move_and_slide_tank(
         }
     }
 
+    let liq_floor = world.map.liquid_level.unwrap_or(f32::NEG_INFINITY);
     let final_fp = world
         .terrain
         .sample_oriented_hull(&world.map, pos.x, pos.z, yaw, 3.0, 4.5);
-    let final_base = world.ground_support_y(pos.x, pos.z);
+    let final_base = world.ground_support_y(pos.x, pos.z).max(liq_floor);
+    let over_liq = final_fp.max_y <= liq_floor + 0.15;
     let target_y = final_base.max(final_fp.avg_y).max(final_fp.max_y - 0.55) + 1.45;
     let smooth_y = clamp(
         start_pos.y + (target_y - start_pos.y) * clamp(dt * 14.0, 0.0, 1.0),
@@ -597,8 +617,8 @@ pub fn move_and_slide_tank(
         on_cruiser_hangar: None,
         max_impact_speed: max_impact,
         impact_normal: impact_n,
-        slope_pitch: final_fp.slope_pitch,
-        slope_roll: final_fp.slope_roll,
+        slope_pitch: if over_liq { 0.0 } else { final_fp.slope_pitch },
+        slope_roll: if over_liq { 0.0 } else { final_fp.slope_roll },
     }
 }
 
@@ -1367,9 +1387,17 @@ pub fn probe_ground_obstacle(
                 (cx + right.x * flank_off, cz + right.z * flank_off),
                 (cx - right.x * flank_off, cz - right.z * flank_off),
             ];
+            let lava_limit =
+                if !is_vehicle && world.map.liquid_kind == crate::terrain_math::LiquidKind::Lava {
+                    world.map.liquid_level.map(|ly| ly + 0.15)
+                } else {
+                    None
+                };
             for &(sx, sz) in &samples {
                 let (sy, sn) = world.terrain.sample(&world.map, sx, sz);
-                if sn.y < min_slope_cos && (dir.x * sn.x + dir.z * sn.z) < -0.05 {
+                let steep_hit = sn.y < min_slope_cos && (dir.x * sn.x + dir.z * sn.z) < -0.05;
+                let lava_hit = lava_limit.is_some_and(|ll| sy < ll);
+                if steep_hit || lava_hit {
                     let on_deck = landing_pad_support_y(world, sx, sz)
                         .is_some_and(|py| py >= sy - 0.15)
                         || world
@@ -1377,7 +1405,16 @@ pub fn probe_ground_obstacle(
                             .ground_floor_y(sx, sz)
                             .is_some_and(|ay| ay >= sy - 0.15);
                     if !on_deck {
-                        record_hit(dir, t, sn, &mut best_t, &mut best_n, &mut hit);
+                        let normal = if lava_hit && !steep_hit {
+                            if sn.x * sn.x + sn.z * sn.z > 0.02 {
+                                sn
+                            } else {
+                                -dir
+                            }
+                        } else {
+                            sn
+                        };
+                        record_hit(dir, t, normal, &mut best_t, &mut best_n, &mut hit);
                         break 'terrain_steps;
                     }
                 }

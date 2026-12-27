@@ -25,6 +25,139 @@ const SALT_TERRAIN: u64 = 0x4D41_505F_5445_5252;
 const SALT_OBJECTIVES: u64 = 0x4D41_505F_4F42_4A53;
 const SALT_ORBIT: u64 = 0x4D41_505F_4F52_4254;
 const SALT_WEATHER: u64 = 0x4D41_505F_5754_4852;
+const SALT_PERLIN: u64 = 0x4D41_505F_5045_524C;
+const SALT_RIVER: u64 = 0x5249_5645_525F_3031;
+const SALT_ISLAND: u64 = 0x4953_4C41_4E44_3032;
+
+/// 16 unit gradient directions for artifact-free deterministic 2D gradient Perlin noise.
+const GRAD2_TABLE: [(f32, f32); 16] = [
+    (1.0, 0.0),
+    (0.923_879_5, 0.382_683_43),
+    (0.707_106_77, 0.707_106_77),
+    (0.382_683_43, 0.923_879_5),
+    (0.0, 1.0),
+    (-0.382_683_43, 0.923_879_5),
+    (-0.707_106_77, 0.707_106_77),
+    (-0.923_879_5, 0.382_683_43),
+    (-1.0, 0.0),
+    (-0.923_879_5, -0.382_683_43),
+    (-0.707_106_77, -0.707_106_77),
+    (-0.382_683_43, -0.923_879_5),
+    (0.0, -1.0),
+    (0.382_683_43, -0.923_879_5),
+    (0.707_106_77, -0.707_106_77),
+    (0.923_879_5, -0.382_683_43),
+];
+
+#[inline]
+fn hash_lattice_2d(ix: i32, iz: i32, seed: u64) -> usize {
+    let mut h = seed
+        ^ (ix as i64 as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15)
+        ^ (iz as i64 as u64).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    h ^= h >> 30;
+    h = h.wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    h ^= h >> 27;
+    h = h.wrapping_mul(0x94D0_49BB_1331_11EB);
+    h ^= h >> 31;
+    (h as usize) & 15
+}
+
+#[inline]
+fn fade_quintic(t: f32) -> f32 {
+    t * t * t * (t * (t * 6.0 - 15.0) + 10.0)
+}
+
+/// Deterministic zero-dependency 2D gradient Perlin noise in `[-1.0, 1.0]`.
+/// Shared cleanly across both terrain heightfields and procedural foliage/rock placement.
+#[inline(never)]
+pub fn perlin2d(x: f32, z: f32, seed: u64) -> f32 {
+    let xi = x.floor() as i32;
+    let zi = z.floor() as i32;
+    let fx = x - (xi as f32);
+    let fz = z - (zi as f32);
+    let u = fade_quintic(fx);
+    let v = fade_quintic(fz);
+
+    let g00 = GRAD2_TABLE[hash_lattice_2d(xi, zi, seed)];
+    let g10 = GRAD2_TABLE[hash_lattice_2d(xi + 1, zi, seed)];
+    let g01 = GRAD2_TABLE[hash_lattice_2d(xi, zi + 1, seed)];
+    let g11 = GRAD2_TABLE[hash_lattice_2d(xi + 1, zi + 1, seed)];
+
+    let n00 = g00.0 * fx + g00.1 * fz;
+    let n10 = g10.0 * (fx - 1.0) + g10.1 * fz;
+    let n01 = g01.0 * fx + g01.1 * (fz - 1.0);
+    let n11 = g11.0 * (fx - 1.0) + g11.1 * (fz - 1.0);
+
+    let nx0 = lerp(n00, n10, u);
+    let nx1 = lerp(n01, n11, u);
+    clamp(lerp(nx0, nx1, v) * core::f32::consts::SQRT_2, -1.0, 1.0)
+}
+
+/// Domain-rotated 2D fractal Brownian motion (`fbm2d`) in `[-1.0, 1.0]`.
+#[inline(never)]
+pub fn fbm2d(x: f32, z: f32, seed: u64, octaves: u8) -> f32 {
+    let octs = octaves.clamp(1, 6);
+    let mut sum = 0.0f32;
+    let mut amp = 0.5f32;
+    let mut norm = 0.0f32;
+    let mut px = x;
+    let mut pz = z;
+
+    for i in 0..octs {
+        let oct_seed = seed.wrapping_add((i as u64).wrapping_mul(0x517C_C1B7_2722_0A95));
+        sum += perlin2d(px, pz, oct_seed) * amp;
+        norm += amp;
+        let nx = (0.8 * px - 0.6 * pz) * 2.04 + 19.3;
+        let nz = (0.6 * px + 0.8 * pz) * 2.04 - 11.7;
+        px = nx;
+        pz = nz;
+        amp *= 0.5;
+    }
+    if norm > 1e-6 {
+        clamp(sum / norm, -1.0, 1.0)
+    } else {
+        0.0
+    }
+}
+
+/// Domain-rotated 2D ridged-multifractal Perlin noise in `[0.0, 1.0]` for sharp geological crests.
+#[inline(never)]
+pub fn ridged_fbm2d(x: f32, z: f32, seed: u64, octaves: u8) -> f32 {
+    let octs = octaves.clamp(1, 5);
+    let mut sum = 0.0f32;
+    let mut amp = 0.56f32;
+    let mut norm = 0.0f32;
+    let mut px = x;
+    let mut pz = z;
+
+    for i in 0..octs {
+        let oct_seed = seed.wrapping_add((i as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15));
+        let r = 1.0 - perlin2d(px, pz, oct_seed).abs();
+        sum += r * r * amp;
+        norm += amp;
+        let nx = (0.8 * px - 0.6 * pz) * 2.03 + 13.7;
+        let nz = (0.6 * px + 0.8 * pz) * 2.03 - 7.9;
+        px = nx;
+        pz = nz;
+        amp *= 0.52;
+    }
+    if norm > 1e-6 {
+        clamp(sum / norm, 0.0, 1.0)
+    } else {
+        0.0
+    }
+}
+
+/// Outdoor planetary surface liquid regime (rivers, oceans, glacial lakes, or molten lava).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+#[repr(u8)]
+pub enum LiquidKind {
+    #[default]
+    None = 0,
+    Water = 1,
+    IceWater = 2,
+    Lava = 3,
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 #[repr(u8)]
@@ -751,6 +884,7 @@ pub struct CorridorSpec {
 
 #[derive(Debug, Clone, Copy)]
 pub struct NoiseParams {
+    pub perlin_seed: u64,
     pub offset_x: f32,
     pub offset_z: f32,
     pub freq_scale: f32,
@@ -762,6 +896,9 @@ pub struct NoiseParams {
     pub terrace_amp: f32,
     pub outer_ring_amp: f32,
     pub strata_phase: f32,
+    pub liquid_kind: LiquidKind,
+    pub liquid_level: f32,
+    pub river_offset: f32,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -791,6 +928,8 @@ pub struct MapSpec {
     pub indoor_layout: IndoorLayoutKind,
     pub ownership_regime: OwnershipRegime,
     pub biome: BiomeId,
+    pub liquid_kind: LiquidKind,
+    pub liquid_level: Option<f32>,
     pub weather: WeatherKind,
     pub building_density: BuildingDensity,
     pub symmetry: SymmetryMode,
@@ -886,7 +1025,39 @@ impl MapSpec {
         let sun_dir = Vec3::new(sun_az.cos() * se_c, se_s, sun_az.sin() * se_c).normalize();
         let sun_color = bdef.sun_color;
 
+        let (liquid_kind, liquid_level) = if archetype == MapArchetype::IndoorBase {
+            (LiquidKind::None, None)
+        } else {
+            let kind = match biome {
+                BiomeId::VolcanicAsh => LiquidKind::Lava,
+                BiomeId::CryoTundra => LiquidKind::IceWater,
+                BiomeId::VerdantHigh => LiquidKind::Water,
+                BiomeId::RedCanyon | BiomeId::DuskSaltFlat => {
+                    if matches!(
+                        archetype,
+                        MapArchetype::Archipelago | MapArchetype::CalderaBasin
+                    ) || rng_terr.next_bool(0.62)
+                    {
+                        LiquidKind::Water
+                    } else {
+                        LiquidKind::None
+                    }
+                }
+            };
+            let level = if kind == LiquidKind::None {
+                None
+            } else {
+                Some(match archetype {
+                    MapArchetype::Archipelago => rng_terr.range_f32(19.5, 22.0),
+                    MapArchetype::CalderaBasin => rng_terr.range_f32(18.5, 21.0),
+                    _ => rng_terr.range_f32(17.5, 20.0),
+                })
+            };
+            (kind, level)
+        };
+
         let noise = NoiseParams {
+            perlin_seed: seed ^ SALT_PERLIN,
             offset_x: rng_terr.range_f32(-420.0, 420.0),
             offset_z: rng_terr.range_f32(-420.0, 420.0),
             freq_scale: rng_terr.range_f32(0.88, 1.18),
@@ -902,6 +1073,9 @@ impl MapSpec {
             },
             outer_ring_amp: rng_terr.range_f32(105.0, 155.0),
             strata_phase: rng_terr.range_f32(0.0, TAU * 4.0),
+            liquid_kind,
+            liquid_level: liquid_level.unwrap_or(-100.0),
+            river_offset: rng_terr.range_f32(-95.0, 95.0),
         };
 
         // Helper: map-local (u = lateral, v = frontline N->S) to world (x, z)
@@ -1141,14 +1315,15 @@ impl MapSpec {
             } else {
                 46.0
             };
+            let cp_min_h = liquid_level.map_or(18.0, |ly| ly + 3.8);
             for i in 0..cp_count {
                 let uv = ordered_uv[i];
                 let w = to_world(uv.x, uv.y);
-                let mut h = clamp(raw_h(w.x, w.y), 18.0, 72.0);
+                let mut h = clamp(raw_h(w.x, w.y), cp_min_h, 74.0);
                 // Enforce exact height symmetry between paired opposing CPs under Rotational180
                 if symmetry == SymmetryMode::Rotational180 {
                     let mirror_w = to_world(-uv.x, -uv.y);
-                    let hm = clamp(raw_h(mirror_w.x, mirror_w.y), 18.0, 72.0);
+                    let hm = clamp(raw_h(mirror_w.x, mirror_w.y), cp_min_h, 74.0);
                     h = (h + hm) * 0.5;
                 }
                 let is_home = i == 0 || i == cp_count - 1;
@@ -1347,9 +1522,9 @@ impl MapSpec {
             }
             corridor_count = cn;
 
-            // Relax adjacent CP heights along all carved corridors so every ramp stays gently
-            // walkable & drivable (`slope <= 0.16`, `normal.y >= 0.85`) even on dense 8-9 CP fields!
-            for _ in 0..8 {
+            // Relax nearby & corridor-linked CP heights so every ramp, crossing corridor, and pad
+            // skirt stays gently walkable & drivable (`slope <= 0.16`, `normal.y >= 0.85`).
+            for _ in 0..10 {
                 for corr in corridors.iter().take(corridor_count) {
                     let ia = corr.cp_a as usize;
                     let ib = corr.cp_b as usize;
@@ -1365,12 +1540,55 @@ impl MapSpec {
                         command_posts[ib].target_height -= excess;
                     }
                 }
+                for i in 0..cp_count {
+                    for j in (i + 1)..cp_count {
+                        let ci = command_posts[i];
+                        let cj = command_posts[j];
+                        let d = Vec2::new(ci.x - cj.x, ci.z - cj.z).length();
+                        if d < 350.0 {
+                            let max_dh = ((d - 75.0).max(45.0) * 0.11).min(20.0);
+                            let dh = cj.target_height - ci.target_height;
+                            if dh.abs() > max_dh {
+                                let excess = (dh.abs() - max_dh) * 0.55 * dh.signum();
+                                command_posts[i].target_height += excess;
+                                command_posts[j].target_height -= excess;
+                            }
+                        }
+                    }
+                }
+                for pad in &landing_pads {
+                    let pp = Vec2::new(pad.x, pad.z);
+                    for corr in corridors.iter().take(corridor_count) {
+                        let ab = corr.b - corr.a;
+                        let len_sq = ab.length_sq().max(1.0);
+                        let t = clamp((pp - corr.a).dot(ab) / len_sq, 0.0, 1.0);
+                        let d_seg = (pp - (corr.a + ab * t)).length();
+                        if d_seg < pad.radius + 32.0 {
+                            let corr_h = lerp(
+                                command_posts[corr.cp_a as usize].target_height,
+                                command_posts[corr.cp_b as usize].target_height,
+                                smoothstep(0.0, 1.0, t),
+                            );
+                            let owner = pad.owner_cp;
+                            let dh = command_posts[owner].target_height - corr_h;
+                            if dh.abs() > 7.5 {
+                                let shift = (dh.abs() - 7.5) * 0.60 * dh.signum();
+                                command_posts[owner].target_height -= shift;
+                                command_posts[corr.cp_a as usize].target_height += shift * 0.25;
+                                command_posts[corr.cp_b as usize].target_height += shift * 0.25;
+                            }
+                        }
+                    }
+                }
                 if symmetry == SymmetryMode::Rotational180 {
                     let h_avg = (command_posts[0].target_height
                         + command_posts[cp_count - 1].target_height)
                         * 0.5;
-                    command_posts[0].target_height = h_avg;
-                    command_posts[cp_count - 1].target_height = h_avg;
+                    command_posts[0].target_height = h_avg.max(cp_min_h);
+                    command_posts[cp_count - 1].target_height = h_avg.max(cp_min_h);
+                }
+                for cp in command_posts.iter_mut().take(cp_count) {
+                    cp.target_height = cp.target_height.max(cp_min_h);
                 }
             }
             for ci in 0..corridor_count {
@@ -1458,6 +1676,8 @@ impl MapSpec {
             indoor_layout,
             ownership_regime,
             biome,
+            liquid_kind,
+            liquid_level,
             weather,
             building_density,
             symmetry,
@@ -1568,14 +1788,14 @@ impl MapSpec {
         let ridge = canyon_ridge_raw(&self.noise, x, z);
 
         if self.archetype == MapArchetype::IndoorBase {
-            // Strictly flattened sub-base foundation pad (`BASE_FLOOR_Y - 0.6m`) so outdoor
-            // terrain NEVER pokes through the interior floor slab, surrounded by outer mountains.
+            // Strictly flattened sub-base foundation pad (`BASE_FLOOR_Y - 0.6m`) with wide clear
+            // Starfighter launch aprons outside both N/S & NW/SE hangar bays, framed by mountains.
             let base_sub = crate::world::floorplan::BASE_FLOOR_Y - 0.6;
-            let outside_x = (x.abs() - 132.0).max(0.0);
-            let outside_z = (z.abs() - 152.0).max(0.0);
+            let outside_x = (x.abs() - 180.0).max(0.0);
+            let outside_z = (z.abs() - 280.0).max(0.0);
             let pad_out = (outside_x * outside_x + outside_z * outside_z).sqrt();
-            let outer_blend = smoothstep(0.0, 140.0, pad_out);
-            let mut bh = base_sub + outer_blend * (fbm * 14.0 + ridge * 24.0);
+            let outer_blend = smoothstep(0.0, 220.0, pad_out);
+            let mut bh = base_sub + outer_blend * (fbm * 10.0 + ridge * 16.0);
             let outer_ring = smoothstep(680.0, 980.0, dist_center)
                 * (1.0 - smoothstep(1550.0, 2350.0, dist_center));
             let mountain_peaks = self.noise.outer_ring_amp
@@ -1599,16 +1819,20 @@ impl MapSpec {
             z,
         );
         if self.archetype == MapArchetype::Archipelago {
-            let flats = 17.0 + fbm * 6.5;
+            let base_sea = self.liquid_level.map_or(17.0, |ly| ly - 5.2) + fbm * 4.5;
             for cp in self.cps() {
                 let d = ((x - cp.x).powi(2) + (z - cp.z).powi(2)).sqrt();
                 let island = 1.0 - smoothstep(cp.flat_radius + 8.0, cp.flat_radius + 115.0, d);
-                h = h.max(lerp(flats, cp.target_height, island));
+                h = h.max(lerp(base_sea, cp.target_height, island));
             }
         }
 
         // 2. Carve guaranteed walkable & drivable corridors connecting all adjacent Command Posts
         let p = Vec2::new(x, z);
+        let u_loc = x * self.cos_axis - z * self.sin_axis;
+        let v_loc = x * self.sin_axis + z * self.cos_axis;
+        let river_m =
+            river_carve_mask(self.archetype, &self.noise, u_loc, v_loc, x, z, dist_center);
         for c in self.corridors() {
             let ab = c.b - c.a;
             let len_sq = ab.length_sq().max(1.0);
@@ -1617,7 +1841,25 @@ impl MapSpec {
             let d = (p - closest).length();
             let mask = 1.0 - smoothstep(c.half_width, c.half_width + c.skirt, d);
             if mask > 0.0 {
-                let target_h = lerp(c.ha, c.hb, smoothstep(0.0, 1.0, t)) + fbm * 1.4;
+                let mut target_h = lerp(c.ha, c.hb, smoothstep(0.0, 1.0, t)) + fbm * 1.4;
+                if let Some(liq_y) = self.liquid_level {
+                    if self.liquid_kind == LiquidKind::Lava {
+                        // Dry basalt landbridges span molten lava channels cleanly
+                        target_h = target_h.max(liq_y + 2.0);
+                    } else if self.archetype == MapArchetype::Archipelago {
+                        // Shallow fordable sandbar causeways connect low-lying Archipelago islands!
+                        let valley_w = 1.0 - smoothstep(liq_y + 5.0, liq_y + 12.0, target_h);
+                        let mid_dip = (t * PI).sin();
+                        let ford_h = (liq_y - 0.50).max(target_h - 4.2);
+                        target_h = lerp(target_h, ford_h, mid_dip * valley_w * 0.62);
+                    } else if river_m > 0.0 {
+                        // Smooth C2-continuous shallow ford crossing where meandering river crosses a low corridor
+                        let ford_w = smoothstep(0.12, 0.88, river_m);
+                        let valley_w = 1.0 - smoothstep(liq_y + 4.5, liq_y + 11.0, target_h);
+                        let ford_h = (liq_y - 0.50).max(target_h - 3.6);
+                        target_h = lerp(target_h, ford_h, ford_w * valley_w * 0.65);
+                    }
+                }
                 h = lerp(h, target_h, mask * 0.985);
             }
         }
@@ -1700,41 +1942,83 @@ impl MapSpec {
 
 #[inline(never)]
 fn analytical_fbm_raw(noise: &NoiseParams, x: f32, z: f32) -> f32 {
-    let mut sum = 0.0f32;
-    let mut amp = 0.52f32;
-    let mut freq = 0.0022f32 * noise.freq_scale;
-    let mut px = x + noise.offset_x;
-    let mut pz = z + noise.offset_z;
-
-    for i in 0..4 {
-        let phase = (i as f32) * 1.73 + noise.strata_phase * 0.12;
-        let n1 = (px * freq + phase).sin() * (pz * freq * 0.91 - phase * 0.6).cos();
-        let n2 = ((px + pz) * freq * 0.71 + phase * 1.3).cos()
-            * ((px - pz) * freq * 0.63 + phase * 0.4).sin();
-        sum += (0.55 * n1 + 0.45 * n2) * amp;
-        let nx = 0.8 * px - 0.6 * pz;
-        let nz = 0.6 * px + 0.8 * pz;
-        px = nx;
-        pz = nz;
-        freq *= 2.08;
-        amp *= 0.48;
-    }
-    sum
+    let f = 0.00185 * noise.freq_scale;
+    0.78 * fbm2d(
+        (x + noise.offset_x) * f,
+        (z + noise.offset_z) * f,
+        noise.perlin_seed,
+        3,
+    )
 }
 
 #[inline(never)]
 fn canyon_ridge_raw(noise: &NoiseParams, x: f32, z: f32) -> f32 {
-    let sx = x + noise.offset_x * 0.65;
-    let sz = z + noise.offset_z * 0.65;
-    let f = noise.freq_scale;
-    let a = (sx * 0.0026 * f + (sz * 0.0019 * f).sin() * 1.1)
-        .sin()
-        .abs();
-    let b = (sz * 0.0021 * f - (sx * 0.0017 * f).cos() * 0.9)
-        .cos()
-        .abs();
-    let r = 1.0 - (0.55 * a + 0.45 * b);
+    let f = 0.00145 * noise.freq_scale;
+    let sx = (x + noise.offset_x * 0.65) * f;
+    let sz = (z + noise.offset_z * 0.65) * f;
+    let wx = perlin2d(
+        sx * 0.72 + 4.1,
+        sz * 0.72 - 2.7,
+        noise.perlin_seed ^ 0xA5A5_5A5A,
+    ) * 0.24;
+    let wz = perlin2d(
+        sx * 0.72 - 6.3,
+        sz * 0.72 + 5.4,
+        noise.perlin_seed ^ 0x3C3C_C3C3,
+    ) * 0.24;
+    let r = ridged_fbm2d(sx + wx, sz + wz, noise.perlin_seed ^ 0x7171_1717, 2);
     r * r
+}
+
+/// Evaluates domain-warped meandering river / caldera lake carving mask in `[0.0, 1.0]`.
+#[inline(never)]
+fn river_carve_mask(
+    archetype: MapArchetype,
+    noise: &NoiseParams,
+    u: f32,
+    v: f32,
+    x: f32,
+    z: f32,
+    dist_center: f32,
+) -> f32 {
+    if noise.liquid_kind == LiquidKind::None || archetype == MapArchetype::Archipelago {
+        return 0.0;
+    }
+    let outer_fade = 1.0 - smoothstep(580.0, 740.0, dist_center);
+    if outer_fade <= 0.001 {
+        return 0.0;
+    }
+    let rs = noise.perlin_seed ^ SALT_RIVER;
+    match archetype {
+        MapArchetype::CalderaBasin => {
+            // Flooded organic caldera basin moat + winding magma/water fissure channels
+            let warp = perlin2d(x * 0.0028, z * 0.0028, rs) * 62.0;
+            let rw = dist_center + warp;
+            let ring_in = smoothstep(55.0, 105.0, rw);
+            let ring_out = 1.0 - smoothstep(185.0, 255.0, rw);
+            let channel = 1.0
+                - smoothstep(
+                    22.0,
+                    64.0,
+                    (u - noise.river_offset * 0.6
+                        + perlin2d(v * 0.0022, u * 0.0014, rs ^ 17) * 120.0)
+                        .abs(),
+                );
+            ((ring_in * ring_out).max(channel * 0.85)) * outer_fade
+        }
+        _ => {
+            // Sinuous domain-warped meandering river valley crossing or flanking the battlefield
+            let w1 = perlin2d(v * 0.0019 + 1.3, u * 0.0015 - 2.1, rs) * 155.0;
+            let d1 = (u - noise.river_offset - w1).abs();
+            let main_river = 1.0 - smoothstep(26.0, 92.0, d1);
+
+            let w2 = perlin2d(u * 0.0020 - 3.7, v * 0.0016 + 4.2, rs ^ 0x55AA) * 145.0;
+            let d2 = (v + noise.river_offset * 0.75 - w2).abs();
+            let cross_trib = (1.0 - smoothstep(22.0, 82.0, d2)) * 0.88;
+
+            main_river.max(cross_trib) * outer_fade
+        }
+    }
 }
 
 #[inline(never)]
@@ -1758,16 +2042,16 @@ fn raw_outdoor_height(
             let wall = smoothstep(95.0, 320.0, vc.abs());
             let mesa =
                 42.0 + noise.wall_boost + 32.0 * ridge + 14.0 * ((v * 0.0052).cos() * 0.5 + 0.5);
-            let mut bh = 18.0 + fbm * noise.fbm_amp + ridge * noise.ridge_amp;
+            let mut bh = 22.0 + fbm * noise.fbm_amp + ridge * noise.ridge_amp;
             bh += wall * mesa;
             lerp(bh, 56.0, 1.0 - smoothstep(54.0, 145.0, dist_center))
         }
         MapArchetype::CalderaBasin => {
-            let rim = smoothstep(140.0, 330.0, dist_center)
+            let rim = smoothstep(160.0, 340.0, dist_center)
                 * (1.0 - smoothstep(520.0, 760.0, dist_center));
             let rim_h = 54.0 + noise.wall_boost + 42.0 * ridge;
-            let basin_damp = lerp(0.32, 1.0, smoothstep(110.0, 300.0, dist_center));
-            20.0 + fbm * noise.fbm_amp * basin_damp
+            let basin_damp = lerp(0.36, 1.0, smoothstep(110.0, 300.0, dist_center));
+            22.0 + fbm * noise.fbm_amp * basin_damp
                 + ridge * noise.ridge_amp * 0.55 * basin_damp
                 + rim * rim_h
         }
@@ -1775,28 +2059,45 @@ fn raw_outdoor_height(
             let ridge_band =
                 smoothstep(95.0, 225.0, u.abs()) * (1.0 - smoothstep(350.0, 540.0, u.abs()));
             let chasm = 1.0 - smoothstep(42.0, 150.0, u.abs());
-            let mut bh = 22.0 + fbm * noise.fbm_amp * 0.78 + ridge * noise.ridge_amp * 0.72;
+            let mut bh = 24.0 + fbm * noise.fbm_amp * 0.78 + ridge * noise.ridge_amp * 0.72;
             bh += ridge_band * (50.0 + noise.wall_boost + 28.0 * ridge);
-            lerp(bh, 12.0 + fbm * 5.0, chasm * 0.80)
+            lerp(bh, 15.0 + fbm * 5.0, chasm * 0.76)
         }
         MapArchetype::Archipelago => {
-            let flats = 17.0 + fbm * 6.5;
-            let q1 = ((u.abs() - 210.0).powi(2) + (v.abs() - 240.0).powi(2)).sqrt();
-            let q2 = ((u.abs() - 430.0).powi(2) + (v.abs() - 360.0).powi(2)).sqrt();
-            let butte1 = (1.0 - smoothstep(55.0, 145.0, q1)) * (44.0 + 22.0 * ridge);
-            let butte2 = (1.0 - smoothstep(65.0, 165.0, q2)) * (56.0 + 26.0 * ridge);
-            flats + butte1.max(butte2)
+            // Multi-island Perlin continental uplift rising out of ocean / lava sea!
+            let sea_y = if noise.liquid_kind != LiquidKind::None {
+                noise.liquid_level
+            } else {
+                19.5
+            };
+            let cont = fbm2d(
+                (x + noise.offset_x * 0.8) * 0.0021,
+                (z + noise.offset_z * 0.8) * 0.0021,
+                noise.perlin_seed ^ SALT_ISLAND,
+                3,
+            );
+            let island_mask = smoothstep(0.06, 0.44, cont);
+            let sea_bed = sea_y - 5.2 + fbm * 3.8;
+            let island_peak = sea_y + 14.0 + ridge * 34.0 + (cont.max(0.0)) * 28.0;
+            lerp(sea_bed, island_peak, island_mask)
         }
         MapArchetype::MountainPass => {
             let spine_d = (u * 0.78 - v * 0.62).abs();
             let spine = 1.0 - smoothstep(95.0, 360.0, spine_d);
             let crest_falloff = 1.0 - smoothstep(230.0, 680.0, dist_center);
-            let mut bh = 20.0 + fbm * noise.fbm_amp * 0.85 + ridge * noise.ridge_amp * 0.85;
+            let mut bh = 23.0 + fbm * noise.fbm_amp * 0.85 + ridge * noise.ridge_amp * 0.85;
             bh += spine * (38.0 + 30.0 * crest_falloff + 24.0 * ridge);
             bh
         }
         MapArchetype::IndoorBase => crate::world::floorplan::BASE_FLOOR_Y,
     };
+
+    // Carve domain-warped meandering river / lava channels cleanly below `liquid_level`
+    let rm = river_carve_mask(archetype, noise, u, v, x, z, dist_center);
+    if rm > 0.001 {
+        let bed_y = noise.liquid_level - 3.4 - ridge * 1.4;
+        h = lerp(h, bed_y, rm * 0.92);
+    }
 
     if noise.terrace_amp > 0.1 {
         h += (h * 0.22).sin() * noise.terrace_amp * smoothstep(28.0, 62.0, h);

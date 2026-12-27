@@ -424,6 +424,7 @@ impl World {
 
         // 5. 4 Hover Tanks (outdoor combined-arms only; disabled in pure IndoorBase mode)
         if !is_indoor {
+            let liq_floor = self.map.liquid_level.unwrap_or(f32::NEG_INFINITY);
             for (idx, (fac, phase)) in [(Faction::Vanguard, 0.0f32), (Faction::Dominion, PI)]
                 .into_iter()
                 .enumerate()
@@ -431,7 +432,7 @@ impl World {
                 let start = self.map.tank_lanes[idx][0];
                 let pos = Vec3::new(
                     start.x,
-                    self.map.terrain_height(start.x, start.y) + 1.45,
+                    self.map.terrain_height(start.x, start.y).max(liq_floor) + 1.45,
                     start.y,
                 );
                 let id = self.alloc_id();
@@ -668,6 +669,9 @@ impl World {
                     continue;
                 }
                 let cand = Vec3::new(x, self.ground_support_y(x, z), z);
+                if !is_indoor && self.map.liquid_level.is_some_and(|ly| cand.y < ly + 0.8) {
+                    continue;
+                }
                 let pad = if is_indoor { 1.05 } else { 1.6 };
                 if self.overlaps_any_structure(cand, pad, 1.85) {
                     continue;
@@ -1149,6 +1153,9 @@ fn push_struct(
     }
 
     let y = map.terrain_height(x, z);
+    if map.liquid_level.is_some_and(|ly| y < ly + 1.5) {
+        return;
+    }
     let (s, c) = yaw.sin_cos();
     let (ca, sa) = (c.abs(), s.abs());
     let (mesh, y_off, scale, half, aabb_y, material) = match kind {

@@ -64,6 +64,23 @@ All trunks and rock bases embed `-1.2 m` below `terrain_height(x, z)` so no obst
   - `src/ai/mod.rs`: low-altitude AI Starfighter strafe pull-up accounts for tall natural spires/trees.
   - `src/sim/mod.rs`: zero-alloc `snap.opaque.extend_from_slice(&self.world.natural_visuals)` during snapshot construction.
 
+### 2.6 Perlin / Ridged-fBm Terrain Heightfield Diversity & Water / Lava Level Selection (`src/terrain_math.rs`, `src/procgen/terrain.rs`)
+- **Shared Perlin Primitives (`src/terrain_math.rs`)**:
+  - `perlin2d`, `fbm2d`, and `ridged_fbm2d` live cleanly in `src/terrain_math.rs` and are shared directly by both outdoor terrain generation and `src/world/foliage.rs`.
+- **Perlin / Ridged-fBm Outdoor Landforms**:
+  - Replace periodic trigonometric relief with seeded 3-octave gradient Perlin fBm (`fbm2d`), domain-warped ridged multifractal crests (`ridged_fbm2d`), domain-warped meandering river channels, caldera lakes/moats, and Perlin continental multi-island uplift (`Archipelago`).
+- **Liquid Regime Selection (`LiquidKind` + `liquid_level: Option<f32>`)**:
+  - `LiquidKind::{None, Water, IceWater, Lava}` rolled deterministically from seed + biome + archetype (`VolcanicAsh` -> `Lava`, `CryoTundra` -> `IceWater`, `VerdantHigh` -> `Water`, `Archipelago`/`CalderaBasin` always liquid, arid canyon/dusk seeds mix oasis rivers and dry desert; strictly `None` in `IndoorBase`).
+  - All outdoor Command Posts (`>= liquid_level + 3.8 m`), Landing Pads, walk-in buildings, static fortifications, and Trees remain strictly on **dry land**, while `RockFormation`s may rise along riverbanks, shorelines, and lava rims.
+  - Water/Ice corridors dip smoothly into **shallow fordable sandbars/crossings** (`liquid_level - 0.55 m`), while Lava corridors remain **dry volcanic basalt landbridges** (`>= liquid_level + 2.0 m`).
+- **Shoreline Tinting & Visual Liquid Plane (Zero New Shaders)**:
+  - `src/procgen/terrain.rs` tints terrain vertices near `liquid_level` with wet sand, shallow aqua riverbed, frost-rimmed glacier ice, or charred glowing lava-bank crust (strictly preserving `alpha = 1.0`).
+  - `src/sim/mod.rs` emits a shimmering specular `Water` / `IceWater` plane or pulsing emissive `Lava` plane (with warm molten point light) at `y = liquid_level`.
+- **Water & Lava Gameplay Mechanics**:
+  - **Water / IceWater**: wading slows infantry slightly (`0.78×` horizontal speed) with a buoyant wading floor (`liquid_level - 1.15 m`, head strictly above water, grounded so players can jump/jet-boost out cleanly).
+  - **Lava**: stepping on foot into molten lava (`pos.y < liquid_level + 0.35 m`) deals sizzling hazard damage (`28 HP/s`) and emits a critical `LAVA HAZARD` HUD alert; AI infantry proactively detect and steer around lava in `probe_ground_obstacle`.
+  - **Amphibious Hover Tanks & Jetpacks**: Hover Tanks glide smoothly right over `liquid_level` (`hover_support_y = ground_y.max(liquid_level)`) across rivers, ocean channels, and lava lakes; Jet Commandos soar safely over lava.
+
 ---
 
 ## 3. Guardrails & Acceptance Criteria

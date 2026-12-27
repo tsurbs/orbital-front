@@ -513,12 +513,17 @@ impl AiController {
             let new_pitch = lerp(cur_pitch, target_pitch, clamp(dt * 8.5, 0.0, 1.0));
 
             // Integrate movement via unified CCD + steep-slope + solid world/vehicle solver (with gravity!)
+            let ai_wading = matches!(
+                world.map.liquid_kind,
+                crate::terrain_math::LiquidKind::Water | crate::terrain_math::LiquidKind::IceWater
+            ) && world.map.liquid_level.is_some_and(|ly| pos.y < ly - 0.12);
             let speed = base_move_speed
                 * if desired_aim_target.is_some() && has_los {
                     0.78
                 } else {
                     0.95
-                };
+                }
+                * if ai_wading { 0.78 } else { 1.0 };
             let move_vec = desired_move.normalize_or_zero() * speed;
             let (prev_vy, prev_grounded) = {
                 let t = &world.troopers[idx];
@@ -616,6 +621,17 @@ impl AiController {
                 t.detour_timer = detour_timer;
                 t.stuck_timer = stuck_timer;
                 t.stuck_anchor = stuck_anchor;
+                if world.map.liquid_kind == crate::terrain_math::LiquidKind::Lava
+                    && world
+                        .map
+                        .liquid_level
+                        .is_some_and(|ly| next_pos.y < ly + 0.35)
+                {
+                    let (_, killed) = t.take_damage(28.0 * dt);
+                    if killed {
+                        t.respawn_timer = 5.0;
+                    }
+                }
                 (
                     t.fire_cooldown <= 0.0 && t.burst_pause <= 0.0,
                     t.right_horizontal(),

@@ -1,7 +1,7 @@
-use crate::math::{Vec2, Vec3, clamp, lerp};
+use crate::math::{Vec2, Vec3, clamp, lerp, smoothstep};
 use crate::physics::terrain::{TERRAIN_INNER_CELLS, TERRAIN_INNER_HALF};
 use crate::procgen::builder::safe_unit;
-use crate::terrain_math::{MapSpec, TERRAIN_OUTER_RADIUS};
+use crate::terrain_math::{LiquidKind, MapSpec, TERRAIN_OUTER_RADIUS};
 use crate::types::{MeshData, Vertex};
 
 const INNER_HALF_EXTENT: f32 = TERRAIN_INNER_HALF;
@@ -135,17 +135,59 @@ fn sample_terrain_vertex(map: &MapSpec, x: f32, z: f32) -> Vertex {
     // Smoothly harmonize the outer curved apron (`r > 1650m`) with the biome's polar cap tint
     let dist = (x * x + z * z).sqrt();
     let apron_blend = clamp((dist - 1650.0) / 2100.0, 0.0, 1.0);
-    let r_raw = clamp((r + rock_band + macro_var) * slope_shade, 0.05, 0.98);
-    let g_raw = clamp(
+    let mut r_raw = clamp((r + rock_band + macro_var) * slope_shade, 0.05, 0.98);
+    let mut g_raw = clamp(
         (g + rock_band * 0.78 + macro_var * 0.88) * slope_shade,
         0.05,
         0.98,
     );
-    let b_raw = clamp(
+    let mut b_raw = clamp(
         (b + rock_band * 0.65 + macro_var * 0.75) * slope_shade,
         0.05,
         0.98,
     );
+
+    // Shoreline wet sand / shallow aqua bed / frost rim / charred lava-bank tinting (`alpha = 1.0`)
+    if let Some(liq_y) = map.liquid_level
+        && dist < 1280.0
+    {
+        let dh = y - liq_y;
+        let shore_w = (1.0 - smoothstep(0.0, 3.2, dh.abs())) * (1.0 - w[3] * 0.85);
+        let sub_w = (1.0 - smoothstep(-2.4, 0.25, dh)) * (1.0 - w[3] * 0.75);
+        match map.liquid_kind {
+            LiquidKind::Water => {
+                r_raw = lerp(r_raw, 0.44, shore_w * 0.58);
+                g_raw = lerp(g_raw, 0.38, shore_w * 0.58);
+                b_raw = lerp(b_raw, 0.28, shore_w * 0.58);
+                r_raw = lerp(r_raw, 0.11, sub_w * 0.72);
+                g_raw = lerp(g_raw, 0.30, sub_w * 0.72);
+                b_raw = lerp(b_raw, 0.36, sub_w * 0.72);
+            }
+            LiquidKind::IceWater => {
+                r_raw = lerp(r_raw, 0.76, shore_w * 0.60);
+                g_raw = lerp(g_raw, 0.88, shore_w * 0.60);
+                b_raw = lerp(b_raw, 0.96, shore_w * 0.60);
+                r_raw = lerp(r_raw, 0.16, sub_w * 0.70);
+                g_raw = lerp(g_raw, 0.34, sub_w * 0.70);
+                b_raw = lerp(b_raw, 0.50, sub_w * 0.70);
+            }
+            LiquidKind::Lava => {
+                let bank_char = 1.0 - smoothstep(0.6, 4.0, dh.max(0.0));
+                r_raw = lerp(r_raw, 0.14, bank_char * 0.65);
+                g_raw = lerp(g_raw, 0.10, bank_char * 0.65);
+                b_raw = lerp(b_raw, 0.10, bank_char * 0.65);
+                let rim_glow = 1.0 - smoothstep(0.0, 1.4, (dh - 0.35).abs());
+                r_raw = lerp(r_raw, 0.78, rim_glow * 0.68);
+                g_raw = lerp(g_raw, 0.22, rim_glow * 0.68);
+                b_raw = lerp(b_raw, 0.04, rim_glow * 0.68);
+                r_raw = lerp(r_raw, 0.85, sub_w * 0.78);
+                g_raw = lerp(g_raw, 0.24, sub_w * 0.78);
+                b_raw = lerp(b_raw, 0.03, sub_w * 0.78);
+            }
+            LiquidKind::None => {}
+        }
+    }
+
     r = lerp(r_raw, pole[0], apron_blend * 0.80);
     g = lerp(g_raw, pole[1], apron_blend * 0.80);
     b = lerp(b_raw, pole[2], apron_blend * 0.80);

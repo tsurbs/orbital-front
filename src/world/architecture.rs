@@ -1314,6 +1314,14 @@ fn site_valid(
             }
         }
     }
+    let p_lane = Vec2::new(x, z);
+    for lane in &map.tank_lanes {
+        for &wp in lane {
+            if (p_lane - wp).length() < 6.5 + r_bound {
+                return None;
+            }
+        }
+    }
     if arch.overlaps_footprint(x, z, r_bound * 0.65) {
         return None;
     }
@@ -1330,6 +1338,14 @@ fn site_valid(
         h_max = h_max.max(h);
     }
     if h_max - h_min > 2.25 || map.terrain_normal(x, z).y < 0.84 {
+        return None;
+    }
+    let dry_margin = if map.liquid_kind == crate::terrain_math::LiquidKind::Lava {
+        2.4
+    } else {
+        1.5
+    };
+    if map.liquid_level.is_some_and(|ly| h_min < ly + dry_margin) {
         return None;
     }
     // Anchor floor slightly above center/high corner (foundation plinths reach -2.0m into ground)
@@ -1425,6 +1441,14 @@ fn site_valid_extra(
         h_max = h_max.max(h);
     }
     if h_max - h_min > 2.75 || map.terrain_normal(x, z).y < 0.81 {
+        return None;
+    }
+    let dry_margin = if map.liquid_kind == crate::terrain_math::LiquidKind::Lava {
+        2.4
+    } else {
+        1.5
+    };
+    if map.liquid_level.is_some_and(|ly| h_min < ly + dry_margin) {
         return None;
     }
     Some(hc.max(h_max - 0.25))
