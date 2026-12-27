@@ -49,7 +49,8 @@ impl Config {
            --telemetry-log <path>  Write structured JSONL telemetry log to <path>\n\
            --seed <u64|text>       Deterministic map/AI seed (default: 42; accepts text e.g. HOTH-7)\n\
            --biome <name>          Override biome: canyon|cryo|volcanic|highland|dusk\n\
-           --archetype <name>      Override terrain: canyon|caldera|ridges|archipelago|pass\n\
+           --archetype <name>      Override terrain: canyon|caldera|ridges|archipelago|pass|indoor\n\
+           --indoor-base           Launch procedural building-only Indoor Base mode\n\
            --weather <name>          Override weather: clear|rain|snow|sand|ash\n\
            --building-density <mode> Override building density: sparse|normal|dense|urban\n\
            --symmetry <mode>         Override symmetry: rotational|mirror|asymmetric\n\
@@ -147,9 +148,12 @@ fn parse_args_slice(args: &[String]) -> Result<Config, String> {
             "--archetype" => {
                 let val = next_val(&mut i, arg)?;
                 cfg.map_overrides.archetype = Some(
-                    MapArchetype::from_cli(val)
+                    MapArchetype::from_cli_str(val)
                         .ok_or_else(|| err_msg("invalid --archetype value: ", val))?,
                 );
+            }
+            "--indoor-base" => {
+                cfg.map_overrides.archetype = Some(MapArchetype::IndoorBase);
             }
             "--weather" => {
                 let val = next_val(&mut i, arg)?;
@@ -679,5 +683,16 @@ mod tests {
         assert!(lines[1].contains("\"kind\":\"frame\""));
         assert!(lines[1].contains("\"regime\":\"cloud_deck\""));
         assert!(lines[2].contains("\"kind\":\"summary\""));
+    }
+
+    #[test]
+    fn cli_parser_supports_indoor_base_flag_and_archetype_aliases() {
+        let cfg = Config::from_args(["--indoor-base", "--seed", "77"]).expect("indoor flag");
+        assert_eq!(cfg.map_overrides.archetype, Some(MapArchetype::IndoorBase));
+        assert_eq!(cfg.seed, 77);
+        for alias in ["indoor", "indoor-base", "base", "interior", "INDOOR"] {
+            let c = Config::from_args(["--archetype", alias]).expect("indoor alias");
+            assert_eq!(c.map_overrides.archetype, Some(MapArchetype::IndoorBase));
+        }
     }
 }

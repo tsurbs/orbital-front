@@ -279,6 +279,10 @@ impl AiController {
             }
             let (best_enemy, has_los) = if let Some(v) = best_visible {
                 (Some(v), true)
+            } else if world.arch.is_indoor_base {
+                // Indoors, only flank-strafe occluded enemies in the same room (<14m);
+                // distant enemies behind solid partition walls should be reached via NavGraph!
+                (best_occluded.filter(|&(_, d)| d < 14.0), false)
             } else {
                 (best_occluded, false)
             };
@@ -354,6 +358,17 @@ impl AiController {
                 let orbit = Vec3::new(-to_cp.z, 0.0, to_cp.x).normalize_or_zero();
                 desired_move = orbit * 0.35 * strafe_sign;
                 ai_state = InfantryAiState::CapturePost;
+            }
+
+            // Indoor Blast Door waiting: if approaching a closed/cycling motorized BlastDoor,
+            // hold & cover-peek calmly without incrementing stuck_timer until open_frac >= 0.72!
+            let waiting_for_door = desired_move.length_sq() > 1e-4
+                && world.arch.blocking_blast_door_ahead(pos, desired_move, 4.8);
+            if waiting_for_door {
+                desired_move = Vec3::ZERO;
+                stuck_timer = 0.0;
+                stuck_anchor = pos;
+                detour_timer = 0.0;
             }
 
             // Proactive unified multi-whisker obstacle avoidance, wall-tangent sliding & strafe guard

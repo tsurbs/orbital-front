@@ -28,6 +28,7 @@ pub enum MapArchetype {
     TwinRidges = 2,
     Archipelago = 3,
     MountainPass = 4,
+    IndoorBase = 5,
 }
 
 #[inline(never)]
@@ -41,7 +42,16 @@ fn match_cli_table(s: &str, pairs: &[(&str, u8)]) -> Option<u8> {
 }
 
 impl MapArchetype {
-    pub const ALL: [Self; 5] = [
+    pub const ALL: [Self; 6] = [
+        Self::CanyonCitadel,
+        Self::CalderaBasin,
+        Self::TwinRidges,
+        Self::Archipelago,
+        Self::MountainPass,
+        Self::IndoorBase,
+    ];
+
+    pub const OUTDOOR: [Self; 5] = [
         Self::CanyonCitadel,
         Self::CalderaBasin,
         Self::TwinRidges,
@@ -51,19 +61,27 @@ impl MapArchetype {
 
     #[inline]
     pub const fn label(self) -> &'static str {
-        const LABELS: [&str; 5] = [
+        const LABELS: [&str; 6] = [
             "CANYON CITADEL",
             "CALDERA BASIN",
             "TWIN RIDGES",
             "MESA ARCHIPELAGO",
             "MOUNTAIN PASS",
+            "INDOOR BASE",
         ];
         LABELS[self as usize]
     }
 
     #[inline]
     pub const fn cli_key(self) -> &'static str {
-        const KEYS: [&str; 5] = ["canyon", "caldera", "ridges", "archipelago", "pass"];
+        const KEYS: [&str; 6] = [
+            "canyon",
+            "caldera",
+            "ridges",
+            "archipelago",
+            "pass",
+            "indoor",
+        ];
         KEYS[self as usize]
     }
 
@@ -73,7 +91,7 @@ impl MapArchetype {
     }
 
     pub fn from_cli(s: &str) -> Option<Self> {
-        const PAIRS: [(&str, u8); 10] = [
+        const PAIRS: [(&str, u8); 14] = [
             ("canyon", 0),
             ("citadel", 0),
             ("caldera", 1),
@@ -84,8 +102,16 @@ impl MapArchetype {
             ("mesa", 3),
             ("pass", 4),
             ("mountain", 4),
+            ("indoor", 5),
+            ("indoor-base", 5),
+            ("base", 5),
+            ("interior", 5),
         ];
         match_cli_table(s, &PAIRS).map(|i| Self::ALL[i as usize])
+    }
+
+    pub fn from_cli_str(s: &str) -> Option<Self> {
+        Self::from_cli(s)
     }
 }
 
@@ -647,20 +673,36 @@ impl MapSpec {
             .unwrap_or(BiomeId::ALL[rng_meta.range_usize(0, BiomeId::ALL.len())]);
         let archetype = overrides
             .archetype
-            .unwrap_or(MapArchetype::ALL[rng_meta.range_usize(0, MapArchetype::ALL.len())]);
-        let weather = overrides
-            .weather
-            .unwrap_or_else(|| WeatherKind::roll_for_biome(biome, &mut rng_wth));
+            .unwrap_or(MapArchetype::OUTDOOR[rng_meta.range_usize(0, MapArchetype::OUTDOOR.len())]);
+        let weather = overrides.weather.unwrap_or_else(|| {
+            if archetype == MapArchetype::IndoorBase {
+                WeatherKind::Clear
+            } else {
+                WeatherKind::roll_for_biome(biome, &mut rng_wth)
+            }
+        });
         let building_density = overrides.building_density.unwrap_or_default();
         // Random seeds strictly default to 180-degree rotational symmetry for fair Conquest.
-        let symmetry = overrides.symmetry.unwrap_or(SymmetryMode::Rotational180);
+        let symmetry = if archetype == MapArchetype::IndoorBase {
+            SymmetryMode::Rotational180
+        } else {
+            overrides.symmetry.unwrap_or(SymmetryMode::Rotational180)
+        };
 
         let sector_code = SECTOR_PREFIXES[rng_meta.range_usize(0, SECTOR_PREFIXES.len())];
         let sector_num = (rng_meta.range_usize(1, 100)) as u8;
-        let cp_names = &CP_NAMES[biome as usize];
+        let cp_names = if archetype == MapArchetype::IndoorBase {
+            &crate::world::floorplan::INDOOR_CP_NAMES
+        } else {
+            &CP_NAMES[biome as usize]
+        };
 
-        // Rotate primary frontline freely around origin
-        let axis_yaw = rng_meta.range_f32(-PI, PI);
+        // Rotate primary frontline freely around origin (axis-aligned for Indoor Base floorplan)
+        let axis_yaw = if archetype == MapArchetype::IndoorBase {
+            0.0
+        } else {
+            rng_meta.range_f32(-PI, PI)
+        };
         let (sin_axis, cos_axis) = axis_yaw.sin_cos();
 
         let bdef = biome.def();
@@ -724,6 +766,10 @@ impl MapSpec {
                 rng_obj.range_f32(40.0, 50.0),
                 rng_obj.range_f32(56.0, 68.0),
             ),
+            MapArchetype::IndoorBase => {
+                let b = crate::world::floorplan::BASE_FLOOR_Y;
+                (b, b, b)
+            }
         };
 
         let (cp0_uv, cp1_uv, cp2_uv, cp3_uv, cp4_uv, h_list) = match symmetry {
@@ -784,17 +830,33 @@ impl MapSpec {
             initial_faction: Faction::Neutral,
         }; 5];
 
-        for i in 0..5 {
-            let w = to_world(raw_uvs[i].x, raw_uvs[i].y);
-            command_posts[i] = CommandPostSpec {
-                id: i,
-                name: cp_names[i],
-                x: w.x,
-                z: w.y,
-                target_height: h_list[i],
-                flat_radius: radii[i],
-                initial_faction: factions[i],
-            };
+        if archetype == MapArchetype::IndoorBase {
+            let fp = crate::world::floorplan::Floorplan::generate(seed);
+            let fy = crate::world::floorplan::BASE_FLOOR_Y;
+            for i in 0..5 {
+                command_posts[i] = CommandPostSpec {
+                    id: i,
+                    name: cp_names[i],
+                    x: fp.cp_world_xz[i].x,
+                    z: fp.cp_world_xz[i].y,
+                    target_height: fy,
+                    flat_radius: 18.0,
+                    initial_faction: factions[i],
+                };
+            }
+        } else {
+            for i in 0..5 {
+                let w = to_world(raw_uvs[i].x, raw_uvs[i].y);
+                command_posts[i] = CommandPostSpec {
+                    id: i,
+                    name: cp_names[i],
+                    x: w.x,
+                    z: w.y,
+                    target_height: h_list[i],
+                    flat_radius: radii[i],
+                    initial_faction: factions[i],
+                };
+            }
         }
 
         // 2. Place 6 dedicated starfighter Landing Pads cleanly tucked beside Home & Flank CPs
@@ -1081,6 +1143,27 @@ impl MapSpec {
                 bh += spine * (38.0 + 30.0 * crest_falloff + 24.0 * ridge);
                 bh
             }
+            MapArchetype::IndoorBase => {
+                // Strictly flattened sub-base foundation pad (`BASE_FLOOR_Y - 0.6m`) so outdoor
+                // terrain NEVER pokes through the interior floor slab, surrounded by outer mountains.
+                let base_sub = crate::world::floorplan::BASE_FLOOR_Y - 0.6;
+                let outside_x = (x.abs() - 132.0).max(0.0);
+                let outside_z = (z.abs() - 152.0).max(0.0);
+                let pad_out = (outside_x * outside_x + outside_z * outside_z).sqrt();
+                let outer_blend = smoothstep(0.0, 140.0, pad_out);
+                let mut bh = base_sub + outer_blend * (fbm * 14.0 + ridge * 24.0);
+                let outer_ring = smoothstep(680.0, 980.0, dist_center)
+                    * (1.0 - smoothstep(1550.0, 2350.0, dist_center));
+                let mountain_peaks = self.noise.outer_ring_amp
+                    + 125.0 * self.canyon_ridge(x * 0.85, z * 0.85)
+                    + 40.0 * fbm;
+                bh += outer_ring * mountain_peaks;
+                if dist_center > 1350.0 {
+                    let over = dist_center - 1350.0;
+                    bh -= (over * over) * 0.000038;
+                }
+                return bh;
+            }
         };
 
         // Optional subtle geological terracing on steep slopes
@@ -1365,7 +1448,7 @@ mod tests {
             SymmetryMode::MirrorAxis,
             SymmetryMode::Asymmetric,
         ];
-        for arch in MapArchetype::ALL {
+        for arch in MapArchetype::OUTDOOR {
             for sym in SYMS {
                 for s in 0..4u64 {
                     let map = MapSpec::generate(

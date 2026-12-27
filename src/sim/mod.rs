@@ -10,11 +10,11 @@ use crate::math::{
 use crate::terrain_math::{MapOverrides, MapSpec};
 use crate::types::{
     ActiveCaptureHud, AlertSeverity, AltitudeRegime, AudioCue, CapitalShipHud, CaptureShot,
-    CombatAlert, CommandPostHud, DamageIndicator, EngineAudioState, Faction, GamePhase, IffMarker,
-    InfantryClass, InputState, Key, KillFeedEntry, MeshId, ORBITAL_SPAWN_ID, OffscreenMarker,
-    OffscreenMarkerKind, PointLight, RadarBlip, RadarBlipKind, RenderInstance, RespawnMapDot,
-    SceneSnapshot, ScorePopup, SoundEvent, SubsystemHud, TargetInfoHud, TelemetrySnapshot,
-    respawn_layout,
+    CombatAlert, CommandPostHud, DamageIndicator, EngineAudioState, Faction, FloorplanRect,
+    GamePhase, IffMarker, InfantryClass, InputState, Key, KillFeedEntry, MeshId, ORBITAL_SPAWN_ID,
+    OffscreenMarker, OffscreenMarkerKind, PointLight, RadarBlip, RadarBlipKind, RenderInstance,
+    RespawnMapDot, SceneSnapshot, ScorePopup, SoundEvent, SubsystemHud, TargetInfoHud,
+    TelemetrySnapshot, respawn_layout,
 };
 use crate::world::{
     BoardingKind, HoverTank, MAX_SECONDARY_AMMO, PLANET_CENTER, PLANET_RADIUS, PilotKind,
@@ -234,7 +234,14 @@ impl Simulation {
 
     pub fn reset_match(&mut self) {
         let seed = self.world.seed.wrapping_add(1);
+        let keep_indoor =
+            if self.world.map.archetype == crate::terrain_math::MapArchetype::IndoorBase {
+                Some(crate::terrain_math::MapArchetype::IndoorBase)
+            } else {
+                None
+            };
         let ovr = MapOverrides {
+            archetype: keep_indoor,
             symmetry: self.map_overrides.symmetry,
             building_density: self.map_overrides.building_density,
             ..MapOverrides::default()
@@ -470,7 +477,15 @@ impl Simulation {
                         .wrapping_add(1_442_695_040_888_963_407)
                         % 99_999
                         + 1;
+                    let keep_indoor = if self.world.map.archetype
+                        == crate::terrain_math::MapArchetype::IndoorBase
+                    {
+                        Some(crate::terrain_math::MapArchetype::IndoorBase)
+                    } else {
+                        None
+                    };
                     let ovr = MapOverrides {
+                        archetype: keep_indoor,
                         symmetry: self.map_overrides.symmetry,
                         building_density: self.map_overrides.building_density,
                         ..MapOverrides::default()
@@ -480,6 +495,9 @@ impl Simulation {
                 } else if input.just_pressed(Key::B) {
                     let mut ovr = self.map_overrides;
                     ovr.biome = Some(self.world.map.biome.next());
+                    if self.world.map.archetype == crate::terrain_math::MapArchetype::IndoorBase {
+                        ovr.archetype = Some(crate::terrain_math::MapArchetype::IndoorBase);
+                    }
                     self.rebuild_map(self.world.seed, ovr, GamePhase::Title);
                     return (sounds, self.build_engine_audio_state());
                 } else if input.just_pressed(Key::M) {
@@ -636,6 +654,34 @@ impl Simulation {
             }
         }
 
+        // Step timed motorized Blast Doors (zero per-frame heap allocation) + spatial pneumatic cues
+        if !self.world.arch.blast_doors.is_empty() {
+            let mut t_pos = [Vec3::ZERO; 48];
+            let mut t_n = 0usize;
+            for t in &self.world.troopers {
+                if t.alive && !t.in_vehicle() && t_n < t_pos.len() {
+                    t_pos[t_n] = t.position;
+                    t_n += 1;
+                }
+            }
+            let mut door_ev = [(Vec3::ZERO, false); 8];
+            let ev_n = self
+                .world
+                .arch
+                .step_blast_doors(dt, &t_pos[..t_n], &mut door_ev);
+            if self.game_phase == GamePhase::Playing && ev_n > 0 {
+                let (lpos, lright) = self.listener_frame();
+                for &(dpos, opening) in &door_ev[..ev_n] {
+                    if let Some(mut cue) =
+                        spatialize_cue(SoundEvent::BlastDoor, dpos, lpos, lright, 10.0, 68.0)
+                    {
+                        cue.pitch_mul = if opening { 1.05 } else { 0.88 };
+                        sounds.push(cue);
+                    }
+                }
+            }
+        }
+
         // Step autonomous combined-arms AI (runs even during Title for living background battle!)
         let ai_outcome = self.ai.tick(
             dt,
@@ -780,8 +826,18 @@ impl Simulation {
         };
         self.interact_prompt = if pick_tank {
             tank_cand.map(|c| c.kind.tank_prompt().to_string())
+        } else if let Some(c) = ship_cand {
+            Some(c.kind.prompt().to_string())
+        } else if !self.world.arch.blast_doors.is_empty()
+            && self
+                .world
+                .arch
+                .nearest_triggerable_door(self.world.player().position, 10.5)
+                .is_some()
+        {
+            Some("[E] CYCLE BLAST DOOR".to_string())
         } else {
-            ship_cand.map(|c| c.kind.prompt().to_string())
+            None
         };
         if input.just_pressed(Key::E) {
             if pick_tank
@@ -806,6 +862,13 @@ impl Simulation {
                 }
                 self.interact_prompt = None;
                 return;
+            } else if let Some(d_idx) = self
+                .world
+                .arch
+                .nearest_triggerable_door(self.world.player().position, 10.5)
+                && self.world.arch.blast_doors[d_idx].trigger_open()
+            {
+                AudioCue::push_ui_pitched(sounds, SoundEvent::BlastDoor, 1.05);
             }
         }
 
@@ -1470,6 +1533,7 @@ impl Simulation {
             if self.world.starfighters[idx].respawn_timer <= 0.0 {
                 let home_pad = self.world.starfighters[idx].home_pad;
                 let home_cruiser = self.world.starfighters[idx].home_cruiser;
+                let home_indoor_bay = self.world.starfighters[idx].home_indoor_bay;
                 if let Some(pad_idx) = home_pad {
                     let pad = &self.world.landing_pads[pad_idx];
                     let owner = self.world.command_posts[pad.spec.owner_cp].owner;
@@ -1483,6 +1547,22 @@ impl Simulation {
                     s.shield = s.max_shield;
                     s.position = pad.position + Vec3::new(0.0, 2.4, 0.0);
                     s.rotation = Quat::looking_to(to_center, Vec3::UP);
+                } else if let Some(bay_idx) = home_indoor_bay
+                    && let Some(bay) = self.world.arch.hangar_bays.get(bay_idx).copied().flatten()
+                {
+                    let rot = Quat::looking_to(bay.launch_dir, Vec3::UP);
+                    let s = &mut self.world.starfighters[idx];
+                    s.alive = true;
+                    s.faction = bay.faction;
+                    s.chassis_faction = bay.faction;
+                    s.health = s.max_health;
+                    s.shield = s.max_shield;
+                    s.position = bay.ship_spawn;
+                    s.rotation = rot;
+                    let fwd = rot.forward();
+                    s.yaw = (-fwd.x).atan2(-fwd.z);
+                    s.pitch = 0.0;
+                    s.roll = 0.0;
                 } else if let Some(ci) = home_cruiser {
                     let pos = self.world.capital_ships[ci].hangar_center_world();
                     let exit_dir = self.world.capital_ships[ci].rotation.right();
@@ -1553,6 +1633,9 @@ impl Simulation {
     /// Deterministic world-to-map half-extent derived from the 5 Command Posts (`>= 420.0 m`).
     #[inline(never)]
     pub fn respawn_map_extent(&self) -> f32 {
+        if self.world.arch.is_indoor_base {
+            return 134.0;
+        }
         let mut max_abs = 0.0f32;
         for cp in &self.world.map.command_posts {
             max_abs = max_abs.max(cp.x.abs()).max(cp.z.abs());
@@ -1800,7 +1883,11 @@ impl Simulation {
             sun_dir: self.world.map.sun_dir,
             sun_color: self.world.map.sun_color,
             biome_uniforms: self.world.map.biome_uniforms(),
-            weather_params: self.world.weather.shader_params(cam.eye.y),
+            weather_params: if self.world.arch.is_indoors(cam.eye) {
+                [0.0; 4]
+            } else {
+                self.world.weather.shader_params(cam.eye.y)
+            },
             opaque: Vec::with_capacity(440 + self.world.arch.visuals.len()),
             additive: Vec::with_capacity(240),
             lights: Vec::with_capacity(32),
@@ -1884,12 +1971,17 @@ impl Simulation {
             };
             let bc = [color[0], color[1], color[2], 0.64 * pulse];
             let bm = [0.0, 1.0, 2.15 * pulse, 3.0];
+            let beacon_scale = if self.world.arch.is_indoor_base {
+                [0.42, 0.14, 0.42]
+            } else {
+                [0.58, 1.45, 0.58]
+            };
             push_inst(
                 &mut snap.additive,
                 MeshId::CommandPostBeacon,
                 &cp.position,
                 &Quat::IDENTITY,
-                &[0.58, 1.45, 0.58],
+                &beacon_scale,
                 &bc,
                 &bm,
                 false,
@@ -1939,8 +2031,14 @@ impl Simulation {
             );
         }
 
-        // 5b. Procedural Walk-In Architecture & Interior Room Lights (single batched Cube draw call)
+        // 5b. Procedural Walk-In Architecture, Animated Blast Doors, Mag-Con Hangar Shields & Lights
         snap.opaque.extend_from_slice(&self.world.arch.visuals);
+        emit_blast_door_and_hangar_visuals(
+            &self.world.arch,
+            self.time,
+            &mut snap.opaque,
+            &mut snap.additive,
+        );
         for light in &self.world.arch.lights {
             let lp = Vec3::new(
                 light.pos_radius[0],
@@ -2510,6 +2608,23 @@ impl Simulation {
     fn compute_instant_camera(&self) -> CameraOverride {
         if self.game_phase == GamePhase::Title {
             let cp2 = self.world.command_posts[2].position;
+            if self.world.arch.is_indoor_base {
+                // Orbit smoothly inside the soaring Central Reactor Atrium so the player
+                // immediately sees the procedural indoor base architecture & live firefight!
+                let a = self.time * 0.24 - 0.6;
+                let ex = cp2.x + a.cos() * 10.4;
+                let ez = cp2.z + a.sin() * 10.4;
+                let ey = cp2.y + 6.4 + (self.time * 0.45).sin() * 1.1;
+                return CameraOverride {
+                    eye: Vec3::new(ex, ey, ez),
+                    target: Vec3::new(cp2.x, cp2.y + 2.4, cp2.z),
+                    up: Vec3::UP,
+                    fov_deg: 72.0,
+                    reentry_intensity: 0.0,
+                    speed_factor: 0.0,
+                    damage_flash: 0.0,
+                };
+            }
             let a = self.time * 0.14 - 2.25 + self.world.map.axis_yaw;
             let ex = cp2.x + a.cos() * 340.0;
             let ez = cp2.z + a.sin() * 340.0;
@@ -2553,6 +2668,20 @@ impl Simulation {
                 .get(self.selected_spawn_cp)
                 .or_else(|| self.world.command_posts.first())
                 .map_or(Vec3::ZERO, |c| c.position);
+            if self.world.arch.is_indoor_base {
+                let ex = cp.x + a.cos() * 7.2;
+                let ez = cp.z + a.sin() * 7.2;
+                let ey = cp.y + 4.8 + (self.time * 0.35).sin() * 0.6;
+                return CameraOverride {
+                    eye: Vec3::new(ex, ey, ez),
+                    target: cp + Vec3::new(0.0, 1.8, 0.0),
+                    up: Vec3::UP,
+                    fov_deg: 68.0,
+                    reentry_intensity: 0.0,
+                    speed_factor: 0.0,
+                    damage_flash: 0.0,
+                };
+            }
             let ex = cp.x + a.cos() * 135.0;
             let ez = cp.z + a.sin() * 135.0;
             let clear_y = self.world.map.terrain_height(ex, ez) + 38.0;
@@ -2808,11 +2937,26 @@ impl Simulation {
 
         // Interactive Tactical Respawn Map state (populated strictly during GamePhase::Respawn)
         hud.respawn_dots.clear();
+        hud.respawn_floorplan.clear();
+        hud.is_indoor_base = self.world.arch.is_indoor_base;
         hud.hovered_spawn_id = None;
         hud.orbital_spawn_available = false;
         if self.game_phase == GamePhase::Respawn {
             let ext = self.respawn_map_extent();
             hud.respawn_cp_map_pos = self.compute_respawn_cp_map_pos();
+            if self.world.arch.is_indoor_base {
+                for r in &self.world.arch.floorplan_rects {
+                    let p0 = Self::project_world_to_map(r.min_x, r.min_z, ext);
+                    let p1 = Self::project_world_to_map(r.max_x, r.max_z, ext);
+                    hud.respawn_floorplan.push(FloorplanRect {
+                        min_x: p0.x,
+                        min_z: p0.y,
+                        max_x: p1.x,
+                        max_z: p1.y,
+                        kind: r.kind,
+                    });
+                }
+            }
             for (slot, corr) in hud
                 .respawn_corridors
                 .iter_mut()
@@ -4190,6 +4334,111 @@ fn spawn_weapon_proj(
         color: s.color,
         homing_target: None,
     });
+}
+
+#[inline(never)]
+fn emit_blast_door_and_hangar_visuals(
+    arch: &crate::world::ArchitectureWorld,
+    time: f32,
+    opaque: &mut Vec<RenderInstance>,
+    additive: &mut Vec<RenderInstance>,
+) {
+    const LEAF_COL: [f32; 4] = [0.32, 0.35, 0.40, 1.0];
+    const LEAF_MAT: [f32; 4] = [0.68, 0.34, 0.0, 2.0];
+    const GLOW_MAT: [f32; 4] = [0.0, 0.9, 2.6, 3.0];
+
+    for door in &arch.blast_doors {
+        let hw = door.opening_width * 0.5;
+        let clear_half = hw * smoothstep(0.0, 1.0, door.open_frac);
+        let leaf_w = (hw - clear_half).max(0.0);
+        let y_mid = door.center.y + door.door_height * 0.5;
+        let pulse = 0.65 + 0.35 * (time * 12.0).sin();
+        let status_col = match door.state {
+            crate::world::BlastDoorState::Closed => [1.0, 0.18, 0.14, 1.0],
+            crate::world::BlastDoorState::Open => [0.20, 0.96, 0.78, 1.0],
+            _ => [pulse, 0.72 * pulse, 0.12 * pulse, 1.0],
+        };
+        let bars: [(f32, f32, f32, f32, f32, bool); 5] = [
+            (
+                0.0,
+                door.opening_width - 0.35,
+                door.center.y + door.door_height - 0.10,
+                0.22,
+                door.thickness + 0.32,
+                false,
+            ),
+            (
+                -(clear_half + leaf_w * 0.5),
+                leaf_w,
+                y_mid,
+                door.door_height - 0.08,
+                door.thickness,
+                true,
+            ),
+            (
+                clear_half + leaf_w * 0.5,
+                leaf_w,
+                y_mid,
+                door.door_height - 0.08,
+                door.thickness,
+                true,
+            ),
+            (
+                -(clear_half + 0.09),
+                0.14,
+                y_mid,
+                door.door_height - 0.35,
+                door.thickness + 0.12,
+                false,
+            ),
+            (
+                clear_half + 0.09,
+                0.14,
+                y_mid,
+                door.door_height - 0.35,
+                door.thickness + 0.12,
+                false,
+            ),
+        ];
+        let count = if leaf_w > 0.06 { 5 } else { 1 };
+        for &(s_off, s_w, yc, h, t, is_leaf) in &bars[..count] {
+            let (pos, sc) = if door.axis_x {
+                (
+                    Vec3::new(door.center.x + s_off, yc, door.center.z),
+                    [s_w, h, t],
+                )
+            } else {
+                (
+                    Vec3::new(door.center.x, yc, door.center.z + s_off),
+                    [t, h, s_w],
+                )
+            };
+            push_inst(
+                opaque,
+                MeshId::Cube,
+                &pos,
+                &Quat::IDENTITY,
+                &sc,
+                if is_leaf { &LEAF_COL } else { &status_col },
+                if is_leaf { &LEAF_MAT } else { &GLOW_MAT },
+                is_leaf,
+            );
+        }
+    }
+
+    for bay in arch.hangar_bays.iter().flatten() {
+        let fc = bay.faction.color();
+        push_inst(
+            additive,
+            MeshId::Cube,
+            &bay.mouth_center,
+            &Quat::IDENTITY,
+            &[bay.mouth_half_w * 2.0, bay.mouth_half_h * 2.0, 0.20],
+            &[fc[0], fc[1], fc[2], 0.11],
+            &[0.0, 0.2, 1.15, 3.0],
+            false,
+        );
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -7045,7 +7294,7 @@ mod tests {
         assert_eq!(sim.world.map.biome, biome0.next());
         assert_eq!(sim.map_generation_rev, rev0 + 1);
 
-        // [M] cycles terrain archetype live on Title screen
+        // [M] cycles terrain archetype live on Title screen (MountainPass -> IndoorBase -> CanyonCitadel)
         inp.begin_frame();
         inp.set_key(Key::B, false);
         inp.set_key(Key::M, true);
@@ -7053,21 +7302,51 @@ mod tests {
         assert_eq!(sim.world.map.archetype, arch0.next());
         assert_eq!(sim.map_generation_rev, rev0 + 2);
 
-        // [N] rolls a brand-new seed and clears manual biome/archetype overrides
+        // If cycling reached IndoorBase, [N] stays in IndoorBase and rolls a fresh floorplan seed;
+        // cycling [M] once more to an outdoor archetype lets [N] clear manual overrides cleanly.
+        let mut expected_rev = rev0 + 2;
+        if sim.world.map.archetype == crate::terrain_math::MapArchetype::IndoorBase {
+            let pre_indoor_seed = sim.world.seed;
+            inp.begin_frame();
+            inp.set_key(Key::M, false);
+            inp.set_key(Key::N, true);
+            sim.step(1.0 / 60.0, &inp);
+            expected_rev += 1;
+            assert_ne!(sim.world.seed, pre_indoor_seed);
+            assert_eq!(
+                sim.world.map.archetype,
+                crate::terrain_math::MapArchetype::IndoorBase
+            );
+            assert_eq!(sim.map_generation_rev, expected_rev);
+
+            inp.begin_frame();
+            inp.set_key(Key::N, false);
+            inp.set_key(Key::M, true);
+            sim.step(1.0 / 60.0, &inp);
+            expected_rev += 1;
+            assert_ne!(
+                sim.world.map.archetype,
+                crate::terrain_math::MapArchetype::IndoorBase
+            );
+        }
+
+        // [N] rolls a brand-new seed and clears manual outdoor biome/archetype overrides
+        let pre_outdoor_seed = sim.world.seed;
         inp.begin_frame();
         inp.set_key(Key::M, false);
         inp.set_key(Key::N, true);
         sim.step(1.0 / 60.0, &inp);
-        assert_ne!(sim.world.seed, 42);
+        expected_rev += 1;
+        assert_ne!(sim.world.seed, pre_outdoor_seed);
         assert!(sim.map_overrides.biome.is_none());
         assert!(sim.map_overrides.archetype.is_none());
-        assert_eq!(sim.map_generation_rev, rev0 + 3);
+        assert_eq!(sim.map_generation_rev, expected_rev);
 
         // Rematch via reset_match advances seed & bumps revision for GPU hot-swap
         let pre_seed = sim.world.seed;
         sim.reset_match();
         assert_eq!(sim.world.seed, pre_seed.wrapping_add(1));
-        assert_eq!(sim.map_generation_rev, rev0 + 4);
+        assert_eq!(sim.map_generation_rev, expected_rev + 1);
         assert_eq!(sim.game_phase, GamePhase::Playing);
     }
 
@@ -9680,24 +9959,40 @@ mod tests {
                         .all(|(a, b)| (*b - *a).length_sq() > 1e-4),
                     "all 6 corridors must project as non-degenerate segments"
                 );
-                assert!(
-                    snap_resp
-                        .hud
-                        .respawn_dots
-                        .iter()
-                        .any(|d| d.kind == RadarBlipKind::Infantry)
-                        && snap_resp
+                if arch == MapArchetype::IndoorBase {
+                    assert!(snap_resp.hud.is_indoor_base);
+                    assert!(
+                        !snap_resp.hud.respawn_floorplan.is_empty(),
+                        "IndoorBase respawn map must emit procedural floorplan rects"
+                    );
+                    assert!(
+                        snap_resp
                             .hud
                             .respawn_dots
                             .iter()
-                            .any(|d| d.kind == RadarBlipKind::HoverTank)
-                        && snap_resp
+                            .any(|d| d.kind == RadarBlipKind::Infantry),
+                        "IndoorBase respawn map dots must include indoor infantry"
+                    );
+                } else {
+                    assert!(
+                        snap_resp
                             .hud
                             .respawn_dots
                             .iter()
-                            .any(|d| d.kind == RadarBlipKind::Starfighter),
-                    "respawn map dots must include infantry, hover tanks, and landing pads"
-                );
+                            .any(|d| d.kind == RadarBlipKind::Infantry)
+                            && snap_resp
+                                .hud
+                                .respawn_dots
+                                .iter()
+                                .any(|d| d.kind == RadarBlipKind::HoverTank)
+                            && snap_resp
+                                .hud
+                                .respawn_dots
+                                .iter()
+                                .any(|d| d.kind == RadarBlipKind::Starfighter),
+                        "respawn map dots must include infantry, hover tanks, and landing pads"
+                    );
+                }
             }
         }
     }
@@ -11648,6 +11943,441 @@ mod tests {
                     tank.position
                 );
             }
+        }
+    }
+
+    #[test]
+    fn indoor_base_title_cycling_reroll_and_biome_retheme() {
+        use crate::terrain_math::{BiomeId, MapArchetype};
+
+        let mut sim = Simulation::new_with_overrides(
+            42,
+            MapOverrides {
+                archetype: Some(MapArchetype::CanyonCitadel),
+                ..MapOverrides::default()
+            },
+        );
+        assert_eq!(sim.game_phase, GamePhase::Title);
+
+        // Press [M] repeatedly (press & release) until we reach INDOOR BASE
+        let mut reached = false;
+        let mut inp = InputState::default();
+        for _ in 0..MapArchetype::ALL.len() {
+            inp.begin_frame();
+            inp.set_key(Key::M, true);
+            sim.step(1.0 / 60.0, &inp);
+            inp.begin_frame();
+            inp.set_key(Key::M, false);
+            if sim.world.map.archetype == MapArchetype::IndoorBase {
+                reached = true;
+                break;
+            }
+        }
+        assert!(reached, "[M] must cycle cleanly into INDOOR BASE");
+        assert_eq!(sim.world.map.archetype.label(), "INDOOR BASE");
+        assert!(sim.world.arch.is_indoor_base);
+
+        // Title camera sits inside the soaring Central Reactor Atrium
+        let tel = TelemetrySnapshot::default();
+        let snap = sim.build_snapshot(&tel, 16.0 / 9.0);
+        assert!(
+            sim.world.arch.is_indoors(snap.camera_eye),
+            "IndoorBase Title camera must be inside Central Atrium, got {:?}",
+            snap.camera_eye
+        );
+
+        // [N] live-generates a brand-new seeded procedural indoor base floorplan
+        let prev_seed = sim.world.seed;
+        inp.begin_frame();
+        inp.set_key(Key::M, false);
+        inp.set_key(Key::N, true);
+        sim.step(1.0 / 60.0, &inp);
+        assert_ne!(sim.world.seed, prev_seed);
+        assert_eq!(sim.world.map.archetype, MapArchetype::IndoorBase);
+        assert!(sim.world.arch.is_indoor_base);
+
+        // [B] live-rethemes across all 5 facility interior palettes while staying in IndoorBase
+        let mut seen = [false; 5];
+        for _ in 0..BiomeId::ALL.len() {
+            seen[sim.world.map.biome as usize] = true;
+            inp.begin_frame();
+            inp.set_key(Key::N, false);
+            inp.set_key(Key::B, true);
+            sim.step(1.0 / 60.0, &inp);
+            inp.begin_frame();
+            inp.set_key(Key::B, false);
+            assert_eq!(sim.world.map.archetype, MapArchetype::IndoorBase);
+        }
+        assert!(
+            seen.iter().all(|&v| v),
+            "[B] must cycle all 5 biomes in IndoorBase"
+        );
+    }
+
+    #[test]
+    fn indoor_base_timed_blast_doors_timing_physics_ballistics_and_anti_crush() {
+        use crate::terrain_math::MapArchetype;
+        use crate::world::BlastDoorState;
+
+        let mut sim = Simulation::new_with_overrides(
+            42,
+            MapOverrides {
+                archetype: Some(MapArchetype::IndoorBase),
+                ..MapOverrides::default()
+            },
+        );
+        sim.game_phase = GamePhase::Playing;
+        assert!(
+            !sim.world.arch.blast_doors.is_empty(),
+            "IndoorBase must contain motorized BlastDoors"
+        );
+
+        // Move all AI troopers far away from door 0 so we test door 0 cleanly in isolation
+        let door0 = sim.world.arch.blast_doors[0];
+        let normal = if door0.axis_x { Vec3::Z } else { Vec3::X };
+        let side_a = door0.center - normal * 2.4 + Vec3::new(0.0, 0.12, 0.0);
+        let side_b = door0.center + normal * 2.4 + Vec3::new(0.0, 0.12, 0.0);
+        let far_pos = door0.center + Vec3::new(0.0, 0.12, 0.0) - normal * 22.0;
+
+        for t in sim.world.troopers.iter_mut() {
+            t.position = far_pos;
+            t.alive = false;
+            t.respawn_timer = 999.0;
+        }
+        sim.world.arch.blast_doors[0].open_frac = 0.0;
+        sim.world.arch.blast_doors[0].state = BlastDoorState::Closed;
+
+        // 1. While Closed: blocks movement, blocks LOS, and blocks blaster projectiles!
+        assert_eq!(sim.world.arch.blast_doors[0].state, BlastDoorState::Closed);
+        assert!(sim.world.arch.overlaps_solid(
+            door0.center + Vec3::new(0.0, 0.12, 0.0),
+            0.65,
+            1.85
+        ));
+        assert!(
+            !sim.world.has_line_of_sight(
+                side_a + Vec3::new(0.0, 1.5, 0.0),
+                side_b + Vec3::new(0.0, 1.5, 0.0)
+            ),
+            "closed BlastDoor must block line of sight"
+        );
+        assert!(
+            sim.world
+                .raycast_solid_hit(
+                    side_a + Vec3::new(0.0, 1.5, 0.0),
+                    side_b + Vec3::new(0.0, 1.5, 0.0)
+                )
+                .is_some(),
+            "closed BlastDoor must block blaster shots & grenades"
+        );
+
+        // 2. Trigger opening by bringing player within trigger radius (~4m) -> NOT instant!
+        sim.world.player_mut().alive = true;
+        sim.world.player_mut().position = door0.center - normal * 4.0 + Vec3::new(0.0, 0.12, 0.0);
+        let idle = InputState::default();
+        for _ in 0..24 {
+            // 0.40 s (< 1.1 s): visibly opening, still < 0.72 so still solid!
+            sim.step(1.0 / 60.0, &idle);
+        }
+        let mid_door = sim.world.arch.blast_doors[0];
+        assert_eq!(mid_door.state, BlastDoorState::Opening);
+        assert!(
+            mid_door.open_frac > 0.25 && mid_door.open_frac < 0.65,
+            "BlastDoor must open smoothly over ~1.1s (not instant!), got {}",
+            mid_door.open_frac
+        );
+        assert!(
+            !mid_door.is_passable()
+                && sim
+                    .world
+                    .raycast_solid_hit(
+                        side_a + Vec3::new(0.0, 1.5, 0.0),
+                        side_b + Vec3::new(0.0, 1.5, 0.0)
+                    )
+                    .is_some(),
+            "partially open BlastDoor (<0.72) must still block shots"
+        );
+
+        // 3. After another 0.85 s (total 1.25 s > 1.1 s): fully Open -> clear passage & LOS!
+        for _ in 0..52 {
+            sim.step(1.0 / 60.0, &idle);
+        }
+        let open_door = sim.world.arch.blast_doors[0];
+        assert_eq!(open_door.state, BlastDoorState::Open);
+        assert!(open_door.is_passable());
+        assert!(
+            !sim.world
+                .arch
+                .overlaps_solid(door0.center + Vec3::new(0.0, 0.12, 0.0), 0.65, 1.85),
+            "open BlastDoor must allow unobstructed infantry passage"
+        );
+        assert!(
+            sim.world.has_line_of_sight(
+                side_a + Vec3::new(0.0, 1.5, 0.0),
+                side_b + Vec3::new(0.0, 1.5, 0.0)
+            ),
+            "open BlastDoor must allow clear LOS & fire"
+        );
+
+        // 4. Move away -> after hold timer (~3.5s) transitions to Closing; re-entering reverses!
+        sim.world.player_mut().position = far_pos;
+        for _ in 0..240 {
+            // 4.0 s -> past 3.5 s hold timer, into Closing
+            sim.step(1.0 / 60.0, &idle);
+        }
+        assert_eq!(
+            sim.world.arch.blast_doors[0].state,
+            BlastDoorState::Closing,
+            "unattended open BlastDoor must begin closing after hold timer"
+        );
+        // Re-enter doorway threshold while Closing -> anti-crush reverses immediately to Opening!
+        sim.world.player_mut().position = door0.center + Vec3::new(0.0, 0.12, 0.0);
+        sim.step(1.0 / 60.0, &idle);
+        assert_eq!(
+            sim.world.arch.blast_doors[0].state,
+            BlastDoorState::Opening,
+            "trooper entering closing BlastDoor must immediately reverse it to Opening"
+        );
+    }
+
+    #[test]
+    fn indoor_base_hangar_starfighter_launch_land_magcon_and_hull_solidity() {
+        use crate::terrain_math::MapArchetype;
+
+        let mut sim = Simulation::new_with_overrides(
+            42,
+            MapOverrides {
+                archetype: Some(MapArchetype::IndoorBase),
+                ..MapOverrides::default()
+            },
+        );
+        sim.game_phase = GamePhase::Playing;
+
+        let bay = sim.world.arch.hangar_bays[0].expect("Vanguard Launch Hangar Bay");
+        let ship_idx = sim
+            .world
+            .starfighters
+            .iter()
+            .position(|s| s.home_indoor_bay == Some(0))
+            .expect("parked Starfighter inside Vanguard Hangar Bay");
+
+        // 1. Infantry on foot CANNOT walk out through the glowing Mag-Con Launch Bay Mouth!
+        let p_mouth = Vec3::new(
+            bay.mouth_center.x,
+            bay.min.y + 0.12,
+            bay.mouth_center.z + 2.0,
+        );
+        let mv_foot = crate::physics::move_and_slide_infantry(
+            &sim.world,
+            p_mouth,
+            Vec3::new(0.0, 0.0, -14.0),
+            0.5,
+            0.65,
+            1.85,
+            true,
+            1150.0,
+        );
+        assert!(
+            mv_foot.position.z >= bay.mouth_center.z,
+            "Mag-Con HangarShield must keep infantry on foot inside the hangar (z={})",
+            mv_foot.position.z
+        );
+
+        // 2. Exterior roof & outer wall of the indoor base are solid against flying Starfighters!
+        let roof_probe = Vec3::new(0.0, 24.0 + 13.5 + 1.5, 0.0);
+        assert!(
+            crate::physics::world_colliders::arch_sphere_deepest_contact(
+                &sim.world, roof_probe, 3.8, true,
+            )
+            .is_some(),
+            "exterior base roof must collide solidly with flying Starfighters"
+        );
+
+        // 3. Board the parked Starfighter with [E] and launch straight out (W + Shift) with ZERO hits!
+        sim.world.player_mut().position = bay.ship_spawn + Vec3::new(-4.5, -2.2, 0.0);
+        let mut press_e = InputState::default();
+        press_e.set_key(Key::E, true);
+        sim.step(1.0 / 60.0, &press_e);
+        assert_eq!(
+            sim.world.player().in_ship_id,
+            Some(sim.world.starfighters[ship_idx].id),
+            "player must board parked Starfighter inside Indoor Base Hangar Bay"
+        );
+        let max_hp = sim.world.starfighters[ship_idx].max_health;
+        let max_sh = sim.world.starfighters[ship_idx].max_shield;
+
+        let mut launch = InputState::default();
+        launch.set_key(Key::W, true);
+        launch.set_key(Key::Shift, true);
+        for _ in 0..90 {
+            sim.step(1.0 / 60.0, &launch);
+        }
+        let launched = &sim.world.starfighters[ship_idx];
+        assert!(
+            launched.position.z < bay.mouth_center.z - 80.0,
+            "Starfighter must exit straight out Launch Bay Mouth into open sky, got z={}",
+            launched.position.z
+        );
+        assert!(
+            (launched.health - max_hp).abs() < 1e-3 && (launched.shield - max_sh).abs() < 1e-3,
+            "clean Hangar Bay launch must suffer ZERO wall/roof collision damage (hp={}, sh={})",
+            launched.health,
+            launched.shield
+        );
+
+        // 4. Flying back into the Hangar Bay at low speed allows [E] landing & disembarking on foot!
+        {
+            let s = &mut sim.world.starfighters[ship_idx];
+            s.position = bay.ship_spawn + Vec3::new(0.0, 1.2, 0.0);
+            s.velocity = Vec3::ZERO;
+            s.speed = 4.0;
+            s.throttle = 0.0;
+            s.boosting = false;
+        }
+        let mut land_e = InputState::default();
+        land_e.set_key(Key::E, true);
+        sim.step(1.0 / 60.0, &land_e);
+        assert!(
+            sim.world.player().in_ship_id.is_none(),
+            "player must land & disembark cleanly back inside the Indoor Base Hangar Bay"
+        );
+        assert!(
+            bay.contains(sim.world.player().position),
+            "disembarked pilot must stand safely inside the Hangar Bay, got {:?}",
+            sim.world.player().position
+        );
+    }
+
+    #[test]
+    fn indoor_base_25s_live_battle_stress_test_across_three_seeds() {
+        use crate::terrain_math::MapArchetype;
+        use crate::world::floorplan::{BASE_FLOOR_Y, CEIL_HANGAR};
+
+        for &seed in &[42u64, 7, 1337] {
+            let mut sim = Simulation::new_with_overrides(
+                seed,
+                MapOverrides {
+                    archetype: Some(MapArchetype::IndoorBase),
+                    ..MapOverrides::default()
+                },
+            );
+            sim.game_phase = GamePhase::Playing;
+            let ground_ai_count = sim
+                .world
+                .troopers
+                .iter()
+                .skip(1)
+                .filter(|t| t.cruiser_home.is_none())
+                .count();
+            assert!(
+                ground_ai_count >= 32,
+                "seed {seed}: IndoorBase must field >= 32 ground AI troopers, got {ground_ai_count}"
+            );
+            assert!(
+                sim.world.hover_tanks.is_empty(),
+                "seed {seed}: outdoor hover tanks must be disabled in IndoorBase"
+            );
+
+            let idle = InputState::default();
+            let n_troopers = sim.world.troopers.len();
+            let mut window_anchor: Vec<Vec3> =
+                sim.world.troopers.iter().map(|t| t.position).collect();
+            let mut window_secs = vec![0.0f32; n_troopers];
+            let mut pinned_events = 0usize;
+            let mut doors_opened = 0usize;
+            let mut cp_contested_or_moved = false;
+            let mut any_damage_or_death = false;
+
+            // Step 25.0 full seconds (1500 fixed 60 Hz ticks)
+            let dt = 1.0 / 60.0;
+            for tick in 0..1500usize {
+                sim.step(dt, &idle);
+
+                if tick % 15 == 0 {
+                    for door in &sim.world.arch.blast_doors {
+                        if door.open_frac > 0.5 {
+                            doors_opened += 1;
+                        }
+                    }
+                    for cp in &sim.world.command_posts {
+                        if cp.contested || (cp.spec.id == 2 && cp.capture_progress.abs() > 0.05) {
+                            cp_contested_or_moved = true;
+                        }
+                    }
+                }
+
+                for (i, t) in sim.world.troopers.iter().enumerate().skip(1) {
+                    if t.cruiser_home.is_some() {
+                        continue;
+                    }
+                    assert!(
+                        t.position.x.is_finite()
+                            && t.position.y.is_finite()
+                            && t.position.z.is_finite()
+                            && t.velocity.x.is_finite()
+                            && t.velocity.y.is_finite()
+                            && t.velocity.z.is_finite(),
+                        "seed {seed}: trooper {i} became NaN/Inf at tick {tick}"
+                    );
+                    if !t.alive || t.health < t.max_health || t.shield < t.max_shield {
+                        any_damage_or_death = true;
+                    }
+                    if !t.alive || t.in_vehicle() {
+                        window_anchor[i] = t.position;
+                        window_secs[i] = 0.0;
+                        continue;
+                    }
+                    // 100% containment strictly inside the enclosed procedural base!
+                    assert!(
+                        t.position.x.abs() <= 96.0
+                            && t.position.z.abs() <= 120.0
+                            && t.position.y >= BASE_FLOOR_Y - 1.0
+                            && t.position.y <= BASE_FLOOR_Y + CEIL_HANGAR + 1.0,
+                        "seed {seed}: trooper {i} escaped indoor base at {:?} (tick {tick})",
+                        t.position
+                    );
+                    // Track prolonged wall-pinning while actively advancing (not guarding CP / waiting on door)
+                    if t.ai_state == crate::world::InfantryAiState::AdvanceToObjective {
+                        if (t.position.xz() - window_anchor[i].xz()).length() >= 1.5 {
+                            window_anchor[i] = t.position;
+                            window_secs[i] = 0.0;
+                        } else {
+                            let near_closed_door = sim.world.arch.blast_doors.iter().any(|d| {
+                                !d.is_passable()
+                                    && (d.center.xz() - t.position.xz()).length() <= 6.0
+                            });
+                            if !near_closed_door {
+                                window_secs[i] += dt;
+                                if window_secs[i] >= 5.0 {
+                                    pinned_events += 1;
+                                    window_anchor[i] = t.position;
+                                    window_secs[i] = 0.0;
+                                }
+                            }
+                        }
+                    } else {
+                        window_anchor[i] = t.position;
+                        window_secs[i] = 0.0;
+                    }
+                }
+            }
+
+            assert!(
+                doors_opened > 0,
+                "seed {seed}: AI troopers must trigger and traverse BlastDoors during 25s battle"
+            );
+            assert!(
+                any_damage_or_death,
+                "seed {seed}: troopers must engage and deal combat damage during 25s battle"
+            );
+            assert!(
+                cp_contested_or_moved,
+                "seed {seed}: Command Posts must be contested/captured during 25s battle"
+            );
+            assert_eq!(
+                pinned_events, 0,
+                "seed {seed}: detected {pinned_events} prolonged (>=5s) wall-pinning event(s)"
+            );
         }
     }
 }

@@ -436,6 +436,19 @@ pub fn arch_capsule_deepest_contact(
             }
         }
     }
+    // Live timed Blast Door leaves (world-space AABBs)
+    let wa = base + Vec3::new(0.0, r, 0.0);
+    let wb = base + Vec3::new(0.0, (height - r).max(r), 0.0);
+    for door in &world.arch.blast_doors {
+        let (aabbs, n) = door.solid_aabbs();
+        for ab in aabbs.iter().take(n) {
+            if let Some(c) = local_segment_box_contact(wa, wb, r, ab.min, ab.max)
+                && best.is_none_or(|cur| c.depth > cur.depth)
+            {
+                best = Some(c);
+            }
+        }
+    }
     best
 }
 
@@ -465,16 +478,36 @@ pub fn arch_sphere_deepest_contact(
             continue;
         };
         for bx in boxes {
-            if bx.kind == ArchBoxKind::FloorDeck && bx.max.y <= 0.8 && !include_ground_decks {
+            if bx.kind == ArchBoxKind::HangarShield
+                || (bx.kind == ArchBoxKind::FloorDeck && bx.max.y <= 0.8 && !include_ground_decks)
+            {
                 continue;
             }
-            if let Some(c) = local_sphere_box_contact(lp, radius, bx.min, bx.max)
+            // Match terrain/landing-pad 2.35m belly clearance on ground floor decks so parked
+            // Starfighters launch cleanly out of Indoor Base Hangar Bays with zero floor scrape!
+            let eff_r = if bx.kind == ArchBoxKind::FloorDeck && bx.max.y <= 0.8 {
+                radius.min(2.35)
+            } else {
+                radius
+            };
+            if let Some(c) = local_sphere_box_contact(lp, eff_r, bx.min, bx.max)
                 && best.is_none_or(|cur| c.depth > cur.depth)
             {
                 best = Some(Contact {
                     normal: b.rot.mul_vec3(c.normal).normalize_or_zero(),
                     depth: c.depth,
                 });
+            }
+        }
+    }
+    // Live timed Blast Door leaves block vehicles/starfighters too
+    for door in &world.arch.blast_doors {
+        let (aabbs, n) = door.solid_aabbs();
+        for ab in aabbs.iter().take(n) {
+            if let Some(c) = local_sphere_box_contact(center, radius, ab.min, ab.max)
+                && best.is_none_or(|cur| c.depth > cur.depth)
+            {
+                best = Some(c);
             }
         }
     }

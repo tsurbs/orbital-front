@@ -2935,13 +2935,31 @@ fn draw_respawn_overlay(b: &mut HudBuilder<'_>, hud: &HudState) {
     b.chevron(ncx, mc.y + 4.0, 0.0, -1.0, 3.8, 1.35, AMBER_ACCENT);
     b.tc1(ncx, mc.y + 11.5, AMBER_ACCENT, "N");
 
-    // 6 Carved Battlefield Corridor Routes
-    for &(a, b_pt) in &hud.respawn_corridors {
-        if (b_pt - a).length_sq() > 1e-4 {
-            let pa = layout.map_point(a);
-            let pb = layout.map_point(b_pt);
-            b.line(pa.x, pa.y, pb.x, pb.y, 4.5, ca(CYAN_ACCENT, 34));
-            b.line(pa.x, pa.y, pb.x, pb.y, 1.5, ca(CYAN_ACCENT, 102));
+    // Procedural Indoor Base Floorplan Schematic OR 6 Outdoor Battlefield Corridor Routes
+    if hud.is_indoor_base && !hud.respawn_floorplan.is_empty() {
+        const FLOOR_STYLES: [(u32, u32, u8); 5] = [
+            (0x091A_3098, CYAN_ACCENT, 92),    // Corridor / default
+            (0x1644_6ED0, CYAN_ACCENT, 210),   // Central Reactor Atrium
+            (0x1232_5AC4, VANGUARD_BLUE, 185), // Launch Hangar Bays
+            (0x102C_4EB8, CYAN_ACCENT, 165),   // Wing Command Rooms
+            (0x0C22_3CA8, CYAN_ACCENT, 125),   // Auxiliary Chambers
+        ];
+        for r in &hud.respawn_floorplan {
+            let p0 = layout.map_point(crate::math::Vec2::new(r.min_x, r.min_z));
+            let p1 = layout.map_point(crate::math::Vec2::new(r.max_x, r.max_z));
+            let (w, h) = ((p1.x - p0.x).max(2.0), (p1.y - p0.y).max(2.0));
+            let (fill, col, a) = FLOOR_STYLES[if r.kind < 5 { r.kind as usize } else { 0 }];
+            b.rect(p0.x, p0.y, w, h, fill, 1.0);
+            b.rbox(p0.x, p0.y, w, h, ca(col, a), 1.0, 1.0);
+        }
+    } else {
+        for &(a, b_pt) in &hud.respawn_corridors {
+            if (b_pt - a).length_sq() > 1e-4 {
+                let pa = layout.map_point(a);
+                let pb = layout.map_point(b_pt);
+                b.line(pa.x, pa.y, pb.x, pb.y, 4.5, ca(CYAN_ACCENT, 34));
+                b.line(pa.x, pa.y, pb.x, pb.y, 1.5, ca(CYAN_ACCENT, 102));
+            }
         }
     }
 
@@ -3052,7 +3070,11 @@ fn draw_respawn_overlay(b: &mut HudBuilder<'_>, hud: &HudState) {
         mp.x + mp.w * 0.5,
         mp.y + mp.h - 17.5,
         TEXT_MUTED,
-        "BLUE:SPAWN  RED:FOE  ^:PAD  CLICK NODE / A-D",
+        if hud.is_indoor_base {
+            "FLOORPLAN  BLUE:SPAWN  RED:FOE  CLICK NODE / A-D"
+        } else {
+            "BLUE:SPAWN  RED:FOE  ^:PAD  CLICK NODE / A-D"
+        },
     );
 
     // -------------------------------------------------------------------------

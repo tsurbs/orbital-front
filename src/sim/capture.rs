@@ -7,9 +7,12 @@ use crate::world::{LockTarget, PilotKind, Projectile, ProjectileKind};
 
 use super::{CameraOverride, DamageSource, Simulation};
 
-/// Deterministic 7-shot cinematic visual verification tour covering ground, flight, clouds, orbit,
-/// re-entry, and live F3 telemetry HUD.
+/// Deterministic cinematic visual verification tour covering ground, flight, clouds, orbit,
+/// re-entry, and live F3 telemetry HUD (or a dedicated 5-shot Indoor Base tour in `IndoorBase` mode).
 pub fn build_capture_tour(sim: &mut Simulation, aspect: f32) -> Vec<CaptureShot> {
+    if sim.world.arch.is_indoor_base {
+        return build_indoor_capture_tour(sim, aspect);
+    }
     // 1. Advance the live simulation deterministically (~3.5 seconds = 210 fixed 60 Hz ticks)
     //    so infantry, hover tanks, AI starfighters, and orbital cruisers are actively exchanging fire!
     let idle_input = InputState::default();
@@ -933,4 +936,135 @@ fn inject_cinematic_combat_fx(sim: &mut Simulation) {
         [1.0, 0.56, 0.16, 1.0],
         0.85,
     );
+}
+
+/// Dedicated 5-shot Indoor Base visual verification tour.
+#[inline(never)]
+fn build_indoor_capture_tour(sim: &mut Simulation, aspect: f32) -> Vec<CaptureShot> {
+    let idle = InputState::default();
+    sim.game_phase = GamePhase::Playing;
+    for _ in 0..180 {
+        sim.step(1.0 / 60.0, &idle);
+    }
+    sim.vanguard_tickets = 142;
+    sim.dominion_tickets = 134;
+    sim.player_kills = 5;
+    sim.player_score = 450;
+    sim.unlocked_jet = true;
+
+    let cp2 = sim.world.command_posts[2].position;
+    let mut shots = Vec::with_capacity(5);
+    let mut cam = CameraOverride {
+        eye: cp2 + Vec3::new(-10.2, 6.6, -9.8),
+        target: cp2 + Vec3::new(2.0, 2.6, 2.0),
+        up: Vec3::UP,
+        fov_deg: 72.0,
+        reentry_intensity: 0.0,
+        speed_factor: 0.0,
+        damage_flash: 0.0,
+    };
+
+    // Shot 1: Title Screen inside Central Reactor Atrium
+    sim.game_phase = GamePhase::Title;
+    sim.show_telemetry = false;
+    push_shot(
+        &mut shots,
+        sim,
+        "01_indoor_title_atrium",
+        cam.eye,
+        900,
+        aspect,
+        Some(&cam),
+    );
+
+    // Shot 2: 3rd-person infantry firefight inside Central Reactor Atrium
+    sim.game_phase = GamePhase::Playing;
+    sim.first_person = false;
+    sim.cursor_locked = true;
+    sim.interact_prompt = None;
+    sim.hit_marker = 0.55;
+    let p_pos = cp2 + Vec3::new(-9.0, 0.0, -8.0);
+    let aim_pt = cp2 + Vec3::new(8.0, 1.4, 6.0);
+    let look = (aim_pt - (p_pos + Vec3::new(0.0, 1.5, 0.0))).normalize_or_zero();
+    let yaw = (-look.x).atan2(-look.z);
+    {
+        let p = sim.world.player_mut();
+        p.alive = true;
+        p.in_ship_id = None;
+        p.position = p_pos;
+        p.yaw = yaw;
+        p.legs_yaw = yaw;
+        p.pitch = 0.02;
+        p.muzzle_flash_timer = 0.04;
+    }
+    spawn_fx_bolt(
+        sim,
+        p_pos + Vec3::new(0.0, 1.4, 0.0) + look * 5.0,
+        look * 220.0,
+        true,
+        0,
+    );
+    spawn_fx_bolt(sim, aim_pt - look * 4.0, -look * 210.0, false, 0);
+    push_shot(
+        &mut shots,
+        sim,
+        "02_indoor_atrium_combat",
+        p_pos,
+        920,
+        aspect,
+        None,
+    );
+
+    // Shot 3: Corridor & Timed Motorized Blast Door showcase
+    if let Some(door) = sim.world.arch.blast_doors.first_mut() {
+        door.open_frac = 0.45;
+        door.state = crate::world::BlastDoorState::Opening;
+        let off = if door.axis_x {
+            Vec3::new(0.0, 2.4, -7.8)
+        } else {
+            Vec3::new(-7.8, 2.4, 0.0)
+        };
+        cam.eye = door.center + off;
+        cam.target = door.center + Vec3::new(0.0, 2.2, 0.0);
+        cam.fov_deg = 68.0;
+        push_shot(
+            &mut shots,
+            sim,
+            "03_indoor_corridor_blast_door",
+            cam.eye,
+            920,
+            aspect,
+            Some(&cam),
+        );
+    }
+
+    // Shot 4: Vanguard Launch Hangar Bay
+    if let Some(bay) = sim.world.arch.hangar_bays[0] {
+        cam.eye = bay.ship_spawn + Vec3::new(-9.5, 3.2, 11.0);
+        cam.target = bay.mouth_center - Vec3::new(0.0, 1.2, 0.0);
+        cam.fov_deg = 70.0;
+        push_shot(
+            &mut shots,
+            sim,
+            "04_indoor_hangar_bay",
+            cam.eye,
+            920,
+            aspect,
+            Some(&cam),
+        );
+    }
+
+    // Shot 5: Tactical Procedural Floorplan Respawn Overlay
+    sim.game_phase = GamePhase::Respawn;
+    sim.selected_spawn_cp = 0;
+    push_shot(
+        &mut shots,
+        sim,
+        "05_indoor_respawn_floorplan",
+        cp2,
+        920,
+        aspect,
+        None,
+    );
+    shots
 }

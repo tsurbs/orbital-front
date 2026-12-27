@@ -213,7 +213,8 @@ pub fn step_player_starfighter(
     if !world.starfighters[ship_idx].alive {
         // Ship destroyed while player piloting -> kill player cleanly & return ship to its respawn pool
         let s = &mut world.starfighters[ship_idx];
-        s.pilot = if s.home_pad.is_some() || s.home_cruiser.is_some() {
+        s.pilot = if s.home_pad.is_some() || s.home_cruiser.is_some() || s.home_indoor_bay.is_some()
+        {
             PilotKind::Parked
         } else {
             PilotKind::Ai
@@ -228,14 +229,15 @@ pub fn step_player_starfighter(
     }
 
     // Check disembark/landing availability
-    let (can_land, hangar_opt, ground_y) = {
+    let (can_land, hangar_opt, indoor_bay_opt, ground_y) = {
         let ship = &world.starfighters[ship_idx];
         let (land, hangar) = can_land_and_disembark(world, ship);
+        let ibay = world.arch.indoor_hangar_containing(ship.position);
         let gy = world.ground_support_y(ship.position.x, ship.position.z);
-        (land, hangar, gy)
+        (land, hangar, ibay, gy)
     };
     let prompt = can_land.then(|| {
-        if hangar_opt.is_some() {
+        if hangar_opt.is_some() || indoor_bay_opt.is_some() {
             "[E] LAND & DISEMBARK (HANGAR)".to_string()
         } else {
             "[E] LAND & DISEMBARK".to_string()
@@ -247,9 +249,14 @@ pub fn step_player_starfighter(
         return None;
     }
 
-    // Repair slowly while hovering/flying inside a friendly Capital Cruiser hangar!
-    if let Some(ci) = hangar_opt
-        && world.capital_ships[ci].faction == world.starfighters[ship_idx].faction
+    // Repair slowly while hovering/flying inside a friendly Capital Cruiser or Indoor Base hangar!
+    let in_friendly_indoor = indoor_bay_opt
+        .and_then(|bi| world.arch.hangar_bays[bi])
+        .is_some_and(|b| b.faction == world.starfighters[ship_idx].faction);
+    if in_friendly_indoor
+        || (hangar_opt.is_some_and(|ci| {
+            world.capital_ships[ci].faction == world.starfighters[ship_idx].faction
+        }))
     {
         world.starfighters[ship_idx].repair(42.0 * dt);
     }

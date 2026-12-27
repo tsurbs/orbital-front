@@ -5,7 +5,7 @@ pub const SAMPLE_RATE: f32 = 44_100.0;
 pub const INV_SAMPLE_RATE: f32 = 1.0 / SAMPLE_RATE;
 pub const MAX_VOICES: usize = 24;
 
-const EVENT_COUNT: usize = 14;
+const EVENT_COUNT: usize = 15;
 const REVERB_LEN: usize = 1024;
 const REVERB_MASK: usize = REVERB_LEN - 1;
 const FADE_OUT_SEC: f32 = 0.003;
@@ -518,6 +518,37 @@ const PATCHES: [VoicePatch; EVENT_COUNT] = [
         svf_dec: 2,
         env_dec: 0,
     },
+    // 14: BlastDoor (380 ms pneumatic hiss + low hydraulic servo sweep, 140 ms cd, max 3, prio 1)
+    VoicePatch {
+        dur_10ms: 38,
+        cd_5ms: 28,
+        gain_u8: 124,
+        jitter_u8: 35,
+        pan_u8: 64,
+        mix_flags: mfl(3, 1, false),
+        notes: 0,
+        modes: OA_SAW_SVF | FC_EXP | ENV_AD,
+        a_f0: 26,
+        a_f1: 14,
+        a_rate: 7,
+        a_gain: 112,
+        b_f0: 0,
+        b_f1: 0,
+        b_rate: 0,
+        b_gain: 0,
+        snap_rate: 95,
+        snap_gain: 78,
+        pink_gain: 185,
+        pink_rate: 6,
+        fc0_20: 110,
+        fc1_20: 24,
+        svf_rate: 8,
+        svf_q_x10: 18,
+        lp_w: 36,
+        bp_w: 118,
+        svf_dec: 5,
+        env_dec: 5,
+    },
 ];
 
 /// Unified 8-byte tonal note specification (warm bell chimes & detuned PolyBLEP brass).
@@ -624,6 +655,7 @@ const fn event_index(event: SoundEvent) -> usize {
         SoundEvent::Victory => 11,
         SoundEvent::Defeat => 12,
         SoundEvent::Thunder => 13,
+        SoundEvent::BlastDoor => 14,
     }
 }
 
