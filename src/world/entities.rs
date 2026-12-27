@@ -448,6 +448,31 @@ pub enum PilotKind {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BoardingKind {
+    BoardParked,
+    HijackEnemy,
+    CommandAlliedAi,
+    TransferAlliedAi,
+}
+
+impl BoardingKind {
+    pub const fn prompt(self) -> &'static str {
+        match self {
+            Self::BoardParked => "[E] BOARD STARFIGHTER",
+            Self::HijackEnemy => "[E] HIJACK ENEMY STARFIGHTER",
+            Self::CommandAlliedAi => "[E] TAKE COMMAND OF ALLIED STARFIGHTER",
+            Self::TransferAlliedAi => "[E] TRANSFER TO ALLIED STARFIGHTER",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BoardingCandidate {
+    pub ship_idx: usize,
+    pub kind: BoardingKind,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FighterAiRole {
     OrbitalDogfight,
     CruiserAssault,
@@ -465,6 +490,7 @@ pub enum LockTarget {
 pub struct Starfighter {
     pub id: u32,
     pub faction: Faction,
+    pub chassis_faction: Faction,
     pub pilot: PilotKind,
     pub alive: bool,
     pub respawn_timer: f32,
@@ -523,6 +549,7 @@ impl Starfighter {
         Self {
             id,
             faction,
+            chassis_faction: faction,
             pilot: PilotKind::Parked,
             alive: true,
             respawn_timer: 0.0,
@@ -591,7 +618,7 @@ impl Starfighter {
 
     #[inline]
     pub fn mesh_id(&self) -> MeshId {
-        match self.faction {
+        match self.chassis_faction {
             Faction::Dominion => MeshId::DominionFighter,
             _ => MeshId::VanguardFighter,
         }

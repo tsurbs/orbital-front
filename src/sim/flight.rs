@@ -1,7 +1,10 @@
 use crate::math::{Mat4, PI, Quat, TAU, Vec2, Vec3, clamp, lerp, smoothstep, world_to_screen};
 use crate::terrain_math::ORBIT_CEILING_Y;
 use crate::types::{Faction, InputState, Key, SoundEvent, SubsystemKind, TargetInfoHud};
-use crate::world::{LockTarget, PilotKind, Projectile, ProjectileKind, Starfighter, World};
+use crate::world::{
+    BoardingCandidate, BoardingKind, LockTarget, PilotKind, Projectile, ProjectileKind,
+    Starfighter, World,
+};
 
 /// Compact damped scalar interpolation (fits in 4 float regs, avoids inline clamp+lerp bloat).
 #[inline(never)]
@@ -26,44 +29,65 @@ pub struct FlightControlParams {
     pub engineer_pilot: bool,
 }
 
-/// Attempts to board a nearby friendly/neutral parked starfighter (`E`).
-pub fn try_board_starfighter(world: &mut World, sounds: &mut Vec<SoundEvent>) -> bool {
+/// Boards a resolved starfighter candidate (`E`): parked friendly/neutral, empty enemy hijack,
+/// nearby allied AI takeover, or empty friendly pad/hangar remote transfer.
+#[inline(never)]
+pub fn try_board_starfighter(
+    world: &mut World,
+    candidate: BoardingCandidate,
+    sounds: &mut Vec<SoundEvent>,
+) -> bool {
     let player = world.player();
     if !player.alive || player.in_ship_id.is_some() {
         return false;
     }
-    let p_pos = player.position;
     let p_fac = player.faction;
-
-    let Some(ship_idx) = world.find_nearest_boardable_ship(p_pos, p_fac, 18.0) else {
+    let Some(ship) = world.starfighters.get(candidate.ship_idx) else {
         return false;
     };
+    // Hard invariant: never board a dead ship or an occupied enemy AI ship!
+    if !ship.alive || (ship.pilot == PilotKind::Ai && ship.faction != p_fac) {
+        return false;
+    }
 
-    let ship_id = world.starfighters[ship_idx].id;
-    let ship_pos = world.starfighters[ship_idx].position;
-    {
-        let ship = &mut world.starfighters[ship_idx];
+    let ship_id = ship.id;
+    let ship_pos = ship.position;
+    let preserve_flight = matches!(
+        candidate.kind,
+        BoardingKind::CommandAlliedAi | BoardingKind::TransferAlliedAi
+    );
+    let sync_vel = {
+        let ship = &mut world.starfighters[candidate.ship_idx];
         ship.pilot = PilotKind::Player;
         ship.faction = p_fac;
-        ship.throttle = 0.0;
-        ship.speed = 0.0;
-        ship.velocity = Vec3::ZERO;
-        ship.boost = 1.0;
-        ship.reentry_intensity = 0.0;
-        ship.visual_bank = 0.0;
         ship.yaw_rate = 0.0;
         ship.pitch_rate = 0.0;
+        ship.dodge_roll_timer = 0.0;
         ship.muzzle_flash_timer = 0.0;
         let fwd = ship.rotation.forward();
         ship.yaw = (-fwd.x).atan2(-fwd.z);
         ship.pitch = clamp(fwd.y.asin(), -1.25, 1.25);
-        ship.roll = 0.0;
-    }
+        if preserve_flight {
+            ship.throttle = clamp(ship.speed / 145.0, 0.25, 1.0);
+            ship.roll = ship.visual_bank;
+            ship.boost = ship.boost.max(0.5);
+            ship.velocity
+        } else {
+            ship.throttle = 0.0;
+            ship.speed = 0.0;
+            ship.velocity = Vec3::ZERO;
+            ship.boost = 1.0;
+            ship.reentry_intensity = 0.0;
+            ship.visual_bank = 0.0;
+            ship.roll = 0.0;
+            Vec3::ZERO
+        }
+    };
     {
         let player = world.player_mut();
         player.in_ship_id = Some(ship_id);
         player.position = ship_pos;
-        player.velocity = Vec3::ZERO;
+        player.velocity = sync_vel;
         player.on_cruiser_hangar = None;
     }
     sounds.push(SoundEvent::ShipBoard);
@@ -174,7 +198,13 @@ pub fn step_player_starfighter(
     };
 
     if !world.starfighters[ship_idx].alive {
-        // Ship destroyed while player piloting -> kill player cleanly
+        // Ship destroyed while player piloting -> kill player cleanly & return ship to its respawn pool
+        let s = &mut world.starfighters[ship_idx];
+        s.pilot = if s.home_pad.is_some() || s.home_cruiser.is_some() {
+            PilotKind::Parked
+        } else {
+            PilotKind::Ai
+        };
         let player = world.player_mut();
         player.in_ship_id = None;
         player.alive = false;
