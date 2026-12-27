@@ -2705,7 +2705,9 @@ fn emit_trooper_instances(
     const MAT_RIFLE: [f32; 4] = [0.55, 0.36, 0.0, 2.0];
     const RIFLE_COL: [f32; 4] = [0.42, 0.45, 0.50, 1.0];
     const JET_COL: [f32; 4] = [0.22, 0.92, 1.0, 0.90];
-    const JET_MAT: [f32; 4] = [0.0, 1.0, 4.0, 3.0];
+    const JET_CORE_COL: [f32; 4] = [0.80, 0.98, 1.0, 0.96];
+    const JET_MAT: [f32; 4] = [0.0, 1.0, 4.2, 3.0];
+    const JET_CORE_MAT: [f32; 4] = [0.0, 1.0, 5.4, 3.0];
     const ONE3: [f32; 3] = [1.0, 1.0, 1.0];
     const LEG_SC: [f32; 3] = [1.0, 2.05, 1.0];
     const ARM_SC: [f32; 3] = [0.84, 1.42, 0.84];
@@ -2757,8 +2759,11 @@ fn emit_trooper_instances(
     };
     let pelvis_y = 0.94 + stride_bob + breath - clamp(t.landing_squash, 0.0, 1.0) * 0.14;
 
+    let fwd_vel = t.velocity.dot(t.forward_horizontal());
     let strafe_vel = t.velocity.dot(t.right_horizontal());
-    let sprint_lean = if t.sprinting {
+    let sprint_lean = if t.jet_active && !rolling {
+        lerp(-0.10, -0.28, clamp(fwd_vel / 12.0, 0.0, 1.0))
+    } else if t.sprinting {
         -0.24
     } else if is_moving && t.grounded {
         -0.07 * speed_frac.min(1.0)
@@ -2767,10 +2772,15 @@ fn emit_trooper_instances(
     } else {
         0.0
     };
-    let strafe_roll = clamp(-strafe_vel * (0.11 / 12.0), -0.11, 0.11);
+    let roll_max = if t.jet_active && !rolling { 0.18 } else { 0.11 };
+    let strafe_roll = clamp(-strafe_vel * (roll_max / 12.0), -roll_max, roll_max);
     let flinch_pitch = clamp(t.hit_flash * 4.5, 0.0, 1.0) * 0.16;
 
-    let mut legs_rot = Quat::from_rotation_y(t.legs_yaw);
+    let mut legs_rot = if t.jet_active && !rolling {
+        Quat::from_euler_yxz(t.legs_yaw, sprint_lean * 0.45, strafe_roll * 0.55)
+    } else {
+        Quat::from_rotation_y(t.legs_yaw)
+    };
     let mut torso_rot = Quat::from_euler_yxz(t.yaw, sprint_lean + flinch_pitch, strafe_roll);
     let mut aim_rot = Quat::from_euler_yxz(t.yaw, t.pitch, strafe_roll * 0.35);
     let mut torso_pos = t.position + Vec3::new(0.0, pelvis_y, 0.0);
@@ -2819,6 +2829,9 @@ fn emit_trooper_instances(
     // 3. Legs & 4. Arms (4 articulated limbs through one unified loop)
     let (left_leg, right_leg) = if rolling {
         (0.85, 0.62)
+    } else if t.jet_active {
+        let osc = 0.06 * (time * 9.0 + t.id as f32).sin();
+        (-0.22 + osc, -0.34 - osc)
     } else if !t.grounded {
         (0.40, -0.24)
     } else if is_moving {
@@ -2921,20 +2934,39 @@ fn emit_trooper_instances(
         );
     }
 
-    // 7. Twin Glowing Cyan Jetpack Exhaust Plumes beneath backpack thruster nozzles
+    // 7. Twin Inverted-Cone Cyan Jetpack Exhaust Plumes + Nozzle Core Glows
+    // `MeshId::Cone` has wide base (r=0.5) at local y=-0.5 and sharp apex at y=+0.5;
+    // rotating +Y along the down-aft exhaust vector and offsetting center by +0.5*len
+    // places the wide base cleanly at the nozzle exit and tapers strictly down-aft.
     if t.jet_active && !rolling {
-        let len = 0.36 + 0.08 * (time * 42.0 + t.id as f32).sin();
-        let plume_rot = torso_rot * Quat::from_rotation_x(-1.18);
+        let plume_len = 0.73 + 0.10 * (time * 42.0 + t.id as f32).sin();
         for side in [-0.125f32, 0.125] {
-            let nozzle = torso_pos + torso_rot.mul_vec3(Vec3::new(side * scale_w, 0.05, 0.35));
+            let splay = side.signum() * 0.10;
+            let local_rot = Quat::from_rotation_z(splay) * Quat::from_rotation_x(2.74);
+            let exhaust_local = local_rot.mul_vec3(Vec3::Y);
+            let base_local = Vec3::new(side * scale_w, 0.08, 0.34);
+            let center_world =
+                torso_pos + torso_rot.mul_vec3(base_local + exhaust_local * (plume_len * 0.5));
+            let plume_rot = torso_rot * local_rot;
             push_inst(
                 additive,
-                MeshId::BlasterBolt,
-                &nozzle,
+                MeshId::Cone,
+                &center_world,
                 &plume_rot,
-                &[0.14, 0.14, len],
+                &[0.18, plume_len, 0.18],
                 &JET_COL,
                 &JET_MAT,
+                false,
+            );
+            let core_world = torso_pos + torso_rot.mul_vec3(Vec3::new(side * scale_w, 0.125, 0.33));
+            push_inst(
+                additive,
+                MeshId::ExplosionSphere,
+                &core_world,
+                &torso_rot,
+                &[0.08, 0.08, 0.08],
+                &JET_CORE_COL,
+                &JET_CORE_MAT,
                 false,
             );
         }
@@ -4805,13 +4837,10 @@ mod tests {
             additive.iter().any(|i| i.mesh == MeshId::ExplosionSphere),
             "firing trooper should emit additive muzzle flash"
         );
-        let jet_plumes = additive
-            .iter()
-            .filter(|i| i.mesh == MeshId::BlasterBolt)
-            .count();
+        let jet_plumes = additive.iter().filter(|i| i.mesh == MeshId::Cone).count();
         assert_eq!(
             jet_plumes, 2,
-            "jetpack_active trooper should emit twin additive jet plumes"
+            "jetpack_active trooper should emit twin additive inverted-cone jet plumes"
         );
 
         // 3. 360-deg dodge roll rotates all parts cohesively (head stays ~0.66m from torso)
@@ -6994,5 +7023,119 @@ mod tests {
             "expected pulsing low-HP damage_flash floor in [0.07, 0.23], got {}",
             snap_low.damage_flash
         );
+    }
+
+    #[test]
+    fn jetpack_exhaust_cones_stay_strictly_below_and_behind_torso_without_clipping() {
+        let mut sim = Simulation::new(153);
+        for &(vel, label) in &[
+            (Vec3::new(0.0, 6.0, 0.0), "vertical hover"),
+            (Vec3::new(0.0, 4.0, -14.0), "full forward thrust"),
+            (Vec3::new(10.0, 3.0, -9.0), "forward-right strafe"),
+        ] {
+            let mut opaque = Vec::new();
+            let mut additive = Vec::new();
+            {
+                let p = sim.world.player_mut();
+                p.position = Vec3::new(0.0, 40.0, 0.0);
+                p.velocity = vel;
+                p.yaw = 0.0;
+                p.legs_yaw = 0.0;
+                p.pitch = 0.0;
+                p.grounded = false;
+                p.dodge_timer = 0.0;
+                p.muzzle_flash_timer = 0.0;
+                p.jet_active = true;
+                emit_trooper_instances(p, 1.25, &mut opaque, &mut additive);
+            }
+
+            let body = opaque
+                .iter()
+                .find(|i| i.mesh == MeshId::TrooperBody)
+                .expect("TrooperBody");
+            let torso_pos = Vec3::new(
+                body.model.cols[3][0],
+                body.model.cols[3][1],
+                body.model.cols[3][2],
+            );
+            let torso_fwd = Vec3::new(
+                -body.model.cols[2][0],
+                -body.model.cols[2][1],
+                -body.model.cols[2][2],
+            )
+            .normalize_or_zero();
+            let torso_up = Vec3::new(
+                body.model.cols[1][0],
+                body.model.cols[1][1],
+                body.model.cols[1][2],
+            )
+            .normalize_or_zero();
+
+            let cones: Vec<_> = additive.iter().filter(|i| i.mesh == MeshId::Cone).collect();
+            assert_eq!(cones.len(), 2, "{label}: expected 2 exhaust cones");
+            assert_eq!(
+                additive
+                    .iter()
+                    .filter(|i| i.mesh == MeshId::ExplosionSphere)
+                    .count(),
+                2,
+                "{label}: expected 2 nozzle core glows"
+            );
+            assert!(
+                !additive.iter().any(|i| i.mesh == MeshId::BlasterBolt),
+                "{label}: jetpack must never emit BlasterBolt spears"
+            );
+
+            for cone in cones {
+                let c_center = Vec3::new(
+                    cone.model.cols[3][0],
+                    cone.model.cols[3][1],
+                    cone.model.cols[3][2],
+                );
+                // Cone center strictly below torso origin
+                assert!(
+                    c_center.y < torso_pos.y,
+                    "{label}: cone center y={} must be < torso_y={}",
+                    c_center.y,
+                    torso_pos.y
+                );
+                // Transform key cone sample points (wide base ring & sharp apex) into torso frame
+                // and verify ZERO geometry pierces torso (z in [-0.19..0.16]) or backpack (y >= 0.24, z <= 0.30)
+                let sample_pts = [
+                    Vec3::new(0.0, 0.5, 0.0),   // sharp apex tip
+                    Vec3::new(0.0, 0.0, 0.0),   // center
+                    Vec3::new(0.0, -0.5, 0.0),  // base center
+                    Vec3::new(0.5, -0.5, 0.0),  // base +X rim
+                    Vec3::new(-0.5, -0.5, 0.0), // base -X rim
+                    Vec3::new(0.0, -0.5, 0.5),  // base +Z rim
+                    Vec3::new(0.0, -0.5, -0.5), // base -Z rim
+                ];
+                let mut tip_y = 0.0f32;
+                let mut base_y = 0.0f32;
+                for (si, &lp) in sample_pts.iter().enumerate() {
+                    let wp = cone.model.transform_point3(lp);
+                    if si == 0 {
+                        tip_y = wp.y;
+                    } else if si == 2 {
+                        base_y = wp.y;
+                    }
+                    let rel = wp - torso_pos;
+                    let local_z = -rel.dot(torso_fwd); // +Z is behind trooper
+                    let local_y = rel.dot(torso_up);
+                    assert!(
+                        local_z > 0.20,
+                        "{label}: cone point (local_z={local_z}, local_y={local_y}) pierced torso/chest"
+                    );
+                    assert!(
+                        !(local_y > 0.22 && local_z < 0.31),
+                        "{label}: cone point (local_z={local_z}, local_y={local_y}) pierced backpack/shoulders"
+                    );
+                }
+                assert!(
+                    tip_y < base_y - 0.45,
+                    "{label}: inverted cone apex (y={tip_y}) must taper strictly downward below base (y={base_y})"
+                );
+            }
+        }
     }
 }
