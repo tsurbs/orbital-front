@@ -3,6 +3,7 @@ use std::io::Write;
 use std::path::PathBuf;
 
 use crate::math::Vec3;
+use crate::terrain_math::{BiomeId, MapArchetype, MapOverrides, SymmetryMode, parse_seed_str};
 use crate::types::{AltitudeRegime, TelemetrySnapshot};
 
 /// Parsed CLI configuration for ORBITAL FRONT.
@@ -12,6 +13,7 @@ pub struct Config {
     pub bench_frames: Option<u32>,
     pub telemetry_log: Option<PathBuf>,
     pub seed: u64,
+    pub map_overrides: MapOverrides,
     pub width: u32,
     pub height: u32,
     pub show_help: bool,
@@ -24,6 +26,7 @@ impl Default for Config {
             bench_frames: None,
             telemetry_log: None,
             seed: 42,
+            map_overrides: MapOverrides::default(),
             width: 1280,
             height: 720,
             show_help: false,
@@ -42,7 +45,10 @@ impl Config {
            --capture-dir <path>    Render deterministic verification tour PNGs and exit\n\
            --bench-frames <n>      Run <n> headless benchmark frames and exit\n\
            --telemetry-log <path>  Write structured JSONL telemetry log to <path>\n\
-           --seed <u64>            Deterministic world/AI seed (default: 42)\n\
+           --seed <u64|text>       Deterministic map/AI seed (default: 42; accepts text e.g. HOTH-7)\n\
+           --biome <name>          Override biome: canyon|cryo|volcanic|highland|dusk\n\
+           --archetype <name>      Override terrain: canyon|caldera|ridges|archipelago|pass\n\
+           --symmetry <mode>       Override symmetry: rotational|mirror|asymmetric\n\
            --width <u32>           Viewport / capture width in pixels (default: 1280)\n\
            --height <u32>          Viewport / capture height in pixels (default: 720)\n\
            -h, --help              Print this help text and exit"
@@ -125,7 +131,28 @@ fn parse_args_slice(args: &[String]) -> Result<Config, String> {
             "--seed" => {
                 let val = next_val(&mut i, arg)?;
                 cfg.seed =
-                    parse_u64_decimal(val).ok_or_else(|| err_msg("invalid --seed value: ", val))?;
+                    parse_seed_str(val).ok_or_else(|| err_msg("invalid --seed value: ", val))?;
+            }
+            "--biome" => {
+                let val = next_val(&mut i, arg)?;
+                cfg.map_overrides.biome = Some(
+                    BiomeId::from_cli(val)
+                        .ok_or_else(|| err_msg("invalid --biome value: ", val))?,
+                );
+            }
+            "--archetype" => {
+                let val = next_val(&mut i, arg)?;
+                cfg.map_overrides.archetype = Some(
+                    MapArchetype::from_cli(val)
+                        .ok_or_else(|| err_msg("invalid --archetype value: ", val))?,
+                );
+            }
+            "--symmetry" => {
+                let val = next_val(&mut i, arg)?;
+                cfg.map_overrides.symmetry = Some(
+                    SymmetryMode::from_cli(val)
+                        .ok_or_else(|| err_msg("invalid --symmetry value: ", val))?,
+                );
             }
             "--width" => {
                 let val = next_val(&mut i, arg)?;
@@ -537,6 +564,31 @@ mod tests {
         assert_eq!(cfg.width, 1920);
         assert_eq!(cfg.height, 1080);
         assert!(cfg.is_headless());
+    }
+
+    #[test]
+    fn cli_parser_supports_text_seed_and_map_overrides() {
+        let cfg = Config::from_args([
+            "--seed",
+            "HOTH-7",
+            "--biome",
+            "cryo",
+            "--archetype",
+            "caldera",
+            "--symmetry",
+            "asymmetric",
+        ])
+        .expect("valid map flags");
+        assert_eq!(cfg.seed, parse_seed_str("hoth-7").unwrap());
+        assert_eq!(cfg.map_overrides.biome, Some(BiomeId::CryoTundra));
+        assert_eq!(
+            cfg.map_overrides.archetype,
+            Some(MapArchetype::CalderaBasin)
+        );
+        assert_eq!(cfg.map_overrides.symmetry, Some(SymmetryMode::Asymmetric));
+        assert!(Config::from_args(["--biome", "marsh"]).is_err());
+        assert!(Config::from_args(["--archetype", "flat"]).is_err());
+        assert!(Config::from_args(["--symmetry", "random"]).is_err());
     }
 
     #[test]

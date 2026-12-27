@@ -8,7 +8,7 @@ A single-player, continuous space-to-ground sci-fi combined-arms combat game ins
 - **Continuous Space-to-Ground Battlefield**: Seamlessly board a starfighter on the canyon floor (`y = 24 m`), climb through a sunlit volumetric cloud deck (`900–1700 m`), storm orbital Capital Cruisers (`y ≈ 3600 m`), land inside open hangar bays, or dive back down through atmospheric re-entry plasma with zero loading screens.
 - **Native Metal HDR PBR Renderer**: Reversed-Z `Depth32Float`, `RGBA16Float` HDR pipeline, `2048×2048` PCF directional shadows, Cook-Torrance PBR + procedural surface micro-detail, Rayleigh/Mie sky & curved planetary limb, HDR bloom, ACES filmic tonemapping, and GPU-instanced Battlefront HUD.
 - **Combined-Arms Battlefront Gameplay**: Vanguard Coalition (Blue) vs. Iron Dominion (Red) Conquest (`150` tickets each), 5 ground Command Posts with holographic beacons, 2 destructible orbital Capital Cruisers (Shield Generator, Bridge, Engines, Turrets), 4 infantry classes, autonomous combined-arms AI, and real-time procedural CoreAudio synthesis.
-- **Tiny & Blazing Fast**: `< 500 KiB` stripped arm64 release binary (`~279 KiB` gzipped), `60 Hz` fixed-timestep simulation, and `> 400 FPS` Metal HDR rendering (`~2.2 ms` p50 frame time at `1280×720` on Apple M1 Pro).
+- **Tiny & Blazing Fast**: `~521 KiB` stripped arm64 release binary (`~291 KiB` gzipped), `60 Hz` fixed-timestep simulation, and `> 450 FPS` Metal HDR rendering (`~1.9 ms` p50 frame time at `1280×720` on Apple M1 Pro).
 
 ## Play Now (macOS Apple Silicon / Metal)
 
@@ -19,8 +19,8 @@ A single-player, continuous space-to-ground sci-fi combined-arms combat game ins
 # Or directly via Cargo
 cargo run --release
 
-# Or run the prebuilt release binary with custom resolution / seed
-./target/release/orbital-front --width 1920 --height 1080 --seed 42
+# Or run the prebuilt release binary with custom resolution / seeded map options
+./target/release/orbital-front --width 1920 --height 1080 --seed HOTH-7 --biome cryo --archetype caldera
 ```
 
 ### macOS Window & Focus Tips
@@ -54,6 +54,7 @@ cargo run --release
 | Input | Action |
 |---|---|
 | `Enter` / `Space` / `F` / `Left-Click` | Deploy from Title screen / Confirm Respawn |
+| `N` / `B` / `M` (Title screen) | Roll New Seed / Cycle Biome / Cycle Terrain Archetype (live preview) |
 | `1` / `2` / `3` / `4` | Select Class (`Trooper` / `Heavy` / `Marksman` / `Engineer`) |
 | `Tab` / `A` / `D` / `←` / `→` | Cycle spawn Command Post on Respawn screen |
 | `[` / `]` | Decrease / Increase look & flight sensitivity (`40%`–`220%`) |
@@ -121,6 +122,7 @@ Design specifications live in [`agent_prds/`](agent_prds/):
 - `007-hud-design-and-polish.md` — Starfighter avionics, compass tape, active capture widget, damage & off-screen cues
 - `008-movement-animations-and-trackpad-controls.md` — Trackpad/no-mouse controls, movement feel, spring camera & procedural animations
 - `010-pause-menu.md` — Pause/resume simulation freeze, audio mute, cursor unlock, and holographic pause overlay
+- `011-seeded-procedural-maps.md` — Deterministic `MapSpec`, 5 terrain archetypes, 5 space-to-ground biomes, live GPU mesh hot-swap
 
 ## License
 

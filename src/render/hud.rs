@@ -182,20 +182,20 @@ const fn tb_meta(style: u8, align: u8, scale8: u8) -> u8 {
 
 /// Zero-allocation fixed ASCII scratch buffer (no `Drop` glue, no unwind tables).
 struct StrBuf {
-    data: [u8; 64],
+    data: [u8; 96],
     len: usize,
 }
 
 impl StrBuf {
     const fn new() -> Self {
         Self {
-            data: [0; 64],
+            data: [0; 96],
             len: 0,
         }
     }
 
     fn push(&mut self, b: u8) {
-        if self.len < 64 {
+        if self.len < 96 {
             self.data[self.len] = b;
             self.len += 1;
         }
@@ -209,7 +209,7 @@ impl StrBuf {
 
     #[inline]
     fn as_bytes(&self) -> &[u8] {
-        &self.data[..self.len.min(64)]
+        &self.data[..self.len.min(96)]
     }
 }
 
@@ -878,7 +878,7 @@ pub fn build_hud_quads(
         draw_top_conquest_bar(&mut b, hud, accent);
     }
     match hud.game_phase {
-        GamePhase::Title => draw_title_overlay(&mut b),
+        GamePhase::Title => draw_title_overlay(&mut b, hud),
         GamePhase::Playing => {
             draw_world_markers(&mut b, hud, camera_eye);
             draw_compass_tape(&mut b, hud, camera_eye, accent);
@@ -2261,7 +2261,7 @@ fn draw_telemetry_card(b: &mut HudBuilder<'_>, hud: &HudState) {
             0.0,
             0.0,
             264.0,
-            130.0,
+            148.0,
             GLASS_DARK,
             GREEN_ACCENT,
             0,
@@ -2311,24 +2311,27 @@ fn draw_telemetry_card(b: &mut HudBuilder<'_>, hud: &HudState) {
             t.regime.label(),
         );
     }
+    b.fmt_txt(
+        24.0,
+        23.5 + 7.0 * 16.5,
+        CYAN_ACCENT,
+        S11,
+        "SEED ~00  ~s",
+        &[(hud.map_seed % 1_000_000) as f32],
+        hud.biome_label,
+    );
 }
 
-fn draw_title_overlay(b: &mut HudBuilder<'_>) {
+fn draw_title_overlay(b: &mut HudBuilder<'_>, hud: &HudState) {
     const OPS: [Op; 5] = [
-        op_rect(F_VW, 0.0, 0.0, 0.0, 126.0, DARK_PILL, 189, 0.0),
+        op_rect(F_VW, 0.0, 0.0, 0.0, 142.0, DARK_PILL, 194, 0.0),
         op_rect(F_VW | F_BOT, 0.0, -130.0, 0.0, 130.0, DARK_PILL, 199, 0.0),
-        op_rect(F_VW, 0.0, 126.0, 0.0, 1.5, CYAN_ACCENT, 97, 0.0),
+        op_rect(F_VW, 0.0, 142.0, 0.0, 1.5, CYAN_ACCENT, 97, 0.0),
         op_rect(F_VW | F_BOT, 0.0, -131.5, 0.0, 1.5, CYAN_ACCENT, 97, 0.0),
-        op_rect(0, -230.0, 68.0, 460.0, 2.25, CYAN_ACCENT, 0, 1.0),
+        op_rect(0, -230.0, 66.0, 460.0, 2.25, CYAN_ACCENT, 0, 1.0),
     ];
-    const TITLE_ROWS: [(f32, u8, u32, &str); 4] = [
-        (24.0, S52, TEXT_WHITE, "ORBITAL FRONT"),
-        (
-            78.0,
-            S15,
-            TEXT_WHITE,
-            "CONTINUOUS SPACE-TO-GROUND COMBINED ARMS",
-        ),
+    const TITLE_ROWS: [(f32, u8, u32, &str); 3] = [
+        (20.0, S52, TEXT_WHITE, "ORBITAL FRONT"),
         (
             -46.0,
             S12,
@@ -2339,12 +2342,41 @@ fn draw_title_overlay(b: &mut HudBuilder<'_>) {
             -24.0,
             S10,
             TEXT_MUTED,
-            "VANGUARD COALITION VS IRON DOMINION  //  SEAMLESS CANYON TO LOW ORBIT",
+            "VANGUARD COALITION VS IRON DOMINION  //  SEAMLESS SPACE-TO-GROUND COMBINED ARMS",
         ),
     ];
     let cx = b.vw * 0.5;
     b.run_ops(cx, 0.0, 0, &OPS);
     b.draw_centered_rows(0.0, &TITLE_ROWS);
+
+    // Live Sector Identity & Seeded Map Preview Banner
+    b.buf.len = 0;
+    b.buf.push_bytes(b"SECTOR ");
+    b.buf.push_bytes(hud.sector_code.as_bytes());
+    b.buf.push(b'-');
+    fmt_fixed_bytes(&mut b.buf, hud.sector_num as f32, 0, 0, false, false);
+    b.buf.push_bytes(b"  //  ");
+    b.buf.push_bytes(hud.biome_label.as_bytes());
+    b.buf.push_bytes(b"  //  ");
+    b.buf.push_bytes(hud.archetype_label.as_bytes());
+    b.buf.push_bytes(b"  //  SEED ");
+    fmt_fixed_bytes(
+        &mut b.buf,
+        (hud.map_seed % 1_000_000) as f32,
+        0,
+        0,
+        false,
+        false,
+    );
+    b.flush(cx, 78.0, CYAN_ACCENT, S13 | ALIGN_CENTER);
+
+    b.txt(
+        cx,
+        108.0,
+        AMBER_ACCENT,
+        "[N] NEW SEED    [B] CYCLE BIOME    [M] CYCLE TERRAIN",
+        S12 | ALIGN_CENTER,
+    );
 
     let cta_col = b.pulse_col(CYAN_ACCENT, false);
     let cta_y = b.vh - 106.0;

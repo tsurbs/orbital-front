@@ -92,6 +92,7 @@ pub const fn map_macos_keycode(code: u16) -> Option<Key> {
         6 => Some(Key::Z),
         8 => Some(Key::C),
         9 => Some(Key::V),
+        11 => Some(Key::B),
         12 => Some(Key::Q),
         13 => Some(Key::W),
         14 => Some(Key::E),
@@ -109,6 +110,8 @@ pub const fn map_macos_keycode(code: u16) -> Option<Key> {
         37 => Some(Key::L),
         38 => Some(Key::J),
         40 => Some(Key::K),
+        45 => Some(Key::N),
+        46 => Some(Key::M),
         48 => Some(Key::Tab),
         49 => Some(Key::Space),
         53 => Some(Key::Escape),
@@ -558,6 +561,9 @@ mod tests {
         assert_eq!(map_macos_keycode(38), Some(Key::J));
         assert_eq!(map_macos_keycode(40), Some(Key::K));
         assert_eq!(map_macos_keycode(37), Some(Key::L));
+        assert_eq!(map_macos_keycode(45), Some(Key::N));
+        assert_eq!(map_macos_keycode(11), Some(Key::B));
+        assert_eq!(map_macos_keycode(46), Some(Key::M));
         assert_eq!(map_macos_keycode(49), Some(Key::Space));
         assert_eq!(map_macos_keycode(48), Some(Key::Tab));
         assert_eq!(map_macos_keycode(36), Some(Key::Enter));
