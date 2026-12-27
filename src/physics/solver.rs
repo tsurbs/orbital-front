@@ -1,7 +1,7 @@
 //! Unified Continuous Collision Detection (CCD) + iterative multi-pass `move_and_slide` solver
 //! for Infantry, Hover Tanks, Starfighters, Safe Disembark, and Third-Person Spring-Arm Cameras.
 
-use crate::math::{Quat, TAU, Vec2, Vec3, clamp};
+use crate::math::{Quat, QuatExt, TAU, Vec2, Vec3, clamp};
 use crate::physics::primitives::{Contact, ray_sphere, sphere_sphere_contact};
 use crate::physics::world_colliders::{
     arch_capsule_deepest_contact, arch_sphere_deepest_contact, cruiser_capsule_contact,
@@ -61,7 +61,7 @@ fn project_velocity_with_crease(vel: &mut Vec3, n: Vec3, prev_n: Option<Vec3>, b
         && pn.dot(n) < 0.92
     {
         let crease = pn.cross(n);
-        let c2 = crease.length_sq();
+        let c2 = crease.length_squared();
         if c2 > 1e-4 {
             let cdir = crease / c2.sqrt();
             // Keep only velocity along the crease when wedged between two opposing wall planes
@@ -124,7 +124,7 @@ fn find_infantry_contact(
             if !tank.alive || Some(ti) == ignore_tank {
                 continue;
             }
-            if base.distance_sq(tank.position) > (7.5 + radius).powi(2) {
+            if base.distance_squared(tank.position) > (7.5 + radius).powi(2) {
                 continue;
             }
             if let Some(c) = hover_tank_obb(tank).capsule_contact(base, height, radius) {
@@ -145,7 +145,7 @@ fn find_infantry_contact(
         if !ship.alive || Some(si) == ignore_ship {
             continue;
         }
-        if base.distance_sq(ship.position) > (9.0 + radius).powi(2) {
+        if base.distance_squared(ship.position) > (9.0 + radius).powi(2) {
             continue;
         }
         for obb in &starfighter_obbs(ship) {
@@ -243,7 +243,9 @@ pub fn move_and_slide_infantry(
                 let slide_n =
                     Vec3::new(fp.steepest_normal.x, 0.0, fp.steepest_normal.z).normalize_or_zero();
                 let horiz_move = Vec3::new(pos.x - prev_pos.x, 0.0, pos.z - prev_pos.z);
-                if slide_n.length_sq() > 0.5 && (horiz_move.dot(slide_n) < 0.0 || h_rise > 0.05) {
+                if slide_n.length_squared() > 0.5
+                    && (horiz_move.dot(slide_n) < 0.0 || h_rise > 0.05)
+                {
                     // Reject uphill component into the steep face so player slides along hill contour
                     let into = horiz_move.dot(slide_n);
                     if into < 0.0 {
@@ -296,7 +298,7 @@ pub fn move_and_slide_infantry(
             } else {
                 hit_wall = true;
                 let hn = Vec3::new(c.normal.x, 0.0, c.normal.z);
-                wall_normal = if hn.length_sq() > 1e-4 {
+                wall_normal = if hn.length_squared() > 1e-4 {
                     hn.normalize_or_zero()
                 } else {
                     c.normal
@@ -445,7 +447,7 @@ fn find_tank_contact(
         }
         // Parked / low-hovering Starfighters
         for ship in &world.starfighters {
-            if !ship.alive || probe.distance_sq(ship.position) > (9.5 + r).powi(2) {
+            if !ship.alive || probe.distance_squared(ship.position) > (9.5 + r).powi(2) {
                 continue;
             }
             for obb in &starfighter_obbs(ship) {
@@ -459,7 +461,7 @@ fn find_tank_contact(
             if oi == tank_idx || !other.alive {
                 continue;
             }
-            if probe.distance_sq(other.position) > (8.5 + r).powi(2) {
+            if probe.distance_squared(other.position) > (8.5 + r).powi(2) {
                 continue;
             }
             if let Some(ct) = hover_tank_obb(other).sphere_contact(probe, r) {
@@ -520,7 +522,7 @@ pub fn move_and_slide_tank(
                 Vec3::new(fp.steepest_normal.x, 0.0, fp.steepest_normal.z).normalize_or_zero();
             let step_h = Vec3::new(pos.x - prev_pos.x, 0.0, pos.z - prev_pos.z);
             let into = step_h.dot(slide_n);
-            if slide_n.length_sq() > 0.5 && (into < 0.0 || fp.max_y > prev_pos.y - 0.5) {
+            if slide_n.length_squared() > 0.5 && (into < 0.0 || fp.max_y > prev_pos.y - 0.5) {
                 if into < 0.0 {
                     pos.x -= slide_n.x * into;
                     pos.z -= slide_n.z * into;
@@ -549,18 +551,18 @@ pub fn move_and_slide_tank(
             };
             // Flatten wall normal for repulsor hover tank horizontal sliding (unless pure ceiling)
             let h_n = Vec3::new(c.normal.x, 0.0, c.normal.z);
-            let n = if h_n.length_sq() > 0.04 {
+            let n = if h_n.length_squared() > 0.04 {
                 h_n.normalize_or_zero()
             } else {
                 // Overhead roof (e.g. trying to enter low doorway): push back opposite velocity
                 let back = -Vec3::new(vel.x, 0.0, vel.z).normalize_or_zero();
-                if back.length_sq() > 0.5 {
+                if back.length_squared() > 0.5 {
                     back
                 } else {
                     Vec3::Z
                 }
             };
-            let push_depth = if h_n.length_sq() > 0.04 {
+            let push_depth = if h_n.length_squared() > 0.04 {
                 c.depth
             } else {
                 c.depth.max(0.35)
@@ -724,7 +726,7 @@ fn find_starfighter_contact(
             }
         }
         for tank in &world.hover_tanks {
-            if !tank.alive || pos.distance_sq(tank.position) > (8.5 + radius).powi(2) {
+            if !tank.alive || pos.distance_squared(tank.position) > (8.5 + radius).powi(2) {
                 continue;
             }
             if let Some(ct) = hover_tank_obb(tank).sphere_contact(pos, radius) {
@@ -753,7 +755,7 @@ fn find_starfighter_contact(
         if oi == ship_idx || !other.alive {
             continue;
         }
-        if pos.distance_sq(other.position) > (11.0 + radius).powi(2) {
+        if pos.distance_squared(other.position) > (11.0 + radius).powi(2) {
             continue;
         }
         for obb in &starfighter_obbs(other) {
@@ -978,12 +980,12 @@ pub fn find_safe_disembark_pos(
     base_dist: f32,
     hangar_cruiser: Option<usize>,
 ) -> Vec3 {
-    let r_dir = if right_flat.length_sq() > 0.1 {
+    let r_dir = if right_flat.length_squared() > 0.1 {
         right_flat.normalize_or_zero()
     } else {
         Vec3::X
     };
-    let f_dir = if fwd_flat.length_sq() > 0.1 {
+    let f_dir = if fwd_flat.length_squared() > 0.1 {
         fwd_flat.normalize_or_zero()
     } else {
         Vec3::NEG_Z
@@ -1183,7 +1185,7 @@ pub fn resolve_static_capsule(world: &World, pos: Vec3, radius: f32, height: f32
             break;
         };
         let hn = Vec2::new(c.normal.x, c.normal.z);
-        if hn.length_sq() > 1e-4 {
+        if hn.length_squared() > 1e-4 {
             let u = hn.normalize_or_zero();
             out.x += u.x * c.depth;
             out.z += u.y * c.depth;
@@ -1211,7 +1213,7 @@ pub fn probe_ground_obstacle(
     ignore_tank: Option<usize>,
 ) -> Option<(f32, Vec3)> {
     let dir = Vec3::new(dir_xz.x, 0.0, dir_xz.z).normalize_or_zero();
-    if dir.length_sq() < 0.5 || max_t <= 0.05 {
+    if dir.length_squared() < 0.5 || max_t <= 0.05 {
         return None;
     }
 
@@ -1230,7 +1232,7 @@ pub fn probe_ground_obstacle(
     #[inline]
     fn record_hit(dir: Vec3, t: f32, n: Vec3, best_t: &mut f32, best_n: &mut Vec3, hit: &mut bool) {
         let hn = Vec3::new(n.x, 0.0, n.z);
-        let wn = if hn.length_sq() > 1e-4 {
+        let wn = if hn.length_squared() > 1e-4 {
             hn.normalize_or_zero()
         } else {
             -dir
@@ -1434,7 +1436,11 @@ fn eval_drop_or_lava_hazard(
         && {
             let beyond = if is_vehicle { 6.5 } else { 3.5 };
             let sn_h = Vec3::new(sn.x, 0.0, sn.z).normalize_or_zero();
-            let probe_dir = if sn_h.length_sq() > 0.25 { sn_h } else { dir };
+            let probe_dir = if sn_h.length_squared() > 0.25 {
+                sn_h
+            } else {
+                dir
+            };
             let (by, _) = world.terrain.sample(
                 &world.map,
                 sx + probe_dir.x * beyond,
@@ -1609,7 +1615,7 @@ pub fn probe_terrain_drop_hazard(
     min_slope_cos: f32,
 ) -> Option<(f32, Vec3)> {
     let dir = Vec3::new(dir_xz.x, 0.0, dir_xz.z).normalize_or_zero();
-    if dir.length_sq() < 0.5 || max_t <= 0.4 {
+    if dir.length_squared() < 0.5 || max_t <= 0.4 {
         return None;
     }
     probe_terrain_surface_hazard(world, origin, dir, max_t, inflate_r, min_slope_cos, false)

@@ -1,4 +1,4 @@
-use crate::math::{PI, Quat, TAU, Vec3, clamp};
+use crate::math::{PI, Quat, QuatExt, TAU, Vec3, Vec3Swizzles, clamp};
 use crate::platform::gamepad::GamepadButton;
 use crate::types::{AudioCue, Faction, InputState, Key, SoundEvent};
 use crate::world::{

@@ -1,7 +1,7 @@
 //! Unified exact solid colliders for structures, architecture, Hover Tanks, Starfighters,
 //! Capital Cruisers (with hollow open hangar bay), and orbital asteroids.
 
-use crate::math::{Quat, Vec3, clamp};
+use crate::math::{Quat, QuatExt, Vec3, clamp};
 use crate::physics::primitives::{
     Contact, Obb, local_segment_box_contact, local_sphere_box_contact, ray_sphere,
     sphere_sphere_contact,
@@ -215,7 +215,7 @@ pub fn cruiser_capsule_contact(
     radius: f32,
     include_hangar_containment: bool,
 ) -> Option<Contact> {
-    if base.distance_sq(ship.position) > 250.0 * 250.0 {
+    if base.distance_squared(ship.position) > 250.0 * 250.0 {
         return None;
     }
     let inv = ship.rotation.conjugate();
@@ -254,7 +254,7 @@ pub fn cruiser_capsule_contact(
 /// Never includes infantry containment fields so Starfighters fly cleanly in/out of the hangar bay!
 #[inline(never)]
 pub fn cruiser_sphere_contact(ship: &CapitalShip, center: Vec3, radius: f32) -> Option<Contact> {
-    if center.distance_sq(ship.position) > (245.0 + radius).powi(2) {
+    if center.distance_squared(ship.position) > (245.0 + radius).powi(2) {
         return None;
     }
     let inv = ship.rotation.conjugate();
@@ -617,7 +617,7 @@ fn trunk_sphere_contact(obs: &NaturalObstacle, center: Vec3, radius: f32) -> Opt
             obs.position.z + dz * inv,
         );
         let diff = center - q;
-        let dist2 = diff.length_sq();
+        let dist2 = diff.length_squared();
         if dist2 >= radius * radius {
             return None;
         }
@@ -658,7 +658,7 @@ fn ray_vertical_cylinder(
     if c <= 0.0 {
         if origin.y >= y_min && origin.y <= y_max {
             let n = Vec3::new(ox, 0.0, oz).normalize_or_zero();
-            return Some((0.0, if n.length_sq() > 0.5 { n } else { -dir }));
+            return Some((0.0, if n.length_squared() > 0.5 { n } else { -dir }));
         }
         if dir.y.abs() > 1e-6 {
             let (cap_y, cap_n) = if origin.y > y_max && dir.y < 0.0 {
@@ -732,7 +732,7 @@ pub fn natural_obstacle_capsule_contact(
 ) -> Option<Contact> {
     let mid = Vec3::new(base.x, base.y + height * 0.5, base.z);
     let max_r = obs.bound_radius + radius + height * 0.5;
-    if mid.distance_sq(obs.bound_center) > max_r * max_r {
+    if mid.distance_squared(obs.bound_center) > max_r * max_r {
         return None;
     }
     match obs.kind {
@@ -761,7 +761,7 @@ pub fn natural_obstacle_sphere_contact(
     include_canopy: bool,
 ) -> Option<Contact> {
     let max_r = obs.bound_radius + radius;
-    if center.distance_sq(obs.bound_center) > max_r * max_r {
+    if center.distance_squared(obs.bound_center) > max_r * max_r {
         return None;
     }
     match obs.kind {
@@ -806,7 +806,7 @@ pub fn raycast_natural_obstacle(
     let proj = clamp(oc.dot(dir), 0.0, max_t);
     let closest = origin + dir * proj;
     let coarse_r = obs.bound_radius + inflate + 0.5;
-    if closest.distance_sq(obs.bound_center) > coarse_r * coarse_r {
+    if closest.distance_squared(obs.bound_center) > coarse_r * coarse_r {
         return None;
     }
 

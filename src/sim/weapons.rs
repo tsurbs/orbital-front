@@ -1013,7 +1013,7 @@ pub fn spawn_weapon_shots(
         };
 
         let vel = if spec.behavior == FireBehavior::ArcMortar {
-            dir * speed + Vec3::UP * 6.0
+            dir * speed + Vec3::Y * 6.0
         } else {
             dir * speed
         };

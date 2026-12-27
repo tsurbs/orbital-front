@@ -107,7 +107,7 @@ impl MeshBuilder {
         let n1 = (p1 - p0).cross(p2 - p0);
         let n2 = (p2 - p0).cross(p3 - p0);
         let combined = n1 + n2;
-        if combined.length_sq() < 1e-14 {
+        if combined.length_squared() < 1e-14 {
             return;
         }
         let n = combined.normalize();
@@ -115,10 +115,10 @@ impl MeshBuilder {
         let i1 = self.push_vertex(p1, n, [1.0, 0.0], color);
         let i2 = self.push_vertex(p2, n, [1.0, 1.0], color);
         let i3 = self.push_vertex(p3, n, [0.0, 1.0], color);
-        if n1.length_sq() > 1e-14 {
+        if n1.length_squared() > 1e-14 {
             self.push_tri_indices(i0, i1, i2);
         }
-        if n2.length_sq() > 1e-14 {
+        if n2.length_squared() > 1e-14 {
             self.push_tri_indices(i0, i2, i3);
         }
     }
@@ -807,7 +807,7 @@ pub fn orthonormal_basis(dir: Vec3) -> (Vec3, Vec3) {
 
 #[inline]
 pub fn safe_unit(v: Vec3, fallback: Vec3) -> Vec3 {
-    let len_sq = v.length_sq();
+    let len_sq = v.length_squared();
     if len_sq.is_finite() && len_sq > 1e-12 {
         v / len_sq.sqrt()
     } else {

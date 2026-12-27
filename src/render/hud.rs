@@ -75,7 +75,7 @@ const REGIME_ACCENT: [u32; 5] = [
 
 /// 64-byte GPU instance matching `HudQuad` in `shaders.rs`.
 #[repr(C)]
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Debug, Clone, Copy, Default, bytemuck::Pod, bytemuck::Zeroable)]
 pub struct HudQuad {
     /// For rects/glyphs/circles/diamonds: `[x, y, w, h]` in top-left pixel coordinates.
     /// For lines (`HUD_MODE_LINE`): `[x0, y0, x1, y1]` in top-left pixel coordinates.
@@ -3601,7 +3601,7 @@ fn draw_tactical_map_contents(
         }
         let cn = hud.respawn_corridor_count.min(hud.respawn_corridors.len());
         for &(a, b_pt) in &hud.respawn_corridors[..cn] {
-            if (b_pt - a).length_sq() > 1e-4 {
+            if (b_pt - a).length_squared() > 1e-4 {
                 let (ax, ay) = pt(a);
                 let (bx, by) = pt(b_pt);
                 b.line(ax, ay, bx, by, 4.5, ca(CYAN_ACCENT, 34));

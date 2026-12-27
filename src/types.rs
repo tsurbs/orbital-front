@@ -303,7 +303,7 @@ impl MeshId {
 }
 
 #[repr(C)]
-#[derive(Debug, Clone, Copy, PartialEq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Default, bytemuck::Pod, bytemuck::Zeroable)]
 pub struct Vertex {
     pub position: [f32; 3],
     pub normal: [f32; 3],
@@ -362,7 +362,7 @@ impl RenderInstance {
 
 /// Dynamic point light (`pos_radius = [x, y, z, radius]`, `color_intensity = [r, g, b, intensity]`).
 #[repr(C)]
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Debug, Clone, Copy, Default, bytemuck::Pod, bytemuck::Zeroable)]
 pub struct PointLight {
     pub pos_radius: [f32; 4],
     pub color_intensity: [f32; 4],
@@ -670,7 +670,7 @@ pub mod respawn_layout {
             const HIT_R_SQ: f32 = 22.0 * 22.0;
             let mut best: Option<(usize, f32)> = None;
             for (i, &norm) in cp_map_pos.iter().enumerate() {
-                let d2 = (self.map_point(norm) - mp_logical).length_sq();
+                let d2 = (self.map_point(norm) - mp_logical).length_squared();
                 if d2 <= HIT_R_SQ && best.is_none_or(|(_, bd)| d2 < bd) {
                     best = Some((i, d2));
                 }
@@ -1297,7 +1297,7 @@ impl Default for SceneSnapshot {
         Self {
             camera_eye: Vec3::new(0.0, 90.0, -240.0),
             camera_target: Vec3::new(0.0, 58.0, 0.0),
-            camera_up: Vec3::UP,
+            camera_up: Vec3::Y,
             camera_fov_deg: 65.0,
             camera_altitude: 90.0,
             sun_dir: Vec3::new(0.55, 0.68, -0.48).normalize(),

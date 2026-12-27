@@ -6,7 +6,8 @@ pub mod weapons;
 
 use crate::ai::AiController;
 use crate::math::{
-    Mat4, PI, Quat, TAU, Vec2, Vec3, clamp, deg_to_rad, lerp, smoothstep, world_to_screen,
+    Mat4, Mat4Ext, PI, Quat, QuatExt, TAU, Vec2, Vec3, Vec3Swizzles, clamp, deg_to_rad, lerp,
+    smoothstep, world_to_screen,
 };
 use crate::platform::gamepad::{GamepadButton, ads_sensitivity_scale};
 use crate::terrain_math::{MAX_CORRIDORS, MAX_CPS, MapOverrides, MapSpec};
@@ -75,7 +76,7 @@ impl Default for CameraRig {
             initialized: false,
             eye: Vec3::ZERO,
             target: Vec3::NEG_Z,
-            up: Vec3::UP,
+            up: Vec3::Y,
             fov_deg: 65.0,
             chase_bank: 0.0,
             landing_dip: 0.0,
@@ -578,11 +579,13 @@ impl Simulation {
         // Gentle trackpad look smoothing + ramped keyboard look axis (Arrows / I,J,K,L)
         let md_alpha = if input.has_precise_scroll { 0.72 } else { 0.86 };
         self.smooth_mouse_delta = self.smooth_mouse_delta.lerp(input.mouse_delta, md_alpha);
-        if input.mouse_delta.length_sq() < 1e-6 && self.smooth_mouse_delta.length_sq() < 1e-4 {
+        if input.mouse_delta.length_squared() < 1e-6
+            && self.smooth_mouse_delta.length_squared() < 1e-4
+        {
             self.smooth_mouse_delta = Vec2::ZERO;
         }
         let raw_kb = input.look_keyboard_axis();
-        if raw_kb.length_sq() > 1e-4 {
+        if raw_kb.length_squared() > 1e-4 {
             self.kb_look_ramp = (self.kb_look_ramp + dt / 0.14).min(1.0);
         } else {
             self.kb_look_ramp = 0.0;
@@ -1319,7 +1322,7 @@ impl Simulation {
                 if p.grounded {
                     p.dodge_timer = 0.42;
                     did_dodge = true;
-                    p.dodge_dir = if move_wish.length_sq() > 1e-4 {
+                    p.dodge_dir = if move_wish.length_squared() > 1e-4 {
                         move_wish.normalize_or_zero()
                     } else {
                         fwd
@@ -1329,7 +1332,7 @@ impl Simulation {
                     p.jet_fuel = (p.jet_fuel - 0.22).max(0.0);
                     p.velocity.y = p.velocity.y.max(1.8);
                     did_jet_dash = true;
-                    p.dodge_dir = if move_wish.length_sq() > 1e-4 {
+                    p.dodge_dir = if move_wish.length_squared() > 1e-4 {
                         move_wish.normalize_or_zero()
                     } else {
                         fwd
@@ -1351,7 +1354,7 @@ impl Simulation {
                 (p.dodge_dir * burst, 22.0)
             } else {
                 let rate = if p.grounded {
-                    if move_wish.length_sq() > 1e-4 {
+                    if move_wish.length_squared() > 1e-4 {
                         18.0
                     } else {
                         14.5
@@ -1733,7 +1736,7 @@ impl Simulation {
                 }
                 let vel = aim * spec.speed
                     + if class == InfantryClass::Trooper {
-                        Vec3::UP * 9.5
+                        Vec3::Y * 9.5
                     } else {
                         Vec3::ZERO
                     };
@@ -1895,11 +1898,11 @@ impl Simulation {
                     s.health = s.max_health;
                     s.shield = s.max_shield;
                     s.position = pad.position + Vec3::new(0.0, 2.4, 0.0);
-                    s.rotation = Quat::looking_to(to_center, Vec3::UP);
+                    s.rotation = Quat::looking_to(to_center, Vec3::Y);
                 } else if let Some(bay_idx) = home_indoor_bay
                     && let Some(bay) = self.world.arch.hangar_bays.get(bay_idx).copied().flatten()
                 {
-                    let rot = Quat::looking_to(bay.launch_dir, Vec3::UP);
+                    let rot = Quat::looking_to(bay.launch_dir, Vec3::Y);
                     let s = &mut self.world.starfighters[idx];
                     s.alive = true;
                     s.faction = bay.faction;
@@ -1915,7 +1918,7 @@ impl Simulation {
                 } else if let Some(ci) = home_cruiser {
                     let pos = self.world.capital_ships[ci].hangar_center_world();
                     let exit_dir = self.world.capital_ships[ci].rotation.right();
-                    let rot = Quat::looking_to(exit_dir, Vec3::UP);
+                    let rot = Quat::looking_to(exit_dir, Vec3::Y);
                     let cfac = self.world.capital_ships[ci].faction;
                     let s = &mut self.world.starfighters[idx];
                     s.alive = true;
@@ -2101,7 +2104,7 @@ impl Simulation {
             let fighter_pos = ship.hangar_center_world();
             let to_ship =
                 Vec3::new(fighter_pos.x - pos.x, 0.0, fighter_pos.z - pos.z).normalize_or_zero();
-            let yaw = if to_ship.length_sq() > 1e-4 {
+            let yaw = if to_ship.length_squared() > 1e-4 {
                 (-to_ship.x).atan2(-to_ship.z)
             } else {
                 0.0
@@ -2113,7 +2116,7 @@ impl Simulation {
                 Faction::Vanguard,
                 self.time,
             );
-            let yaw = if to_c.length_sq() > 1e-4 {
+            let yaw = if to_c.length_squared() > 1e-4 {
                 (-to_c.x).atan2(-to_c.z)
             } else {
                 PI
@@ -2765,7 +2768,7 @@ impl Simulation {
 
         // 12. Active Glowing Blaster Bolts, Turbolasers, Plasma Mortars & Missiles
         for proj in &self.world.projectiles {
-            let rot = Quat::looking_to(proj.velocity.normalize_or_zero(), Vec3::UP);
+            let rot = Quat::looking_to(proj.velocity.normalize_or_zero(), Vec3::Y);
             let is_mortar = proj.is_arc_mortar();
             let (emissive, radius) = match proj.kind {
                 ProjectileKind::Turbolaser => (5.0, 85.0),
@@ -2900,7 +2903,9 @@ impl Simulation {
         }
 
         let want = self.compute_instant_camera();
-        if mode_changed || (cam_mode == 3 && self.cam_rig.eye.distance_sq(want.eye) > 810_000.0) {
+        if mode_changed
+            || (cam_mode == 3 && self.cam_rig.eye.distance_squared(want.eye) > 810_000.0)
+        {
             self.cam_rig.eye = want.eye;
             self.cam_rig.target = want.target;
             self.cam_rig.up = want.up;
@@ -2918,7 +2923,7 @@ impl Simulation {
                 }
             }
             self.cam_rig.target = damp_vec3(self.cam_rig.target, want.target, 6.5, dt);
-            self.cam_rig.up = Vec3::UP;
+            self.cam_rig.up = Vec3::Y;
             self.cam_rig.fov_deg = damp(self.cam_rig.fov_deg, want.fov_deg, 8.0, dt);
         } else if cam_mode == 1 {
             let eye_rate = if self.first_person { 40.0 } else { 14.0 };
@@ -2927,7 +2932,7 @@ impl Simulation {
                 && let Some(ship_id) = self.world.player().in_ship_id
                 && let Some(ship) = self.world.fighter_by_id(ship_id)
             {
-                let pivot = ship.position + Vec3::UP * 1.5;
+                let pivot = ship.position + Vec3::Y * 1.5;
                 let frac = self.world.raycast_camera_fraction(pivot, self.cam_rig.eye);
                 if frac < 0.999 {
                     self.cam_rig.eye = pivot.lerp(self.cam_rig.eye, frac);
@@ -2968,13 +2973,13 @@ impl Simulation {
                 self.cam_rig.eye.y = min_y;
             }
             self.cam_rig.target = want.target;
-            self.cam_rig.up = Vec3::UP;
+            self.cam_rig.up = Vec3::Y;
             self.cam_rig.fov_deg = damp(self.cam_rig.fov_deg, want.fov_deg, 9.0, dt);
         } else {
             let p = self.world.player();
             let pivot = p.eye_pos() + p.right_horizontal() * 0.22;
             let pulling_in = !self.first_person
-                && want.eye.distance_sq(pivot) < self.cam_rig.eye.distance_sq(pivot);
+                && want.eye.distance_squared(pivot) < self.cam_rig.eye.distance_squared(pivot);
             let (xz_r, y_r) = if self.first_person {
                 (45.0, 36.0)
             } else if pulling_in {
@@ -3002,7 +3007,7 @@ impl Simulation {
                 }
             }
             self.cam_rig.target = want.target;
-            self.cam_rig.up = Vec3::UP;
+            self.cam_rig.up = Vec3::Y;
             self.cam_rig.fov_deg = damp(self.cam_rig.fov_deg, want.fov_deg, 10.0, dt);
         }
 
@@ -3038,7 +3043,7 @@ impl Simulation {
                 return CameraOverride {
                     eye,
                     target,
-                    up: Vec3::UP,
+                    up: Vec3::Y,
                     fov_deg: 72.0,
                     reentry_intensity: 0.0,
                     speed_factor: 0.0,
@@ -3055,7 +3060,7 @@ impl Simulation {
             return CameraOverride {
                 eye: Vec3::new(ex, ey, ez),
                 target: Vec3::new(hero.x, focus_y + 28.0, hero.y),
-                up: Vec3::UP,
+                up: Vec3::Y,
                 fov_deg: 68.0,
                 reentry_intensity: 0.0,
                 speed_factor: 0.0,
@@ -3077,7 +3082,7 @@ impl Simulation {
                         c.z + a.sin() * 230.0,
                     ),
                     target: c + Vec3::new(0.0, 6.0, 0.0),
-                    up: Vec3::UP,
+                    up: Vec3::Y,
                     fov_deg: 64.0,
                     reentry_intensity: 0.0,
                     speed_factor: 0.0,
@@ -3097,7 +3102,7 @@ impl Simulation {
                 return CameraOverride {
                     eye: Vec3::new(ex, ey, ez),
                     target: cp + Vec3::new(0.0, 1.8, 0.0),
-                    up: Vec3::UP,
+                    up: Vec3::Y,
                     fov_deg: 68.0,
                     reentry_intensity: 0.0,
                     speed_factor: 0.0,
@@ -3111,7 +3116,7 @@ impl Simulation {
             return CameraOverride {
                 eye: Vec3::new(ex, ey, ez),
                 target: cp + Vec3::new(0.0, 14.0, 0.0),
-                up: Vec3::UP,
+                up: Vec3::Y,
                 fov_deg: 64.0,
                 reentry_intensity: 0.0,
                 speed_factor: 0.0,
@@ -3134,8 +3139,8 @@ impl Simulation {
                 } else {
                     ship.visual_bank * 0.22
                 };
-                let pivot = ship.position + Vec3::UP * 1.5;
-                let mut e = ship.position - fwd * (20.5 + speed_factor * 6.0) + Vec3::UP * 5.6
+                let pivot = ship.position + Vec3::Y * 1.5;
+                let mut e = ship.position - fwd * (20.5 + speed_factor * 6.0) + Vec3::Y * 5.6
                     - ship.rotation.right() * (ship.visual_bank * 2.2);
                 let frac = self.world.raycast_camera_fraction(pivot, e);
                 if frac < 0.999 {
@@ -3197,7 +3202,7 @@ impl Simulation {
             return CameraOverride {
                 eye,
                 target,
-                up: Vec3::UP,
+                up: Vec3::Y,
                 fov_deg,
                 reentry_intensity: 0.0,
                 speed_factor: speed_factor * 0.45,
@@ -3254,7 +3259,7 @@ impl Simulation {
         CameraOverride {
             eye,
             target,
-            up: Vec3::UP,
+            up: Vec3::Y,
             fov_deg: lerp(move_fov, ads_fov, self.ads_factor),
             reentry_intensity: 0.0,
             speed_factor: 0.0,
@@ -3272,7 +3277,7 @@ impl Simulation {
             return inst;
         }
         if cam_mode == 3 {
-            if self.cam_rig.eye.distance_sq(inst.eye) < 810_000.0 {
+            if self.cam_rig.eye.distance_squared(inst.eye) < 810_000.0 {
                 inst.eye = self.cam_rig.eye;
                 inst.target = self.cam_rig.target;
                 inst.up = self.cam_rig.up;
@@ -3284,7 +3289,7 @@ impl Simulation {
             return inst;
         }
         let (anchor_pos, anchor_yaw, anchor_pitch) = self.player_camera_anchor();
-        if anchor_pos.distance_sq(self.cam_rig.last_anchor_pos) < 1e-4
+        if anchor_pos.distance_squared(self.cam_rig.last_anchor_pos) < 1e-4
             && (anchor_yaw - self.cam_rig.last_anchor_yaw).abs() < 1e-4
             && (anchor_pitch - self.cam_rig.last_anchor_pitch).abs() < 1e-4
         {
@@ -3309,7 +3314,7 @@ impl Simulation {
 
         let cam_fwd = (cam_target - cam_eye).normalize_or_zero();
         let mut cam_right = cam_fwd.cross(cam_up_hint);
-        if cam_right.length_sq() < 1e-6 {
+        if cam_right.length_squared() < 1e-6 {
             let alt_up = if cam_fwd.y.abs() > 0.9 {
                 Vec3::X
             } else {
@@ -3320,7 +3325,7 @@ impl Simulation {
         cam_right = cam_right.normalize_or_zero();
 
         let mut fwd_xz = Vec3::new(cam_fwd.x, 0.0, cam_fwd.z).normalize_or_zero();
-        if fwd_xz.length_sq() < 1e-4 {
+        if fwd_xz.length_squared() < 1e-4 {
             fwd_xz = Vec3::NEG_Z;
         }
         // Right-handed: fwd x UP = (-fwd.z, 0, fwd.x)
@@ -3612,7 +3617,7 @@ impl Simulation {
                 .is_some();
             hud.stamina = ship.boost;
             hud.secondary_name = "CONCUSSION MISSILE";
-            if ship.velocity.length_sq() > 25.0 {
+            if ship.velocity.length_squared() > 25.0 {
                 let vel_dir = ship.velocity.normalize_or_zero();
                 hud.velocity_screen_pos =
                     world_to_screen(view_proj, cam_eye + vel_dir * 120.0, 1.0, 1.0)
@@ -4425,7 +4430,7 @@ fn step_cruiser_marines(
         } else {
             let to_p = patrol_world - pos;
             let flat = Vec3::new(to_p.x, 0.0, to_p.z);
-            if flat.length_sq() > 2.25 {
+            if flat.length_squared() > 2.25 {
                 let d = flat.normalize_or_zero();
                 (d, d, false)
             } else {
@@ -4449,13 +4454,13 @@ fn step_cruiser_marines(
             true,
             1150.0,
         );
-        let next_yaw = if look_dir.length_sq() > 0.01 {
+        let next_yaw = if look_dir.length_squared() > 0.01 {
             let ty = (-look_dir.x).atan2(-look_dir.z);
             wrap_angle_rad(cur_yaw + wrap_angle_rad(ty - cur_yaw) * clamp(dt * 9.0, 0.0, 1.0))
         } else {
             cur_yaw
         };
-        let next_pitch = if look_dir.length_sq() > 0.01 {
+        let next_pitch = if look_dir.length_squared() > 0.01 {
             clamp(look_dir.y, -0.65, 0.65).asin()
         } else {
             0.0
@@ -4545,7 +4550,7 @@ fn emit_cruiser_interior_instances(
     lights: &mut Vec<PointLight>,
     light_scores: &mut [f32; 32],
 ) {
-    if eye.distance_sq(ship.position) > 320.0 * 320.0 {
+    if eye.distance_squared(ship.position) > 320.0 * 320.0 {
         return;
     }
     const MAT_FLOOR: [f32; 4] = [0.58, 0.36, 0.0, 2.0];
@@ -5110,7 +5115,7 @@ fn push_light(
     intensity: f32,
     weight: f32,
 ) {
-    let score = pos.distance_sq(*eye) * weight;
+    let score = pos.distance_squared(*eye) * weight;
     let light = PointLight::new(*pos, radius, [col[0], col[1], col[2]], intensity);
     let len = dst.len();
     if len < 32 {
@@ -5527,12 +5532,17 @@ fn emit_trooper_instances(
     // Rigid-body 360-deg combat dodge roll: transform parent frames once so every child stays 100% attached!
     if rolling {
         let u = clamp(1.0 - t.dodge_timer / 0.42, 0.0, 1.0);
-        let dir = if t.dodge_dir.length_sq() > 1e-4 {
+        let dir = if t.dodge_dir.length_squared() > 1e-4 {
             t.dodge_dir.normalize_or_zero()
         } else {
             t.forward_horizontal()
         };
-        let rq = Quat::from_axis_angle(Vec3::UP.cross(dir), smoothstep(0.0, 1.0, u) * TAU);
+        let roll_axis = Vec3::Y.cross(dir).normalize_or_zero();
+        let rq = if roll_axis.length_squared() > 1e-6 {
+            Quat::from_axis_angle(roll_axis, smoothstep(0.0, 1.0, u) * TAU)
+        } else {
+            Quat::IDENTITY
+        };
         let pivot = t.position + Vec3::new(0.0, 0.72 - 0.16 * (u * PI).sin(), 0.0);
         torso_pos = pivot + rq.mul_vec3(torso_pos - pivot);
         pelvis_anchor = pivot + rq.mul_vec3(pelvis_anchor - pivot);
@@ -5753,7 +5763,7 @@ fn wrap_angle_rad(mut a: f32) -> f32 {
 #[inline(never)]
 fn update_trooper_legs_yaw(t: &mut Trooper, dt: f32) {
     let horiz = Vec2::new(t.velocity.x, t.velocity.z);
-    let desired = if horiz.length_sq() > 0.25 {
+    let desired = if horiz.length_squared() > 0.25 {
         let move_yaw = (-horiz.x).atan2(-horiz.y);
         let rel = wrap_angle_rad(move_yaw - t.yaw);
         // If backpedaling (> 115 deg off aim), keep hips facing forward-mirrored rather than twisting 180
@@ -6795,7 +6805,7 @@ mod tests {
         // Off-screen angle checks: on-screen returns None; right=+PI/2, left=-PI/2, top=0, behind=+-PI
         let eye = Vec3::ZERO;
         let target = Vec3::NEG_Z;
-        let view = Mat4::look_at_rh(eye, target, Vec3::UP);
+        let view = Mat4::look_at_rh(eye, target, Vec3::Y);
         let proj = Mat4::perspective_rev_z(deg_to_rad(65.0), 16.0 / 9.0, 0.25, 1000.0);
         let vp = proj * view;
         assert!(
@@ -7401,22 +7411,49 @@ mod tests {
         for t in sim.world.troopers.iter_mut().skip(1) {
             t.alive = false;
         }
-        // Find a steep canyon slope point and orient player downhill
+        // Find a steep dry unobstructed slope point and orient player downhill
         let mut start = (120.0f32, 0.0f32);
         let mut downhill_yaw = 0.0f32;
-        for ix in -8..=8 {
+        let min_y = sim
+            .world
+            .map
+            .liquid_level
+            .map_or(f32::NEG_INFINITY, |ly| ly + 8.0);
+        'find_slope: for ix in -8..=8 {
             for iz in -8..=8 {
                 let x = (ix as f32) * 35.0;
                 let z = (iz as f32) * 35.0;
                 let h0 = sim.world.map.terrain_height(x, z);
+                if h0 < min_y {
+                    continue;
+                }
                 let hx = sim.world.map.terrain_height(x + 4.0, z);
                 let hz = sim.world.map.terrain_height(x, z + 4.0);
                 let grad = Vec2::new(hx - h0, hz - h0);
                 if grad.length() > 0.65 && grad.length() < 2.2 {
-                    start = (x, z);
                     let down = -grad.normalize_or_zero();
-                    downhill_yaw = (-down.x).atan2(-down.y);
-                    break;
+                    let clear = (0..=6).all(|step| {
+                        let d = (step as f32) * 2.0;
+                        let px = x + down.x * d;
+                        let pz = z + down.y * d;
+                        let th = sim.world.map.terrain_height(px, pz);
+                        let supp = sim.world.ground_support_y(px, pz);
+                        th >= min_y
+                            && (supp - th).abs() < 0.05
+                            && !crate::physics::overlaps_any_solid_capsule(
+                                &sim.world,
+                                Vec3::new(px, supp, pz),
+                                1.85,
+                                0.65,
+                                None,
+                                None,
+                            )
+                    });
+                    if clear {
+                        start = (x, z);
+                        downhill_yaw = (-down.x).atan2(-down.y);
+                        break 'find_slope;
+                    }
                 }
             }
         }
@@ -7711,16 +7748,8 @@ mod tests {
             .iter()
             .find(|i| i.mesh == MeshId::TrooperHead)
             .unwrap();
-        let body_pos = Vec3::new(
-            body.model.cols[3][0],
-            body.model.cols[3][1],
-            body.model.cols[3][2],
-        );
-        let head_pos = Vec3::new(
-            head.model.cols[3][0],
-            head.model.cols[3][1],
-            head.model.cols[3][2],
-        );
+        let body_pos = body.model.w_axis.truncate();
+        let head_pos = head.model.w_axis.truncate();
         let neck_dist = body_pos.distance(head_pos);
         assert!(
             (neck_dist - 0.66).abs() < 0.02,
@@ -8960,7 +8989,13 @@ mod tests {
     fn multi_seed_fairness_and_combat_vitality_audit() {
         let idle = InputState::default();
         for seed in [42u64, 101, 777] {
-            let mut sim = Simulation::new(seed);
+            let mut sim = Simulation::new_with_overrides(
+                seed,
+                MapOverrides {
+                    cp_count: Some(5),
+                    ..MapOverrides::default()
+                },
+            );
             sim.game_phase = GamePhase::Playing;
 
             let mut van_proj_seen = 0u32;
@@ -9951,23 +9986,9 @@ mod tests {
                 .iter()
                 .find(|i| i.mesh == MeshId::TrooperBody)
                 .expect("TrooperBody");
-            let torso_pos = Vec3::new(
-                body.model.cols[3][0],
-                body.model.cols[3][1],
-                body.model.cols[3][2],
-            );
-            let torso_fwd = Vec3::new(
-                -body.model.cols[2][0],
-                -body.model.cols[2][1],
-                -body.model.cols[2][2],
-            )
-            .normalize_or_zero();
-            let torso_up = Vec3::new(
-                body.model.cols[1][0],
-                body.model.cols[1][1],
-                body.model.cols[1][2],
-            )
-            .normalize_or_zero();
+            let torso_pos = body.model.w_axis.truncate();
+            let torso_fwd = (-body.model.z_axis.truncate()).normalize_or_zero();
+            let torso_up = body.model.y_axis.truncate().normalize_or_zero();
 
             let cones: Vec<_> = additive.iter().filter(|i| i.mesh == MeshId::Cone).collect();
             assert_eq!(cones.len(), 2, "{label}: expected 2 exhaust cones");
@@ -9985,11 +10006,7 @@ mod tests {
             );
 
             for cone in cones {
-                let c_center = Vec3::new(
-                    cone.model.cols[3][0],
-                    cone.model.cols[3][1],
-                    cone.model.cols[3][2],
-                );
+                let c_center = cone.model.w_axis.truncate();
                 // Cone center strictly below torso origin
                 assert!(
                     c_center.y < torso_pos.y,
@@ -10244,7 +10261,14 @@ mod tests {
         press_e.set_key(Key::E, true);
         let tel = TelemetrySnapshot::default();
 
-        let mut sim = Simulation::new(812);
+        let mut sim = Simulation::new_with_overrides(
+            812,
+            MapOverrides {
+                biome: Some(crate::terrain_math::BiomeId::RedCanyon),
+                archetype: Some(crate::terrain_math::MapArchetype::CanyonCitadel),
+                ..MapOverrides::default()
+            },
+        );
         sim.game_phase = GamePhase::Playing;
         for t in sim.world.troopers.iter_mut().skip(1) {
             t.alive = false;
@@ -10619,7 +10643,7 @@ mod tests {
                 assert!(
                     snap_resp.hud.respawn_corridors[..snap_resp.hud.respawn_corridor_count]
                         .iter()
-                        .all(|(a, b)| (*b - *a).length_sq() > 1e-4),
+                        .all(|(a, b)| (*b - *a).length_squared() > 1e-4),
                     "all active outdoor corridors must project as non-degenerate segments"
                 );
                 assert!(
@@ -11243,7 +11267,7 @@ mod tests {
         let orb_cam = CameraOverride {
             eye: Vec3::new(0.0, 3600.0, 0.0),
             target: Vec3::new(0.0, 3600.0, -100.0),
-            up: Vec3::UP,
+            up: Vec3::Y,
             fov_deg: 65.0,
             reentry_intensity: 0.0,
             speed_factor: 0.0,
@@ -11884,14 +11908,38 @@ mod tests {
         );
         sim.world.troopers[foe_idx].cloak_timer = 0.0;
 
-        // Move enemy infantry within <= 8m (5.5m) -> detects and fires at cloaked player!
-        let close_pos = Vec3::new(
-            base.x,
-            sim.world.ground_support_y(base.x, base.z - 5.5),
-            base.z - 5.5,
-        );
+        // Move enemy infantry within <= 8m (5.5m) on a clear LOS radial -> detects and fires at cloaked player!
+        let player_eye = Vec3::new(base.x, gy + 1.4, base.z);
+        let (close_pos, foe_yaw) = (0..16)
+            .find_map(|k| {
+                let a = (k as f32) * (TAU / 16.0);
+                let cx = base.x + a.sin() * 5.5;
+                let cz = base.z + a.cos() * 5.5;
+                let cy = sim.world.ground_support_y(cx, cz);
+                let cand = Vec3::new(cx, cy, cz);
+                let eye = Vec3::new(cx, cy + 1.4, cz);
+                if !crate::physics::overlaps_any_solid_capsule(
+                    &sim.world, cand, 1.85, 0.6, None, None,
+                ) && sim.world.has_line_of_sight(eye, player_eye)
+                {
+                    let to_player = (Vec3::new(base.x, gy, base.z) - cand).normalize_or_zero();
+                    Some((cand, (-to_player.x).atan2(-to_player.z)))
+                } else {
+                    None
+                }
+            })
+            .unwrap_or_else(|| {
+                (
+                    Vec3::new(
+                        base.x,
+                        sim.world.ground_support_y(base.x, base.z - 5.5),
+                        base.z - 5.5,
+                    ),
+                    PI,
+                )
+            });
         sim.world.troopers[foe_idx].position = close_pos;
-        sim.world.troopers[foe_idx].yaw = PI;
+        sim.world.troopers[foe_idx].yaw = foe_yaw;
         sim.world.troopers[foe_idx].fire_cooldown = 0.0;
         sim.world.hover_tanks[tank_idx].alive = false;
         let mut detected_shot = false;
@@ -12555,9 +12603,7 @@ mod tests {
                 snap.opaque.len()
             );
             assert!(
-                snap.opaque
-                    .iter()
-                    .all(|inst| inst.model.cols[0].iter().all(|v| v.is_finite())),
+                snap.opaque.iter().all(|inst| inst.model.is_finite()),
                 "{expected:?} snapshot emitted non-finite matrix"
             );
 
@@ -15686,12 +15732,31 @@ mod tests {
             }
             let cp = sim_inf.world.command_posts[2].position;
             let py = sim_inf.world.ground_support_y(cp.x, cp.z);
-            let ey = sim_inf.world.ground_support_y(cp.x, cp.z - 42.0) + 1.45;
+            let p_eye = Vec3::new(cp.x, py + 1.5, cp.z);
+            let (tank_pos, aim_yaw) = (0..16)
+                .find_map(|k| {
+                    let a = (k as f32) * (TAU / 16.0);
+                    let dx = -a.sin();
+                    let dz = -a.cos();
+                    let tx = cp.x + dx * 42.0;
+                    let tz = cp.z + dz * 42.0;
+                    let ty = sim_inf.world.ground_support_y(tx, tz) + 1.45;
+                    let cand = Vec3::new(tx, ty, tz);
+                    if sim_inf.world.has_line_of_sight(p_eye, cand + Vec3::Y * 0.8) {
+                        Some((cand, a))
+                    } else {
+                        None
+                    }
+                })
+                .unwrap_or_else(|| {
+                    let ey = sim_inf.world.ground_support_y(cp.x, cp.z - 42.0) + 1.45;
+                    (Vec3::new(cp.x, ey, cp.z - 42.0), 0.0)
+                });
             {
                 let p = sim_inf.world.player_mut();
                 p.apply_class(cls);
                 p.position = Vec3::new(cp.x, py, cp.z);
-                p.yaw = 0.0;
+                p.yaw = aim_yaw;
                 p.pitch = 0.0;
             }
             let dti = sim_inf
@@ -15703,7 +15768,7 @@ mod tests {
             let d_id = sim_inf.world.hover_tanks[dti].id;
             sim_inf.world.hover_tanks[dti].alive = true;
             sim_inf.world.hover_tanks[dti].pilot = PilotKind::Parked;
-            sim_inf.world.hover_tanks[dti].position = Vec3::new(cp.x, ey, cp.z - 42.0);
+            sim_inf.world.hover_tanks[dti].position = tank_pos;
             sim_inf.step(1.0 / 60.0, &press_x);
             assert_eq!(
                 sim_inf.active_locked_target(),
@@ -15770,7 +15835,7 @@ mod tests {
             e.alive = true;
             e.position = f_pos + Vec3::new(16.0, -8.0, -185.0);
             e.velocity = Vec3::new(72.0, 12.0, -48.0);
-            e.rotation = Quat::looking_to(e.velocity.normalize_or_zero(), Vec3::UP);
+            e.rotation = Quat::looking_to(e.velocity.normalize_or_zero(), Vec3::Y);
             e.health = 165.0;
             e.shield = 60.0;
         }

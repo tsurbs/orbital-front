@@ -1,4 +1,4 @@
-use crate::math::{Aabb, Quat, Vec3, clamp};
+use crate::math::{Aabb, Quat, QuatExt, Vec3, clamp};
 use crate::terrain_math::{CommandPostSpec, LandingPadSpec};
 use crate::types::{AwardTier, Faction, InfantryClass, MeshId, SubsystemKind, WeaponVariant};
 
@@ -104,7 +104,7 @@ impl CapitalShip {
     ) -> Self {
         let mut flat_dir = target - position;
         flat_dir.y = 0.0;
-        let rotation = Quat::looking_to(flat_dir.normalize_or_zero(), Vec3::UP);
+        let rotation = Quat::looking_to(flat_dir.normalize_or_zero(), Vec3::Y);
 
         const SUB_CFG: [(SubsystemKind, [f32; 3], f32, f32, f32); 4] = [
             (
@@ -817,7 +817,7 @@ impl Starfighter {
         f.throttle = 0.72;
         f.speed = 125.0;
         let dir = Vec3::new(-orbit_angle.sin(), 0.0, orbit_angle.cos()).normalize_or_zero();
-        f.rotation = Quat::looking_to(dir, Vec3::UP);
+        f.rotation = Quat::looking_to(dir, Vec3::Y);
         f.velocity = f.rotation.forward() * f.speed;
         f.yaw = (-dir.x).atan2(-dir.z);
         f

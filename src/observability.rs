@@ -1,3 +1,4 @@
+use std::ffi::OsString;
 use std::fs::File;
 use std::io::Write;
 use std::path::PathBuf;
@@ -106,138 +107,134 @@ fn parse_u64_decimal(s: &str) -> Option<u64> {
 }
 
 #[inline(never)]
+fn opt_flag_value(
+    pargs: &mut pico_args::Arguments,
+    flag: &'static str,
+) -> Result<Option<String>, String> {
+    match pargs.opt_value_from_str::<_, String>(flag) {
+        Ok(val) => Ok(val),
+        Err(pico_args::Error::OptionWithoutAValue(k)) => Err(err_msg("missing value for ", k)),
+        Err(pico_args::Error::NonUtf8Argument) => Err(err_msg("non-UTF-8 value for ", flag)),
+        Err(_) => Err(err_msg("invalid value for ", flag)),
+    }
+}
+
+#[inline(never)]
 fn parse_args_slice(args: &[String]) -> Result<Config, String> {
     let mut cfg = Config::default();
-    let mut i = 0;
+    let mut pargs = pico_args::Arguments::from_vec(args.iter().map(OsString::from).collect());
 
-    while i < args.len() {
-        let arg = args[i].as_str();
-        i += 1;
-        let next_val = |idx: &mut usize, flag: &str| -> Result<&str, String> {
-            if *idx < args.len() {
-                let v = args[*idx].as_str();
-                *idx += 1;
-                Ok(v)
-            } else {
-                Err(err_msg("missing value for ", flag))
-            }
-        };
-
-        match arg {
-            "-h" | "--help" => cfg.show_help = true,
-            "--capture-dir" => cfg.capture_dir = Some(PathBuf::from(next_val(&mut i, arg)?)),
-            "--telemetry-log" => cfg.telemetry_log = Some(PathBuf::from(next_val(&mut i, arg)?)),
-            "--bench-frames" => {
-                let val = next_val(&mut i, arg)?;
-                let parsed = parse_u64_decimal(val)
-                    .and_then(|v| u32::try_from(v).ok())
-                    .ok_or_else(|| err_msg("invalid --bench-frames value: ", val))?;
-                if parsed == 0 {
-                    return Err("--bench-frames must be >= 1".to_string());
-                }
-                cfg.bench_frames = Some(parsed);
-            }
-            "--seed" => {
-                let val = next_val(&mut i, arg)?;
-                cfg.seed =
-                    parse_seed_str(val).ok_or_else(|| err_msg("invalid --seed value: ", val))?;
-            }
-            "--biome" => {
-                let val = next_val(&mut i, arg)?;
-                cfg.map_overrides.biome = Some(
-                    BiomeId::from_cli(val)
-                        .ok_or_else(|| err_msg("invalid --biome value: ", val))?,
-                );
-            }
-            "--archetype" => {
-                let val = next_val(&mut i, arg)?;
-                if val.eq_ignore_ascii_case("indoor")
-                    || val.eq_ignore_ascii_case("indoor-base")
-                    || val.eq_ignore_ascii_case("base")
-                    || val.eq_ignore_ascii_case("interior")
-                {
-                    cfg.map_overrides.building_density = Some(BuildingDensity::Indoor);
-                } else {
-                    cfg.map_overrides.archetype = Some(
-                        MapArchetype::from_cli_str(val)
-                            .ok_or_else(|| err_msg("invalid --archetype value: ", val))?,
-                    );
-                }
-            }
-            "--indoor-base" => {
-                cfg.map_overrides.building_density = Some(BuildingDensity::Indoor);
-            }
-            "--indoor-layout" => {
-                let val = next_val(&mut i, arg)?;
-                if val.eq_ignore_ascii_case("auto") {
-                    cfg.map_overrides.indoor_layout = None;
-                } else {
-                    cfg.map_overrides.indoor_layout = Some(
-                        IndoorLayoutKind::from_cli_str(val)
-                            .ok_or_else(|| err_msg("invalid --indoor-layout value: ", val))?,
-                    );
-                }
-            }
-            "--cps" => {
-                let val = next_val(&mut i, arg)?;
-                let n = parse_u64_decimal(val)
-                    .and_then(|v| usize::try_from(v).ok())
-                    .ok_or_else(|| err_msg("invalid --cps value: ", val))?;
-                if !(MIN_CPS..=MAX_CPS).contains(&n) {
-                    return Err(err_msg("--cps out of range (3..=9): ", val));
-                }
-                cfg.map_overrides.cp_count = Some(n);
-            }
-            "--weather" => {
-                let val = next_val(&mut i, arg)?;
-                cfg.map_overrides.weather = Some(
-                    WeatherKind::from_cli(val)
-                        .ok_or_else(|| err_msg("invalid --weather value: ", val))?,
-                );
-            }
-            "--density" | "--building-density" => {
-                let val = next_val(&mut i, arg)?;
-                cfg.map_overrides.building_density = Some(
-                    BuildingDensity::from_cli_str(val)
-                        .ok_or_else(|| err_msg("invalid --density value: ", val))?,
-                );
-            }
-            "--map-size" | "--size" => {
-                let val = next_val(&mut i, arg)?;
-                cfg.map_overrides.map_size = Some(
-                    MapSize::from_cli_str(val)
-                        .ok_or_else(|| err_msg("invalid --map-size value: ", val))?,
-                );
-            }
-            "--symmetry" => {
-                let val = next_val(&mut i, arg)?;
-                cfg.map_overrides.symmetry = Some(
-                    SymmetryMode::from_cli(val)
-                        .ok_or_else(|| err_msg("invalid --symmetry value: ", val))?,
-                );
-            }
-            "--width" => {
-                let val = next_val(&mut i, arg)?;
-                let w = parse_u64_decimal(val)
-                    .and_then(|v| u32::try_from(v).ok())
-                    .ok_or_else(|| err_msg("invalid --width value: ", val))?;
-                if !(64..=7680).contains(&w) {
-                    return Err(err_msg("--width out of range (64..=7680): ", val));
-                }
-                cfg.width = w;
-            }
-            "--height" => {
-                let val = next_val(&mut i, arg)?;
-                let h = parse_u64_decimal(val)
-                    .and_then(|v| u32::try_from(v).ok())
-                    .ok_or_else(|| err_msg("invalid --height value: ", val))?;
-                if !(64..=4320).contains(&h) {
-                    return Err(err_msg("--height out of range (64..=4320): ", val));
-                }
-                cfg.height = h;
-            }
-            unknown => return Err(err_msg("unknown argument: ", unknown)),
+    if pargs.contains(["-h", "--help"]) {
+        cfg.show_help = true;
+    }
+    if pargs.contains("--indoor-base") {
+        cfg.map_overrides.building_density = Some(BuildingDensity::Indoor);
+    }
+    if let Some(val) = opt_flag_value(&mut pargs, "--capture-dir")? {
+        cfg.capture_dir = Some(PathBuf::from(val));
+    }
+    if let Some(val) = opt_flag_value(&mut pargs, "--telemetry-log")? {
+        cfg.telemetry_log = Some(PathBuf::from(val));
+    }
+    if let Some(val) = opt_flag_value(&mut pargs, "--bench-frames")? {
+        let parsed = parse_u64_decimal(&val)
+            .and_then(|v| u32::try_from(v).ok())
+            .ok_or_else(|| err_msg("invalid --bench-frames value: ", &val))?;
+        if parsed == 0 {
+            return Err("--bench-frames must be >= 1".to_string());
         }
+        cfg.bench_frames = Some(parsed);
+    }
+    if let Some(val) = opt_flag_value(&mut pargs, "--seed")? {
+        cfg.seed = parse_seed_str(&val).ok_or_else(|| err_msg("invalid --seed value: ", &val))?;
+    }
+    if let Some(val) = opt_flag_value(&mut pargs, "--biome")? {
+        cfg.map_overrides.biome =
+            Some(BiomeId::from_cli(&val).ok_or_else(|| err_msg("invalid --biome value: ", &val))?);
+    }
+    if let Some(val) = opt_flag_value(&mut pargs, "--archetype")? {
+        if val.eq_ignore_ascii_case("indoor")
+            || val.eq_ignore_ascii_case("indoor-base")
+            || val.eq_ignore_ascii_case("base")
+            || val.eq_ignore_ascii_case("interior")
+        {
+            cfg.map_overrides.building_density = Some(BuildingDensity::Indoor);
+        } else {
+            cfg.map_overrides.archetype = Some(
+                MapArchetype::from_cli_str(&val)
+                    .ok_or_else(|| err_msg("invalid --archetype value: ", &val))?,
+            );
+        }
+    }
+    if let Some(val) = opt_flag_value(&mut pargs, "--indoor-layout")? {
+        if val.eq_ignore_ascii_case("auto") {
+            cfg.map_overrides.indoor_layout = None;
+        } else {
+            cfg.map_overrides.indoor_layout = Some(
+                IndoorLayoutKind::from_cli_str(&val)
+                    .ok_or_else(|| err_msg("invalid --indoor-layout value: ", &val))?,
+            );
+        }
+    }
+    if let Some(val) = opt_flag_value(&mut pargs, "--cps")? {
+        let n = parse_u64_decimal(&val)
+            .and_then(|v| usize::try_from(v).ok())
+            .ok_or_else(|| err_msg("invalid --cps value: ", &val))?;
+        if !(MIN_CPS..=MAX_CPS).contains(&n) {
+            return Err(err_msg("--cps out of range (3..=9): ", &val));
+        }
+        cfg.map_overrides.cp_count = Some(n);
+    }
+    if let Some(val) = opt_flag_value(&mut pargs, "--weather")? {
+        cfg.map_overrides.weather = Some(
+            WeatherKind::from_cli(&val)
+                .ok_or_else(|| err_msg("invalid --weather value: ", &val))?,
+        );
+    }
+    for flag in ["--density", "--building-density"] {
+        if let Some(val) = opt_flag_value(&mut pargs, flag)? {
+            cfg.map_overrides.building_density = Some(
+                BuildingDensity::from_cli_str(&val)
+                    .ok_or_else(|| err_msg("invalid --density value: ", &val))?,
+            );
+        }
+    }
+    for flag in ["--map-size", "--size"] {
+        if let Some(val) = opt_flag_value(&mut pargs, flag)? {
+            cfg.map_overrides.map_size = Some(
+                MapSize::from_cli_str(&val)
+                    .ok_or_else(|| err_msg("invalid --map-size value: ", &val))?,
+            );
+        }
+    }
+    if let Some(val) = opt_flag_value(&mut pargs, "--symmetry")? {
+        cfg.map_overrides.symmetry = Some(
+            SymmetryMode::from_cli(&val)
+                .ok_or_else(|| err_msg("invalid --symmetry value: ", &val))?,
+        );
+    }
+    if let Some(val) = opt_flag_value(&mut pargs, "--width")? {
+        let w = parse_u64_decimal(&val)
+            .and_then(|v| u32::try_from(v).ok())
+            .ok_or_else(|| err_msg("invalid --width value: ", &val))?;
+        if !(64..=7680).contains(&w) {
+            return Err(err_msg("--width out of range (64..=7680): ", &val));
+        }
+        cfg.width = w;
+    }
+    if let Some(val) = opt_flag_value(&mut pargs, "--height")? {
+        let h = parse_u64_decimal(&val)
+            .and_then(|v| u32::try_from(v).ok())
+            .ok_or_else(|| err_msg("invalid --height value: ", &val))?;
+        if !(64..=4320).contains(&h) {
+            return Err(err_msg("--height out of range (64..=4320): ", &val));
+        }
+        cfg.height = h;
+    }
+
+    let remaining = pargs.finish();
+    if let Some(unknown) = remaining.first() {
+        return Err(err_msg("unknown argument: ", &unknown.to_string_lossy()));
     }
     Ok(cfg)
 }

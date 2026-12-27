@@ -1,7 +1,7 @@
 //! Deterministic 2D Gradient Perlin / fBm Noise + Topology-Driven Biome Trees & Rock Formations
 //! (PRD 028). Zero external dependencies, zero per-frame allocations, existing procedural meshes.
 
-use crate::math::{Mat4, Quat, Rng, TAU, Vec2, Vec3, clamp};
+use crate::math::{Mat4, Quat, QuatExt, Rng, TAU, Vec2, Vec3, clamp};
 use crate::physics::Obb;
 use crate::terrain_math::{BiomeId, MapSpec};
 pub use crate::terrain_math::{fbm2d, perlin2d, ridged_fbm2d};
@@ -203,7 +203,7 @@ fn dynamic_placement_bounds(map: &MapSpec) -> (f32, f32, f32, f32, f32, f32, f32
 #[inline]
 fn dist_point_to_segment_2d(p: Vec2, a: Vec2, b: Vec2) -> f32 {
     let ab = b - a;
-    let len_sq = ab.length_sq();
+    let len_sq = ab.length_squared();
     if len_sq < 1e-4 {
         return (p - a).length();
     }
@@ -270,7 +270,7 @@ fn is_clear_of_world(
     }
     let sh_r2 = (10.5 + footprint_r).powi(2);
     for &sh in home_tank_shoulders {
-        if (p - sh).length_sq() < sh_r2 {
+        if (p - sh).length_squared() < sh_r2 {
             return false;
         }
     }

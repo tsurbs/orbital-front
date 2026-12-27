@@ -1,6 +1,6 @@
 use core::f32::consts::FRAC_PI_8;
 
-use crate::math::{Quat, Vec2, Vec3};
+use crate::math::{Quat, QuatExt, Vec2, Vec3};
 use crate::procgen::builder::{MeshBuilder, palette, xy_bevel_rect_ring};
 use crate::types::MeshData;
 

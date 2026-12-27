@@ -18,7 +18,7 @@ use core::mem::{size_of, transmute};
 use std::path::Path;
 use std::time::Instant;
 
-use crate::math::{Mat4, Vec3, clamp, deg_to_rad, lerp, smoothstep};
+use crate::math::{Mat4, Mat4Ext, Vec3, clamp, deg_to_rad, lerp, smoothstep};
 use crate::platform::objc::{
     AutoreleasePool, Id, NIL, Sel, cls, msg_id, msg_id_id, msg_id_usize, msg_void, msg_void_id,
     msg_void_u8, msg_void_usize, nsstring, nsstring_to_string, objc_msgSend, release, retain, sel,
@@ -106,7 +106,7 @@ struct MTLRegion {
 }
 
 #[repr(C)]
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Debug, Clone, Copy, Default, bytemuck::Pod, bytemuck::Zeroable)]
 struct GpuInstance {
     model: [[f32; 4]; 4],
     color: [f32; 4],
@@ -114,7 +114,7 @@ struct GpuInstance {
 }
 
 #[repr(C)]
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Debug, Clone, Copy, Default, bytemuck::Pod, bytemuck::Zeroable)]
 struct FrameUniforms {
     view_proj: [[f32; 4]; 4],
     shadow_vp: [[f32; 4]; 4],
@@ -351,18 +351,9 @@ impl MetalRenderer {
                 if data.vertices.is_empty() || data.indices.is_empty() {
                     continue;
                 }
-                let v_bytes = core::mem::size_of_val(data.vertices.as_slice());
-                let i_bytes = core::mem::size_of_val(data.indices.as_slice());
-                let v_buf = new_buffer_with_bytes(
-                    self.device,
-                    data.vertices.as_ptr() as *const c_void,
-                    v_bytes,
-                );
-                let i_buf = new_buffer_with_bytes(
-                    self.device,
-                    data.indices.as_ptr() as *const c_void,
-                    i_bytes,
-                );
+                let v_buf =
+                    new_buffer_with_bytes(self.device, bytemuck::cast_slice(&data.vertices));
+                let i_buf = new_buffer_with_bytes(self.device, bytemuck::cast_slice(&data.indices));
                 if !v_buf.is_null() && !i_buf.is_null() {
                     self.meshes[idx] = GpuMesh {
                         vertex_buf: v_buf,
@@ -598,11 +589,11 @@ impl MetalRenderer {
 
         let eye = snapshot.camera_eye;
         let mut cam_fwd = (snapshot.camera_target - eye).normalize_or_zero();
-        if cam_fwd.length_sq() < 1e-6 {
-            cam_fwd = Vec3::FORWARD;
+        if cam_fwd.length_squared() < 1e-6 {
+            cam_fwd = Vec3::NEG_Z;
         }
         let mut cam_right = cam_fwd.cross(snapshot.camera_up);
-        if cam_right.length_sq() < 1e-6 {
+        if cam_right.length_squared() < 1e-6 {
             let alt_up = if cam_fwd.y.abs() > 0.9 {
                 Vec3::X
             } else {
@@ -618,7 +609,7 @@ impl MetalRenderer {
         let view_proj = proj * view;
 
         let mut sun_dir = snapshot.sun_dir.normalize_or_zero();
-        if sun_dir.length_sq() < 1e-6 {
+        if sun_dir.length_squared() < 1e-6 {
             sun_dir = Vec3::new(0.55, 0.68, -0.48).normalize();
         }
         let shadow_fade = 1.0 - smoothstep(680.0, 1080.0, snapshot.camera_altitude);
@@ -626,8 +617,8 @@ impl MetalRenderer {
 
         let light_count = snapshot.lights.len().min(MAX_POINT_LIGHTS);
         let uniforms = FrameUniforms {
-            view_proj: view_proj.cols,
-            shadow_vp: shadow_vp.cols,
+            view_proj: view_proj.to_cols_array_2d(),
+            shadow_vp: shadow_vp.to_cols_array_2d(),
             camera_pos: [eye.x, eye.y, eye.z, snapshot.camera_altitude],
             camera_fwd: [cam_fwd.x, cam_fwd.y, cam_fwd.z, aspect],
             camera_right: [cam_right.x, cam_right.y, cam_right.z, tan_half_fov * aspect],
@@ -905,7 +896,7 @@ impl MetalRenderer {
 
         let to_gpu = |inst: &RenderInstance| -> GpuInstance {
             GpuInstance {
-                model: inst.model.cols,
+                model: inst.model.to_cols_array_2d(),
                 color: inst.color,
                 material: inst.material,
             }
@@ -917,12 +908,8 @@ impl MetalRenderer {
             total += 1;
             let gpu = to_gpu(inst);
             if is_transparent(inst) {
-                let p = Vec3::new(
-                    inst.model.cols[3][0],
-                    inst.model.cols[3][1],
-                    inst.model.cols[3][2],
-                );
-                let dist_sq = (p - camera_eye).length_sq();
+                let p = inst.model.w_axis.truncate();
+                let dist_sq = (p - camera_eye).length_squared();
                 self.transparent_items
                     .push((dist_sq, inst.mesh.index(), gpu));
             } else {
@@ -938,12 +925,8 @@ impl MetalRenderer {
             total += 1;
             let gpu = to_gpu(inst);
             if is_transparent(inst) {
-                let p = Vec3::new(
-                    inst.model.cols[3][0],
-                    inst.model.cols[3][1],
-                    inst.model.cols[3][2],
-                );
-                let dist_sq = (p - camera_eye).length_sq();
+                let p = inst.model.w_axis.truncate();
+                let dist_sq = (p - camera_eye).length_squared();
                 self.transparent_items
                     .push((dist_sq, inst.mesh.index(), gpu));
             } else {
@@ -1024,18 +1007,10 @@ impl MetalRenderer {
 
         unsafe {
             // Uniforms
-            let u_ptr = msg_id(slot.uniform_buf, sel(c"contents")) as *mut FrameUniforms;
-            if !u_ptr.is_null() {
-                core::ptr::write(u_ptr, *uniforms);
-            }
+            write_metal_buffer(slot.uniform_buf, bytemuck::bytes_of(uniforms));
 
             // Dynamic point lights (up to 32)
-            if !lights.is_empty() {
-                let l_ptr = msg_id(slot.light_buf, sel(c"contents")) as *mut PointLight;
-                if !l_ptr.is_null() {
-                    core::ptr::copy_nonoverlapping(lights.as_ptr(), l_ptr, lights.len());
-                }
-            }
+            write_metal_buffer(slot.light_buf, bytemuck::cast_slice(lights));
 
             // Grow shared instance buffer if needed
             if self.staged_instances.len() > slot.instance_cap {
@@ -1047,13 +1022,11 @@ impl MetalRenderer {
                     slot.instance_cap = new_cap;
                 }
             }
-            if !self.staged_instances.is_empty() {
-                let count = self.staged_instances.len().min(slot.instance_cap);
-                let dst = msg_id(slot.instance_buf, sel(c"contents")) as *mut GpuInstance;
-                if !dst.is_null() {
-                    core::ptr::copy_nonoverlapping(self.staged_instances.as_ptr(), dst, count);
-                }
-            }
+            let inst_count = self.staged_instances.len().min(slot.instance_cap);
+            write_metal_buffer(
+                slot.instance_buf,
+                bytemuck::cast_slice(&self.staged_instances[..inst_count]),
+            );
 
             // Grow shared HUD buffer if needed
             if self.hud_quads.len() > slot.hud_cap {
@@ -1065,13 +1038,11 @@ impl MetalRenderer {
                     slot.hud_cap = new_cap;
                 }
             }
-            if !self.hud_quads.is_empty() {
-                let count = self.hud_quads.len().min(slot.hud_cap);
-                let dst = msg_id(slot.hud_buf, sel(c"contents")) as *mut HudQuad;
-                if !dst.is_null() {
-                    core::ptr::copy_nonoverlapping(self.hud_quads.as_ptr(), dst, count);
-                }
-            }
+            let hud_count = self.hud_quads.len().min(slot.hud_cap);
+            write_metal_buffer(
+                slot.hud_buf,
+                bytemuck::cast_slice(&self.hud_quads[..hud_count]),
+            );
         }
     }
 }
@@ -1129,7 +1100,7 @@ fn build_shadow_matrix(camera_eye: Vec3, camera_fwd: Vec3, alt: f32, sun_dir: Ve
     let light_up = if sun_n.y.abs() > 0.96 {
         Vec3::Z
     } else {
-        Vec3::UP
+        Vec3::Y
     };
     let light_view = Mat4::look_at_rh(sun_n * 2400.0, Vec3::ZERO, light_up);
     let focus_ls = light_view.transform_point3(focus);
@@ -1493,15 +1464,27 @@ unsafe fn new_buffer_with_length(device: Id, len: usize) -> Id {
     }
 }
 
-unsafe fn new_buffer_with_bytes(device: Id, ptr: *const c_void, len: usize) -> Id {
+unsafe fn write_metal_buffer(buf: Id, bytes: &[u8]) {
+    if bytes.is_empty() {
+        return;
+    }
+    let dst = unsafe { msg_id(buf, sel(c"contents")) as *mut u8 };
+    if !dst.is_null() {
+        unsafe {
+            core::ptr::copy_nonoverlapping(bytes.as_ptr(), dst, bytes.len());
+        }
+    }
+}
+
+unsafe fn new_buffer_with_bytes(device: Id, bytes: &[u8]) -> Id {
     let f: unsafe extern "C" fn(Id, Sel, *const c_void, usize, usize) -> Id =
         unsafe { transmute(objc_msgSend as *const ()) };
     unsafe {
         f(
             device,
             sel(c"newBufferWithBytes:length:options:"),
-            ptr,
-            len,
+            bytes.as_ptr() as *const c_void,
+            bytes.len(),
             MTL_RESOURCE_STORAGE_SHARED,
         )
     }

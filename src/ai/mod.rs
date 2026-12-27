@@ -1,4 +1,4 @@
-use crate::math::{PI, Quat, Rng, TAU, Vec3, clamp, lerp};
+use crate::math::{PI, Quat, QuatExt, Rng, TAU, Vec3, Vec3Swizzles, clamp, lerp};
 use crate::physics::{
     INFANTRY_MAX_SLOPE_COS, TANK_MAX_SLOPE_COS, probe_ground_obstacle, probe_terrain_drop_hazard,
 };
@@ -435,7 +435,7 @@ impl AiController {
 
             // Indoor Blast Door waiting: if approaching a closed/cycling motorized BlastDoor,
             // hold & cover-peek calmly without incrementing stuck_timer until open_frac >= 0.72!
-            let waiting_for_door = desired_move.length_sq() > 1e-4
+            let waiting_for_door = desired_move.length_squared() > 1e-4
                 && world.arch.blocking_blast_door_ahead(pos, desired_move, 4.8);
             if waiting_for_door {
                 desired_move = Vec3::ZERO;
@@ -450,7 +450,7 @@ impl AiController {
             let escaping_pit = !is_indoor
                 && pos.y < 1400.0
                 && (escape_timer > 0.0 || jet_hop_timer > 0.0)
-                && escape_dir.length_sq() > 0.25;
+                && escape_dir.length_squared() > 0.25;
 
             // Proactive unified multi-whisker obstacle avoidance, pit/lava rim guard,
             // wall-tangent sliding, and committed pit-escape ascent
@@ -498,7 +498,7 @@ impl AiController {
                     }
                     desired_move = escape_dir;
                 }
-            } else if desired_move.length_sq() > 1e-4 {
+            } else if desired_move.length_squared() > 1e-4 {
                 let feel_o = pos + Vec3::new(0.0, 0.72, 0.0);
                 if let Some((enemy_aim, enemy_dist)) = best_enemy
                     && has_los
@@ -624,7 +624,7 @@ impl AiController {
             // Compute desired yaw/pitch
             let look_dir = if let Some(aim_pt) = desired_aim_target {
                 (aim_pt - (pos + Vec3::new(0.0, 1.5, 0.0))).normalize_or_zero()
-            } else if desired_move.length_sq() > 1e-4 {
+            } else if desired_move.length_squared() > 1e-4 {
                 desired_move.normalize_or_zero()
             } else {
                 cur_fwd
@@ -753,7 +753,7 @@ impl AiController {
             let walk_phase = walk_phase_prev + horiz_speed * dt * 1.15;
 
             // Wall-contact feedback + 12-direction gentle-slope pit escape + Jet-Hop trigger
-            let wants_move = desired_move.length_sq() > 1e-4 || in_lava_now;
+            let wants_move = desired_move.length_squared() > 1e-4 || in_lava_now;
             let actual_step = Vec3::new(next_pos.x - pos.x, 0.0, next_pos.z - pos.z).length();
             let in_deep_water = matches!(
                 world.map.liquid_kind,
@@ -1042,7 +1042,7 @@ impl AiController {
                         fire_dir
                     };
                     let vel = if is_mortar {
-                        d * bolt_speed + Vec3::UP * 6.0
+                        d * bolt_speed + Vec3::Y * 6.0
                     } else {
                         d * bolt_speed
                     };
@@ -1218,7 +1218,7 @@ impl AiController {
             let to_goal = Vec3::new(goal_x - pos.x, 0.0, goal_z - pos.z);
             let goal_dist = to_goal.length();
             let goal_dir = to_goal.normalize_or_zero();
-            let escaping_bowl = escape_timer > 0.0 && escape_dir.length_sq() > 0.25;
+            let escaping_bowl = escape_timer > 0.0 && escape_dir.length_squared() > 0.25;
             let phase_rate = if reverse_timer > 0.0 || escaping_bowl {
                 0.0
             } else if goal_dist > 55.0 {
@@ -1865,7 +1865,7 @@ impl AiController {
                 for rock in &world.asteroids {
                     let safe_r = rock.radius + 75.0;
                     let to_rock = rock.position - pos;
-                    if to_rock.length_sq() < safe_r * safe_r && to_rock.dot(cur_fwd) > 0.0 {
+                    if to_rock.length_squared() < safe_r * safe_r && to_rock.dot(cur_fwd) > 0.0 {
                         let away = (-to_rock).normalize_or_zero();
                         target_point = pos + away * 220.0 + Vec3::new(0.0, 40.0, 0.0);
                     }
@@ -1876,7 +1876,7 @@ impl AiController {
             let desired_dir = (target_point - pos).normalize_or_zero();
             let turn_right = cur_rot.right().dot(desired_dir);
             let target_bank = clamp(-turn_right * 1.15, -0.95, 0.95);
-            let target_rot = Quat::looking_to(desired_dir, Vec3::UP);
+            let target_rot = Quat::looking_to(desired_dir, Vec3::Y);
             let new_rot = cur_rot.slerp(target_rot, clamp(dt * 2.1, 0.0, 1.0));
             let new_fwd = new_rot.forward();
 
@@ -2327,7 +2327,7 @@ pub(crate) fn find_pit_escape_dir(
     let min_clear = if is_vehicle { 5.5f32 } else { 2.2f32 };
 
     let mut best_walk_score = f32::NEG_INFINITY;
-    let mut best_walk_dir = if goal_h.length_sq() > 0.25 {
+    let mut best_walk_dir = if goal_h.length_squared() > 0.25 {
         goal_h
     } else {
         Vec3::X
@@ -2477,7 +2477,7 @@ fn rot_xz(dir: Vec3, cos_a: f32, sin_a: f32) -> Vec3 {
 fn wall_tangent(hit_n: Vec3, side: f32, hit_dist: f32, push_thresh: f32) -> Vec3 {
     let n = Vec3::new(hit_n.x, 0.0, hit_n.z).normalize_or_zero();
     let s = if side >= 0.0 { 1.0 } else { -1.0 };
-    if n.length_sq() < 0.25 {
+    if n.length_squared() < 0.25 {
         return Vec3::new(s, 0.0, 0.0);
     }
     let mut tang = Vec3::new(n.z * s, 0.0, -n.x * s);
@@ -2503,7 +2503,7 @@ fn steer_around_obstacles(
     p: &SteerParams,
 ) -> Vec3 {
     let goal = Vec3::new(goal_dir.x, 0.0, goal_dir.z).normalize_or_zero();
-    if goal.length_sq() < 0.25 {
+    if goal.length_squared() < 0.25 {
         return Vec3::ZERO;
     }
     let feel_o = Vec3::new(pos.x, pos.y + p.feel_y_offset, pos.z);

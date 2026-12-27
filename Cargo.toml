@@ -2,11 +2,15 @@
 name = "orbital-front"
 version = "0.1.0"
 edition = "2024"
-description = "Continuous space-to-ground sci-fi combined-arms combat in zero-dependency Rust and Metal"
+description = "Continuous space-to-ground sci-fi combined-arms combat in Rust and Metal"
 license = "MIT"
 readme = "README.md"
 
 [dependencies]
+bytemuck = { version = "1", features = ["derive"] }
+fastrand = { version = "2", default-features = false }
+glam = { version = "0.34", default-features = false, features = ["std", "bytemuck"] }
+pico-args = "0.5"
 
 [profile.release]
 opt-level = "z"

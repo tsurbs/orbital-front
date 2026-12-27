@@ -1,4 +1,6 @@
-use crate::math::{Mat4, PI, Quat, TAU, Vec2, Vec3, clamp, lerp, smoothstep, world_to_screen};
+use crate::math::{
+    Mat4, PI, Quat, QuatExt, TAU, Vec2, Vec3, clamp, lerp, smoothstep, world_to_screen,
+};
 use crate::platform::gamepad::GamepadButton;
 use crate::terrain_math::ORBIT_CEILING_Y;
 use crate::types::{AudioCue, Faction, InputState, Key, SoundEvent, SubsystemKind, TargetInfoHud};
@@ -495,7 +497,7 @@ pub fn step_player_starfighter(
 
         let desired_vel = fwd * ship.speed
             + right * (strafe_input * lateral_speed + dodge_lateral)
-            + Vec3::UP * (vtol_vertical * vertical_speed);
+            + Vec3::Y * (vtol_vertical * vertical_speed);
 
         // Reduced aerodynamic drag in low orbit (>2600m) for crisp space feel
         let blend = if ship.position.y > 2600.0 { 4.2 } else { 6.5 };
@@ -1229,7 +1231,7 @@ pub fn compute_target_screen_pips_for(
     };
     let t_screen = world_to_screen(view_proj, t_pos, 1.0, 1.0).map(|v| Vec2::new(v.x, v.y));
     let show_lead = matches!(tgt, LockTarget::Starfighter(_) | LockTarget::HoverTank(_))
-        && (t_vel.length_sq() > 1.0 || origin_vel.length_sq() > 100.0);
+        && (t_vel.length_squared() > 1.0 || origin_vel.length_squared() > 100.0);
     let lead_screen = if show_lead {
         let dist = origin_pos.distance(t_pos);
         let flight_t = clamp(dist / proj_speed.max(120.0), 0.02, 1.6);
