@@ -5,7 +5,7 @@ pub const SAMPLE_RATE: f32 = 44_100.0;
 pub const INV_SAMPLE_RATE: f32 = 1.0 / SAMPLE_RATE;
 pub const MAX_VOICES: usize = 24;
 
-const EVENT_COUNT: usize = 13;
+const EVENT_COUNT: usize = 14;
 const REVERB_LEN: usize = 1024;
 const REVERB_MASK: usize = REVERB_LEN - 1;
 const FADE_OUT_SEC: f32 = 0.003;
@@ -487,6 +487,37 @@ const PATCHES: [VoicePatch; EVENT_COUNT] = [
         svf_dec: 0,
         env_dec: 0,
     },
+    // 13: Thunder (1280 ms rolling storm crack & deep sub-rumble, 200 ms cd, max 2, prio 2)
+    VoicePatch {
+        dur_10ms: 128,
+        cd_5ms: 40,
+        gain_u8: 186,
+        jitter_u8: 60,
+        pan_u8: 96,
+        mix_flags: mfl(2, 2, false),
+        notes: 0,
+        modes: OA_SIN_DRY | FC_EXP | ENV_AD | FLAG_EXTRA,
+        a_f0: 9,
+        a_f1: 3,
+        a_rate: 3,
+        a_gain: 192,
+        b_f0: 0,
+        b_f1: 0,
+        b_rate: 0,
+        b_gain: 0,
+        snap_rate: 55,
+        snap_gain: 180,
+        pink_gain: 224,
+        pink_rate: 0,
+        fc0_20: 62,
+        fc1_20: 4,
+        svf_rate: 3,
+        svf_q_x10: 12,
+        lp_w: 124,
+        bp_w: 28,
+        svf_dec: 2,
+        env_dec: 0,
+    },
 ];
 
 /// Unified 8-byte tonal note specification (warm bell chimes & detuned PolyBLEP brass).
@@ -568,9 +599,11 @@ const SL_AIR: usize = 4;
 const SL_SPACE: usize = 5;
 const SL_REENTRY: usize = 6;
 const SL_MUTE: usize = 7;
+const SL_WWIND: usize = 8;
+const SL_WRAIN: usize = 9;
 
-const SLEW_RATES: [f32; 8] = [
-    0.0005, 0.0012, 0.0008, 0.0015, 0.0005, 0.0005, 0.0010, 0.0020,
+const SLEW_RATES: [f32; 10] = [
+    0.0005, 0.0012, 0.0008, 0.0015, 0.0005, 0.0005, 0.0010, 0.0020, 0.0005, 0.0005,
 ];
 
 #[inline]
@@ -589,6 +622,7 @@ const fn event_index(event: SoundEvent) -> usize {
         SoundEvent::ReentryWhoosh => 10,
         SoundEvent::Victory => 11,
         SoundEvent::Defeat => 12,
+        SoundEvent::Thunder => 13,
     }
 }
 
@@ -678,7 +712,7 @@ impl Default for Voice {
 /// range (`< 4096 B`) ahead of `voices` and `reverb`.
 #[repr(C)]
 pub struct SynthState {
-    slew: [f32; 8],
+    slew: [f32; 10],
     eng_phase: [f32; 2],
     eng_sub_phase: f32,
     eng_whine_phase: f32,
@@ -686,6 +720,7 @@ pub struct SynthState {
     eng_svf: [Svf; 2],
     afterburner_svf: Svf,
     wind_svf: Svf,
+    rain_svf: Svf,
     reentry_svf: Svf,
     hull_svf: [Svf; 2],
     pink: [PinkNoise; 2],
@@ -714,7 +749,7 @@ impl Default for SynthState {
 impl SynthState {
     pub fn new() -> Self {
         Self {
-            slew: [0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 1.0],
+            slew: [0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 1.0, 0.0, 0.0],
             eng_phase: [0.0; 2],
             eng_sub_phase: 0.0,
             eng_whine_phase: 0.0,
@@ -722,6 +757,7 @@ impl SynthState {
             eng_svf: [Svf::default(); 2],
             afterburner_svf: Svf::default(),
             wind_svf: Svf::default(),
+            rain_svf: Svf::default(),
             reentry_svf: Svf::default(),
             hull_svf: [Svf::default(); 2],
             pink: [PinkNoise::default(); 2],
@@ -889,6 +925,11 @@ impl SynthState {
     /// Strictly zero heap allocations; every output sample is finite and clamped in `[-1.0, 1.0]`.
     #[inline(never)]
     pub fn render_block(&mut self, out_interleaved: &mut [f32]) {
+        let shelter_mul = if self.engine_target.sheltered {
+            0.35
+        } else {
+            1.0
+        };
         let targets = [
             f32::from(self.engine_target.in_ship),
             clip(self.engine_target.throttle, 0.0, 1.0),
@@ -898,6 +939,8 @@ impl SynthState {
             smooth01((self.engine_target.altitude - 2200.0) * (1.0 / 1000.0)),
             clip(self.engine_target.reentry_intensity, 0.0, 1.0),
             f32::from(!self.engine_target.muted),
+            clip(self.engine_target.weather_wind, 0.0, 1.0) * shelter_mul,
+            clip(self.engine_target.rain_level, 0.0, 1.0) * shelter_mul,
         ];
 
         let (frames, _) = out_interleaved.as_chunks_mut::<2>();
@@ -1011,15 +1054,25 @@ impl SynthState {
             }
         }
 
-        // 2. Ground canyon breeze (on foot while moving) + atmospheric slipstream (0 in Low Orbit)
+        // 2. Ground canyon breeze / storm gale + atmospheric slipstream (0 in Low Orbit)
+        let wwind = self.slew[SL_WWIND];
+        let wrain = self.slew[SL_WRAIN];
         let wind_scale = if ship < 0.5 { 0.0047 } else { 0.00092 };
-        let wind_level = air * (spd * wind_scale).min(0.24);
+        let wind_level = air * ((spd * wind_scale).min(0.24) + wwind * 0.20).min(0.32);
         if wind_level > 1e-4 {
-            let (_, wind_bp) = self
-                .wind_svf
-                .step(pink * 1.6, 240.0 + (spd * 3.0).min(780.0), 1.05);
+            let fc = 220.0 + (spd * 3.0).min(780.0) + wwind * 310.0;
+            let (_, wind_bp) = self.wind_svf.step(pink * 1.6, fc, 1.05 + wwind * 0.45);
             out[0] += wind_bp * wind_level;
             out[1] += wind_bp * wind_level * 0.92;
+        }
+        // 2b. Soft high-band rain patter bed (muffled automatically when sheltered indoors)
+        if wrain > 1e-4 && air > 1e-4 {
+            let (_, rain_bp) = self
+                .rain_svf
+                .step(pink * 1.5, 2200.0 + wrain * 1200.0, 0.72);
+            let r_amt = wrain * air * 0.14;
+            out[0] += rain_bp * r_amt;
+            out[1] += rain_bp * r_amt * 0.94;
         }
 
         // 3. Fiery atmospheric re-entry plasma bow-shock & stereo hull rumble
