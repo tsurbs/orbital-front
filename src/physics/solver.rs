@@ -1136,14 +1136,7 @@ pub fn probe_ground_obstacle(
     let mut hit = false;
 
     #[inline]
-    fn record_hit(
-        dir: Vec3,
-        t: f32,
-        n: Vec3,
-        best_t: &mut f32,
-        best_n: &mut Vec3,
-        hit: &mut bool,
-    ) {
+    fn record_hit(dir: Vec3, t: f32, n: Vec3, best_t: &mut f32, best_n: &mut Vec3, hit: &mut bool) {
         let hn = Vec3::new(n.x, 0.0, n.z);
         let wn = if hn.length_sq() > 1e-4 {
             hn.normalize_or_zero()
@@ -1267,17 +1260,27 @@ pub fn probe_ground_obstacle(
         }
     }
 
-    // 5. Steep unwalkable terrain faces ahead (with lateral hull-width flanks for Hover Tanks)
-    if min_slope_cos > 0.0 && origin.y < 1400.0 && best_t > 0.5 {
-        let step = if is_vehicle { 3.0f32 } else { 1.8f32 };
-        let steps = ((best_t / step).ceil() as usize).clamp(1, 8);
-        let dt_s = best_t / (steps as f32);
+    // 5. Steep unwalkable terrain faces ahead (starting at capsule/hull edge, with lateral flanks)
+    if min_slope_cos > 0.0 && origin.y < 1400.0 && best_t > 0.4 {
+        let first_t = if is_vehicle { 2.0f32 } else { 0.65f32 };
+        let step = if is_vehicle { 2.8f32 } else { 1.45f32 };
+        let span = (best_t - first_t).max(0.0);
+        let steps = ((span / step).ceil() as usize).clamp(0, 7) + 1;
+        let dt_s = if steps > 1 {
+            span / ((steps - 1) as f32)
+        } else {
+            0.0
+        };
         let right = Vec3::new(-dir.z, 0.0, dir.x);
-        let flank_off = inflate_r * 0.85;
+        let flank_off = if is_vehicle {
+            inflate_r * 0.85
+        } else {
+            inflate_r * 0.95
+        };
 
-        'terrain_steps: for i in 1..=steps {
-            let t = (i as f32) * dt_s;
-            if t >= best_t {
+        'terrain_steps: for i in 0..steps {
+            let t = (first_t + (i as f32) * dt_s).min(best_t);
+            if t >= best_t && i > 0 {
                 break;
             }
             let cx = origin.x + dir.x * t;
@@ -1287,13 +1290,15 @@ pub fn probe_ground_obstacle(
                 (cx + right.x * flank_off, cz + right.z * flank_off),
                 (cx - right.x * flank_off, cz - right.z * flank_off),
             ];
-            let n_samples = if is_vehicle { 3 } else { 1 };
-            for &(sx, sz) in samples.iter().take(n_samples) {
+            for &(sx, sz) in &samples {
                 let (sy, sn) = world.terrain.sample(&world.map, sx, sz);
-                if sn.y < min_slope_cos && (dir.x * sn.x + dir.z * sn.z) < -0.10 {
+                if sn.y < min_slope_cos && (dir.x * sn.x + dir.z * sn.z) < -0.05 {
                     let on_deck = landing_pad_support_y(world, sx, sz)
                         .is_some_and(|py| py >= sy - 0.15)
-                        || world.arch.ground_floor_y(sx, sz).is_some_and(|ay| ay >= sy - 0.15);
+                        || world
+                            .arch
+                            .ground_floor_y(sx, sz)
+                            .is_some_and(|ay| ay >= sy - 0.15);
                     if !on_deck {
                         record_hit(dir, t, sn, &mut best_t, &mut best_n, &mut hit);
                         break 'terrain_steps;

@@ -375,7 +375,9 @@ impl World {
             }
             let gy = self.ground_support_y(x, z);
             let ground_pos = Vec3::new(x, gy, z);
-            if !self.overlaps_any_structure(ground_pos, 4.4, 3.6) {
+            if !self.arch.overlaps_footprint(x, z, 9.0)
+                && !self.overlaps_any_structure(ground_pos, 4.4, 3.6)
+            {
                 return (Vec3::new(x, gy + 1.45, z), yaw);
             }
         }

@@ -54,6 +54,8 @@ pub struct NavGraph {
     pub edges: Vec<(u8, u8, f32)>,
     /// `next_hop[node_idx][cp_idx]` = next node index toward Command Post `cp_idx` (`u8::MAX` = none).
     pub next_hop: Vec<[u8; 5]>,
+    /// `dist_to_cp[node_idx][cp_idx]` = precomputed shortest-path cost to Command Post `cp_idx`.
+    pub dist_to_cp: Vec<[f32; 5]>,
 }
 
 impl NavGraph {
@@ -82,6 +84,7 @@ impl NavGraph {
     pub fn build_routing_tables(&mut self) {
         let n = self.nodes.len().min(MAX_NAV_NODES);
         self.next_hop = vec![[u8::MAX; 5]; n];
+        self.dist_to_cp = vec![[f32::INFINITY; 5]; n];
         if n == 0 {
             return;
         }
@@ -143,8 +146,14 @@ impl NavGraph {
                 }
             }
 
-            for (row, &p) in self.next_hop.iter_mut().zip(parent.iter()) {
+            for ((row, drow), (&p, &dv)) in self
+                .next_hop
+                .iter_mut()
+                .zip(self.dist_to_cp.iter_mut())
+                .zip(parent.iter().zip(dist.iter()))
+            {
                 row[cp] = p;
+                drow[cp] = dv;
             }
         }
     }
@@ -591,61 +600,61 @@ impl ArchitectureWorld {
             let dist = delta.length();
             dist <= 1.0
                 || self
-                    .raycast_padded(origin, delta / dist, (dist - 0.15).max(0.0), 0.45, true)
+                    .raycast_padded(origin, delta / dist, (dist - 0.15).max(0.0), 0.62, true)
                     .is_none()
         };
 
-        // Fast-path: check single nearest node first (clear 95%+ of ticks, 1 raycast instead of 15)
-        let mut raw_best = usize::MAX;
-        let mut raw_d2 = 72.0f32 * 72.0;
+        // Choose visible node within 180m (> max edge length 165m, eliminating mid-edge dead zones!)
+        // minimizing `dist(pos, node) + graph_dist[node][target_cp]`.
+        // Outdoor agents only anchor on outdoor road/doorway-threshold nodes (never jumping
+        // straight to an interior node across a wall or doorway).
+        let indoors = self.is_indoors(pos);
+        let mut best_idx = usize::MAX;
+        let mut best_cost = f32::INFINITY;
         for (i, nd) in self.nav.nodes.iter().enumerate() {
+            if !indoors && nd.indoor {
+                continue;
+            }
+            let gdist = self
+                .nav
+                .dist_to_cp
+                .get(i)
+                .map_or(f32::INFINITY, |r| r[target_cp]);
+            if !gdist.is_finite() {
+                continue;
+            }
             let dx = nd.pos.x - pos.x;
             let dz = nd.pos.z - pos.z;
             let d2 = dx * dx + dz * dz;
-            if d2 < raw_d2 {
-                raw_d2 = d2;
-                raw_best = i;
+            let max_r2 = if nd.indoor {
+                36.0 * 36.0
+            } else {
+                180.0 * 180.0
+            };
+            if d2 >= max_r2 {
+                continue;
+            }
+            let cost = d2.sqrt() + gdist;
+            if cost < best_cost && clear_to(nd.pos) {
+                best_cost = cost;
+                best_idx = i;
             }
         }
-        let best_idx = if let Some(nd) = self.nav.nodes.get(raw_best)
-            && clear_to(nd.pos)
-        {
-            raw_best
-        } else {
-            let mut bi = usize::MAX;
-            let mut bd2 = 72.0f32 * 72.0;
-            for (i, nd) in self.nav.nodes.iter().enumerate() {
-                let dx = nd.pos.x - pos.x;
-                let dz = nd.pos.z - pos.z;
-                let d2 = dx * dx + dz * dz;
-                if d2 < bd2 && clear_to(nd.pos) {
-                    bd2 = d2;
-                    bi = i;
-                }
-            }
-            bi
-        };
         if best_idx == usize::MAX {
             return None;
         }
+        let cur_nd = *self.nav.nodes.get(best_idx)?;
         let hop = *self.nav.next_hop.get(best_idx)?.get(target_cp)?;
         if hop == u8::MAX || hop as usize == best_idx {
             return None;
         }
-        let cur_nd = *self.nav.nodes.get(best_idx)?;
         let hop_nd = *self.nav.nodes.get(hop as usize)?;
-        // Square up on doorway threshold nodes before crossing indoor <-> outdoor portals
-        // (only while still on the approach side of `cur_nd`, never once past it toward `hop_nd`!)
-        let crossing_door = cur_nd.indoor != hop_nd.indoor;
-        let cur_to_hop = hop_nd.pos.xz() - cur_nd.pos.xz();
-        let cur_to_pos = pos.xz() - cur_nd.pos.xz();
-        let before_cur = cur_to_hop.dot(cur_to_pos) < 0.0;
-        let d_cur = cur_to_pos.length();
-        let hop_dist = (hop_nd.pos.xz() - pos.xz()).length();
-        if !clear_to(hop_nd.pos)
-            || (crossing_door && before_cur && d_cur > 1.8)
-            || (before_cur && d_cur > 3.5 && d_cur + 3.0 < hop_dist)
-        {
+        // Monotonic shortest-path theorem: since `cur_nd` minimizes `dist(pos, nd) + gdist[nd][cp]`
+        // among all visible nodes, walking straight to `cur_nd` strictly decreases cost while
+        // preserving visibility (zero Voronoi/visibility ping-pong!). Once within 2.5m of `cur_nd`,
+        // advance cleanly to `hop_nd`.
+        let d_cur = (cur_nd.pos.xz() - pos.xz()).length();
+        if d_cur > 2.5 {
             Some(cur_nd.pos)
         } else {
             Some(hop_nd.pos)
