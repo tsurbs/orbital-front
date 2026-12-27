@@ -893,8 +893,7 @@ impl MapSpec {
                 let butte1 = (1.0 - smoothstep(75.0, 195.0, q1)) * (44.0 + 22.0 * ridge);
                 let butte2 = (1.0 - smoothstep(90.0, 225.0, q2)) * (56.0 + 26.0 * ridge);
                 let mut bh = flats + butte1.max(butte2);
-                for i in 0..5 {
-                    let cp = self.command_posts[i];
+                for cp in &self.command_posts {
                     let d = ((x - cp.x).powi(2) + (z - cp.z).powi(2)).sqrt();
                     let island = 1.0 - smoothstep(cp.flat_radius + 10.0, cp.flat_radius + 150.0, d);
                     bh = bh.max(lerp(flats, cp.target_height, island));
