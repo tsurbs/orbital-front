@@ -103,56 +103,39 @@ impl CapitalShip {
         flat_dir.y = 0.0;
         let rotation = Quat::looking_to(flat_dir.normalize_or_zero(), Vec3::UP);
 
-        let subsystems = [
-            SubsystemState {
-                kind: SubsystemKind::ShieldGenerator,
-                faction,
-                local_offset: Vec3::new(0.0, 36.0, 26.0),
-                scale: Vec3::splat(1.15),
-                radius: 22.0,
-                health: 400.0,
-                max_health: 400.0,
-                destroyed: false,
-                hit_flash: 0.0,
-                smoke_timer: 0.0,
-            },
-            SubsystemState {
-                kind: SubsystemKind::Bridge,
-                faction,
-                local_offset: Vec3::new(0.0, 56.0, 104.0),
-                scale: Vec3::splat(1.25),
-                radius: 24.0,
-                health: 450.0,
-                max_health: 450.0,
-                destroyed: false,
-                hit_flash: 0.0,
-                smoke_timer: 0.0,
-            },
-            SubsystemState {
-                kind: SubsystemKind::Engines,
-                faction,
-                local_offset: Vec3::new(0.0, 4.0, 198.0),
-                scale: Vec3::splat(1.35),
-                radius: 28.0,
-                health: 420.0,
-                max_health: 420.0,
-                destroyed: false,
-                hit_flash: 0.0,
-                smoke_timer: 0.0,
-            },
-            SubsystemState {
-                kind: SubsystemKind::Turrets,
-                faction,
-                local_offset: Vec3::new(0.0, 24.0, -76.0),
-                scale: Vec3::splat(1.05),
-                radius: 22.0,
-                health: 360.0,
-                max_health: 360.0,
-                destroyed: false,
-                hit_flash: 0.0,
-                smoke_timer: 0.0,
-            },
+        const SUB_CFG: [(SubsystemKind, [f32; 3], f32, f32, f32); 4] = [
+            (
+                SubsystemKind::ShieldGenerator,
+                [0.0, 36.0, 26.0],
+                1.15,
+                22.0,
+                400.0,
+            ),
+            (SubsystemKind::Bridge, [0.0, 56.0, 104.0], 1.25, 24.0, 450.0),
+            (SubsystemKind::Engines, [0.0, 4.0, 198.0], 1.35, 28.0, 420.0),
+            (
+                SubsystemKind::Turrets,
+                [0.0, 24.0, -76.0],
+                1.05,
+                22.0,
+                360.0,
+            ),
         ];
+        let subsystems = core::array::from_fn(|i| {
+            let (kind, off, sc, radius, hp) = SUB_CFG[i];
+            SubsystemState {
+                kind,
+                faction,
+                local_offset: Vec3::from_array(off),
+                scale: Vec3::splat(sc),
+                radius,
+                health: hp,
+                max_health: hp,
+                destroyed: false,
+                hit_flash: 0.0,
+                smoke_timer: 0.0,
+            }
+        });
 
         Self {
             id,
@@ -441,24 +424,12 @@ impl Trooper {
         }
         self.shield_regen_delay = 3.2;
         self.hit_flash = 0.22;
-        let mut remaining = amount;
-        let mut shield_hit = false;
-        if self.shield > 0.0 {
-            shield_hit = true;
-            let absorbed = self.shield.min(remaining);
-            self.shield -= absorbed;
-            remaining -= absorbed;
-        }
-        if remaining > 0.0 {
-            self.health = (self.health - remaining).max(0.0);
-        }
-        if self.health <= 0.0 {
+        let (shield_hit, killed) = absorb_shield_health(&mut self.health, &mut self.shield, amount);
+        if killed {
             self.alive = false;
             self.respawn_timer = if self.is_player { 3.5 } else { 4.5 };
-            (shield_hit, true)
-        } else {
-            (shield_hit, false)
         }
+        (shield_hit, killed)
     }
 }
 
@@ -625,28 +596,16 @@ impl Starfighter {
         }
         self.shield_regen_delay = 3.5;
         self.hit_flash = 0.25;
-        let mut remaining = amount;
-        let mut shield_hit = false;
-        if self.shield > 0.0 {
-            shield_hit = true;
-            let absorbed = self.shield.min(remaining);
-            self.shield -= absorbed;
-            remaining -= absorbed;
-        }
-        if remaining > 0.0 {
-            self.health = (self.health - remaining).max(0.0);
-        }
-        if self.health <= 0.0 {
+        let (shield_hit, killed) = absorb_shield_health(&mut self.health, &mut self.shield, amount);
+        if killed {
             self.alive = false;
             self.respawn_timer = if self.pilot == PilotKind::Parked {
                 12.0
             } else {
                 8.0
             };
-            (shield_hit, true)
-        } else {
-            (shield_hit, false)
         }
+        (shield_hit, killed)
     }
 
     pub fn repair(&mut self, amount: f32) {
@@ -712,25 +671,28 @@ impl HoverTank {
         }
         self.shield_regen_delay = 4.0;
         self.hit_flash = 0.25;
-        let mut remaining = amount;
-        let mut shield_hit = false;
-        if self.shield > 0.0 {
-            shield_hit = true;
-            let absorbed = self.shield.min(remaining);
-            self.shield -= absorbed;
-            remaining -= absorbed;
-        }
-        if remaining > 0.0 {
-            self.health = (self.health - remaining).max(0.0);
-        }
-        if self.health <= 0.0 {
+        let (shield_hit, killed) = absorb_shield_health(&mut self.health, &mut self.shield, amount);
+        if killed {
             self.alive = false;
             self.respawn_timer = 16.0;
-            (shield_hit, true)
-        } else {
-            (shield_hit, false)
         }
+        (shield_hit, killed)
     }
+}
+
+#[inline(never)]
+fn absorb_shield_health(health: &mut f32, shield: &mut f32, amount: f32) -> (bool, bool) {
+    let mut rem = amount;
+    let shield_hit = *shield > 0.0;
+    if shield_hit {
+        let abs = (*shield).min(rem);
+        *shield -= abs;
+        rem -= abs;
+    }
+    if rem > 0.0 {
+        *health = (*health - rem).max(0.0);
+    }
+    (shield_hit, *health <= 0.0)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

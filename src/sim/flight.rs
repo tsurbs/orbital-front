@@ -3,6 +3,18 @@ use crate::terrain_math::ORBIT_CEILING_Y;
 use crate::types::{Faction, InputState, Key, SoundEvent, SubsystemKind, TargetInfoHud};
 use crate::world::{LockTarget, PilotKind, Projectile, ProjectileKind, Starfighter, World};
 
+/// Compact damped scalar interpolation (fits in 4 float regs, avoids inline clamp+lerp bloat).
+#[inline(never)]
+pub(crate) fn damp(cur: f32, target: f32, rate: f32, dt: f32) -> f32 {
+    lerp(cur, target, clamp(dt * rate, 0.0, 1.0))
+}
+
+/// Compact damped `Vec3` interpolation.
+#[inline(never)]
+pub(crate) fn damp_vec3(cur: Vec3, target: Vec3, rate: f32, dt: f32) -> Vec3 {
+    cur.lerp(target, clamp(dt * rate, 0.0, 1.0))
+}
+
 /// Pre-processed trackpad/mouse/keyboard flight control inputs passed from `Simulation`.
 #[derive(Debug, Clone, Copy)]
 pub struct FlightControlParams {
@@ -172,16 +184,19 @@ pub fn step_player_starfighter(
     }
 
     // Check disembark/landing availability
-    let (can_land, hangar_opt) = can_land_and_disembark(world, &world.starfighters[ship_idx]);
-    let prompt = if can_land {
-        if hangar_opt.is_some() {
-            Some("[E] LAND & DISEMBARK (HANGAR)".to_string())
-        } else {
-            Some("[E] LAND & DISEMBARK".to_string())
-        }
-    } else {
-        None
+    let (can_land, hangar_opt, ground_y) = {
+        let ship = &world.starfighters[ship_idx];
+        let (land, hangar) = can_land_and_disembark(world, ship);
+        let gy = world.ground_support_y(ship.position.x, ship.position.z);
+        (land, hangar, gy)
     };
+    let prompt = can_land.then(|| {
+        if hangar_opt.is_some() {
+            "[E] LAND & DISEMBARK (HANGAR)".to_string()
+        } else {
+            "[E] LAND & DISEMBARK".to_string()
+        }
+    });
 
     if can_land && input.just_pressed(Key::E) {
         disembark_starfighter(world, ship_id, hangar_opt, sounds);
@@ -195,60 +210,42 @@ pub fn step_player_starfighter(
         world.starfighters[ship_idx].repair(42.0 * dt);
     }
 
-    let ground_y = world.ground_support_y(
-        world.starfighters[ship_idx].position.x,
-        world.starfighters[ship_idx].position.z,
-    );
-    let agl = (world.starfighters[ship_idx].position.y - ground_y).max(0.0);
+    let (agl, ship_pos_pre, ship_fwd_pre, ship_yaw_pre, ship_pitch_pre, ship_fac, ship_lock_pre) = {
+        let s = &world.starfighters[ship_idx];
+        (
+            (s.position.y - ground_y).max(0.0),
+            s.position,
+            s.rotation.forward(),
+            s.yaw,
+            s.pitch,
+            s.faction,
+            s.locked_target,
+        )
+    };
     let near_surface = agl < 35.0 || hangar_opt.is_some();
 
     // Skill-respecting starfighter aim-assist (friction + gentle magnetism + soft convergence)
-    let ship_ref = &world.starfighters[ship_idx];
-    let (friction, assist_yaw_rate, assist_pitch_rate, soft_converge_pos) = {
-        let pos = ship_ref.position;
-        let fwd = ship_ref.rotation.forward();
-        let best = locked_target_pos(world, ship_ref.locked_target)
-            .and_then(|tp| {
-                let d = tp - pos;
-                let dist = d.length();
-                let a = (d / dist.max(1e-4)).dot(fwd);
-                ((20.0..=1100.0).contains(&dist) && a > 0.9936).then_some((tp, a))
-            })
-            .or_else(|| {
-                find_best_aim_target(
-                    world,
-                    pos,
-                    fwd,
-                    ship_ref.faction,
-                    (20.0, 1100.0),
-                    0.9936,
-                    false,
-                    true,
-                    Some(ship_idx),
-                )
-            });
-        if let Some((tpos, align)) = best {
-            let soft = (align > 0.9969 && pos.distance(tpos) <= 950.0).then_some(tpos);
-            let boost = if ctrl.has_precise_scroll { 1.15 } else { 1.0 };
-            let (fr, py, pp) = compute_aim_pull(
-                pos,
-                tpos,
-                ship_ref.yaw,
-                ship_ref.pitch,
-                align,
-                0.9936,
-                0.24,
-                0.28 * boost,
-                ctrl.mouse_delta,
-                ctrl.kb_axis,
-                input.primary_fire_down(),
-                ctrl.invert_pitch,
-            );
-            (fr, py, pp, soft)
-        } else {
-            (1.0, 0.0, 0.0, None)
-        }
-    };
+    let boost_k = if ctrl.has_precise_scroll { 1.15 } else { 1.0 };
+    let pref = locked_target_pos(world, ship_lock_pre);
+    let (friction, assist_yaw_rate, assist_pitch_rate, best_target) = evaluate_aim_assist(
+        world,
+        &AimAssistQuery {
+            origin: ship_pos_pre,
+            aim: ship_fwd_pre,
+            cur_yp: Vec2::new(ship_yaw_pre, ship_pitch_pre),
+            faction: ship_fac,
+            ship_idx: Some(ship_idx),
+            preferred: pref,
+            mouse_delta: ctrl.mouse_delta,
+            kb_axis: ctrl.kb_axis,
+            firing: input.primary_fire_down(),
+            invert_pitch: ctrl.invert_pitch,
+            boost_k,
+        },
+    );
+    let soft_converge_pos = best_target
+        .filter(|&(tp, align)| align > 0.9969 && ship_pos_pre.distance(tp) <= 950.0)
+        .map(|(tp, _)| tp);
 
     // Critically damped mouse/trackpad + keyboard steering rates (`Arrows` / `I/J/K/L`)
     let mdx = if ctrl.has_precise_scroll && ctrl.mouse_delta.x.abs() < 0.15 {
@@ -314,16 +311,8 @@ pub fn step_player_starfighter(
         } else {
             12.0
         };
-        ship.yaw_rate = lerp(
-            ship.yaw_rate,
-            desired_yaw_rate,
-            clamp(dt * yaw_resp, 0.0, 1.0),
-        );
-        ship.pitch_rate = lerp(
-            ship.pitch_rate,
-            desired_pitch_rate,
-            clamp(dt * pitch_resp, 0.0, 1.0),
-        );
+        ship.yaw_rate = damp(ship.yaw_rate, desired_yaw_rate, yaw_resp, dt);
+        ship.pitch_rate = damp(ship.pitch_rate, desired_pitch_rate, pitch_resp, dt);
 
         // Apply angular rates + subtle aim-assist (clamped pitch prevents gimbal lock)
         ship.yaw += (ship.yaw_rate + assist_yaw_rate) * dt;
@@ -336,8 +325,8 @@ pub fn step_player_starfighter(
         // Low-altitude hover auto-level assist for effortless landing pads & hangar approaches
         let low_hover = (agl < 30.0 || hangar_opt.is_some()) && ship.speed < 48.0;
         if low_hover && desired_pitch_rate.abs() < 0.15 {
-            ship.pitch = lerp(ship.pitch, 0.0, clamp(dt * 3.8, 0.0, 1.0));
-            ship.pitch_rate = lerp(ship.pitch_rate, 0.0, clamp(dt * 6.0, 0.0, 1.0));
+            ship.pitch = damp(ship.pitch, 0.0, 3.8, dt);
+            ship.pitch_rate = damp(ship.pitch_rate, 0.0, 6.0, dt);
         }
 
         // Barrel-roll dodge on Space at cruising speed, or vertical VTOL lift near ground/hangar
@@ -378,7 +367,7 @@ pub fn step_player_starfighter(
             ship.throttle = clamp(ship.throttle - 1.15 * dt, 0.0, 1.0);
         } else if !near_surface && ship.throttle < 0.35 && input.scroll_delta.abs() <= 1e-4 {
             // Gentle flight sustain in open air
-            ship.throttle = lerp(ship.throttle, 0.35, clamp(dt * 0.6, 0.0, 1.0));
+            ship.throttle = damp(ship.throttle, 0.35, 0.6, dt);
         }
 
         let wants_boost = input.is_down(Key::Shift) && ship.boost > 0.04;
@@ -399,7 +388,7 @@ pub fn step_player_starfighter(
             clamp(-ship.yaw_rate * 0.34 - strafe_input * 0.62, -0.92, 0.92)
         };
         let bank_rate = if low_hover { 5.5 } else { 7.0 };
-        ship.visual_bank = lerp(ship.visual_bank, turn_bank, clamp(dt * bank_rate, 0.0, 1.0));
+        ship.visual_bank = damp(ship.visual_bank, turn_bank, bank_rate, dt);
 
         let (extra_roll, dodge_lateral) = if ship.dodge_roll_timer > 0.0 {
             ship.dodge_roll_timer = (ship.dodge_roll_timer - dt).max(0.0);
@@ -431,7 +420,7 @@ pub fn step_player_starfighter(
         };
 
         let accel = if ship.boosting { 5.2 } else { 3.2 };
-        ship.speed = lerp(ship.speed, target_speed, clamp(dt * accel, 0.0, 1.0));
+        ship.speed = damp(ship.speed, target_speed, accel, dt);
 
         // Combine forward thrust + crisp lateral strafe/bank-slip + VTOL/6DOF vertical lift
         let lateral_speed = if ship.position.y > 2600.0 {
@@ -449,9 +438,9 @@ pub fn step_player_starfighter(
 
         // Reduced aerodynamic drag in low orbit (>2600m) for crisp space feel
         let blend = if ship.position.y > 2600.0 { 4.2 } else { 6.5 };
-        ship.velocity = ship.velocity.lerp(desired_vel, clamp(dt * blend, 0.0, 1.0));
+        ship.velocity = damp_vec3(ship.velocity, desired_vel, blend, dt);
         if low_hover && vtol_vertical.abs() < 0.05 && ship.pitch.abs() < 0.12 {
-            ship.velocity.y = lerp(ship.velocity.y, 0.0, clamp(dt * 6.5, 0.0, 1.0));
+            ship.velocity.y = damp(ship.velocity.y, 0.0, 6.5, dt);
         }
         ship.position += ship.velocity * dt;
 
@@ -467,7 +456,7 @@ pub fn step_player_starfighter(
                 ship.velocity.y = 0.0;
             }
             if ship.pitch < 0.0 {
-                ship.pitch = lerp(ship.pitch, 0.05, clamp(dt * 8.0, 0.0, 1.0));
+                ship.pitch = damp(ship.pitch, 0.05, 8.0, dt);
             }
         }
 
@@ -478,11 +467,7 @@ pub fn step_player_starfighter(
         } else {
             0.0
         };
-        ship.reentry_intensity = lerp(
-            ship.reentry_intensity,
-            dive_factor,
-            clamp(dt * 4.5, 0.0, 1.0),
-        );
+        ship.reentry_intensity = damp(ship.reentry_intensity, dive_factor, 4.5, dt);
 
         if ship.reentry_intensity > 0.25 && *reentry_sound_cooldown <= 0.0 {
             sounds.push(SoundEvent::ReentryWhoosh);
@@ -509,23 +494,27 @@ pub fn step_player_starfighter(
     }
 
     // Keep player's position synced to piloted starfighter
-    let ship_pos = world.starfighters[ship_idx].position;
-    let ship_rot = world.starfighters[ship_idx].rotation;
-    let ship_fac = world.starfighters[ship_idx].faction;
+    let (ship_pos, ship_vel, ship_rot, ship_fac) = {
+        let s = &world.starfighters[ship_idx];
+        (s.position, s.velocity, s.rotation, s.faction)
+    };
     let ship_fwd = ship_rot.forward();
     let ship_right = ship_rot.right();
 
-    world.player_mut().position = ship_pos;
-    world.player_mut().velocity = world.starfighters[ship_idx].velocity;
+    {
+        let p = world.player_mut();
+        p.position = ship_pos;
+        p.velocity = ship_vel;
+    }
 
     // Update closest forward enemy target lock
     update_target_lock(dt, world, ship_idx);
 
+    let updated_lock = world.starfighters[ship_idx].locked_target;
     if fire_lasers {
-        let convergence_point =
-            locked_target_pos(world, world.starfighters[ship_idx].locked_target)
-                .or(soft_converge_pos)
-                .unwrap_or(ship_pos + ship_fwd * 420.0);
+        let convergence_point = locked_target_pos(world, updated_lock)
+            .or(soft_converge_pos)
+            .unwrap_or(ship_pos + ship_fwd * 420.0);
         let color = if ship_fac == Faction::Vanguard {
             [0.24, 0.90, 1.0, 1.0]
         } else {
@@ -534,154 +523,253 @@ pub fn step_player_starfighter(
         for &wing in &[-3.8f32, 3.8] {
             let muzzle = ship_pos + ship_right * wing + ship_fwd * 5.2;
             let aim_dir = (convergence_point - muzzle).normalize_or_zero();
-            world.spawn_projectile(Projectile {
-                position: muzzle,
-                velocity: aim_dir * 640.0,
-                faction: ship_fac,
-                kind: ProjectileKind::FighterLaser,
-                owner_is_player: true,
-                damage: 34.0,
-                splash_radius: 2.5,
-                ttl: 1.9,
-                max_ttl: 1.9,
-                scale: Vec3::new(1.0, 1.0, 2.2),
-                color,
-                homing_target: None,
-            });
+            spawn_ship_proj(
+                world,
+                muzzle,
+                aim_dir * 640.0,
+                ship_fac,
+                false,
+                &color,
+                None,
+            );
         }
         *fire_bloom = (*fire_bloom + 0.18).min(1.0);
         sounds.push(SoundEvent::HeavyFire);
     }
 
     if fire_missile {
-        let lock = locked_target_for_missile.or(world.starfighters[ship_idx].locked_target);
+        let lock = locked_target_for_missile.or(updated_lock);
         let muzzle = ship_pos + ship_fwd * 5.5 - ship_rot.up() * 1.1;
-        world.spawn_projectile(Projectile {
-            position: muzzle,
-            velocity: ship_fwd * 290.0 + world.starfighters[ship_idx].velocity * 0.35,
-            faction: ship_fac,
-            kind: ProjectileKind::Missile,
-            owner_is_player: true,
-            damage: 135.0,
-            splash_radius: 16.0,
-            ttl: 4.5,
-            max_ttl: 4.5,
-            scale: Vec3::new(1.35, 1.35, 2.6),
-            color: [1.0, 0.76, 0.22, 1.0],
-            homing_target: lock,
-        });
+        spawn_ship_proj(
+            world,
+            muzzle,
+            ship_fwd * 290.0 + ship_vel * 0.35,
+            ship_fac,
+            true,
+            &[1.0, 0.76, 0.22, 1.0],
+            lock,
+        );
         sounds.push(SoundEvent::MissileLaunch);
     }
 
     prompt
 }
 
-/// Shared enemy-cone target finder used by infantry aim-assist, bolt magnetism, and starfighter assist.
-#[allow(clippy::too_many_arguments)]
 #[inline(never)]
-pub(crate) fn find_best_aim_target(
+fn spawn_ship_proj(
+    world: &mut World,
+    position: Vec3,
+    velocity: Vec3,
+    faction: Faction,
+    is_missile: bool,
+    color: &[f32; 4],
+    homing_target: Option<LockTarget>,
+) {
+    let (kind, damage, splash_radius, ttl, scale) = if is_missile {
+        (
+            ProjectileKind::Missile,
+            135.0,
+            16.0,
+            4.5,
+            Vec3::new(1.35, 1.35, 2.6),
+        )
+    } else {
+        (
+            ProjectileKind::FighterLaser,
+            34.0,
+            2.5,
+            1.9,
+            Vec3::new(1.0, 1.0, 2.2),
+        )
+    };
+    world.spawn_projectile(Projectile {
+        position,
+        velocity,
+        faction,
+        kind,
+        owner_is_player: true,
+        damage,
+        splash_radius,
+        ttl,
+        max_ttl: ttl,
+        scale,
+        color: *color,
+        homing_target,
+    });
+}
+
+/// Shared enemy target scanner used by starfighter missile lock, starfighter aim-assist,
+/// and infantry aim-assist/bolt magnetism — zero duplicated entity loops.
+#[inline(never)]
+fn scan_hostile_target(
     world: &World,
     origin: Vec3,
     aim: Vec3,
-    faction: Faction,
-    dist_range: (f32, f32),
+    fac: Faction,
+    ship_idx: Option<usize>,
     min_align: f32,
-    include_infantry: bool,
-    include_subsystems: bool,
-    skip_ship_idx: Option<usize>,
-) -> Option<(Vec3, f32)> {
-    let mut best: Option<(Vec3, f32)> = None;
-    let mut consider = |tpos: Vec3| {
-        let delta = tpos - origin;
-        let dist = delta.length();
-        if dist < dist_range.0 || dist > dist_range.1 {
+    for_lock: bool,
+) -> Option<(Vec3, f32, Option<LockTarget>)> {
+    let is_ship = ship_idx.is_some();
+    let mut best: Option<(Vec3, f32, f32, Option<LockTarget>)> = None;
+    let mut consider = |tpos: Vec3, min_d: f32, max_d: f32, w: f32, lock: Option<LockTarget>| {
+        let to = tpos - origin;
+        let dist = to.length();
+        if dist < min_d || dist > max_d {
             return;
         }
-        let align = (delta / dist).dot(aim);
-        if align > min_align && best.is_none_or(|(_, ba)| align > ba) {
-            best = Some((tpos, align));
+        let align = aim.dot(to / dist);
+        if align <= min_align {
+            return;
+        }
+        let score = if for_lock {
+            align * w - dist * 0.0006
+        } else {
+            align
+        };
+        if best.is_none_or(|(_, _, bs, _)| score > bs) {
+            best = Some((tpos, align, score, lock));
         }
     };
 
-    if include_infantry {
+    if !is_ship {
         for t in &world.troopers {
-            if t.alive && !t.is_player && t.in_ship_id.is_none() && t.faction != faction {
-                consider(t.position + Vec3::new(0.0, 1.14, 0.0));
+            if t.alive && !t.is_player && t.in_ship_id.is_none() && t.faction != fac {
+                consider(
+                    t.position + Vec3::new(0.0, 1.14, 0.0),
+                    2.0,
+                    160.0,
+                    2.0,
+                    None,
+                );
             }
         }
     }
-    for tank in &world.hover_tanks {
-        if tank.alive && tank.faction != faction {
-            consider(tank.position + Vec3::new(0.0, 1.45, 0.0));
-        }
-    }
-    for (i, ship) in world.starfighters.iter().enumerate() {
-        if Some(i) == skip_ship_idx
-            || !ship.alive
-            || ship.faction == faction
-            || ship.faction == Faction::Neutral
+    for (i, other) in world.starfighters.iter().enumerate() {
+        if Some(i) == ship_idx
+            || !other.alive
+            || other.faction == fac
+            || other.faction == Faction::Neutral
+            || (!is_ship && other.position.y >= 320.0)
         {
             continue;
         }
-        if include_infantry && ship.position.y >= 320.0 {
-            continue;
-        }
-        consider(ship.position);
+        let max_d = if for_lock {
+            1600.0
+        } else if is_ship {
+            1100.0
+        } else {
+            160.0
+        };
+        consider(
+            other.position,
+            if is_ship { 20.0 } else { 2.0 },
+            max_d,
+            2.0,
+            Some(LockTarget::Starfighter(other.id)),
+        );
     }
-    if include_subsystems {
-        for cruiser in &world.capital_ships {
-            if cruiser.faction == faction {
+    if is_ship {
+        for (ci, ship) in world.capital_ships.iter().enumerate() {
+            if ship.faction == fac {
                 continue;
             }
-            for (si, sub) in cruiser.subsystems.iter().enumerate() {
+            for (si, sub) in ship.subsystems.iter().enumerate() {
                 if !sub.destroyed {
-                    consider(cruiser.subsystem_world_pos(si));
+                    consider(
+                        ship.subsystem_world_pos(si),
+                        35.0,
+                        if for_lock { 1900.0 } else { 1100.0 },
+                        2.1,
+                        Some(LockTarget::CruiserSubsystem(ci, si)),
+                    );
                 }
             }
         }
     }
-    best
+    for tank in &world.hover_tanks {
+        if tank.alive && tank.faction != fac {
+            consider(
+                tank.position + Vec3::new(0.0, 1.5, 0.0),
+                if is_ship { 25.0 } else { 2.0 },
+                if for_lock {
+                    1200.0
+                } else if is_ship {
+                    1100.0
+                } else {
+                    160.0
+                },
+                1.9,
+                Some(LockTarget::HoverTank(tank.id)),
+            );
+        }
+    }
+    best.map(|(p, a, _, l)| (p, a, l))
 }
 
-/// Shared two-layer aim-assist response: pointer friction slowdown + bounded angular magnetism
-/// that yields immediately when the player flicks away.
-#[allow(clippy::too_many_arguments)]
+pub(crate) struct AimAssistQuery {
+    pub origin: Vec3,
+    pub aim: Vec3,
+    pub cur_yp: Vec2,
+    pub faction: Faction,
+    pub ship_idx: Option<usize>,
+    pub preferred: Option<Vec3>,
+    pub mouse_delta: Vec2,
+    pub kb_axis: Vec2,
+    pub firing: bool,
+    pub invert_pitch: bool,
+    pub boost_k: f32,
+}
+
+/// Shared two-layer aim-assist (friction + bounded rotational pull) backed by `scan_hostile_target`.
 #[inline(never)]
-pub(crate) fn compute_aim_pull(
-    origin: Vec3,
-    target_pos: Vec3,
-    cur_yaw: f32,
-    cur_pitch: f32,
-    align: f32,
-    min_align: f32,
-    max_friction: f32,
-    max_rate: f32,
-    mouse_delta: Vec2,
-    kb_axis: Vec2,
-    firing: bool,
-    invert_pitch: bool,
-) -> (f32, f32, f32) {
+pub(crate) fn evaluate_aim_assist(
+    world: &World,
+    q: &AimAssistQuery,
+) -> (f32, f32, f32, Option<(Vec3, f32)>) {
+    let (min_align, max_fr, max_rate) = if q.ship_idx.is_some() {
+        (0.9936, 0.24, 0.28 * q.boost_k)
+    } else {
+        (0.9954, 0.28, 0.35 * q.boost_k)
+    };
+    let best = q
+        .preferred
+        .and_then(|tp| {
+            let d = tp - q.origin;
+            let dist = d.length();
+            let a = (d / dist.max(1e-4)).dot(q.aim);
+            ((20.0..=1100.0).contains(&dist) && a > min_align).then_some((tp, a))
+        })
+        .or_else(|| {
+            scan_hostile_target(
+                world, q.origin, q.aim, q.faction, q.ship_idx, min_align, false,
+            )
+            .map(|(p, a, _)| (p, a))
+        });
+
+    let Some((tpos, align)) = best else {
+        return (1.0, 0.0, 0.0, None);
+    };
+
     let strength = clamp((align - min_align) / (1.0 - min_align), 0.0, 1.0);
-    let friction = 1.0 - max_friction * strength;
-    if !(mouse_delta.length_sq() > 0.01 || kb_axis.length_sq() > 0.01 || firing) {
-        return (friction, 0.0, 0.0);
+    let friction = 1.0 - max_fr * strength;
+    if !(q.mouse_delta.length_sq() > 0.01 || q.kb_axis.length_sq() > 0.01 || q.firing) {
+        return (friction, 0.0, 0.0, best);
     }
 
-    let to_dir = (target_pos - origin).normalize_or_zero();
-    let target_yaw = (-to_dir.x).atan2(-to_dir.z);
-    let target_pitch = clamp(to_dir.y.asin(), -1.30, 1.30);
-    let mut dyaw = target_yaw - cur_yaw;
+    let to_dir = (tpos - q.origin).normalize_or_zero();
+    let mut dyaw = (-to_dir.x).atan2(-to_dir.z) - q.cur_yp.x;
     while dyaw > PI {
         dyaw -= TAU;
     }
     while dyaw < -PI {
         dyaw += TAU;
     }
-    let dpitch = target_pitch - cur_pitch;
+    let dpitch = clamp(to_dir.y.asin(), -1.30, 1.30) - q.cur_yp.y;
 
-    let user_yaw = -mouse_delta.x - kb_axis.x * 12.0;
-    let pitch_sign = if invert_pitch { -1.0 } else { 1.0 };
-    let user_pitch = (-mouse_delta.y + kb_axis.y * 12.0) * pitch_sign;
+    let user_yaw = -q.mouse_delta.x - q.kb_axis.x * 12.0;
+    let user_pitch =
+        (-q.mouse_delta.y + q.kb_axis.y * 12.0) * if q.invert_pitch { -1.0 } else { 1.0 };
     let pull_yaw = if user_yaw * dyaw < -1.5 {
         0.0
     } else {
@@ -692,85 +780,18 @@ pub(crate) fn compute_aim_pull(
     } else {
         clamp(dpitch * 2.9, -max_rate, max_rate) * strength
     };
-    (friction, pull_yaw, pull_pitch)
+    (friction, pull_yaw, pull_pitch, best)
 }
 
 fn update_target_lock(dt: f32, world: &mut World, ship_idx: usize) {
-    let pos = world.starfighters[ship_idx].position;
-    let fwd = world.starfighters[ship_idx].rotation.forward();
-    let fac = world.starfighters[ship_idx].faction;
-
-    let mut best: Option<(LockTarget, f32)> = None;
-
-    // 1. Enemy airborne starfighters
-    for (i, other) in world.starfighters.iter().enumerate() {
-        if i == ship_idx
-            || !other.alive
-            || other.faction == fac
-            || other.faction == Faction::Neutral
-        {
-            continue;
-        }
-        let to = other.position - pos;
-        let dist = to.length();
-        if !(20.0..=1600.0).contains(&dist) {
-            continue;
-        }
-        let align = fwd.dot(to / dist);
-        if align > 0.78 {
-            let score = align * 2.0 - dist * 0.0006;
-            if best.is_none_or(|(_, bs)| score > bs) {
-                best = Some((LockTarget::Starfighter(other.id), score));
-            }
-        }
-    }
-
-    // 2. Enemy Capital Ship living subsystems
-    for (ci, ship) in world.capital_ships.iter().enumerate() {
-        if ship.faction == fac {
-            continue;
-        }
-        for (si, sub) in ship.subsystems.iter().enumerate() {
-            if sub.destroyed {
-                continue;
-            }
-            let spos = ship.subsystem_world_pos(si);
-            let to = spos - pos;
-            let dist = to.length();
-            if !(35.0..=1900.0).contains(&dist) {
-                continue;
-            }
-            let align = fwd.dot(to / dist);
-            if align > 0.80 {
-                let score = align * 2.1 - dist * 0.0005;
-                if best.is_none_or(|(_, bs)| score > bs) {
-                    best = Some((LockTarget::CruiserSubsystem(ci, si), score));
-                }
-            }
-        }
-    }
-
-    // 3. Enemy Hover Tanks
-    for tank in &world.hover_tanks {
-        if !tank.alive || tank.faction == fac {
-            continue;
-        }
-        let to = tank.position - pos;
-        let dist = to.length();
-        if !(25.0..=1200.0).contains(&dist) {
-            continue;
-        }
-        let align = fwd.dot(to / dist);
-        if align > 0.82 {
-            let score = align * 1.9 - dist * 0.0007;
-            if best.is_none_or(|(_, bs)| score > bs) {
-                best = Some((LockTarget::HoverTank(tank.id), score));
-            }
-        }
-    }
-
+    let (pos, fwd, fac) = {
+        let s = &world.starfighters[ship_idx];
+        (s.position, s.rotation.forward(), s.faction)
+    };
+    let found = scan_hostile_target(world, pos, fwd, fac, Some(ship_idx), 0.78, true)
+        .and_then(|(_, _, l)| l);
     let ship = &mut world.starfighters[ship_idx];
-    if let Some((target, _)) = best {
+    if let Some(target) = found {
         if ship.locked_target == Some(target) {
             ship.missile_lock = (ship.missile_lock + dt * 1.25).min(1.0);
         } else {
@@ -856,22 +877,31 @@ pub const fn subsystem_target_name(faction: Faction, kind: SubsystemKind) -> &'s
     }
 }
 
+pub const fn vehicle_target_name(is_ship: bool, faction: Faction) -> &'static str {
+    const NAMES: [[&str; 3]; 2] = [
+        ["VANGUARD HOVER TANK", "DOMINION HOVER TANK", "HOVER TANK"],
+        [
+            "VANGUARD STARFIGHTER",
+            "DOMINION INTERCEPTOR",
+            "STARFIGHTER",
+        ],
+    ];
+    NAMES[is_ship as usize][faction as usize]
+}
+
 #[allow(clippy::too_many_arguments)]
 #[inline(never)]
 pub fn build_target_info(
-    origin_pos: Vec3,
-    origin_vel: Vec3,
-    target_pos: Vec3,
-    target_vel: Vec3,
+    origin_pos: &Vec3,
+    origin_vel: &Vec3,
+    target_pos: &Vec3,
+    target_vel: &Vec3,
     name: &'static str,
     faction: Faction,
-    health: f32,
-    max_health: f32,
-    shield: f32,
-    max_shield: f32,
+    hp_sh: &[f32; 4],
     is_subsystem: bool,
 ) -> TargetInfoHud {
-    let delta = target_pos - origin_pos;
+    let delta = *target_pos - *origin_pos;
     let dist = delta.length();
     let dir = if dist > 1e-4 {
         delta / dist
@@ -881,10 +911,10 @@ pub fn build_target_info(
     TargetInfoHud {
         name,
         faction,
-        health_frac: clamp(health / max_health.max(1.0), 0.0, 1.0),
-        shield_frac: clamp(shield / max_shield.max(1.0), 0.0, 1.0),
+        health_frac: clamp(hp_sh[0] / hp_sh[1].max(1.0), 0.0, 1.0),
+        shield_frac: clamp(hp_sh[2] / hp_sh[3].max(1.0), 0.0, 1.0),
         distance_m: dist,
-        closing_speed: (origin_vel - target_vel).dot(dir),
+        closing_speed: (*origin_vel - *target_vel).dot(dir),
         is_subsystem,
     }
 }
@@ -895,60 +925,53 @@ pub fn compute_locked_target_info(world: &World, ship: &Starfighter) -> Option<T
     match target {
         LockTarget::Starfighter(id) => {
             let other = world.fighter_by_id(id).filter(|s| s.alive)?;
-            let name = match other.faction {
-                Faction::Dominion => "DOMINION INTERCEPTOR",
-                Faction::Vanguard => "VANGUARD STARFIGHTER",
-                Faction::Neutral => "STARFIGHTER",
-            };
             Some(build_target_info(
-                ship.position,
-                ship.velocity,
-                other.position,
-                other.velocity,
-                name,
+                &ship.position,
+                &ship.velocity,
+                &other.position,
+                &other.velocity,
+                vehicle_target_name(true, other.faction),
                 other.faction,
-                other.health,
-                other.max_health,
-                other.shield,
-                other.max_shield,
+                &[
+                    other.health,
+                    other.max_health,
+                    other.shield,
+                    other.max_shield,
+                ],
                 false,
             ))
         }
         LockTarget::CruiserSubsystem(ci, si) => {
             let cruiser = world.capital_ships.get(ci)?;
             let sub = cruiser.subsystems.get(si).filter(|s| !s.destroyed)?;
+            let spos = cruiser.subsystem_world_pos(si);
             Some(build_target_info(
-                ship.position,
-                ship.velocity,
-                cruiser.subsystem_world_pos(si),
-                Vec3::ZERO,
+                &ship.position,
+                &ship.velocity,
+                &spos,
+                &Vec3::ZERO,
                 subsystem_target_name(cruiser.faction, sub.kind),
                 cruiser.faction,
-                sub.health,
-                sub.max_health,
-                cruiser.shield,
-                cruiser.max_shield,
+                &[
+                    sub.health,
+                    sub.max_health,
+                    cruiser.shield,
+                    cruiser.max_shield,
+                ],
                 true,
             ))
         }
         LockTarget::HoverTank(id) => {
             let tank = world.hover_tanks.iter().find(|t| t.id == id && t.alive)?;
-            let name = match tank.faction {
-                Faction::Dominion => "DOMINION HOVER TANK",
-                Faction::Vanguard => "VANGUARD HOVER TANK",
-                Faction::Neutral => "HOVER TANK",
-            };
+            let tpos = tank.position + Vec3::new(0.0, 1.5, 0.0);
             Some(build_target_info(
-                ship.position,
-                ship.velocity,
-                tank.position + Vec3::new(0.0, 1.5, 0.0),
-                tank.velocity,
-                name,
+                &ship.position,
+                &ship.velocity,
+                &tpos,
+                &tank.velocity,
+                vehicle_target_name(false, tank.faction),
                 tank.faction,
-                tank.health,
-                tank.max_health,
-                tank.shield,
-                tank.max_shield,
+                &[tank.health, tank.max_health, tank.shield, tank.max_shield],
                 false,
             ))
         }
