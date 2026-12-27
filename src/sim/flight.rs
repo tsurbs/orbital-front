@@ -198,11 +198,13 @@ pub fn step_player_starfighter(
     };
 
     if !world.starfighters[ship_idx].alive {
-        // Ship destroyed while player piloting -> kill player cleanly & allow pad/hangar ship respawn
+        // Ship destroyed while player piloting -> kill player cleanly & return ship to its respawn pool
         let s = &mut world.starfighters[ship_idx];
-        if s.home_pad.is_some() || s.home_cruiser.is_some() {
-            s.pilot = PilotKind::Parked;
-        }
+        s.pilot = if s.home_pad.is_some() || s.home_cruiser.is_some() {
+            PilotKind::Parked
+        } else {
+            PilotKind::Ai
+        };
         let player = world.player_mut();
         player.in_ship_id = None;
         player.alive = false;

@@ -1119,6 +1119,9 @@ impl Simulation {
                     s.shield = s.max_shield;
                     s.position = pos;
                     s.rotation = rot;
+                } else {
+                    // Former AI starfighter destroyed after disembarking -> return to AI orbital pool
+                    self.world.starfighters[idx].pilot = PilotKind::Ai;
                 }
             }
         }
@@ -6176,6 +6179,41 @@ mod tests {
                 s.speed,
                 s.throttle
             );
+
+            // Lifecycle check: destroying a taken-over allied AI ship returns it to PilotKind::Ai for respawn!
+            let ship_idx = sim
+                .world
+                .starfighters
+                .iter()
+                .position(|f| f.id == boarded_id)
+                .unwrap();
+            if in_hangar {
+                // Case A: destroyed while piloted by player -> immediately returns to PilotKind::Ai
+                sim.world.starfighters[ship_idx].alive = false;
+                sim.world.starfighters[ship_idx].respawn_timer = 0.0;
+                sim.step(1.0 / 60.0, &idle);
+                assert_eq!(
+                    sim.world.starfighters[ship_idx].pilot,
+                    PilotKind::Ai,
+                    "destroyed taken-over AI ship must return to PilotKind::Ai"
+                );
+                assert!(
+                    sim.world.starfighters[ship_idx].alive,
+                    "returned AI ship should respawn cleanly via AI squadron controller"
+                );
+            } else {
+                // Case B: disembarked (Parked) then destroyed -> tick_parked_ship_respawns returns it to PilotKind::Ai
+                sim.world.player_mut().in_ship_id = None;
+                sim.world.starfighters[ship_idx].pilot = PilotKind::Parked;
+                sim.world.starfighters[ship_idx].alive = false;
+                sim.world.starfighters[ship_idx].respawn_timer = 0.0;
+                sim.step(1.0 / 60.0, &idle);
+                assert_eq!(
+                    sim.world.starfighters[ship_idx].pilot,
+                    PilotKind::Ai,
+                    "destroyed disembarked former-AI ship must return to PilotKind::Ai"
+                );
+            }
         }
 
         // 5. Hard safety rule: NEVER board an occupied enemy AI starfighter, even at 5 m directly in front!
