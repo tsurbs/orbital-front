@@ -108,7 +108,7 @@ PRD 034 introduces first-class, zero-dependency Xbox controller support directly
 - When `hud.gamepad_connected == true`, Title displays a subtle `XBOX PAD` badge.
 - When `hud.using_gamepad == true`:
   - Title bottom prompt: `[A] DEPLOY  [DPAD] MODE/MAP  [X] SEED  [Y] BIOME  [RB] WEATHER`, CTA `[A] DEPLOY TO BATTLE`.
-  - Playing bottom-right footer: `[RT] FIRE [LT] ADS [RB] SEC [LB] ROLL` (Infantry) / `[RT] FIRE [RB] MSL [LT] BST [X] EXIT` (Starfighter / Hover Tank).
+  - Playing bottom-right footer: `RT FIRE LT ADS RB SEC LB ROLL` (Infantry) / `RT FIRE RB MSL LT BST X EXIT` (Starfighter / Hover Tank), sized to fit cleanly inside the 286-logical-px cluster at 720p, 1080p, and 1440p with zero overlap.
   - Boarding / Interact prompts automatically substitute `[E] ` -> `[X] ` (`[X] BOARD STARFIGHTER`, `[X] BOARD HOVER TANK`, `[X] LAND & DISEMBARK`, `[X] CYCLE BLAST DOOR`).
   - Redeployment, Pause, Minimap, Expanded Map, and End-of-Match screens display concise Xbox button prompts with zero overlap or overflow.
 

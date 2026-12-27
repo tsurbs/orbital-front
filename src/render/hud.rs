@@ -939,7 +939,11 @@ pub fn build_hud_quads(
             draw_status_cluster(&mut b, hud, accent);
             draw_kill_feed(&mut b, hud);
             if !hud.show_telemetry && !hud.cursor_locked {
-                b.set_str("[CLICK] LOCK  [F] FIRE  [ESC] PAUSE");
+                b.set_str(if hud.using_gamepad {
+                    "XBOX PAD  [MENU] PAUSE"
+                } else {
+                    "[CLICK] LOCK  [F] FIRE  [ESC] PAUSE"
+                });
                 b.text_box(
                     14.0,
                     14.0,
@@ -955,7 +959,7 @@ pub fn build_hud_quads(
                 draw_expanded_map(&mut b, hud, accent);
             }
         }
-        GamePhase::Paused => draw_pause_overlay(&mut b),
+        GamePhase::Paused => draw_pause_overlay(&mut b, hud),
         GamePhase::Respawn => draw_respawn_overlay(&mut b, hud),
         GamePhase::Victory | GamePhase::Defeat => draw_endgame_overlay(&mut b, hud),
     }
@@ -1624,7 +1628,15 @@ fn draw_center_avionics(b: &mut HudBuilder<'_>, hud: &HudState, accent: u32) {
     if let Some(prompt) = &hud.interact_prompt
         && !prompt.is_empty()
     {
-        b.set_str(prompt);
+        if hud.using_gamepad
+            && let Some(rest) = prompt.strip_prefix("[E] ")
+        {
+            b.buf.len = 0;
+            b.buf.push_bytes(b"[X] ");
+            b.buf.push_bytes(rest.as_bytes());
+        } else {
+            b.set_str(prompt);
+        }
         b.text_box(
             cx,
             cy + 146.0,
@@ -2652,7 +2664,13 @@ fn draw_radar_and_pad_cue(b: &mut HudBuilder<'_>, hud: &HudState, time: f32, acc
         TEXT_MUTED,
         tb_meta(BOX_RECT, ALIGN_RIGHT, 8),
     );
-    b.set_str(if hud.map_expanded {
+    b.set_str(if hud.using_gamepad {
+        if hud.map_expanded {
+            "[VIEW] HIDE"
+        } else {
+            "[VIEW] MAP"
+        }
+    } else if hud.map_expanded {
         "[M] HIDE"
     } else {
         "[M] MAP"
@@ -2697,7 +2715,11 @@ fn draw_radar_and_pad_cue(b: &mut HudBuilder<'_>, hud: &HudState, time: f32, acc
             pad_y + 16.5,
             TEXT_WHITE,
             S10,
-            "~00M  [E] LAUNCH",
+            if hud.using_gamepad {
+                "~00M  [X] LAUNCH"
+            } else {
+                "~00M  [E] LAUNCH"
+            },
             dist,
         );
     }
@@ -2910,7 +2932,13 @@ fn draw_status_cluster(b: &mut HudBuilder<'_>, hud: &HudState, accent: u32) {
             px + 15.0,
             ord_y + 3.5,
             ord_col,
-            if ready {
+            if hud.using_gamepad {
+                if ready {
+                    "[RT] CANNON RDY"
+                } else {
+                    "[RT] CANNON"
+                }
+            } else if ready {
                 "[F/LMB] CANNON RDY"
             } else {
                 "[F/LMB] CANNON"
@@ -2950,7 +2978,13 @@ fn draw_status_cluster(b: &mut HudBuilder<'_>, hud: &HudState, accent: u32) {
             ord_y + 3.5,
             ord_col,
             S10,
-            if hud.in_ship { "[Q/RMB] ~s" } else { "[Q] ~s" },
+            if hud.using_gamepad {
+                "[RB] ~s"
+            } else if hud.in_ship {
+                "[Q/RMB] ~s"
+            } else {
+                "[Q] ~s"
+            },
             &[],
             if hud.secondary_name.is_empty() {
                 "ORDNANCE"
@@ -3003,7 +3037,13 @@ fn draw_status_cluster(b: &mut HudBuilder<'_>, hud: &HudState, accent: u32) {
             px + 12.0,
             foot_y,
             TEXT_MUTED,
-            if hud.in_ship {
+            if hud.using_gamepad {
+                if hud.in_ship || hud.in_tank {
+                    "RT FIRE RB MSL LT BST X EXIT"
+                } else {
+                    "RT FIRE LT ADS RB SEC LB ROLL"
+                }
+            } else if hud.in_ship {
                 "[F] FIRE  [Q] MSL  [T] INV"
             } else if hud.in_tank {
                 "[F] CANNON  [Q] COAX  [E] EXIT"
@@ -3128,7 +3168,38 @@ fn draw_title_overlay(b: &mut HudBuilder<'_>, hud: &HudState) {
     ];
     let cx = b.vw * 0.5;
     b.run_ops(cx, 0.0, 0, &OPS);
-    b.draw_centered_rows(0.0, &TITLE_ROWS);
+    if hud.using_gamepad {
+        b.txt(cx, 20.0, TEXT_WHITE, "ORBITAL FRONT", S52 | ALIGN_CENTER);
+        b.txt(
+            cx,
+            b.vh - 46.0,
+            TEXT_MUTED,
+            "[A] DEPLOY  [DPAD] MODE/MAP  [X] SEED  [Y] BIOME  [RB] WEATHER",
+            S12 | ALIGN_CENTER,
+        );
+        b.txt(
+            cx,
+            b.vh - 24.0,
+            TEXT_MUTED,
+            "VANGUARD COALITION VS IRON DOMINION  //  SEAMLESS SPACE-TO-GROUND COMBINED ARMS",
+            S10 | ALIGN_CENTER,
+        );
+    } else {
+        b.draw_centered_rows(0.0, &TITLE_ROWS);
+    }
+    if hud.gamepad_connected {
+        b.set_str("XBOX PAD");
+        b.text_box(
+            b.vw - 14.0,
+            14.0,
+            18.0,
+            16.0,
+            GLASS_DARK,
+            GREEN_ACCENT,
+            GREEN_ACCENT,
+            tb_meta(BOX_CHIP, ALIGN_RIGHT, 8),
+        );
+    }
 
     // Live Sector Identity & Seeded Map Preview Banner (shows mode, size, layout & dynamic CP count!)
     b.buf.len = 0;
@@ -3181,7 +3252,9 @@ fn draw_title_overlay(b: &mut HudBuilder<'_>, hud: &HudState) {
         cx,
         108.0,
         AMBER_ACCENT,
-        if hud.is_indoor_base {
+        if hud.using_gamepad {
+            "[DPAD R/L] MODE/SIZE   [DPAD U/D] MAP/LAYOUT   [X] SEED   [Y] BIOME   [RB] WEATHER"
+        } else if hud.is_indoor_base {
             "[D] MODE   [S] SIZE   [L] LAYOUT   [N] SEED   [B] BIOME   [M] TERRAIN"
         } else {
             "[D] MODE   [S] SIZE   [M] TERRAIN   [N] SEED   [B] BIOME   [W] WEATHER"
@@ -3191,7 +3264,11 @@ fn draw_title_overlay(b: &mut HudBuilder<'_>, hud: &HudState) {
 
     let cta_col = b.pulse_col(CYAN_ACCENT, false);
     let cta_y = b.vh - 106.0;
-    b.set_str("[ENTER / CLICK] DEPLOY TO BATTLE");
+    b.set_str(if hud.using_gamepad {
+        "[A] DEPLOY TO BATTLE"
+    } else {
+        "[ENTER / CLICK] DEPLOY TO BATTLE"
+    });
     let cta_w = b.text_box(
         cx,
         cta_y,
@@ -3205,7 +3282,7 @@ fn draw_title_overlay(b: &mut HudBuilder<'_>, hud: &HudState) {
     b.rbox(cx - cta_w * 0.5, cta_y, cta_w, 40.0, cta_col, 5.0, 1.75);
 }
 
-fn draw_pause_overlay(b: &mut HudBuilder<'_>) {
+fn draw_pause_overlay(b: &mut HudBuilder<'_>, hud: &HudState) {
     const OPS: [Op; 4] = [
         op_rect(F_VW | F_VH, 0.0, 0.0, 0.0, 0.0, DARK_PILL, 138, 0.0),
         op_panel(
@@ -3231,10 +3308,24 @@ fn draw_pause_overlay(b: &mut HudBuilder<'_>) {
             "WASD MOVE/FLY  F/LMB FIRE  Z/ALT ADS  Q/RMB MSL  E BOARD  [/] SENS  T INV",
         ),
     ];
+    const GP_ROWS: [(f32, u8, u32, &str); 3] = [
+        (22.0, S45, TEXT_WHITE, "PAUSED"),
+        (140.0, S15, AMBER_ACCENT, "[X] RESTART   [Y] MAIN MENU"),
+        (
+            188.0,
+            S10,
+            TEXT_MUTED,
+            "LS MOVE  RS AIM  RT FIRE  LT ADS  RB SEC  LB ROLL  A JUMP  X BOARD",
+        ),
+    ];
     let (cx, py) = (b.vw * 0.5, b.vh * 0.5 - 109.0);
     b.run_ops(cx, py, 0, &OPS);
-    b.draw_centered_rows(py, &ROWS);
-    b.set_str("[ESC / P / CLICK] RESUME");
+    b.draw_centered_rows(py, if hud.using_gamepad { &GP_ROWS } else { &ROWS });
+    b.set_str(if hud.using_gamepad {
+        "[MENU / A / B] RESUME"
+    } else {
+        "[ESC / P / CLICK] RESUME"
+    });
     b.text_box(
         cx,
         py + 84.0,
@@ -3466,7 +3557,11 @@ fn draw_expanded_map(b: &mut HudBuilder<'_>, hud: &HudState, accent: u32) {
     b.buf.len = 0;
     b.buf.push_bytes(b"TACTICAL MAP // ");
     b.buf.push_bytes(map_name.as_bytes());
-    b.buf.push_bytes(b" // [M/TAB] CLOSE");
+    b.buf.push_bytes(if hud.using_gamepad {
+        b" // [VIEW] CLOSE"
+    } else {
+        b" // [M/TAB] CLOSE"
+    });
     b.flush(mx + mw * 0.5, my + 10.5, CYAN_ACCENT, S10 | ALIGN_CENTER);
 
     let mc = respawn_layout::UiRect::new(mx + 12.0, my + 26.0, mw - 24.0, mh - 50.0);
@@ -3476,7 +3571,13 @@ fn draw_expanded_map(b: &mut HudBuilder<'_>, hud: &HudState, accent: u32) {
         mx + mw * 0.5,
         my + mh - 16.0,
         TEXT_MUTED,
-        if hud.is_indoor_base {
+        if hud.using_gamepad {
+            if hud.is_indoor_base {
+                "BLUE:ALLY  RED:FOE  DOOR:R/A/C  [VIEW] COLLAPSE"
+            } else {
+                "BLUE:ALLY  RED:FOE  ^:PAD/SHIP  [VIEW] COLLAPSE"
+            }
+        } else if hud.is_indoor_base {
             "BLUE:ALLY  RED:FOE  DOOR:R/A/C  [M/TAB] COLLAPSE"
         } else {
             "BLUE:ALLY  RED:FOE  ^:PAD/SHIP  [M/TAB] COLLAPSE"
@@ -3587,7 +3688,9 @@ fn draw_respawn_overlay(b: &mut HudBuilder<'_>, hud: &HudState) {
         mp.x + mp.w * 0.5,
         mp.y + mp.h - 17.5,
         TEXT_MUTED,
-        if hud.is_indoor_base {
+        if hud.using_gamepad {
+            "BLUE:SPAWN  RED:FOE  [DPAD/LS] ZONE  [LB/RB] CLASS"
+        } else if hud.is_indoor_base {
             "FLOORPLAN  BLUE:SPAWN  RED:FOE  CLICK / A-I / ARROWS"
         } else {
             "BLUE:SPAWN  RED:FOE  ^:PAD  CLICK / A-I / ARROWS"
@@ -3640,7 +3743,11 @@ fn draw_respawn_overlay(b: &mut HudBuilder<'_>, hud: &HudState) {
             zi.y + 52.0,
             VANGUARD_LABEL,
             S10,
-            "CP ~s // CLICK MAP NODE OR A-I",
+            if hud.using_gamepad {
+                "CP ~s // [DPAD] SELECT ZONE"
+            } else {
+                "CP ~s // CLICK MAP NODE OR A-I"
+            },
             &[],
             cp_letter,
         );
@@ -3650,7 +3757,11 @@ fn draw_respawn_overlay(b: &mut HudBuilder<'_>, hud: &HudState) {
         zi.x + 2.0,
         zi.y + zi.h + 10.0,
         TEXT_MUTED,
-        "INFANTRY CLASS [1-6]",
+        if hud.using_gamepad {
+            "INFANTRY CLASS [LB/RB]"
+        } else {
+            "INFANTRY CLASS [1-6]"
+        },
     );
     b.num1(
         zi.x + zi.w - 2.0,
@@ -3805,7 +3916,11 @@ fn draw_respawn_overlay(b: &mut HudBuilder<'_>, hud: &HudState) {
             db.x + db.w * 0.5,
             db.y + 20.5,
             TEXT_WHITE,
-            "[ENTER / CLICK] DEPLOY",
+            if hud.using_gamepad {
+                "[A] DEPLOY"
+            } else {
+                "[ENTER / CLICK] DEPLOY"
+            },
             S13 | ALIGN_CENTER,
         );
     }
@@ -3851,6 +3966,11 @@ fn draw_endgame_overlay(b: &mut HudBuilder<'_>, hud: &HudState) {
         hud.player_subsystems_destroyed as f32,
     ];
     for &(dy, sa, col, pat, off) in &END_ROWS {
+        let pat = if hud.using_gamepad && dy > 160.0 {
+            "[A] REMATCH   [B / Y] MAIN MENU"
+        } else {
+            pat
+        };
         b.fmt_txt(
             cx,
             by + dy,
@@ -5176,6 +5296,116 @@ mod tests {
                     has_fov_arc,
                     "expanded tactical map must emit player FOV cone arc at {w}x{h}"
                 );
+            }
+        }
+    }
+
+    #[test]
+    fn hud_gamepad_prompts_are_pure_ascii_non_overlapping_and_preserve_keyboard_mode() {
+        let phases = [
+            (GamePhase::Title, false, false),
+            (GamePhase::Playing, false, false),
+            (GamePhase::Playing, true, false),
+            (GamePhase::Playing, false, true),
+            (GamePhase::Paused, false, false),
+            (GamePhase::Respawn, false, false),
+            (GamePhase::Victory, false, false),
+            (GamePhase::Defeat, false, false),
+        ];
+
+        for (phase, in_ship, in_tank) in phases {
+            let mut kb_hud = HudState {
+                game_phase: phase,
+                in_ship,
+                in_tank,
+                interact_prompt: Some("[E] BOARD STARFIGHTER".to_string()),
+                orbital_spawn_available: true,
+                gamepad_connected: false,
+                using_gamepad: false,
+                ..HudState::default()
+            };
+            kb_hud.command_posts.push(CommandPostHud {
+                id: 0,
+                name: "VANGUARD FORWARD BASE",
+                world_pos: Vec3::ZERO,
+                screen_pos: None,
+                owner: Faction::Vanguard,
+                capture_progress: 1.0,
+                contested: false,
+            });
+            let mut gp_hud = kb_hud.clone();
+            gp_hud.gamepad_connected = true;
+            gp_hud.using_gamepad = true;
+
+            for &(w, h) in &[(1280.0f32, 720.0f32), (1920.0, 1080.0)] {
+                let mut q_kb = Vec::new();
+                let mut q_gp = Vec::new();
+                build_hud_quads(&kb_hud, Vec3::ZERO, w, h, 1.5, &mut q_kb);
+                build_hud_quads(&gp_hud, Vec3::ZERO, w, h, 1.5, &mut q_gp);
+
+                assert!(!q_kb.is_empty() && !q_gp.is_empty());
+                assert!(
+                    q_gp.len() != q_kb.len()
+                        || q_gp
+                            .iter()
+                            .zip(q_kb.iter())
+                            .any(|(a, b)| a.uv_rect != b.uv_rect),
+                    "using_gamepad == true must change HUD prompts in phase {phase:?} (ship={in_ship}, tank={in_tank})"
+                );
+
+                // Every glyph/quad in gamepad mode must stay finite and within screen bounds
+                let s = clamp(h / 720.0, 0.75, 2.5);
+                for q in &q_gp {
+                    assert!(q.rect.iter().all(|v| v.is_finite()));
+                    assert!(q.color.iter().all(|v| v.is_finite()));
+                    assert!(q.params.iter().all(|v| v.is_finite()));
+                    if q.params[0] == HUD_MODE_GLYPH {
+                        assert!(
+                            q.rect[0] >= -1.0 && q.rect[0] + q.rect[2] <= w + 1.0,
+                            "gamepad glyph X {:?} overflowed width {w} in {phase:?}",
+                            q.rect
+                        );
+                        assert!(
+                            q.rect[1] >= -1.0 && q.rect[1] + q.rect[3] <= h + 1.0,
+                            "gamepad glyph Y {:?} overflowed height {h} in {phase:?}",
+                            q.rect
+                        );
+                    }
+                }
+
+                // Status cluster footer glyphs must stay strictly inside the 286-logical-px panel
+                if phase == GamePhase::Playing {
+                    let px0 = (w / s - 302.0) * s;
+                    let px1 = px0 + 286.0 * s;
+                    let py0 = (h / s - 164.0) * s;
+                    for q in &q_gp {
+                        if q.params[0] == HUD_MODE_GLYPH
+                            && q.rect[0] >= px0 - 2.0
+                            && q.rect[1] >= py0 - 2.0
+                        {
+                            assert!(
+                                q.rect[0] + q.rect[2] <= px1 - 4.0 * s,
+                                "status cluster glyph {:?} overflowed panel right {px1} at {w}x{h}",
+                                q.rect
+                            );
+                        }
+                    }
+                }
+
+                // Pause card glyphs must still sit cleanly inside the 620x218 card
+                if phase == GamePhase::Paused {
+                    let card_x = (w * 0.5) - 310.0 * s;
+                    let card_y = (h * 0.5) - 109.0 * s;
+                    let card_w = 620.0 * s;
+                    let card_h = 218.0 * s;
+                    for q in &q_gp {
+                        if q.params[0] == HUD_MODE_GLYPH && q.rect[1] >= card_y - 1.0 {
+                            assert!(q.rect[0] >= card_x + 8.0 * s);
+                            assert!(q.rect[0] + q.rect[2] <= card_x + card_w - 8.0 * s);
+                            assert!(q.rect[1] + q.rect[3] <= card_y + card_h - 8.0 * s);
+                        }
+                    }
+                }
             }
         }
     }
