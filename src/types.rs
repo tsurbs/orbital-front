@@ -113,6 +113,72 @@ impl InfantryClass {
     }
 }
 
+/// Per-class primary weapon slot (`PrimaryA` = default signature weapon, `PrimaryB` = alternate).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum WeaponVariant {
+    #[default]
+    PrimaryA = 0,
+    PrimaryB = 1,
+}
+
+impl WeaponVariant {
+    #[inline]
+    pub const fn index(self) -> usize {
+        self as usize
+    }
+
+    #[inline]
+    pub const fn toggle(self) -> Self {
+        match self {
+            Self::PrimaryA => Self::PrimaryB,
+            Self::PrimaryB => Self::PrimaryA,
+        }
+    }
+}
+
+/// Live in-match weapon mastery award tier (`MK I` -> `MK II` -> `MK III ELITE`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
+pub enum AwardTier {
+    #[default]
+    Mk1 = 0,
+    Mk2 = 1,
+    Mk3 = 2,
+}
+
+impl AwardTier {
+    pub const MK2_THRESHOLD: u32 = 250;
+    pub const MK3_THRESHOLD: u32 = 600;
+
+    #[inline]
+    pub const fn from_mastery(pts: u32) -> Self {
+        if pts >= Self::MK3_THRESHOLD {
+            Self::Mk3
+        } else if pts >= Self::MK2_THRESHOLD {
+            Self::Mk2
+        } else {
+            Self::Mk1
+        }
+    }
+
+    #[inline]
+    pub const fn from_u8(v: u8) -> Self {
+        match v {
+            2.. => Self::Mk3,
+            1 => Self::Mk2,
+            _ => Self::Mk1,
+        }
+    }
+
+    #[inline]
+    pub const fn badge(self) -> &'static str {
+        match self {
+            Self::Mk1 => "MK I",
+            Self::Mk2 => "MK II",
+            Self::Mk3 => "MK III",
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub enum AltitudeRegime {
     #[default]
@@ -458,7 +524,7 @@ pub struct MinimapBox {
 
 /// Shared pure-math logical layout and pixel-accurate hit-testing for `GamePhase::Respawn`.
 pub mod respawn_layout {
-    use super::ORBITAL_SPAWN_ID;
+    use super::{ORBITAL_SPAWN_ID, WeaponVariant};
     use crate::math::{Vec2, clamp};
 
     #[derive(Debug, Clone, Copy, PartialEq)]
@@ -495,6 +561,9 @@ pub mod respawn_layout {
         pub orbital_badge: UiRect,
         pub zone_info: UiRect,
         pub class_cards: [UiRect; 6],
+        pub weapon_strip: UiRect,
+        pub weapon_btn_a: UiRect,
+        pub weapon_btn_b: UiRect,
         pub deploy_btn: UiRect,
     }
 
@@ -519,18 +588,22 @@ pub mod respawn_layout {
 
             let rx = mx + 450.0;
             let rw = 294.0;
-            let zone_info = UiRect::new(rx, col_y, rw, 74.0);
-            let card_y0 = col_y + 98.0;
+            let zone_info = UiRect::new(rx, col_y, rw, 68.0);
+            let card_y0 = col_y + 88.0;
             let cw = 143.0;
-            let ch = 78.0;
+            let ch = 72.0;
             let gx = 8.0;
-            let gy = 8.0;
+            let gy = 6.0;
             let class_cards = core::array::from_fn(|i| {
                 let col = (i % 2) as f32;
                 let row = (i / 2) as f32;
                 UiRect::new(rx + col * (cw + gx), card_y0 + row * (ch + gy), cw, ch)
             });
-            let deploy_btn = UiRect::new(rx, col_y + 362.0, rw, 48.0);
+            let weapon_strip = UiRect::new(rx, col_y + 322.0, rw, 36.0);
+            let bw = 144.0;
+            let weapon_btn_a = UiRect::new(rx, weapon_strip.y + 14.0, bw, 22.0);
+            let weapon_btn_b = UiRect::new(rx + bw + 6.0, weapon_strip.y + 14.0, bw, 22.0);
+            let deploy_btn = UiRect::new(rx, col_y + 364.0, rw, 46.0);
 
             Self {
                 scale,
@@ -540,6 +613,9 @@ pub mod respawn_layout {
                 orbital_badge,
                 zone_info,
                 class_cards,
+                weapon_strip,
+                weapon_btn_a,
+                weapon_btn_b,
                 deploy_btn,
             }
         }
@@ -610,6 +686,18 @@ pub mod respawn_layout {
                 }
             }
             None
+        }
+
+        /// Hit-tests `mp_logical` against the 2-primary weapon selector strip buttons.
+        #[inline]
+        pub fn hit_test_weapon(&self, mp_logical: Vec2) -> Option<WeaponVariant> {
+            if self.weapon_btn_a.contains(mp_logical) {
+                Some(WeaponVariant::PrimaryA)
+            } else if self.weapon_btn_b.contains(mp_logical) {
+                Some(WeaponVariant::PrimaryB)
+            } else {
+                None
+            }
         }
 
         /// Hit-tests `mp_logical` against the bottom `[DEPLOY]` button.
@@ -900,6 +988,7 @@ pub enum AlertSeverity {
     Info,
     Warning,
     Critical,
+    Award,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -1043,6 +1132,15 @@ pub struct HudState {
     pub minimap_boxes: Vec<MinimapBox>,
     pub map_buildings: Vec<FloorplanRect>,
     pub hangar_mouths: [Option<(Vec2, Vec2, Faction)>; 2],
+    // Multi-Dimensional Weapon Arsenal & Live Award Upgrades (PRD 033)
+    pub weapon_variant: WeaponVariant,
+    pub weapon_name: &'static str,
+    pub weapon_tier: AwardTier,
+    pub weapon_mastery_pts: u32,
+    pub weapon_charge: f32,
+    pub weapon_charge_is_spool: bool,
+    pub class_weapon_variants: [WeaponVariant; 6],
+    pub class_mastery: [u32; 6],
 }
 
 impl Default for HudState {
@@ -1154,6 +1252,14 @@ impl Default for HudState {
             minimap_boxes: Vec::new(),
             map_buildings: Vec::new(),
             hangar_mouths: [None, None],
+            weapon_variant: WeaponVariant::PrimaryA,
+            weapon_name: "PULSE RIFLE",
+            weapon_tier: AwardTier::Mk1,
+            weapon_mastery_pts: 0,
+            weapon_charge: 0.0,
+            weapon_charge_is_spool: false,
+            class_weapon_variants: [WeaponVariant::PrimaryA; 6],
+            class_mastery: [0; 6],
         }
     }
 }
@@ -1438,6 +1544,8 @@ pub enum SoundEvent {
     Defeat,
     Thunder,
     BlastDoor,
+    ScatterFire,
+    WeaponSpool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -1690,6 +1798,14 @@ mod tests {
                 let mp = layout.to_logical(rect.center() * layout.scale);
                 assert_eq!(layout.hit_test_class(mp), Some(i));
             }
+            assert!(layout.class_cards[5].y + layout.class_cards[5].h < layout.weapon_strip.y);
+            assert!(layout.weapon_strip.y + layout.weapon_strip.h < layout.deploy_btn.y);
+            assert!(layout.weapon_btn_a.x + layout.weapon_btn_a.w < layout.weapon_btn_b.x);
+            let wa_mp = layout.to_logical(layout.weapon_btn_a.center() * layout.scale);
+            let wb_mp = layout.to_logical(layout.weapon_btn_b.center() * layout.scale);
+            assert_eq!(layout.hit_test_weapon(wa_mp), Some(WeaponVariant::PrimaryA));
+            assert_eq!(layout.hit_test_weapon(wb_mp), Some(WeaponVariant::PrimaryB));
+
             let dep_mp = layout.to_logical(layout.deploy_btn.center() * layout.scale);
             assert!(layout.hit_test_deploy(dep_mp));
         }
