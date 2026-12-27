@@ -306,6 +306,7 @@ impl AiController {
 
                 spawned_projectiles.push(Projectile {
                     position: muzzle,
+                    origin: muzzle,
                     velocity: fire_dir * bolt_speed,
                     faction,
                     kind,
@@ -450,6 +451,7 @@ impl AiController {
                     };
                     spawned.push(Projectile {
                         position: muzzle,
+                        origin: muzzle,
                         velocity: fire_dir * 260.0,
                         faction,
                         kind: ProjectileKind::TankShell,
@@ -732,6 +734,7 @@ impl AiController {
                         let bolt_dir = (aim_pt - muzzle).normalize_or_zero();
                         spawned.push(Projectile {
                             position: muzzle,
+                            origin: muzzle,
                             velocity: bolt_dir * 540.0,
                             faction,
                             kind: ProjectileKind::FighterLaser,
@@ -752,8 +755,10 @@ impl AiController {
                         && world.starfighters[idx].missile_cooldown <= 0.0
                         && self.rng.next_bool(0.18)
                     {
+                        let mpos = new_pos + new_fwd * 5.0 - new_rot.up() * 1.2;
                         spawned.push(Projectile {
-                            position: new_pos + new_fwd * 5.0 - new_rot.up() * 1.2,
+                            position: mpos,
+                            origin: mpos,
                             velocity: new_fwd * 240.0,
                             faction,
                             kind: ProjectileKind::Missile,
@@ -857,6 +862,7 @@ impl AiController {
 
                     spawned.push(Projectile {
                         position: origin,
+                        origin,
                         velocity: dir * speed,
                         faction,
                         kind: ProjectileKind::Turbolaser,
@@ -904,6 +910,7 @@ impl AiController {
                     };
                     spawned.push(Projectile {
                         position: origin,
+                        origin,
                         velocity: dir * 480.0,
                         faction,
                         kind: ProjectileKind::Turbolaser,

@@ -23,6 +23,7 @@ pub struct FlightControlParams {
     pub look_sensitivity: f32,
     pub invert_pitch: bool,
     pub has_precise_scroll: bool,
+    pub engineer_pilot: bool,
 }
 
 /// Attempts to board a nearby friendly/neutral parked starfighter (`E`).
@@ -208,6 +209,12 @@ pub fn step_player_starfighter(
         && world.capital_ships[ci].faction == world.starfighters[ship_idx].faction
     {
         world.starfighters[ship_idx].repair(42.0 * dt);
+    }
+    // Classic Battlefront II Engineer Pilot perk: passive starfighter auto-repair (+10 HP/s hull)
+    if ctrl.engineer_pilot {
+        let s = &mut world.starfighters[ship_idx];
+        s.health = (s.health + 10.0 * dt).min(s.max_health);
+        s.shield = (s.shield + 6.0 * dt).min(s.max_shield);
     }
 
     let (agl, ship_pos_pre, ship_fwd_pre, ship_yaw_pre, ship_pitch_pre, ship_fac, ship_lock_pre) = {
@@ -488,7 +495,7 @@ pub fn step_player_starfighter(
         // Secondary lock-on missiles (RMB or clickless Q/G)
         if input.secondary_missile_pressed() && ship.missile_cooldown <= 0.0 {
             fire_missile = true;
-            ship.missile_cooldown = 2.4;
+            ship.missile_cooldown = 3.0;
             locked_target_for_missile = ship.locked_target;
         }
     }
@@ -568,7 +575,7 @@ fn spawn_ship_proj(
     let (kind, damage, splash_radius, ttl, scale) = if is_missile {
         (
             ProjectileKind::Missile,
-            135.0,
+            180.0,
             16.0,
             4.5,
             Vec3::new(1.35, 1.35, 2.6),
@@ -584,6 +591,7 @@ fn spawn_ship_proj(
     };
     world.spawn_projectile(Projectile {
         position,
+        origin: position,
         velocity,
         faction,
         kind,
@@ -792,11 +800,15 @@ fn update_target_lock(dt: f32, world: &mut World, ship_idx: usize) {
         .and_then(|(_, _, l)| l);
     let ship = &mut world.starfighters[ship_idx];
     if let Some(target) = found {
+        let lock_duration = match target {
+            LockTarget::CruiserSubsystem(_, _) => 0.65,
+            _ => 0.85,
+        };
         if ship.locked_target == Some(target) {
-            ship.missile_lock = (ship.missile_lock + dt * 1.25).min(1.0);
+            ship.missile_lock = (ship.missile_lock + dt / lock_duration).min(1.0);
         } else {
             ship.locked_target = Some(target);
-            ship.missile_lock = 0.22;
+            ship.missile_lock = (dt / lock_duration).min(1.0);
         }
     } else {
         ship.locked_target = None;

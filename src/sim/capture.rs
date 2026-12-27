@@ -899,6 +899,7 @@ fn spawn_fx_bolt(sim: &mut Simulation, position: Vec3, velocity: Vec3, is_van: b
     let (kind, scale, cols) = STYLES[style as usize];
     sim.world.spawn_projectile(Projectile {
         position,
+        origin: position,
         velocity,
         faction: if is_van {
             Faction::Vanguard

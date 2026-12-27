@@ -430,6 +430,7 @@ impl Simulation {
                         look_sensitivity: self.look_sensitivity,
                         invert_pitch: self.invert_flight_pitch,
                         has_precise_scroll: input.has_precise_scroll,
+                        engineer_pilot: self.selected_class == InfantryClass::Engineer,
                     };
                     self.interact_prompt = step_player_starfighter(
                         dt,
@@ -767,10 +768,10 @@ impl Simulation {
             }
 
             const CLASS_CD: [(f32, f32, f32); 4] = [
-                (0.14, 0.075, 4.5),
-                (0.09, 0.055, 5.5),
-                (0.48, 0.24, 5.0),
-                (0.24, 0.11, 3.5),
+                (0.14, 0.072, 4.5),
+                (0.095, 0.042, 5.5),
+                (0.44, 0.20, 5.0),
+                (0.36, 0.13, 3.5),
             ];
             let (cd, heat, sec_cd) = CLASS_CD[p.class as usize];
             // Primary weapon fire (LMB or clickless F)
@@ -881,14 +882,19 @@ impl Simulation {
                 let muzzle = p.eye_pos() + right_h * 0.24 + aim * 0.7;
                 (p.class, p.faction, aim, right_h, muzzle)
             };
-            // Subtle 2.4-deg bolt magnetism toward enemy chest center within 140m (zero camera snap!)
-            let aim = if let Some((tpos, align)) = assist_target
+            // Subtle 2.4-deg bolt magnetism toward enemy center within 140m (preserves precision headshots!)
+            let aim = if class != InfantryClass::Marksman
+                && let Some((tpos, align)) = assist_target
                 && align > 0.9991
                 && muzzle.distance(tpos) <= 140.0
             {
-                base_aim
-                    .lerp((tpos - muzzle).normalize_or_zero(), 0.72)
-                    .normalize_or_zero()
+                let to_t = (tpos - muzzle).normalize_or_zero();
+                let desired = if base_aim.y > to_t.y {
+                    Vec3::new(to_t.x, base_aim.y, to_t.z).normalize_or_zero()
+                } else {
+                    to_t
+                };
+                base_aim.lerp(desired, 0.72).normalize_or_zero()
             } else {
                 base_aim
             };
@@ -899,13 +905,31 @@ impl Simulation {
             self.cam_rig.recoil_pitch = (self.cam_rig.recoil_pitch + recoil_kick).min(0.085);
 
             let spec = &PLAYER_WEAPONS[class as usize];
-            let offsets: &[f32] = if class == InfantryClass::Engineer {
-                &[-0.025, 0.0, 0.025]
+            let up_aim = right_h.cross(aim).normalize_or_zero();
+            if class == InfantryClass::Engineer {
+                const STAR: [(f32, f32); 5] = [
+                    (0.0, 0.0),
+                    (-0.032, 0.0),
+                    (0.032, 0.0),
+                    (0.0, 0.032),
+                    (0.0, -0.032),
+                ];
+                for &(ox, oy) in &STAR {
+                    let d = (aim + right_h * ox + up_aim * oy).normalize_or_zero();
+                    spawn_weapon_proj(&mut self.world, muzzle, d * spec.speed, faction, spec);
+                }
             } else {
-                &[0.0]
-            };
-            for &off in offsets {
-                let d = (aim + right_h * off).normalize_or_zero();
+                let d = if class == InfantryClass::Heavy {
+                    let h = self.time.to_bits().wrapping_mul(0x9E37_79B9)
+                        ^ (self.world.projectiles.len() as u32).wrapping_mul(0x85EB_CA6B);
+                    let u1 = ((h & 0xFFFF) as f32) * (2.0 / 65535.0) - 1.0;
+                    let u2 = (((h >> 16) & 0xFFFF) as f32) * (2.0 / 65535.0) - 1.0;
+                    let spread = lerp(0.030, 0.015, self.ads_factor)
+                        * clamp(0.35 + self.fire_bloom * 0.65, 0.35, 1.0);
+                    (aim + right_h * (u1 * spread) + up_aim * (u2 * spread)).normalize_or_zero()
+                } else {
+                    aim
+                };
                 spawn_weapon_proj(&mut self.world, muzzle, d * spec.speed, faction, spec);
             }
             sounds.push(spec.sound);
@@ -920,12 +944,17 @@ impl Simulation {
             if class == InfantryClass::Engineer {
                 for ship in &mut self.world.starfighters {
                     if ship.alive && ship.faction == faction && ship.position.distance(pos) < 32.0 {
-                        ship.repair(100.0);
+                        ship.repair(130.0);
+                    }
+                }
+                for tank in &mut self.world.hover_tanks {
+                    if tank.alive && tank.faction == faction && tank.position.distance(pos) < 32.0 {
+                        tank.repair(130.0);
                     }
                 }
                 for t in &mut self.world.troopers {
                     if t.alive && t.faction == faction && t.position.distance(pos) < 20.0 {
-                        t.health = (t.health + 45.0).min(t.max_health);
+                        t.health = (t.health + 55.0).min(t.max_health);
                         t.shield = t.max_shield;
                     }
                 }
@@ -941,6 +970,7 @@ impl Simulation {
                     let pm = self.world.player_mut();
                     pm.shield = pm.max_shield;
                     pm.weapon_heat = 0.0;
+                    pm.overheated = false;
                 }
                 let spec = &PLAYER_WEAPONS[4 + class as usize];
                 let vel = aim * spec.speed
@@ -1972,8 +2002,20 @@ impl Simulation {
                 contested: cp.contested,
             });
         }
-        hud.dominion_ticket_bleed = van_posts >= 3 && van_posts > dom_posts;
-        hud.vanguard_ticket_bleed = dom_posts >= 3 && dom_posts > van_posts;
+        let van_bridge_down = self
+            .world
+            .capital_ships
+            .first()
+            .is_some_and(|c| !c.bridge_alive());
+        let dom_bridge_down = self
+            .world
+            .capital_ships
+            .get(1)
+            .is_some_and(|c| !c.bridge_alive());
+        let van_maj = van_posts >= 3 && van_posts > dom_posts;
+        let dom_maj = dom_posts >= 3 && dom_posts > van_posts;
+        hud.dominion_ticket_bleed = van_maj || (!dom_maj && dom_bridge_down && !van_bridge_down);
+        hud.vanguard_ticket_bleed = dom_maj || (!van_maj && van_bridge_down && !dom_bridge_down);
 
         // Capital Cruiser HUD & projected subsystem markers
         if let Some(van) = self.world.capital_ships.first() {
@@ -2413,7 +2455,7 @@ struct WeaponSpec {
 const PLAYER_WEAPONS: [WeaponSpec; 7] = [
     WeaponSpec {
         kind: ProjectileKind::InfantryBlaster,
-        speed: 260.0,
+        speed: 265.0,
         dmg: 28.0,
         splash: 0.0,
         ttl: 1.8,
@@ -2423,8 +2465,8 @@ const PLAYER_WEAPONS: [WeaponSpec; 7] = [
     },
     WeaponSpec {
         kind: ProjectileKind::HeavyBolt,
-        speed: 235.0,
-        dmg: 22.0,
+        speed: 240.0,
+        dmg: 19.0,
         splash: 0.0,
         ttl: 1.8,
         scale: [0.82, 0.82, 1.55],
@@ -2433,8 +2475,8 @@ const PLAYER_WEAPONS: [WeaponSpec; 7] = [
     },
     WeaponSpec {
         kind: ProjectileKind::SniperBolt,
-        speed: 440.0,
-        dmg: 78.0,
+        speed: 520.0,
+        dmg: 85.0,
         splash: 0.0,
         ttl: 2.2,
         scale: [0.65, 0.65, 2.8],
@@ -2442,19 +2484,19 @@ const PLAYER_WEAPONS: [WeaponSpec; 7] = [
         sound: SoundEvent::SniperFire,
     },
     WeaponSpec {
-        kind: ProjectileKind::InfantryBlaster,
-        speed: 210.0,
+        kind: ProjectileKind::ScatterPellet,
+        speed: 215.0,
         dmg: 20.0,
         splash: 0.0,
-        ttl: 1.5,
-        scale: [0.70, 0.70, 1.25],
+        ttl: 1.2,
+        scale: [0.64, 0.64, 1.15],
         color: [0.32, 0.94, 1.0, 1.0],
         sound: SoundEvent::BlasterFire,
     },
     WeaponSpec {
         kind: ProjectileKind::Grenade,
         speed: 36.0,
-        dmg: 115.0,
+        dmg: 120.0,
         splash: 10.5,
         ttl: 1.8,
         scale: [0.6, 0.6, 0.6],
@@ -2463,7 +2505,7 @@ const PLAYER_WEAPONS: [WeaponSpec; 7] = [
     },
     WeaponSpec {
         kind: ProjectileKind::Rocket,
-        speed: 165.0,
+        speed: 195.0,
         dmg: 165.0,
         splash: 11.0,
         ttl: 3.2,
@@ -2473,9 +2515,9 @@ const PLAYER_WEAPONS: [WeaponSpec; 7] = [
     },
     WeaponSpec {
         kind: ProjectileKind::SniperBolt,
-        speed: 520.0,
-        dmg: 135.0,
-        splash: 2.5,
+        speed: 540.0,
+        dmg: 140.0,
+        splash: 0.0,
         ttl: 2.4,
         scale: [0.9, 0.9, 3.6],
         color: [0.45, 1.0, 0.92, 1.0],
@@ -2493,6 +2535,7 @@ fn spawn_weapon_proj(
 ) {
     world.spawn_projectile(Projectile {
         position,
+        origin: position,
         velocity,
         faction,
         kind: s.kind,
@@ -3315,6 +3358,7 @@ mod tests {
         for _ in 0..4 {
             sim.world.spawn_projectile(Projectile {
                 position: target_pos + Vec3::new(0.0, 0.0, -6.0),
+                origin: target_pos + Vec3::new(0.0, 0.0, -6.0),
                 velocity: Vec3::new(0.0, 0.0, 360.0),
                 faction: Faction::Vanguard,
                 kind: ProjectileKind::Missile,
@@ -3675,6 +3719,7 @@ mod tests {
         // Spawn Dominion bolt coming from the East (+X) flying West (-X) into player's chest
         sim.world.spawn_projectile(Projectile {
             position: Vec3::new(px + 2.0, py + 1.05, pz),
+            origin: Vec3::new(px + 2.0, py + 1.05, pz),
             velocity: Vec3::new(-220.0, 0.0, 0.0),
             faction: Faction::Dominion,
             kind: ProjectileKind::InfantryBlaster,
@@ -3732,6 +3777,7 @@ mod tests {
             .position;
         sim.world.spawn_projectile(Projectile {
             position: enemy_pos + Vec3::new(0.0, 1.05, -2.0),
+            origin: enemy_pos + Vec3::new(0.0, 1.05, -2.0),
             velocity: Vec3::new(0.0, 0.0, 300.0),
             faction: Faction::Vanguard,
             kind: ProjectileKind::SniperBolt,
@@ -3749,6 +3795,7 @@ mod tests {
         let bridge_pos = sim.world.capital_ships[1].subsystem_world_pos(1);
         sim.world.spawn_projectile(Projectile {
             position: bridge_pos + Vec3::new(0.0, 0.0, -4.0),
+            origin: bridge_pos + Vec3::new(0.0, 0.0, -4.0),
             velocity: Vec3::new(0.0, 0.0, 400.0),
             faction: Faction::Vanguard,
             kind: ProjectileKind::FighterLaser,
@@ -3763,6 +3810,7 @@ mod tests {
         });
         sim.world.spawn_projectile(Projectile {
             position: bridge_pos + Vec3::new(0.0, 0.0, -8.0),
+            origin: bridge_pos + Vec3::new(0.0, 0.0, -8.0),
             velocity: Vec3::new(0.0, 0.0, 400.0),
             faction: Faction::Vanguard,
             kind: ProjectileKind::Missile,
