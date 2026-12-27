@@ -418,6 +418,14 @@ pub struct RespawnMapDot {
     pub kind: RadarBlipKind,
 }
 
+/// Normalized `[0..1] x [0..1]` procedural floorplan room/corridor footprint for the Respawn map.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct FloorplanMapRect {
+    pub min: Vec2,
+    pub max: Vec2,
+    pub kind: u8,
+}
+
 /// Shared pure-math logical layout and pixel-accurate hit-testing for `GamePhase::Respawn`.
 pub mod respawn_layout {
     use super::ORBITAL_SPAWN_ID;
@@ -821,6 +829,8 @@ pub struct HudState {
     pub respawn_cp_map_pos: [Vec2; 5],
     pub respawn_corridors: [(Vec2, Vec2); 6],
     pub respawn_dots: Vec<RespawnMapDot>,
+    pub respawn_floorplan: Vec<FloorplanMapRect>,
+    pub is_indoor_base: bool,
     pub hovered_spawn_id: Option<usize>,
     pub orbital_spawn_available: bool,
     pub weather_label: &'static str,
@@ -916,6 +926,8 @@ impl Default for HudState {
             respawn_cp_map_pos: [Vec2::ZERO; 5],
             respawn_corridors: [(Vec2::ZERO, Vec2::ZERO); 6],
             respawn_dots: Vec::new(),
+            respawn_floorplan: Vec::new(),
+            is_indoor_base: false,
             hovered_spawn_id: None,
             orbital_spawn_available: false,
             weather_label: "CLEAR SKIES",
@@ -1206,6 +1218,7 @@ pub enum SoundEvent {
     Victory,
     Defeat,
     Thunder,
+    BlastDoor,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]

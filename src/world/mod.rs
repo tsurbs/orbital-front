@@ -1,5 +1,6 @@
 pub mod architecture;
 pub mod entities;
+pub mod floorplan;
 pub mod weather;
 
 use crate::math::{Aabb, PI, Quat, Rng, TAU, Vec2, Vec3, clamp};
@@ -8,7 +9,8 @@ use crate::terrain_math::{AsteroidPattern, MapOverrides, MapSpec};
 use crate::types::{Faction, InfantryClass, MeshId};
 
 pub use architecture::{
-    ArchBox, ArchBoxKind, ArchitectureWorld, BuildingInstance, NavGraph, NavNode,
+    ArchBox, ArchBoxKind, ArchitectureWorld, BlastDoor, BlastDoorState, BuildingInstance,
+    FloorplanRect, HangarBaySpec, NavGraph, NavNode,
 };
 pub use entities::*;
 pub use weather::WeatherState;

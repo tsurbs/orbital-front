@@ -19,6 +19,225 @@ pub enum ArchBoxKind {
     FloorDeck = 1,
     /// Waist-high embrasure sill (`0..1.18m`): blocks movement, permits eye-level shots & LOS.
     WindowSlit = 2,
+    /// Infantry-only mag-con launch bay shield: blocks troopers on foot, permeable to Starfighters & fire.
+    HangarShield = 3,
+}
+
+/// Lifecycle state for a timed motorized dual-leaf Blast Door (PRD 025).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum BlastDoorState {
+    Closed = 0,
+    Opening = 1,
+    Open = 2,
+    Closing = 3,
+}
+
+pub const BLAST_DOOR_OPEN_SEC: f32 = 1.1;
+pub const BLAST_DOOR_HOLD_SEC: f32 = 3.5;
+pub const BLAST_DOOR_CLOSE_SEC: f32 = 1.1;
+pub const BLAST_DOOR_CLEAR_FRAC: f32 = 0.72;
+pub const BLAST_DOOR_TRIGGER_DIST: f32 = 8.0;
+pub const BLAST_DOOR_HOLD_DIST: f32 = 5.8;
+
+/// Animated dual-leaf sliding armored Blast Door with non-instant tactical timing.
+#[derive(Debug, Clone, Copy)]
+pub struct BlastDoor {
+    pub center: Vec3,
+    /// `true` = doorway wall runs along X (leaves slide left/right along X); `false` = along Z.
+    pub axis_x: bool,
+    pub opening_width: f32,
+    pub door_height: f32,
+    pub thickness: f32,
+    pub open_frac: f32,
+    pub hold_timer: f32,
+    pub state: BlastDoorState,
+}
+
+impl BlastDoor {
+    pub const fn new(
+        center: Vec3,
+        axis_x: bool,
+        opening_width: f32,
+        door_height: f32,
+        thickness: f32,
+    ) -> Self {
+        Self {
+            center,
+            axis_x,
+            opening_width,
+            door_height,
+            thickness,
+            open_frac: 0.0,
+            hold_timer: 0.0,
+            state: BlastDoorState::Closed,
+        }
+    }
+
+    #[inline]
+    pub fn is_passable(&self) -> bool {
+        self.open_frac >= BLAST_DOOR_CLEAR_FRAC
+    }
+
+    /// Triggers this door to begin opening (returns `true` if a new cycle just started).
+    #[inline]
+    pub fn trigger_open(&mut self) -> bool {
+        match self.state {
+            BlastDoorState::Closed | BlastDoorState::Closing => {
+                self.state = BlastDoorState::Opening;
+                self.hold_timer = BLAST_DOOR_HOLD_SEC;
+                true
+            }
+            BlastDoorState::Open => {
+                self.hold_timer = BLAST_DOOR_HOLD_SEC;
+                false
+            }
+            BlastDoorState::Opening => false,
+        }
+    }
+
+    /// Returns up to 2 live world-space solid AABB colliders for the sliding armored leaves.
+    /// While `open_frac < BLAST_DOOR_CLEAR_FRAC`, seals the full doorway against troopers & shots;
+    /// once `>= 0.72`, retracts smoothly into the left & right jambs.
+    #[inline]
+    pub fn solid_aabbs(&self) -> ([Aabb; 2], usize) {
+        let dummy = Aabb::new(Vec3::ZERO, Vec3::ZERO);
+        if self.open_frac >= 0.98 {
+            return ([dummy, dummy], 0);
+        }
+        let hw = self.opening_width * 0.5;
+        let ht = self.thickness * 0.5;
+        let y0 = self.center.y;
+        let y1 = self.center.y + self.door_height;
+        let make = |s0: f32, s1: f32| -> Aabb {
+            if self.axis_x {
+                Aabb::new(
+                    Vec3::new(self.center.x + s0, y0, self.center.z - ht),
+                    Vec3::new(self.center.x + s1, y1, self.center.z + ht),
+                )
+            } else {
+                Aabb::new(
+                    Vec3::new(self.center.x - ht, y0, self.center.z + s0),
+                    Vec3::new(self.center.x + ht, y1, self.center.z + s1),
+                )
+            }
+        };
+        if self.open_frac < BLAST_DOOR_CLEAR_FRAC {
+            ([make(-hw, hw), dummy], 1)
+        } else {
+            let clear_half = hw * self.open_frac;
+            if hw - clear_half <= 0.08 {
+                ([dummy, dummy], 0)
+            } else {
+                ([make(-hw, -clear_half), make(clear_half, hw)], 2)
+            }
+        }
+    }
+
+    /// Steps one fixed tick against nearby alive trooper positions.
+    /// Returns `Some(opening)` if a new opening or closing pneumatic cycle just began.
+    #[inline(never)]
+    pub fn step(&mut self, dt: f32, trooper_positions: &[Vec3]) -> Option<bool> {
+        let mut near_trigger = false;
+        let mut near_hold = false;
+        let trig_r2 = BLAST_DOOR_TRIGGER_DIST * BLAST_DOOR_TRIGGER_DIST;
+        let hold_r2 = BLAST_DOOR_HOLD_DIST * BLAST_DOOR_HOLD_DIST;
+        for &tp in trooper_positions {
+            if (tp.y - self.center.y).abs() > 8.0 {
+                continue;
+            }
+            let dx = tp.x - self.center.x;
+            let dz = tp.z - self.center.z;
+            let d2 = dx * dx + dz * dz;
+            if d2 <= hold_r2 {
+                near_hold = true;
+                near_trigger = true;
+                break;
+            } else if d2 <= trig_r2 {
+                near_trigger = true;
+            }
+        }
+
+        let mut started: Option<bool> = None;
+        match self.state {
+            BlastDoorState::Closed => {
+                self.open_frac = 0.0;
+                if near_trigger {
+                    self.state = BlastDoorState::Opening;
+                    self.hold_timer = BLAST_DOOR_HOLD_SEC;
+                    started = Some(true);
+                }
+            }
+            BlastDoorState::Opening => {
+                self.open_frac = (self.open_frac + dt / BLAST_DOOR_OPEN_SEC).min(1.0);
+                if self.open_frac >= 1.0 {
+                    self.state = BlastDoorState::Open;
+                    self.hold_timer = BLAST_DOOR_HOLD_SEC;
+                }
+            }
+            BlastDoorState::Open => {
+                self.open_frac = 1.0;
+                if near_trigger {
+                    self.hold_timer = BLAST_DOOR_HOLD_SEC;
+                } else {
+                    self.hold_timer -= dt;
+                    if self.hold_timer <= 0.0 {
+                        self.state = BlastDoorState::Closing;
+                        started = Some(false);
+                    }
+                }
+            }
+            BlastDoorState::Closing => {
+                if near_hold || near_trigger {
+                    // Anti-crush / anti-trap: reverse cleanly to Opening immediately!
+                    self.state = BlastDoorState::Opening;
+                    self.hold_timer = BLAST_DOOR_HOLD_SEC;
+                    started = Some(true);
+                } else {
+                    self.open_frac = (self.open_frac - dt / BLAST_DOOR_CLOSE_SEC).max(0.0);
+                    if self.open_frac <= 0.0 {
+                        self.state = BlastDoorState::Closed;
+                    }
+                }
+            }
+        }
+        started
+    }
+}
+
+/// Lightweight 2D floorplan room/corridor footprint for Tactical Respawn Map rendering.
+#[derive(Debug, Clone, Copy)]
+pub struct FloorplanRect {
+    pub min_x: f32,
+    pub min_z: f32,
+    pub max_x: f32,
+    pub max_z: f32,
+    pub kind: u8,
+}
+
+/// Metadata for a launchable Indoor Base Starfighter Hangar Bay (CP A / CP E).
+#[derive(Debug, Clone, Copy)]
+pub struct HangarBaySpec {
+    pub faction: Faction,
+    pub min: Vec3,
+    pub max: Vec3,
+    pub mouth_center: Vec3,
+    pub mouth_half_w: f32,
+    pub mouth_half_h: f32,
+    pub launch_dir: Vec3,
+    pub ship_spawn: Vec3,
+}
+
+impl HangarBaySpec {
+    #[inline]
+    pub fn contains(&self, p: Vec3) -> bool {
+        p.x >= self.min.x
+            && p.x <= self.max.x
+            && p.y >= self.min.y - 1.0
+            && p.y <= self.max.y + 1.0
+            && p.z >= self.min.z
+            && p.z <= self.max.z
+    }
 }
 
 /// Local-space axis-aligned box inside a rotated `BuildingInstance`.
@@ -71,6 +290,10 @@ impl NavGraph {
         Some(id)
     }
 
+    pub(crate) fn push_node_pub(&mut self, pos: Vec3, cp_id: Option<u8>, indoor: bool) -> Option<u8> {
+        self.push_node(pos, cp_id, indoor)
+    }
+
     fn push_edge(&mut self, a: u8, b: u8, weight_scale: f32) {
         if a == b {
             return;
@@ -80,6 +303,10 @@ impl NavGraph {
         };
         let d = na.pos.distance(nb.pos).max(1.0);
         self.edges.push((a, b, d * weight_scale));
+    }
+
+    pub(crate) fn push_edge_pub(&mut self, a: u8, b: u8, weight_scale: f32) {
+        self.push_edge(a, b, weight_scale);
     }
 
     /// Runs 5 reverse Dijkstra sweeps (one per Command Post) in `< 0.1 ms` at map generation.
@@ -207,6 +434,10 @@ pub struct ArchitectureWorld {
     pub visuals: Vec<RenderInstance>,
     pub lights: Vec<PointLight>,
     pub nav: NavGraph,
+    pub is_indoor_base: bool,
+    pub blast_doors: Vec<BlastDoor>,
+    pub floorplan_rects: Vec<FloorplanRect>,
+    pub hangar_bays: [Option<HangarBaySpec>; 2],
 }
 
 /// Exact slab ray-AABB test returning `(hit_t, outward_normal)` for `t in [0.0, max_t]`.
@@ -321,6 +552,12 @@ impl ArchitectureWorld {
                             continue;
                         }
                     }
+                    ArchBoxKind::HangarShield => {
+                        if is_vehicle || local.y + 0.18 >= bx.max.y || local.y + height <= bx.min.y
+                        {
+                            continue;
+                        }
+                    }
                 }
                 let cx = clamp(local.x, bx.min.x, bx.max.x);
                 let cz = clamp(local.z, bx.min.z, bx.max.z);
@@ -356,6 +593,40 @@ impl ArchitectureWorld {
                 let world_p = b.origin + b.rot.mul_vec3(local);
                 out.x = world_p.x;
                 out.z = world_p.z;
+            }
+        }
+        // Resolve against live closed/cycling Blast Doors
+        for door in &self.blast_doors {
+            let (aabbs, n) = door.solid_aabbs();
+            for ab in aabbs.iter().take(n) {
+                if out.y + 0.18 >= ab.max.y || out.y + height <= ab.min.y {
+                    continue;
+                }
+                let cx = clamp(out.x, ab.min.x, ab.max.x);
+                let cz = clamp(out.z, ab.min.z, ab.max.z);
+                let dx = out.x - cx;
+                let dz = out.z - cz;
+                let d2 = dx * dx + dz * dz;
+                if d2 < radius * radius {
+                    if d2 > 1e-6 {
+                        let d = d2.sqrt();
+                        let push = radius - d;
+                        out.x += (dx / d) * push;
+                        out.z += (dz / d) * push;
+                    } else if door.axis_x {
+                        out.z = if out.z < door.center.z {
+                            ab.min.z - radius
+                        } else {
+                            ab.max.z + radius
+                        };
+                    } else {
+                        out.x = if out.x < door.center.x {
+                            ab.min.x - radius
+                        } else {
+                            ab.max.x + radius
+                        };
+                    }
+                }
             }
         }
         out
@@ -511,7 +782,9 @@ impl ArchitectureWorld {
                 continue;
             };
             for bx in boxes {
-                if !include_window_sills && bx.kind == ArchBoxKind::WindowSlit {
+                if bx.kind == ArchBoxKind::HangarShield
+                    || (!include_window_sills && bx.kind == ArchBoxKind::WindowSlit)
+                {
                     continue;
                 }
                 if let Some((t, ln)) = ray_aabb_with_normal(bx.min, bx.max, lo, ld, best_t)
@@ -519,6 +792,19 @@ impl ArchitectureWorld {
                 {
                     best_t = t;
                     best_n = b.rot.mul_vec3(ln).normalize_or_zero();
+                    hit = true;
+                }
+            }
+        }
+        // Test live Blast Door leaves (blocks shots, grenades, LOS & camera while closed/cycling)
+        for door in &self.blast_doors {
+            let (aabbs, n) = door.solid_aabbs();
+            for ab in aabbs.iter().take(n) {
+                if let Some((t, wn)) = ray_aabb_with_normal(ab.min, ab.max, origin, dir, best_t)
+                    && t < best_t
+                {
+                    best_t = t;
+                    best_n = wn;
                     hit = true;
                 }
             }
@@ -557,6 +843,7 @@ impl ArchitectureWorld {
             };
             for bx in boxes {
                 if bx.kind == ArchBoxKind::FloorDeck
+                    || bx.kind == ArchBoxKind::HangarShield
                     || (!include_window_sills && bx.kind == ArchBoxKind::WindowSlit)
                 {
                     continue;
@@ -643,7 +930,7 @@ impl ArchitectureWorld {
         // minimizing `dist(pos, node) + graph_dist[node][target_cp]`.
         // Outdoor agents only anchor on outdoor road/doorway-threshold nodes (never jumping
         // straight to an interior node across a wall or doorway).
-        let indoors = self.is_indoors(pos);
+        let indoors = self.is_indoor_base || self.is_indoors(pos);
         let mut best_idx = usize::MAX;
         let mut best_cost = f32::INFINITY;
         for (i, nd) in self.nav.nodes.iter().enumerate() {
@@ -699,6 +986,71 @@ impl ArchitectureWorld {
     /// Returns `true` if `pos` is sheltered beneath an architectural roof deck.
     pub fn is_indoors(&self, pos: Vec3) -> bool {
         self.ceiling_limit_y(pos, 0.3).is_some()
+    }
+
+    /// Returns `Some(bay_idx)` if `pos` lies inside one of the Indoor Base Launch Hangar Bays.
+    pub fn indoor_hangar_containing(&self, pos: Vec3) -> Option<usize> {
+        for (i, bay) in self.hangar_bays.iter().enumerate() {
+            if bay.is_some_and(|b| b.contains(pos)) {
+                return Some(i);
+            }
+        }
+        None
+    }
+
+    /// Returns `true` if a closed or partially-open `BlastDoor` sits directly ahead of `pos`
+    /// along `dir` within `max_dist` (used by AI to hold/peek cleanly while the door cycles open).
+    #[inline(never)]
+    pub fn blocking_blast_door_ahead(&self, pos: Vec3, dir: Vec3, max_dist: f32) -> bool {
+        if self.blast_doors.is_empty() {
+            return false;
+        }
+        let d_xz = Vec2::new(dir.x, dir.z).normalize_or_zero();
+        if d_xz.length_sq() < 0.25 {
+            return false;
+        }
+        for door in &self.blast_doors {
+            if door.is_passable() {
+                continue;
+            }
+            let to = Vec2::new(door.center.x - pos.x, door.center.z - pos.z);
+            let dist = to.length();
+            if dist <= max_dist && dist > 0.25 {
+                let align = (to / dist).dot(d_xz);
+                if align >= 0.45 {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    /// Returns the index of the nearest closed/closing `BlastDoor` within `max_dist` of `pos`.
+    pub fn nearest_triggerable_door(&self, pos: Vec3, max_dist: f32) -> Option<usize> {
+        let mut best: Option<(usize, f32)> = None;
+        for (i, d) in self.blast_doors.iter().enumerate() {
+            if d.state == BlastDoorState::Open {
+                continue;
+            }
+            let dist = (Vec2::new(d.center.x - pos.x, d.center.z - pos.z)).length();
+            if dist <= max_dist && best.is_none_or(|(_, bd)| dist < bd) {
+                best = Some((i, dist));
+            }
+        }
+        best.map(|(i, _)| i)
+    }
+
+    /// Steps all timed motorized `BlastDoor`s against alive trooper positions.
+    /// Returns `(door_pos, opening)` events for spatial pneumatic audio cues.
+    #[inline(never)]
+    pub fn step_blast_doors(&mut self, dt: f32, trooper_positions: &[Vec3]) -> Vec<(Vec3, bool)> {
+        let mut events = Vec::new();
+        for door in &mut self.blast_doors {
+            if let Some(opening) = door.step(dt, trooper_positions) {
+                events.push((door.center + Vec3::new(0.0, 2.5, 0.0), opening));
+            }
+        }
+        events
     }
 }
 
@@ -1757,6 +2109,9 @@ fn try_spawn_urban_module(
 /// and the precomputed `NavGraph` routing table for `map`, scaled by `map.building_density`.
 #[inline(never)]
 pub fn build_architecture(map: &MapSpec, _rng: &mut Rng) -> ArchitectureWorld {
+    if map.archetype == MapArchetype::IndoorBase {
+        return super::floorplan::build_indoor_base(map);
+    }
     let mut arch = ArchitectureWorld::default();
     let density = map.building_density;
     let cp0 = map.command_posts[0];
@@ -1891,7 +2246,9 @@ pub fn build_architecture(map: &MapSpec, _rng: &mut Rng) -> ArchitectureWorld {
                     }
                 }
             }
-            MapArchetype::CanyonCitadel | MapArchetype::MountainPass => {
+            MapArchetype::CanyonCitadel
+            | MapArchetype::MountainPass
+            | MapArchetype::IndoorBase => {
                 // Enclosed Courtyard Keep: 4 corner walk-in bastions + E/W covered cloisters + N/S breach gates
                 for &(u, v) in &[
                     (-27.0f32, -25.0f32),
@@ -2495,7 +2852,7 @@ mod tests {
     #[test]
     fn dense_and_urban_modes_satisfy_clearances_non_overlap_and_navgraph() {
         for &density in &[BuildingDensity::Dense, BuildingDensity::Urban] {
-            for arch_type in MapArchetype::ALL {
+            for arch_type in MapArchetype::OUTDOOR {
                 for &seed in &[7u64, 42, 137] {
                     let map_base = MapSpec::generate(
                         seed,

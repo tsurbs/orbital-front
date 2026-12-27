@@ -1182,6 +1182,12 @@ pub fn probe_ground_obstacle(
                     }
                     (bx.min.y - 2.6, bx.max.y + 0.5)
                 }
+                crate::world::ArchBoxKind::HangarShield => {
+                    if is_vehicle || bx.min.y >= lo.y + 1.1 || bx.max.y <= lo.y - 0.45 {
+                        continue;
+                    }
+                    (bx.min.y - 0.5, bx.max.y + 0.45)
+                }
                 crate::world::ArchBoxKind::SolidWall | crate::world::ArchBoxKind::WindowSlit => {
                     let lo_hi = if is_vehicle { lo.y + 1.9 } else { lo.y + 1.1 };
                     let lo_lo = if is_vehicle { lo.y - 1.35 } else { lo.y - 0.45 };
