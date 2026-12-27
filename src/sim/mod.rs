@@ -3095,8 +3095,14 @@ impl Simulation {
                 }
             }
             if expanded_live {
+                let sf_lim = ext * 1.1;
                 for f in &self.world.starfighters {
-                    if f.alive && f.pilot != PilotKind::Player && f.position.y < 1400.0 {
+                    if f.alive
+                        && f.pilot != PilotKind::Player
+                        && f.position.y < 1400.0
+                        && (!self.world.arch.is_indoor_base
+                            || (f.position.x.abs() <= sf_lim && f.position.z.abs() <= sf_lim))
+                    {
                         hud.respawn_dots.push(RespawnMapDot {
                             map_pos: Self::project_world_to_map(f.position.x, f.position.z, ext),
                             faction: f.faction,
@@ -12880,6 +12886,409 @@ mod tests {
                 pinned_events, 0,
                 "{layout:?} ({cp_n} CPs): detected {pinned_events} prolonged (>=5s) wall-pinning event(s)"
             );
+        }
+    }
+
+    #[test]
+    fn expanded_map_m_tab_esc_p_controls_and_live_gameplay() {
+        use crate::terrain_math::{IndoorLayoutKind, MapArchetype};
+
+        let mut sim = Simulation::new_with_overrides(
+            77,
+            MapOverrides {
+                archetype: Some(MapArchetype::IndoorBase),
+                indoor_layout: Some(IndoorLayoutKind::RingComplex),
+                ..MapOverrides::default()
+            },
+        );
+        assert!(!sim.map_expanded);
+
+        // On Title screen, [M] cycles archetype and never opens expanded map
+        let mut inp = InputState::default();
+        inp.set_key(Key::M, true);
+        sim.step(1.0 / 60.0, &inp);
+        assert_eq!(sim.game_phase, GamePhase::Title);
+        assert!(!sim.map_expanded);
+        assert_ne!(sim.world.map.archetype, MapArchetype::IndoorBase);
+
+        // Switch into Playing
+        sim.game_phase = GamePhase::Playing;
+        let idle = InputState::default();
+
+        // [M] edge-toggles map_expanded on (holding does NOT flicker)
+        let mut press_m = InputState::default();
+        press_m.set_key(Key::M, true);
+        sim.step(1.0 / 60.0, &press_m);
+        assert!(sim.map_expanded, "[M] must open expanded map in Playing");
+        press_m.begin_frame(); // held, not newly pressed
+        sim.step(1.0 / 60.0, &press_m);
+        assert!(sim.map_expanded, "holding [M] must not re-toggle");
+
+        // Live gameplay continues advancing while map_expanded is true
+        let t_before = sim.time;
+        let p_before = sim.world.player().position;
+        let mut walk_w = InputState::default();
+        walk_w.set_key(Key::W, true);
+        for _ in 0..12 {
+            sim.step(1.0 / 60.0, &walk_w);
+            walk_w.begin_frame();
+        }
+        assert!(sim.time > t_before + 0.15, "simulation must stay 100% live");
+        assert!(
+            sim.world.player().position.distance(p_before) > 0.25,
+            "player must keep moving while expanded map is open"
+        );
+        assert!(sim.map_expanded);
+
+        // [Esc] collapses expanded map first WITHOUT pausing!
+        let mut press_esc = InputState::default();
+        press_esc.set_key(Key::Escape, true);
+        sim.step(1.0 / 60.0, &press_esc);
+        assert!(!sim.map_expanded, "[Esc] must collapse expanded map first");
+        assert_eq!(
+            sim.game_phase,
+            GamePhase::Playing,
+            "[Esc] collapsing map must not trap or immediately pause"
+        );
+
+        // Second [Esc] pauses normally
+        let mut press_esc2 = InputState::default();
+        press_esc2.set_key(Key::Escape, true);
+        sim.step(1.0 / 60.0, &press_esc2);
+        assert_eq!(sim.game_phase, GamePhase::Paused);
+
+        // Resume and test [Tab] toggle + immediate [P] pause reset
+        sim.game_phase = GamePhase::Playing;
+        let mut press_tab = InputState::default();
+        press_tab.set_key(Key::Tab, true);
+        sim.step(1.0 / 60.0, &press_tab);
+        assert!(sim.map_expanded, "[Tab] must open expanded map in Playing");
+        let mut press_tab2 = InputState::default();
+        press_tab2.set_key(Key::Tab, true);
+        sim.step(1.0 / 60.0, &press_tab2);
+        assert!(!sim.map_expanded, "second [Tab] must collapse expanded map");
+
+        // Re-open with [M], then [P] pauses immediately and resets map_expanded
+        let mut press_m2 = InputState::default();
+        press_m2.set_key(Key::M, true);
+        sim.step(1.0 / 60.0, &press_m2);
+        assert!(sim.map_expanded);
+        let mut press_p = InputState::default();
+        press_p.set_key(Key::P, true);
+        sim.step(1.0 / 60.0, &press_p);
+        assert_eq!(sim.game_phase, GamePhase::Paused);
+        assert!(!sim.map_expanded, "[P] pause must collapse expanded map");
+
+        // Death -> Respawn resets map_expanded; [Tab] in Respawn cycles spawn CP instead
+        sim.game_phase = GamePhase::Playing;
+        sim.map_expanded = true;
+        sim.world.player_mut().alive = false;
+        sim.step(1.0 / 60.0, &idle);
+        assert_eq!(sim.game_phase, GamePhase::Respawn);
+        assert!(
+            !sim.map_expanded,
+            "Respawn transition must reset map_expanded"
+        );
+
+        let mut resp_tab = InputState::default();
+        resp_tab.set_key(Key::Tab, true);
+        sim.step(1.0 / 60.0, &resp_tab);
+        assert!(
+            !sim.map_expanded,
+            "[Tab] in Respawn must not set map_expanded"
+        );
+
+        // Rematch resets map_expanded
+        sim.game_phase = GamePhase::Playing;
+        sim.map_expanded = true;
+        sim.reset_match();
+        assert!(!sim.map_expanded, "reset_match must reset map_expanded");
+    }
+
+    #[test]
+    fn minimap_and_expanded_map_populate_floorplan_doors_cruiser_buildings_and_omit_cloaked_enemies()
+     {
+        use crate::terrain_math::{BuildingDensity, IndoorLayoutKind, MapArchetype};
+        let tel = TelemetrySnapshot::default();
+
+        // 1. Indoor Base (7-CP RingComplex & 9-CP ResearchLabyrinth)
+        for (layout, expected_cps) in [
+            (IndoorLayoutKind::RingComplex, 7usize),
+            (IndoorLayoutKind::ResearchLabyrinth, 9usize),
+        ] {
+            let mut sim = Simulation::new_with_overrides(
+                42,
+                MapOverrides {
+                    archetype: Some(MapArchetype::IndoorBase),
+                    indoor_layout: Some(layout),
+                    cp_count: Some(expected_cps),
+                    ..MapOverrides::default()
+                },
+            );
+            sim.game_phase = GamePhase::Playing;
+            assert!(
+                sim.world.arch.blast_doors.len() >= 3,
+                "{layout:?} must have >= 3 blast doors"
+            );
+            sim.world.arch.blast_doors[0].state = BlastDoorState::Closed;
+            sim.world.arch.blast_doors[0].open_frac = 0.0;
+            sim.world.arch.blast_doors[1].state = BlastDoorState::Opening;
+            sim.world.arch.blast_doors[1].open_frac = 0.45;
+            sim.world.arch.blast_doors[2].state = BlastDoorState::Open;
+            sim.world.arch.blast_doors[2].open_frac = 1.0;
+
+            // Place a cloaked enemy Infiltrator close to player so stealth filtering is strictly verified
+            let p_pos = sim.world.player().position;
+            let enemy_idx = sim
+                .world
+                .troopers
+                .iter()
+                .position(|t| t.alive && t.faction == Faction::Dominion)
+                .unwrap();
+            let foe_pos = p_pos + Vec3::new(14.0, 0.0, 0.0);
+            sim.world.troopers[enemy_idx].position = foe_pos;
+            sim.world.troopers[enemy_idx].class = InfantryClass::Infiltrator;
+            sim.world.troopers[enemy_idx].cloak_timer = 5.0;
+
+            // Collapsed Playing snapshot: corner minimap populated, respawn_dots empty
+            sim.map_expanded = false;
+            let snap_min = sim.build_snapshot(&tel, 16.0 / 9.0);
+            assert!(!snap_min.hud.map_expanded);
+            assert!(
+                (95.0..=120.0).contains(&snap_min.hud.radar_range),
+                "indoor radar range must be 95..=120m, got {}",
+                snap_min.hud.radar_range
+            );
+            assert!(!snap_min.hud.floorplan_rects.is_empty());
+            assert_eq!(
+                snap_min.hud.blast_doors.len(),
+                sim.world.arch.blast_doors.len()
+            );
+            assert_eq!(snap_min.hud.blast_doors[0].status, 0);
+            assert_eq!(snap_min.hud.blast_doors[1].status, 1);
+            assert!((snap_min.hud.blast_doors[1].open_frac - 0.45).abs() < 1e-3);
+            assert_eq!(snap_min.hud.blast_doors[2].status, 2);
+            assert!(snap_min.hud.respawn_dots.is_empty());
+
+            // Expanded Playing snapshot: full floorplan, hangar mouths, CPs, and stealth filtering
+            sim.map_expanded = true;
+            let snap_exp = sim.build_snapshot(&tel, 16.0 / 9.0);
+            assert!(snap_exp.hud.map_expanded);
+            assert_eq!(snap_exp.hud.respawn_cp_count, expected_cps);
+            assert!(!snap_exp.hud.respawn_floorplan.is_empty());
+            assert!(
+                snap_exp.hud.hangar_mouths[0].is_some() && snap_exp.hud.hangar_mouths[1].is_some()
+            );
+            let cloaked_map_pos =
+                Simulation::project_world_to_map(foe_pos.x, foe_pos.z, snap_exp.hud.map_extent);
+            let dom_before_uncloak = snap_exp
+                .hud
+                .respawn_dots
+                .iter()
+                .filter(|d| {
+                    d.faction == Faction::Dominion
+                        && d.kind == RadarBlipKind::Infantry
+                        && (d.map_pos - cloaked_map_pos).length() < 0.002
+                })
+                .count();
+            assert_eq!(
+                dom_before_uncloak, 0,
+                "cloaked enemy Infiltrator must be omitted from expanded tactical map"
+            );
+
+            // Uncloak -> now appears on expanded map!
+            sim.world.troopers[enemy_idx].cloak_timer = 0.0;
+            let snap_vis = sim.build_snapshot(&tel, 16.0 / 9.0);
+            let dom_after_uncloak = snap_vis
+                .hud
+                .respawn_dots
+                .iter()
+                .filter(|d| {
+                    d.faction == Faction::Dominion
+                        && d.kind == RadarBlipKind::Infantry
+                        && (d.map_pos - cloaked_map_pos).length() < 0.002
+                })
+                .count();
+            assert!(
+                dom_after_uncloak >= 1,
+                "uncloaked enemy Infiltrator must appear on expanded tactical map"
+            );
+        }
+
+        // 2. Capital Cruiser interior emits 7 deck rooms into minimap_boxes
+        let mut cruiser_sim = Simulation::new(42);
+        cruiser_sim.game_phase = GamePhase::Playing;
+        let h_pos = cruiser_sim.world.capital_ships[0].hangar_center_world();
+        {
+            let p = cruiser_sim.world.player_mut();
+            p.position = h_pos;
+            p.on_cruiser_hangar = Some(0);
+        }
+        let snap_cruiser = cruiser_sim.build_snapshot(&tel, 16.0 / 9.0);
+        assert_eq!(snap_cruiser.hud.minimap_boxes.len(), 7);
+        for mb in &snap_cruiser.hud.minimap_boxes {
+            assert!(((mb.ux * mb.ux + mb.uy * mb.uy) - 1.0).abs() < 1e-3);
+        }
+
+        // 3. Outdoor/Mixed Dense emits building footprints & landing pads on minimap + expanded map
+        let mut out_sim = Simulation::new_with_overrides(
+            42,
+            MapOverrides {
+                archetype: Some(MapArchetype::CanyonCitadel),
+                building_density: Some(BuildingDensity::Dense),
+                ..MapOverrides::default()
+            },
+        );
+        out_sim.game_phase = GamePhase::Playing;
+        out_sim.map_expanded = true;
+        let snap_out = out_sim.build_snapshot(&tel, 16.0 / 9.0);
+        assert!(snap_out.hud.floorplan_rects.is_empty());
+        assert!(
+            snap_out.hud.minimap_boxes.iter().any(|b| b.kind == 5),
+            "outdoor corner minimap must include nearby building footprints"
+        );
+        assert!(
+            !snap_out.hud.map_buildings.is_empty(),
+            "outdoor expanded map must include all building footprints"
+        );
+        assert!(
+            snap_out
+                .hud
+                .respawn_dots
+                .iter()
+                .any(|d| d.kind == RadarBlipKind::HoverTank)
+                && snap_out
+                    .hud
+                    .respawn_dots
+                    .iter()
+                    .any(|d| d.kind == RadarBlipKind::Starfighter)
+        );
+    }
+
+    #[test]
+    fn prd029_visual_verification_scenes_build_and_optionally_render_pngs() {
+        use crate::terrain_math::{BuildingDensity, IndoorLayoutKind, MapArchetype};
+        let tel = TelemetrySnapshot::default();
+        let idle = InputState::default();
+        let out_dir = std::env::var("PRD029_CAPTURE_DIR").ok();
+
+        // Scene 1: Indoor Base (RingComplex 7-CP) live gameplay with corner floorplan minimap + blast doors
+        let mut sim1 = Simulation::new_with_overrides(
+            42,
+            MapOverrides {
+                archetype: Some(MapArchetype::IndoorBase),
+                indoor_layout: Some(IndoorLayoutKind::RingComplex),
+                ..MapOverrides::default()
+            },
+        );
+        sim1.game_phase = GamePhase::Playing;
+        sim1.cursor_locked = true;
+        for _ in 0..90 {
+            sim1.step(1.0 / 60.0, &idle);
+        }
+        if sim1.world.arch.blast_doors.len() >= 3 {
+            sim1.world.arch.blast_doors[0].state = BlastDoorState::Closed;
+            sim1.world.arch.blast_doors[0].open_frac = 0.0;
+            sim1.world.arch.blast_doors[1].state = BlastDoorState::Opening;
+            sim1.world.arch.blast_doors[1].open_frac = 0.5;
+            sim1.world.arch.blast_doors[2].state = BlastDoorState::Open;
+            sim1.world.arch.blast_doors[2].open_frac = 1.0;
+        }
+        // Position player in a room overlooking a corridor & blast door at an oblique yaw (~35 deg)
+        let hero = sim1.world.map.hero_focus_xz;
+        let hy = sim1
+            .world
+            .arch
+            .ground_floor_y(hero.x, hero.y)
+            .unwrap_or(crate::world::floorplan::BASE_FLOOR_Y);
+        {
+            let p = sim1.world.player_mut();
+            p.alive = true;
+            p.in_ship_id = None;
+            p.position = Vec3::new(hero.x, hy, hero.y);
+            p.yaw = 0.62;
+            p.legs_yaw = 0.62;
+            p.pitch = -0.02;
+        }
+        sim1.map_expanded = false;
+        let snap1 = sim1.build_snapshot(&tel, 16.0 / 9.0);
+        assert!(!snap1.hud.floorplan_rects.is_empty());
+        assert!(!snap1.hud.blast_doors.is_empty());
+
+        // Scene 2: Indoor Base (ResearchLabyrinth 9-CP) with expanded full-field Tactical Map open
+        let mut sim2 = Simulation::new_with_overrides(
+            42,
+            MapOverrides {
+                archetype: Some(MapArchetype::IndoorBase),
+                indoor_layout: Some(IndoorLayoutKind::ResearchLabyrinth),
+                cp_count: Some(9),
+                ..MapOverrides::default()
+            },
+        );
+        sim2.game_phase = GamePhase::Playing;
+        sim2.cursor_locked = true;
+        for _ in 0..90 {
+            sim2.step(1.0 / 60.0, &idle);
+        }
+        for (i, d) in sim2.world.arch.blast_doors.iter_mut().enumerate() {
+            match i % 3 {
+                0 => {
+                    d.state = BlastDoorState::Closed;
+                    d.open_frac = 0.0;
+                }
+                1 => {
+                    d.state = BlastDoorState::Opening;
+                    d.open_frac = 0.5;
+                }
+                _ => {
+                    d.state = BlastDoorState::Open;
+                    d.open_frac = 1.0;
+                }
+            }
+        }
+        if let Some(mid_cp) = sim2.world.command_posts.get_mut(4) {
+            mid_cp.contested = true;
+        }
+        sim2.map_expanded = true;
+        let snap2 = sim2.build_snapshot(&tel, 16.0 / 9.0);
+        assert!(snap2.hud.map_expanded);
+        assert_eq!(snap2.hud.respawn_cp_count, 9);
+
+        // Scene 3: Outdoor/Mixed (CanyonCitadel Dense) with expanded full-field Tactical Map open
+        let mut sim3 = Simulation::new_with_overrides(
+            42,
+            MapOverrides {
+                archetype: Some(MapArchetype::CanyonCitadel),
+                building_density: Some(BuildingDensity::Dense),
+                ..MapOverrides::default()
+            },
+        );
+        sim3.game_phase = GamePhase::Playing;
+        sim3.cursor_locked = true;
+        for _ in 0..90 {
+            sim3.step(1.0 / 60.0, &idle);
+        }
+        if let Some(mid_cp) = sim3.world.command_posts.get_mut(2) {
+            mid_cp.contested = true;
+        }
+        sim3.map_expanded = true;
+        let snap3 = sim3.build_snapshot(&tel, 16.0 / 9.0);
+        assert!(snap3.hud.map_expanded);
+        assert!(!snap3.hud.map_buildings.is_empty());
+
+        if let Some(dir) = out_dir {
+            let dir_path = std::path::Path::new(&dir);
+            let _ = std::fs::create_dir_all(dir_path);
+            for (name, sim_ref, snap) in [
+                ("01_indoor_corner_minimap.png", &sim1, &snap1),
+                ("02_indoor_expanded_map.png", &sim2, &snap2),
+                ("03_outdoor_expanded_map.png", &sim3, &snap3),
+            ] {
+                let meshes = crate::procgen::build_all_meshes(&sim_ref.world.map);
+                let mut renderer = crate::render::Renderer::new(1920, 1080, true).unwrap();
+                renderer.upload_meshes(&meshes);
+                renderer.render_to_png(snap, &dir_path.join(name)).unwrap();
+            }
         }
     }
 }

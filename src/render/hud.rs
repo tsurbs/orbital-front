@@ -929,16 +929,15 @@ pub fn build_hud_quads(
             draw_world_markers(&mut b, hud, camera_eye);
             draw_compass_tape(&mut b, hud, camera_eye, accent);
             draw_altitude_ribbon(&mut b, hud, accent);
-            draw_center_avionics(&mut b, hud, accent);
-            let top_safe_y = draw_active_capture_and_alerts(&mut b, hud);
-            draw_offscreen_markers(&mut b, hud, top_safe_y);
+            if !hud.map_expanded {
+                draw_center_avionics(&mut b, hud, accent);
+                let top_safe_y = draw_active_capture_and_alerts(&mut b, hud);
+                draw_offscreen_markers(&mut b, hud, top_safe_y);
+            }
             draw_score_popups(&mut b, hud);
             draw_radar_and_pad_cue(&mut b, hud, time, accent);
             draw_status_cluster(&mut b, hud, accent);
             draw_kill_feed(&mut b, hud);
-            if hud.map_expanded {
-                draw_expanded_map(&mut b, hud, accent);
-            }
             if !hud.show_telemetry && !hud.cursor_locked {
                 b.set_str("[CLICK] LOCK  [F] FIRE  [ESC] PAUSE");
                 b.text_box(
@@ -951,6 +950,9 @@ pub fn build_hud_quads(
                     TEXT_MUTED,
                     tb_meta(BOX_CHIP, ALIGN_LEFT, 8),
                 );
+            }
+            if hud.map_expanded {
+                draw_expanded_map(&mut b, hud, accent);
             }
         }
         GamePhase::Paused => draw_pause_overlay(&mut b),
@@ -4811,6 +4813,363 @@ mod tests {
                         }
                     }
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn corner_minimap_strictly_clips_floorplan_buildings_and_doors_across_all_rotations() {
+        use crate::math::Vec2;
+        use crate::types::{BlastDoorHud, FloorplanRect, MinimapBox};
+
+        // Indoor Base with rooms & corridors extending well past the 110m radar radius + doors
+        let mut indoor_hud = HudState {
+            game_phase: GamePhase::Playing,
+            is_indoor_base: true,
+            radar_range: 110.0,
+            radar_player_pos: Vec2::new(12.0, -8.0),
+            floorplan_rects: vec![
+                FloorplanRect {
+                    min_x: -18.0,
+                    min_z: -18.0,
+                    max_x: 18.0,
+                    max_z: 18.0,
+                    kind: 1,
+                },
+                FloorplanRect {
+                    min_x: -140.0,
+                    min_z: -6.0,
+                    max_x: 140.0,
+                    max_z: 6.0,
+                    kind: 0,
+                },
+                FloorplanRect {
+                    min_x: -6.0,
+                    min_z: -150.0,
+                    max_x: 6.0,
+                    max_z: 150.0,
+                    kind: 0,
+                },
+                FloorplanRect {
+                    min_x: 60.0,
+                    min_z: 40.0,
+                    max_x: 135.0,
+                    max_z: 115.0,
+                    kind: 3,
+                },
+            ],
+            blast_doors: vec![
+                BlastDoorHud {
+                    x: 18.0,
+                    z: 0.0,
+                    half_w: 4.0,
+                    axis_x: false,
+                    status: 0,
+                    open_frac: 0.0,
+                },
+                BlastDoorHud {
+                    x: 12.0,
+                    z: 96.0,
+                    half_w: 8.0,
+                    axis_x: true,
+                    status: 1,
+                    open_frac: 0.5,
+                },
+                BlastDoorHud {
+                    x: -95.0,
+                    z: -8.0,
+                    half_w: 8.0,
+                    axis_x: false,
+                    status: 2,
+                    open_frac: 1.0,
+                },
+            ],
+            ..HudState::default()
+        };
+
+        // Outdoor with rotated building footprints extending across the rim
+        let mut outdoor_hud = HudState {
+            game_phase: GamePhase::Playing,
+            is_indoor_base: false,
+            radar_range: 360.0,
+            minimap_boxes: vec![
+                MinimapBox {
+                    rel_x: 240.0,
+                    rel_z: -240.0,
+                    half_x: 60.0,
+                    half_z: 45.0,
+                    ux: 0.8,
+                    uy: 0.6,
+                    kind: 5,
+                },
+                MinimapBox {
+                    rel_x: 10.0,
+                    rel_z: -340.0,
+                    half_x: 40.0,
+                    half_z: 40.0,
+                    ux: core::f32::consts::FRAC_1_SQRT_2,
+                    uy: -core::f32::consts::FRAC_1_SQRT_2,
+                    kind: 5,
+                },
+                MinimapBox {
+                    rel_x: 40.0,
+                    rel_z: -60.0,
+                    half_x: 10.0,
+                    half_z: 10.0,
+                    ux: 1.0,
+                    uy: 0.0,
+                    kind: 6,
+                },
+            ],
+            ..HudState::default()
+        };
+
+        let yaws = [0.0f32, 0.41, 1.13, PI * 0.5, 2.35, PI, PI * 1.5, 5.89];
+        for &(w, h) in &[(1280.0f32, 720.0f32), (1920.0, 1080.0)] {
+            let s = clamp(h / 720.0, 0.75, 2.5);
+            let (rcx, rcy, rr) = (92.0 * s, (h / s - 98.0) * s, 72.0 * s);
+
+            for &yaw in &yaws {
+                indoor_hud.camera_yaw_rad = yaw;
+                outdoor_hud.camera_yaw_rad = yaw;
+
+                for (label, hud_ref) in [("indoor", &indoor_hud), ("outdoor", &outdoor_hud)] {
+                    let mut quads = Vec::new();
+                    build_hud_quads(hud_ref, Vec3::ZERO, w, h, 1.0, &mut quads);
+
+                    let mut radar_lines = 0usize;
+                    for q in &quads {
+                        if q.params[0] != HUD_MODE_LINE {
+                            continue;
+                        }
+                        let (x0, y0, x1, y1) = (q.rect[0], q.rect[1], q.rect[2], q.rect[3]);
+                        let mx = (x0 + x1) * 0.5;
+                        let my = (y0 + y1) * 0.5;
+                        // Filter to lines in the bottom-left radar zone
+                        if mx < 185.0 * s && my > (h - 190.0 * s) {
+                            radar_lines += 1;
+                            let hw = q.params[1];
+                            let d0 = ((x0 - rcx).powi(2) + (y0 - rcy).powi(2)).sqrt() + hw;
+                            let d1 = ((x1 - rcx).powi(2) + (y1 - rcy).powi(2)).sqrt() + hw;
+                            assert!(
+                                d0 <= rr + 0.5 * s && d1 <= rr + 0.5 * s,
+                                "{label} radar line leaked outside circle (r={rr}) at yaw={yaw} {w}x{h}: d0={d0}, d1={d1}"
+                            );
+                        }
+                    }
+                    assert!(
+                        radar_lines >= 12,
+                        "{label} radar must emit clipped geometry lines (got {radar_lines})"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn expanded_tactical_map_renders_cleanly_in_indoor_7cp_9cp_and_outdoor_without_overflow() {
+        use crate::math::Vec2;
+        use crate::types::{BlastDoorHud, FloorplanRect, RespawnMapDot};
+
+        for (is_indoor, cp_n, layout_lbl) in [
+            (true, 7usize, "RING COMPLEX"),
+            (true, 9usize, "RESEARCH LABYRINTH"),
+            (false, 5usize, ""),
+        ] {
+            let mut cp_pos = [Vec2::ZERO; crate::terrain_math::MAX_CPS];
+            let mut cps = Vec::with_capacity(cp_n);
+            for (i, slot) in cp_pos.iter_mut().enumerate().take(cp_n) {
+                let frac = (i as f32) / ((cp_n - 1) as f32);
+                *slot = Vec2::new(0.18 + (i % 3) as f32 * 0.30, 0.14 + frac * 0.72);
+                cps.push(CommandPostHud {
+                    id: i,
+                    name: "CENTRAL ATRIUM",
+                    world_pos: Vec3::new((i as f32 - 3.0) * 28.0, 24.0, 0.0),
+                    screen_pos: None,
+                    owner: if i == 0 {
+                        Faction::Vanguard
+                    } else if i == cp_n - 1 {
+                        Faction::Dominion
+                    } else {
+                        Faction::Neutral
+                    },
+                    capture_progress: 0.0,
+                    contested: i == cp_n / 2,
+                });
+            }
+
+            let base_hud = HudState {
+                game_phase: GamePhase::Playing,
+                map_expanded: false,
+                cursor_locked: true,
+                is_indoor_base: is_indoor,
+                archetype_label: if is_indoor {
+                    "INDOOR BASE"
+                } else {
+                    "CANYON CITADEL"
+                },
+                layout_label: layout_lbl,
+                command_posts: cps,
+                respawn_cp_map_pos: cp_pos,
+                respawn_cp_count: cp_n,
+                player_map_pos: Vec2::new(0.48, 0.56),
+                camera_yaw_rad: 0.85,
+                map_extent: if is_indoor { 134.0 } else { 420.0 },
+                respawn_floorplan: if is_indoor {
+                    vec![
+                        FloorplanRect {
+                            min_x: 0.35,
+                            min_z: 0.35,
+                            max_x: 0.65,
+                            max_z: 0.65,
+                            kind: 1,
+                        },
+                        FloorplanRect {
+                            min_x: 0.38,
+                            min_z: 0.08,
+                            max_x: 0.62,
+                            max_z: 0.24,
+                            kind: 2,
+                        },
+                    ]
+                } else {
+                    Vec::new()
+                },
+                map_buildings: if !is_indoor {
+                    vec![FloorplanRect {
+                        min_x: 0.42,
+                        min_z: 0.44,
+                        max_x: 0.52,
+                        max_z: 0.54,
+                        kind: 5,
+                    }]
+                } else {
+                    Vec::new()
+                },
+                hangar_mouths: if is_indoor {
+                    [
+                        Some((
+                            Vec2::new(0.41, 0.08),
+                            Vec2::new(0.59, 0.08),
+                            Faction::Vanguard,
+                        )),
+                        Some((
+                            Vec2::new(0.41, 0.92),
+                            Vec2::new(0.59, 0.92),
+                            Faction::Dominion,
+                        )),
+                    ]
+                } else {
+                    [None, None]
+                },
+                blast_doors: if is_indoor {
+                    vec![
+                        BlastDoorHud {
+                            x: 0.0,
+                            z: -24.0,
+                            half_w: 3.2,
+                            axis_x: true,
+                            status: 0,
+                            open_frac: 0.0,
+                        },
+                        BlastDoorHud {
+                            x: 24.0,
+                            z: 0.0,
+                            half_w: 3.2,
+                            axis_x: false,
+                            status: 1,
+                            open_frac: 0.5,
+                        },
+                        BlastDoorHud {
+                            x: 0.0,
+                            z: 24.0,
+                            half_w: 3.2,
+                            axis_x: true,
+                            status: 2,
+                            open_frac: 1.0,
+                        },
+                    ]
+                } else {
+                    Vec::new()
+                },
+                respawn_dots: vec![
+                    RespawnMapDot {
+                        map_pos: Vec2::new(0.42, 0.48),
+                        faction: Faction::Vanguard,
+                        kind: RadarBlipKind::Infantry,
+                    },
+                    RespawnMapDot {
+                        map_pos: Vec2::new(0.58, 0.52),
+                        faction: Faction::Dominion,
+                        kind: RadarBlipKind::Infantry,
+                    },
+                ],
+                ..HudState::default()
+            };
+
+            let mut exp_hud = base_hud.clone();
+            exp_hud.map_expanded = true;
+
+            for &(w, h) in &[(1280.0f32, 720.0f32), (1920.0, 1080.0)] {
+                let s = clamp(h / 720.0, 0.75, 2.5);
+                let mut q_base = Vec::new();
+                let mut q_exp = Vec::new();
+                build_hud_quads(&base_hud, Vec3::ZERO, w, h, 1.5, &mut q_base);
+                build_hud_quads(&exp_hud, Vec3::ZERO, w, h, 1.5, &mut q_exp);
+
+                assert!(
+                    q_exp.len() > q_base.len() + 80,
+                    "expanded tactical map must emit rich overlay quads ({} vs {})",
+                    q_exp.len(),
+                    q_base.len()
+                );
+
+                // Every quad inside the centered [mx..mx+mw, 110..542] expanded overlay must stay
+                // strictly within panel bounds and never overlap the top Conquest bar (y <= 99)!
+                let vw = w / s;
+                let mx0 = ((vw - 456.0) * 0.5) * s;
+                let mx1 = ((vw + 456.0) * 0.5) * s;
+                let my0 = 110.0 * s;
+                let my1 = (110.0 + 432.0) * s;
+                let mut has_fov_arc = false;
+                let mut panel_glyphs = 0usize;
+                for q in &q_exp {
+                    assert!(q.rect.iter().all(|v| v.is_finite()));
+                    assert!(q.color.iter().all(|v| v.is_finite()));
+                    assert!(q.params.iter().all(|v| v.is_finite()));
+                    if q.params[0] == HUD_MODE_CIRCLE
+                        && (q.rect[2] - 56.0 * s).abs() < 1.5 * s
+                        && q.params[2] > 0.10
+                    {
+                        has_fov_arc = true;
+                    }
+                    if q.params[0] == HUD_MODE_GLYPH
+                        && q.rect[1] >= my0 - 1.0
+                        && q.rect[1] <= my1 + 1.0
+                        && q.rect[0] >= mx0 - 24.0 * s
+                        && q.rect[0] <= mx1 + 24.0 * s
+                    {
+                        panel_glyphs += 1;
+                        assert!(
+                            q.rect[0] >= mx0 + 4.0 * s && q.rect[0] + q.rect[2] <= mx1 - 4.0 * s,
+                            "expanded map glyph X {:?} overflowed [{mx0}..{mx1}] at {w}x{h}",
+                            q.rect
+                        );
+                        assert!(
+                            q.rect[1] >= my0 + 2.0 * s && q.rect[1] + q.rect[3] <= my1 - 2.0 * s,
+                            "expanded map glyph Y {:?} overflowed [{my0}..{my1}] at {w}x{h}",
+                            q.rect
+                        );
+                    }
+                }
+                assert!(
+                    panel_glyphs >= 60,
+                    "expanded map must emit header, CP labels, and legend glyphs (got {panel_glyphs})"
+                );
+                assert!(
+                    has_fov_arc,
+                    "expanded tactical map must emit player FOV cone arc at {w}x{h}"
+                );
             }
         }
     }
