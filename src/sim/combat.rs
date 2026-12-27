@@ -911,7 +911,6 @@ fn detonate_splash(
     let by_player = proj.owner_is_player;
     let player_is_infiltrator = world.player().class == crate::types::InfantryClass::Infiltrator;
     let arch = &world.arch;
-    let ship_count = world.capital_ships.len();
 
     let mut best_pitch = 0.0f32;
     let mut best_event = SoundEvent::HitConfirm;
@@ -1033,8 +1032,7 @@ fn detonate_splash(
         if by_player && player_is_infiltrator && proj.kind != ProjectileKind::SuppressedBolt {
             sub_mul *= 1.35;
         }
-        for ci in 0..ship_count {
-            let ship = &world.capital_ships[ci];
+        for (ci, ship) in world.capital_ships.iter().enumerate() {
             if ship.faction == attacker_faction || !ship.is_in_interior(center) {
                 continue;
             }
