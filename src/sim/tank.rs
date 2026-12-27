@@ -76,7 +76,7 @@ pub fn try_board_hover_tank(
         player.pitch = turret_pitch;
         player.on_cruiser_hangar = None;
     }
-    sounds.push(AudioCue::ui(SoundEvent::ShipBoard));
+    AudioCue::push_ui(sounds, SoundEvent::ShipBoard);
     true
 }
 
@@ -142,7 +142,7 @@ pub fn disembark_hover_tank(world: &mut World, tank_id: u32, sounds: &mut Vec<Au
         player.on_cruiser_hangar = None;
     }
 
-    sounds.push(AudioCue::ui(SoundEvent::ShipBoard));
+    AudioCue::push_ui(sounds, SoundEvent::ShipBoard);
     true
 }
 
@@ -450,7 +450,7 @@ pub fn step_player_hover_tank(
         spawn_tank_proj(world, muzzle, dir * 285.0, tank_fac, true, &bolt_color);
         *fire_bloom = (*fire_bloom + 0.42).min(1.0);
         *recoil_pitch = (*recoil_pitch + 0.032).min(0.085);
-        sounds.push(AudioCue::ui(SoundEvent::HeavyFire));
+        AudioCue::push_ui(sounds, SoundEvent::HeavyFire);
     }
 
     if fire_coax {
@@ -460,7 +460,7 @@ pub fn step_player_hover_tank(
             spawn_tank_proj(world, muzzle, dir * 270.0, tank_fac, false, &bolt_color);
         }
         *fire_bloom = (*fire_bloom + 0.14).min(1.0);
-        sounds.push(AudioCue::ui(SoundEvent::BlasterFire));
+        AudioCue::push_ui(sounds, SoundEvent::BlasterFire);
     }
 }
 

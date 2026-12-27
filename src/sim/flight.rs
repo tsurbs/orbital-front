@@ -90,7 +90,7 @@ pub fn try_board_starfighter(
         player.velocity = sync_vel;
         player.on_cruiser_hangar = None;
     }
-    sounds.push(AudioCue::ui(SoundEvent::ShipBoard));
+    AudioCue::push_ui(sounds, SoundEvent::ShipBoard);
     true
 }
 
@@ -175,7 +175,7 @@ pub fn disembark_starfighter(
         player.on_cruiser_hangar = hangar_cruiser;
     }
 
-    sounds.push(AudioCue::ui(SoundEvent::ShipBoard));
+    AudioCue::push_ui(sounds, SoundEvent::ShipBoard);
     true
 }
 
@@ -507,7 +507,7 @@ pub fn step_player_starfighter(
         ship.reentry_intensity = damp(ship.reentry_intensity, dive_factor, 4.5, dt);
 
         if ship.reentry_intensity > 0.25 && *reentry_sound_cooldown <= 0.0 {
-            sounds.push(AudioCue::ui(SoundEvent::ReentryWhoosh));
+            AudioCue::push_ui(sounds, SoundEvent::ReentryWhoosh);
             *reentry_sound_cooldown = 1.6;
         }
 
@@ -571,7 +571,7 @@ pub fn step_player_starfighter(
             );
         }
         *fire_bloom = (*fire_bloom + 0.18).min(1.0);
-        sounds.push(AudioCue::ui(SoundEvent::HeavyFire));
+        AudioCue::push_ui(sounds, SoundEvent::HeavyFire);
     }
 
     if fire_missile {
@@ -586,7 +586,7 @@ pub fn step_player_starfighter(
             &[1.0, 0.76, 0.22, 1.0],
             lock,
         );
-        sounds.push(AudioCue::ui(SoundEvent::MissileLaunch));
+        AudioCue::push_ui(sounds, SoundEvent::MissileLaunch);
     }
 
     prompt
