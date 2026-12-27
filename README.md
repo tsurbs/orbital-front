@@ -78,7 +78,7 @@ cargo run --release
 | `Space` | Jump (hold airborne for glowing Jet-Hop) |
 | `C` | 360° Combat dodge roll |
 | Two-Finger Scroll | 3P camera zoom (or cycle class near friendly Command Post / hangar) |
-| `E` | Board nearby friendly or neutral starfighter |
+| `E` | Board parked friendly/neutral ship (`<=22 m`), hijack empty enemy ship (ground pad or enemy cruiser hangar), take command of nearby allied AI ship, or transfer into an allied fighter from an empty friendly pad/hangar |
 
 ### Starfighter (Ground ↔ Cloud Deck ↔ Low Orbit)
 
@@ -123,6 +123,8 @@ Design specifications live in [`agent_prds/`](agent_prds/):
 - `008-movement-animations-and-trackpad-controls.md` — Trackpad/no-mouse controls, movement feel, spring camera & procedural animations
 - `010-pause-menu.md` — Pause/resume simulation freeze, audio mute, cursor unlock, and holographic pause overlay
 - `011-seeded-procedural-maps.md` — Deterministic `MapSpec`, 5 terrain archetypes, 5 space-to-ground biomes, live GPU mesh hot-swap
+- `012-combat-balance-spawning-and-map-pacing.md` — Tightened theater pacing, corridor cover, safe spawns, 4-class weapon overhaul, headshots, cruiser subsystem impacts & LOS-aware AI
+- `013-allied-boarding-and-enemy-ship-hijack.md` — 3-tier allied ship boarding/transfer & empty enemy starfighter hijacking with preserved hull chassis
 
 ## License
 
