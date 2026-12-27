@@ -1,10 +1,13 @@
-use crate::math::{Vec2, Vec3, clamp};
+use crate::math::{Rng, Vec2, Vec3, clamp};
 use crate::sim::weapons::{
     FLAG_AMBUSH, FLAG_MK3_AERIAL_SURGE, FLAG_MK3_PHANTOM_RESET, FLAG_MK3_RAPID_VENT,
     FLAG_MK3_SPARK_SPLASH, FLAG_SHIELD_BYPASS_HS,
 };
 use crate::types::{AudioCue, Faction, KillFeedEntry, ScorePopup, SoundEvent};
-use crate::world::{PilotKind, ProjectileKind, World, push_explosion as push_exp};
+use crate::world::{
+    EXTERIOR_TURRET_COUNT, EXTERIOR_TURRET_HIT_RADIUS, ExteriorTurretKind, PilotKind, Projectile,
+    ProjectileKind, World, push_explosion as push_exp,
+};
 
 use super::flight::locked_target_pos;
 use super::{DAMAGE_INDICATOR_DURATION, DamageSource};
@@ -349,9 +352,10 @@ pub fn step_projectiles_and_explosions(dt: f32, world: &mut World, state: &mut M
             }
         }
 
-        // 2. Check Capital Cruiser Subsystems (Internal Cores & External Hardpoints) + Hull/Shields
+        // 2. Check Capital Cruiser Subsystems (Internal Cores & External Hardpoints), Exterior Turrets + Hull/Shields
         if next_pos.y > 2800.0 || prev_pos.y > 2800.0 {
             let mut hit_sub: Option<(usize, usize, Vec3, bool)> = None;
+            let mut hit_turret: Option<(usize, usize, Vec3)> = None;
             let mut hit_cruiser = false;
             for (ci, ship) in world.capital_ships.iter_mut().enumerate() {
                 let inside_ship = ship.is_in_interior(prev_pos) || ship.is_in_interior(next_pos);
@@ -382,7 +386,23 @@ pub fn step_projectiles_and_explosions(dt: f32, world: &mut World, state: &mut M
                     continue;
                 }
 
-                // Exterior orbital attack: check external destructible subsystems first
+                // Exterior orbital attack: check protruding hull-mounted exterior auto-turrets first!
+                for ti in 0..EXTERIOR_TURRET_COUNT {
+                    if ship.turrets[ti].destroyed {
+                        continue;
+                    }
+                    let t_pos = ship.turret_world_pos(ti) + ship.turret_world_normal(ti) * 1.6;
+                    if segment_sphere_hit(prev_pos, next_pos, t_pos, EXTERIOR_TURRET_HIT_RADIUS) {
+                        hit_turret = Some((ci, ti, t_pos));
+                        break;
+                    }
+                }
+                if hit_turret.is_some() {
+                    hit_cruiser = true;
+                    break;
+                }
+
+                // Check external destructible subsystems
                 for (si, sub) in ship.subsystems.iter().enumerate() {
                     if sub.destroyed {
                         continue;
@@ -444,7 +464,30 @@ pub fn step_projectiles_and_explosions(dt: f32, world: &mut World, state: &mut M
                     break;
                 }
             }
-            if let Some((ci, si, impact_pos, is_internal)) = hit_sub {
+            if let Some((ci, ti, impact_pos)) = hit_turret {
+                let turret_dmg = proj.effective_damage(impact_pos) * proj.subsystem_multiplier();
+                damage_cruiser_turret(
+                    world,
+                    ci,
+                    ti,
+                    turret_dmg,
+                    proj.owner_is_player,
+                    impact_pos,
+                    state,
+                );
+                if proj.splash_radius > 0.0 {
+                    detonate_splash(
+                        world,
+                        &proj,
+                        impact_pos,
+                        0.55,
+                        proj.splash_radius,
+                        0.50,
+                        true,
+                        state,
+                    );
+                }
+            } else if let Some((ci, si, impact_pos, is_internal)) = hit_sub {
                 let mut sub_mul = proj.subsystem_multiplier();
                 if proj.owner_is_player && player_is_infiltrator && !proj.is_suppressed() {
                     sub_mul *= 1.35;
@@ -1280,6 +1323,31 @@ fn detonate_splash(
         for &(ci, si, dmg, core_pos) in &sub_hits[..sub_hit_n] {
             damage_cruiser_subsystem_at(world, ci, si, dmg, by_player, core_pos, true, state);
         }
+
+        // Exterior missile/ordnance splash can also damage nearby protruding exterior auto-turrets
+        let mut tur_hits: [(usize, usize, f32, Vec3); 4] = [(0, 0, 0.0, Vec3::ZERO); 4];
+        let mut tur_hit_n = 0usize;
+        for (ci, ship) in world.capital_ships.iter().enumerate() {
+            if ship.faction == attacker_faction || ship.is_in_interior(center) {
+                continue;
+            }
+            for ti in 0..EXTERIOR_TURRET_COUNT {
+                if ship.turrets[ti].destroyed || tur_hit_n >= 4 {
+                    continue;
+                }
+                let t_pos = ship.turret_world_pos(ti) + ship.turret_world_normal(ti) * 1.6;
+                let reach = radius + EXTERIOR_TURRET_HIT_RADIUS;
+                let d = t_pos.distance(center);
+                if d <= reach && d > 0.5 {
+                    let falloff = 1.0 - (d / reach) * 0.65;
+                    tur_hits[tur_hit_n] = (ci, ti, max_damage * falloff * sub_mul, t_pos);
+                    tur_hit_n += 1;
+                }
+            }
+        }
+        for &(ci, ti, dmg, t_pos) in &tur_hits[..tur_hit_n] {
+            damage_cruiser_turret(world, ci, ti, dmg, by_player, t_pos, state);
+        }
     }
 
     if best_pitch > 0.0 {
@@ -1439,6 +1507,377 @@ pub fn step_conquest(
             state.penalize_faction(Faction::Vanguard, 1);
         }
     }
+}
+
+/// Computes skill-rewarding angular dispersion (radians) for an exterior cruiser auto-turret.
+/// Tight against hovering/straight-line attackers (`~0.014-0.016 rad`), widening cleanly
+/// (`0.055-0.085 rad`) against high-speed lateral strafing, boost, and active barrel rolls.
+#[inline(never)]
+pub fn turret_spread_rad(
+    kind: ExteriorTurretKind,
+    target_speed: f32,
+    lateral_ang_vel: f32,
+    rolling: bool,
+    boosting: bool,
+) -> f32 {
+    let (base, max_evade, roll_spread) = match kind {
+        ExteriorTurretKind::HeavyTurbolaser => (0.014, 0.072, 0.082),
+        ExteriorTurretKind::PointDefense => (0.016, 0.064, 0.076),
+    };
+    if rolling {
+        return roll_spread;
+    }
+    let spd_fac = clamp((target_speed - 115.0) / 210.0, 0.0, 1.0);
+    let ang_fac = clamp((lateral_ang_vel - 0.13) / 0.50, 0.0, 1.0);
+    let boost_fac = if boosting { 0.38 } else { 0.0 };
+    let evade = clamp(spd_fac * 0.58 + ang_fac * 0.65 + boost_fac, 0.0, 1.0);
+    base + (max_evade - base) * evade
+}
+
+/// Applies direct or splash damage to an individual Capital Cruiser exterior auto-turret.
+#[inline(never)]
+pub fn damage_cruiser_turret(
+    world: &mut World,
+    cruiser_idx: usize,
+    turret_idx: usize,
+    damage: f32,
+    by_player: bool,
+    impact_pos: Vec3,
+    state: &mut MatchState<'_>,
+) {
+    const ORANGE: [f32; 4] = [1.0, 0.54, 0.14, 1.0];
+    let Some(ship) = world.capital_ships.get_mut(cruiser_idx) else {
+        return;
+    };
+    let ship_name = ship.name;
+    let ship_faction = ship.faction;
+    let Some(turret) = ship.turrets.get_mut(turret_idx) else {
+        return;
+    };
+    if turret.destroyed {
+        return;
+    }
+    turret.health = (turret.health - damage).max(0.0);
+    turret.hit_flash = 0.26;
+    let hp = turret.health;
+    let max_hp = turret.max_health;
+    let just_destroyed = hp <= 0.0;
+    if just_destroyed {
+        turret.destroyed = true;
+        turret.muzzle_flash = 0.0;
+        turret.burst_left = 0;
+        turret.smoke_timer = 0.65;
+    }
+
+    if by_player {
+        state.on_player_hit(false, 0.26, hp, max_hp, just_destroyed, false);
+    }
+
+    if just_destroyed {
+        push_exp(&mut world.explosions, &impact_pos, 16.0, &ORANGE, 0.95);
+        state.push_spatial_sound(SoundEvent::Explosion, impact_pos, 110.0, 720.0);
+        if by_player {
+            *state.kill_marker = 0.48;
+            state.push_score("AUTO-TURRET DESTROYED", 75, ship_faction.enemy());
+            state.push_feed_parts(
+                &["PLAYER DESTROYED ", ship_name, " AUTO-TURRET"],
+                ship_faction.enemy(),
+            );
+        }
+    } else {
+        push_exp(&mut world.explosions, &impact_pos, 3.8, &ORANGE, 0.25);
+    }
+}
+
+/// Steps all 10 hull-mounted exterior auto-turrets per Capital Cruiser (PRD 037):
+/// hemisphere acquisition, predictive velocity-lead tracking, evasion spread scaling,
+/// Heavy Turbolaser Flak & Point-Defense burst fire, and `SubsystemKind::Turrets` power linkage.
+#[inline(never)]
+pub fn step_cruiser_exterior_turrets(
+    dt: f32,
+    world: &mut World,
+    rng: &mut Rng,
+    listener_pos: Vec3,
+    listener_right: Vec3,
+    sounds: &mut Vec<AudioCue>,
+) {
+    #[derive(Clone, Copy)]
+    struct FighterSnap {
+        pos: Vec3,
+        vel: Vec3,
+        faction: Faction,
+        speed: f32,
+        rolling: bool,
+        boosting: bool,
+    }
+    let mut fighters = [FighterSnap {
+        pos: Vec3::ZERO,
+        vel: Vec3::ZERO,
+        faction: Faction::Neutral,
+        speed: 0.0,
+        rolling: false,
+        boosting: false,
+    }; 32];
+    let mut fighter_n = 0usize;
+    for f in &world.starfighters {
+        if f.alive && f.pilot != PilotKind::Parked && fighter_n < fighters.len() {
+            fighters[fighter_n] = FighterSnap {
+                pos: f.position,
+                vel: f.velocity,
+                faction: f.faction,
+                speed: f.velocity.length().max(f.speed),
+                rolling: f.dodge_roll_timer > 0.0,
+                boosting: f.boosting,
+            };
+            fighter_n += 1;
+        }
+    }
+
+    const EMBER_COL: [f32; 4] = [1.0, 0.42, 0.12, 1.0];
+    let mut smoke_pts = [Vec3::ZERO; 8];
+    let mut smoke_n = 0usize;
+    let mut new_projs: [Option<Projectile>; 20] = [const { None }; 20];
+    let mut proj_n = 0usize;
+
+    for ship in &mut world.capital_ships {
+        let powered = ship.turrets_powered();
+        let ship_fac = ship.faction;
+        let ship_fwd = ship.rotation.mul_vec3(Vec3::NEG_Z).normalize_or_zero();
+
+        for ti in 0..EXTERIOR_TURRET_COUNT {
+            let t_pos = ship.turret_world_pos(ti);
+            let world_normal = ship.turret_world_normal(ti);
+            let (destroyed, kind) = {
+                let t = &mut ship.turrets[ti];
+                t.hit_flash = (t.hit_flash - dt).max(0.0);
+                t.muzzle_flash = (t.muzzle_flash - dt).max(0.0);
+                if t.destroyed {
+                    t.smoke_timer -= dt;
+                    if t.smoke_timer <= 0.0 {
+                        t.smoke_timer = 1.45;
+                        if smoke_n < smoke_pts.len() {
+                            smoke_pts[smoke_n] = t_pos + world_normal * 1.5;
+                            smoke_n += 1;
+                        }
+                    }
+                } else if !powered {
+                    t.burst_left = 0;
+                    t.muzzle_flash = 0.0;
+                    let droop = (world_normal * 0.25 + ship_fwd * 0.75).normalize_or_zero();
+                    t.aim_dir = slew_unit_dir(t.aim_dir, droop, 1.8 * dt);
+                } else {
+                    t.cooldown = (t.cooldown - dt).max(0.0);
+                }
+                (t.destroyed, t.kind)
+            };
+
+            if destroyed || !powered {
+                continue;
+            }
+
+            let range = kind.range();
+            let range_sq = range * range;
+
+            // Acquire closest enemy starfighter in turret's outward hemisphere & outside hangar bay
+            let mut best_idx: Option<usize> = None;
+            let mut best_d2 = range_sq;
+            for (fi, f) in fighters[..fighter_n].iter().enumerate() {
+                if f.faction == ship_fac || f.faction == Faction::Neutral {
+                    continue;
+                }
+                let delta = f.pos - t_pos;
+                let d2 = delta.length_squared();
+                if d2 < 144.0 || d2 > best_d2 {
+                    continue;
+                }
+                let inv_d = d2.sqrt().recip();
+                let to_dir = delta * inv_d;
+                if to_dir.dot(world_normal) <= 0.08 {
+                    continue;
+                }
+                if ship.is_in_hangar(f.pos) {
+                    continue;
+                }
+                best_d2 = d2;
+                best_idx = Some(fi);
+            }
+
+            let t = &mut ship.turrets[ti];
+            let Some(fi) = best_idx else {
+                t.burst_left = 0;
+                let rest = (world_normal * 0.65 + ship_fwd * 0.35).normalize_or_zero();
+                t.aim_dir = slew_unit_dir(t.aim_dir, rest, 1.4 * dt);
+                continue;
+            };
+
+            let target = fighters[fi];
+            let delta = target.pos - t_pos;
+            let dist = delta.length().max(1.0);
+            let to_dir = delta / dist;
+            let bolt_speed = kind.bolt_speed();
+            let lead_mul = if target.rolling { 0.40 } else { 1.0 };
+            let lead_t = clamp(dist / bolt_speed, 0.0, 2.2) * lead_mul;
+            let lead_pos = target.pos + target.vel * lead_t;
+            let mut desired = (lead_pos - t_pos).normalize_or_zero();
+            let ndot = desired.dot(world_normal);
+            if ndot < 0.08 {
+                desired = (desired + world_normal * (0.08 - ndot)).normalize_or_zero();
+            }
+
+            let slew_rate = match kind {
+                ExteriorTurretKind::HeavyTurbolaser => 2.6,
+                ExteriorTurretKind::PointDefense => 4.6,
+            };
+            t.aim_dir = slew_unit_dir(t.aim_dir, desired, slew_rate * dt);
+
+            if t.cooldown <= 0.0 && t.aim_dir.dot(desired) > 0.90 && proj_n < new_projs.len() {
+                let v_perp = (target.vel - to_dir * target.vel.dot(to_dir)).length();
+                let lat_ang_vel = v_perp / dist.max(25.0);
+                let spread = turret_spread_rad(
+                    kind,
+                    target.speed,
+                    lat_ang_vel,
+                    target.rolling,
+                    target.boosting,
+                );
+
+                let ref_up = if t.aim_dir.dot(world_normal).abs() < 0.96 {
+                    world_normal
+                } else if t.aim_dir.y.abs() < 0.9 {
+                    Vec3::Y
+                } else {
+                    Vec3::X
+                };
+                let right = t.aim_dir.cross(ref_up).normalize_or_zero();
+                let up = right.cross(t.aim_dir).normalize_or_zero();
+                let jx = rng.range_f32(-spread, spread);
+                let jy = rng.range_f32(-spread, spread);
+                let mut fire_dir = (t.aim_dir + right * jx + up * jy).normalize_or_zero();
+                let fnd = fire_dir.dot(world_normal);
+                if fnd < 0.04 {
+                    fire_dir = (fire_dir + world_normal * (0.04 - fnd)).normalize_or_zero();
+                }
+
+                match kind {
+                    ExteriorTurretKind::HeavyTurbolaser => {
+                        let muzzle = t_pos + world_normal * 2.2 + t.aim_dir * 6.8;
+                        let color = if ship_fac == Faction::Vanguard {
+                            [0.24, 0.90, 1.0, 1.0]
+                        } else {
+                            [1.0, 0.30, 0.18, 1.0]
+                        };
+                        new_projs[proj_n] = Some(Projectile {
+                            position: muzzle,
+                            origin: muzzle,
+                            velocity: fire_dir * bolt_speed,
+                            faction: ship_fac,
+                            kind: ProjectileKind::Turbolaser,
+                            owner_is_player: false,
+                            damage: 28.0,
+                            splash_radius: 7.0,
+                            ttl: 2.4,
+                            max_ttl: 2.4,
+                            scale: Vec3::new(3.2, 3.2, 9.0),
+                            color,
+                            homing_target: None,
+                        });
+                        proj_n += 1;
+                        t.cooldown = 1.15 + rng.range_f32(-0.08, 0.08);
+                        t.muzzle_flash = 0.18;
+                        if let Some(mut cue) = spatialize_cue(
+                            SoundEvent::HeavyFire,
+                            muzzle,
+                            listener_pos,
+                            listener_right,
+                            95.0,
+                            780.0,
+                        ) {
+                            cue.pitch_mul = 0.68;
+                            sounds.push(cue);
+                        }
+                    }
+                    ExteriorTurretKind::PointDefense => {
+                        if t.burst_left == 0 {
+                            t.burst_left = 3;
+                        }
+                        let side = if t.burst_left.is_multiple_of(2) {
+                            -0.85
+                        } else {
+                            0.85
+                        };
+                        let muzzle = t_pos + world_normal * 1.5 + t.aim_dir * 4.5 + right * side;
+                        let color = if ship_fac == Faction::Vanguard {
+                            [0.38, 0.96, 1.0, 1.0]
+                        } else {
+                            [1.0, 0.42, 0.24, 1.0]
+                        };
+                        new_projs[proj_n] = Some(Projectile {
+                            position: muzzle,
+                            origin: muzzle,
+                            velocity: fire_dir * bolt_speed,
+                            faction: ship_fac,
+                            kind: ProjectileKind::FighterLaser,
+                            owner_is_player: false,
+                            damage: 14.0,
+                            splash_radius: 0.0,
+                            ttl: 1.2,
+                            max_ttl: 1.2,
+                            scale: Vec3::new(1.15, 1.15, 3.2),
+                            color,
+                            homing_target: None,
+                        });
+                        proj_n += 1;
+                        t.burst_left -= 1;
+                        t.cooldown = if t.burst_left > 0 {
+                            0.18
+                        } else {
+                            1.05 + rng.range_f32(-0.08, 0.08)
+                        };
+                        t.muzzle_flash = 0.11;
+                        if let Some(mut cue) = spatialize_cue(
+                            SoundEvent::BlasterFire,
+                            muzzle,
+                            listener_pos,
+                            listener_right,
+                            70.0,
+                            520.0,
+                        ) {
+                            cue.pitch_mul = 1.18;
+                            sounds.push(cue);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    for pt in &smoke_pts[..smoke_n] {
+        push_exp(&mut world.explosions, pt, 4.2, &EMBER_COL, 0.72);
+    }
+    for slot in &mut new_projs[..proj_n] {
+        if let Some(p) = slot.take() {
+            world.spawn_projectile(p);
+        }
+    }
+}
+
+#[inline(never)]
+fn slew_unit_dir(cur: Vec3, target: Vec3, max_angle: f32) -> Vec3 {
+    let c = cur.normalize_or_zero();
+    let t = target.normalize_or_zero();
+    if c.length_squared() < 1e-6 {
+        return t;
+    }
+    let cos_a = clamp(c.dot(t), -1.0, 1.0);
+    let ang = cos_a.acos();
+    if ang <= max_angle || ang < 1e-4 {
+        return t;
+    }
+    let frac = max_angle / ang;
+    let sin_a = ang.sin().max(1e-5);
+    let w0 = ((1.0 - frac) * ang).sin() / sin_a;
+    let w1 = (frac * ang).sin() / sin_a;
+    (c * w0 + t * w1).normalize_or_zero()
 }
 
 /// Segment vs sphere intersection test for high-speed lasers & bolts.

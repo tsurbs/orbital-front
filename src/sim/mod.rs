@@ -6,8 +6,8 @@ pub mod weapons;
 
 use crate::ai::AiController;
 use crate::math::{
-    Mat4, Mat4Ext, PI, Quat, QuatExt, TAU, Vec2, Vec3, Vec3Swizzles, clamp, deg_to_rad, lerp,
-    smoothstep, world_to_screen,
+    FRAC_PI_2, Mat4, Mat4Ext, PI, Quat, QuatExt, Rng, TAU, Vec2, Vec3, Vec3Swizzles, clamp,
+    deg_to_rad, lerp, smoothstep, world_to_screen,
 };
 use crate::platform::gamepad::{GamepadButton, ads_sensitivity_scale};
 use crate::terrain_math::{MAX_CORRIDORS, MAX_CPS, MapOverrides, MapSpec};
@@ -20,11 +20,15 @@ use crate::types::{
     SubsystemHud, TargetInfoHud, TelemetrySnapshot, WeaponVariant, menu_layout, respawn_layout,
 };
 use crate::world::{
-    BlastDoorState, BoardingKind, HoverTank, LockTarget, MAX_SECONDARY_AMMO, PLANET_CENTER,
-    PLANET_RADIUS, PilotKind, Projectile, ProjectileKind, Trooper, World, push_explosion,
+    BlastDoorState, BoardingKind, EXTERIOR_TURRET_COUNT, ExteriorTurretKind, HoverTank, LockTarget,
+    MAX_SECONDARY_AMMO, PLANET_CENTER, PLANET_RADIUS, PilotKind, Projectile, ProjectileKind,
+    Trooper, World, push_explosion,
 };
 
-use combat::{MatchState, step_conquest, step_projectiles_and_explosions, trooper_ground_pos};
+use combat::{
+    MatchState, step_conquest, step_cruiser_exterior_turrets, step_projectiles_and_explosions,
+    trooper_ground_pos,
+};
 pub use combat::{hit_confirm_pitch, spatialize_cue};
 use flight::{
     FlightControlParams, LockMode, TargetLockState, build_target_info,
@@ -169,6 +173,7 @@ pub struct Simulation {
     reentry_sound_cooldown: f32,
     match_end_sound_played: bool,
     suppress_lmb_until_release: bool,
+    turret_rng: Rng,
 }
 
 impl Simulation {
@@ -237,6 +242,7 @@ impl Simulation {
             reentry_sound_cooldown: 0.0,
             match_end_sound_played: false,
             suppress_lmb_until_release: false,
+            turret_rng: Rng::from_seed(seed ^ 0x5455_5252_4554_5331),
         }
     }
 
@@ -980,6 +986,16 @@ impl Simulation {
             &mut sounds,
         );
 
+        // Step Capital Cruiser 10-turret exterior auto-turret defense network (PRD 037)
+        step_cruiser_exterior_turrets(
+            dt,
+            &mut self.world,
+            &mut self.turret_rng,
+            ml_pos,
+            ml_right,
+            &mut sounds,
+        );
+
         // Sync procedural animation timers & facing for AI troopers, AI starfighters, and hover tanks
         self.sync_ai_animations(dt);
 
@@ -999,6 +1015,16 @@ impl Simulation {
         self.tick_parked_ship_respawns(dt);
 
         // Step projectiles, collisions, explosions, subsystem destruction, and Conquest capture/bleed
+        let prev_turrets_alive = [
+            self.world
+                .capital_ships
+                .first()
+                .is_some_and(|c| c.turrets_alive()),
+            self.world
+                .capital_ships
+                .get(1)
+                .is_some_and(|c| c.turrets_alive()),
+        ];
         {
             let (listener_pos, listener_right) = self.listener_frame();
             let mut match_state = MatchState {
@@ -1026,6 +1052,23 @@ impl Simulation {
                     &mut self.ticket_bleed_accum,
                     &mut match_state,
                 );
+            }
+        }
+        // Fire crisp CombatAlert when a Capital Cruiser's Turret Mainframe goes offline (PRD 037)
+        for (ci, was_alive) in prev_turrets_alive.into_iter().enumerate() {
+            if was_alive
+                && self
+                    .world
+                    .capital_ships
+                    .get(ci)
+                    .is_some_and(|c| !c.turrets_alive())
+            {
+                self.control_alert_text = if ci == 0 {
+                    "VCS RESOLUTE TURRETS OFFLINE"
+                } else {
+                    "IDS SOVEREIGN TURRETS OFFLINE"
+                };
+                self.control_alert_timer = 4.0;
             }
         }
         self.sync_class_mastery(prev_score, &mut sounds);
@@ -2603,6 +2646,17 @@ impl Simulation {
 
             // Distance-gated procedural interior corridors, cover, doorway beacons & subsystem cores
             emit_cruiser_interior_instances(
+                ship,
+                self.time,
+                &eye,
+                &mut snap.opaque,
+                &mut snap.additive,
+                &mut snap.lights,
+                &mut light_scores,
+            );
+
+            // Distance-gated 10-turret hull-mounted exterior auto-turret defense network (PRD 037)
+            emit_cruiser_turret_instances(
                 ship,
                 self.time,
                 &eye,
@@ -4538,6 +4592,218 @@ fn step_cruiser_marines(
 }
 
 /// Emits procedural Capital Cruiser interior corridors, cover barriers, doorway frame beacons,
+/// Emits distance-gated (`< 1800 m`) procedural 3D hull-mounted exterior auto-turrets for a
+/// Capital Cruiser (PRD 037): armored pedestal, rotating twin-barrel turret housing oriented
+/// along live `aim_dir`, glowing barrel tips, muzzle flash flares, offline droop, and charred wreckage.
+#[inline(never)]
+fn emit_cruiser_turret_instances(
+    ship: &crate::world::CapitalShip,
+    time: f32,
+    eye: &Vec3,
+    opaque: &mut Vec<RenderInstance>,
+    additive: &mut Vec<RenderInstance>,
+    lights: &mut Vec<PointLight>,
+    light_scores: &mut [f32; 32],
+) {
+    if ship.position.distance_squared(*eye) > 1800.0 * 1800.0 {
+        return;
+    }
+    const MAT_ARMOR: [f32; 4] = [0.68, 0.36, 0.0, 2.0];
+    const MAT_BARREL: [f32; 4] = [0.82, 0.28, 0.0, 2.0];
+    const MAT_CHARRED: [f32; 4] = [0.22, 0.85, 0.0, 0.0];
+    const CHARRED_COL: [f32; 4] = [0.14, 0.13, 0.14, 1.0];
+    const BARREL_COL: [f32; 4] = [0.24, 0.27, 0.32, 1.0];
+    const OFFLINE_COL: [f32; 4] = [0.20, 0.22, 0.26, 1.0];
+
+    let powered = ship.turrets_powered();
+    let fc = ship.faction.color();
+    let hull_tint = if ship.faction == Faction::Vanguard {
+        [0.44, 0.50, 0.58, 1.0]
+    } else {
+        [0.34, 0.36, 0.41, 1.0]
+    };
+    let cyl_align = Quat::from_rotation_x(-FRAC_PI_2);
+
+    for ti in 0..EXTERIOR_TURRET_COUNT {
+        let t = &ship.turrets[ti];
+        let base_pos = ship.turret_world_pos(ti);
+        let normal = ship.turret_world_normal(ti);
+        let base_rot = Quat::from_rotation_arc(Vec3::Y, normal);
+        let is_heavy = t.kind == ExteriorTurretKind::HeavyTurbolaser;
+
+        let (ped_d, ped_h, piv_h, body_sz, bar_d, bar_len, bar_sep, tip_d, flash_r) = if is_heavy {
+            (
+                9.4f32,
+                3.0f32,
+                3.1f32,
+                [6.2f32, 3.3, 7.4],
+                1.12f32,
+                8.2f32,
+                1.65f32,
+                1.34f32,
+                3.8f32,
+            )
+        } else {
+            (
+                6.2,
+                2.2,
+                2.15,
+                [4.2, 2.3, 4.8],
+                0.70,
+                5.6,
+                0.95,
+                0.88,
+                2.3,
+            )
+        };
+
+        let ped_pos = base_pos + normal * (ped_h * 0.28);
+        let ped_col = if t.destroyed { CHARRED_COL } else { hull_tint };
+        let ped_mat = if t.destroyed { MAT_CHARRED } else { MAT_ARMOR };
+        push_inst(
+            opaque,
+            MeshId::Cylinder,
+            &ped_pos,
+            &base_rot,
+            &[ped_d, ped_h, ped_d],
+            &ped_col,
+            &ped_mat,
+            false,
+        );
+
+        if t.destroyed {
+            let stump_p = base_pos + normal * (piv_h * 0.65);
+            push_inst(
+                opaque,
+                MeshId::Cube,
+                &stump_p,
+                &base_rot,
+                &[body_sz[0] * 0.72, body_sz[1] * 0.55, body_sz[2] * 0.68],
+                &CHARRED_COL,
+                &MAT_CHARRED,
+                false,
+            );
+            if (time * 5.2 + ti as f32 * 1.3).sin() > 0.15 {
+                let ember = [1.0, 0.34, 0.10, 0.85];
+                let em = [0.0, 1.0, 2.6, 3.0];
+                let ep = base_pos + normal * (piv_h * 0.95);
+                let er = if is_heavy { 1.4 } else { 1.0 };
+                push_inst(
+                    additive,
+                    MeshId::ExplosionSphere,
+                    &ep,
+                    &base_rot,
+                    &[er, er, er],
+                    &ember,
+                    &em,
+                    false,
+                );
+            }
+            continue;
+        }
+
+        let aim = t.aim_dir.normalize_or_zero();
+        let aim_rot = Quat::looking_to(aim, normal);
+        let barrel_rot = aim_rot * cyl_align;
+        let right = aim_rot.right();
+        let pivot = base_pos + normal * piv_h;
+
+        let hf = clamp(t.hit_flash * 3.0, 0.0, 1.0);
+        let body_col = if !powered {
+            OFFLINE_COL
+        } else {
+            [
+                lerp(hull_tint[0], 1.0, hf),
+                lerp(hull_tint[1], 1.0, hf),
+                lerp(hull_tint[2], 1.0, hf),
+                1.0,
+            ]
+        };
+        let body_mat = [0.68, 0.34, hf * 2.5, 2.0];
+        push_inst(
+            opaque,
+            MeshId::Cube,
+            &pivot,
+            &aim_rot,
+            &body_sz,
+            &body_col,
+            &body_mat,
+            false,
+        );
+
+        let bar_fwd = body_sz[2] * 0.25 + bar_len * 0.5;
+        let tip_fwd = bar_fwd + bar_len * 0.48;
+        let tip_col = if powered {
+            [fc[0], fc[1], fc[2], 1.0]
+        } else {
+            OFFLINE_COL
+        };
+        let tip_mat = if powered {
+            let em = 1.65 + t.muzzle_flash * 8.0;
+            [0.35, 0.25, em, 3.0]
+        } else {
+            MAT_BARREL
+        };
+
+        for &side in &[-bar_sep, bar_sep] {
+            let b_center = pivot + right * side + aim * bar_fwd;
+            push_inst(
+                opaque,
+                MeshId::Cylinder,
+                &b_center,
+                &barrel_rot,
+                &[bar_d, bar_len, bar_d],
+                &BARREL_COL,
+                &MAT_BARREL,
+                false,
+            );
+            let tip_pos = pivot + right * side + aim * tip_fwd;
+            push_inst(
+                opaque,
+                MeshId::Cylinder,
+                &tip_pos,
+                &barrel_rot,
+                &[tip_d, 0.95, tip_d],
+                &tip_col,
+                &tip_mat,
+                false,
+            );
+        }
+
+        if powered && t.muzzle_flash > 0.0 {
+            let flash_p = pivot + aim * (tip_fwd + 1.1);
+            let f_scale = flash_r * clamp(t.muzzle_flash * 6.5, 0.45, 1.25);
+            let f_col = [
+                lerp(fc[0], 1.0, 0.55),
+                lerp(fc[1], 1.0, 0.55),
+                lerp(fc[2], 1.0, 0.55),
+                0.92,
+            ];
+            let f_mat = [0.0, 1.0, 4.2, 3.0];
+            push_inst(
+                additive,
+                MeshId::ExplosionSphere,
+                &flash_p,
+                &aim_rot,
+                &[f_scale, f_scale, f_scale],
+                &f_col,
+                &f_mat,
+                false,
+            );
+            push_light(
+                lights,
+                light_scores,
+                eye,
+                &flash_p,
+                if is_heavy { 95.0 } else { 58.0 },
+                &f_col,
+                if is_heavy { 7.5 } else { 4.2 },
+                1.4,
+            );
+        }
+    }
+}
+
 /// overhead lighting, and 4 distinct pulsing Internal Subsystem Cores when near the ship (`< 320m`).
 /// Uses zero new Metal shaders/pipelines and zero heap allocations!
 #[inline(never)]

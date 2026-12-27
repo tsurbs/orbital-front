@@ -867,6 +867,16 @@ fn valid_hostile_lock_pos(
                 })
                 .flatten()
         }),
+        LockTarget::CruiserTurret(ci, ti) => world.capital_ships.get(ci).and_then(|c| {
+            (c.faction != player_fac)
+                .then(|| {
+                    c.turrets
+                        .get(ti)
+                        .filter(|t| !t.destroyed)
+                        .map(|_| c.turret_world_pos(ti) + c.turret_world_normal(ti) * 1.6)
+                })
+                .flatten()
+        }),
         LockTarget::CruiserHull(ci) => world
             .capital_ships
             .get(ci)
@@ -886,7 +896,7 @@ fn handle_manual_lock_press(
     sounds: &mut Vec<AudioCue>,
 ) {
     let (designate_cos, _, _, max_range, check_los) = mode.params();
-    let mut cands = [(0.0f32, 0.0f32, LockTarget::CruiserHull(0)); 32];
+    let mut cands = [(0.0f32, 0.0f32, LockTarget::CruiserHull(0)); 48];
     let mut count = 0usize;
 
     let mut push_cand = |tpos: Vec3, min_d: f32, target: LockTarget| {
@@ -949,6 +959,15 @@ fn handle_manual_lock_press(
                             ship.subsystem_world_pos(si),
                             25.0,
                             LockTarget::CruiserSubsystem(ci, si),
+                        );
+                    }
+                }
+                for (ti, turret) in ship.turrets.iter().enumerate() {
+                    if !turret.destroyed {
+                        push_cand(
+                            ship.turret_world_pos(ti) + ship.turret_world_normal(ti) * 1.6,
+                            15.0,
+                            LockTarget::CruiserTurret(ci, ti),
                         );
                     }
                 }
@@ -1196,6 +1215,12 @@ pub fn locked_target_pos_vel(world: &World, target: Option<LockTarget>) -> Optio
                 .filter(|s| !s.destroyed)
                 .map(|_| (c.internal_subsystem_world_pos_idx(si), Vec3::ZERO))
         }),
+        LockTarget::CruiserTurret(ci, ti) => world.capital_ships.get(ci).and_then(|c| {
+            c.turrets
+                .get(ti)
+                .filter(|t| !t.destroyed)
+                .map(|_| (c.turret_world_pos(ti) + c.turret_world_normal(ti) * 1.6, Vec3::ZERO))
+        }),
         LockTarget::CruiserHull(ci) => world
             .capital_ships
             .get(ci)
@@ -1375,6 +1400,21 @@ pub fn compute_locked_target_info_for(
                 sub.kind.core_label(),
                 cruiser.faction,
                 &[sub.health, sub.max_health, 0.0, 0.0],
+                true,
+            ))
+        }
+        LockTarget::CruiserTurret(ci, ti) => {
+            let cruiser = world.capital_ships.get(ci)?;
+            let turret = cruiser.turrets.get(ti).filter(|t| !t.destroyed)?;
+            let tpos = cruiser.turret_world_pos(ti) + cruiser.turret_world_normal(ti) * 1.6;
+            Some(build_target_info(
+                &origin_pos,
+                &origin_vel,
+                &tpos,
+                &Vec3::ZERO,
+                "AUTO-TURRET",
+                cruiser.faction,
+                &[turret.health, turret.max_health, 0.0, 0.0],
                 true,
             ))
         }

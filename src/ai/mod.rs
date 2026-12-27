@@ -2019,7 +2019,7 @@ impl AiController {
                 if ship.shield_regen_delay > 0.0 {
                     ship.shield_regen_delay -= dt;
                 } else if ship.shield < ship.max_shield {
-                    ship.shield = (ship.shield + 26.0 * dt).min(ship.max_shield);
+                    ship.shield = (ship.shield + 38.0 * dt).min(ship.max_shield);
                 }
             } else {
                 ship.shield = 0.0;
@@ -2030,44 +2030,15 @@ impl AiController {
             let bridge_alive = ship.bridge_alive();
             let cd_mul = if turrets_alive { 1.0 } else { 4.0 };
 
-            // Defensive flak against nearby enemy starfighters (4.0x slower when Turrets destroyed!)
+            // Maintain legacy flak_cooldown cadence (anti-fighter fire is driven by the 10 exterior auto-turrets)
             if ship.flak_cooldown <= 0.0 {
                 let ship_pos = ship.position;
-                if let Some(&(_, fpos, _, _)) = fighter_snap.iter().find(|&&(ff, fp, alive, pk)| {
+                if fighter_snap.iter().any(|&(ff, fp, alive, pk)| {
                     alive
                         && pk != PilotKind::Parked
                         && ff != faction
                         && fp.distance(ship_pos) < 680.0
                 }) {
-                    let origin = ship.local_to_world(Vec3::new(0.0, 30.0, -55.0));
-                    let jitter = if bridge_alive { 0.05 } else { 0.14 };
-                    let dir = ((fpos - origin).normalize_or_zero()
-                        + Vec3::new(
-                            self.rng.range_f32(-jitter, jitter),
-                            self.rng.range_f32(-jitter, jitter),
-                            self.rng.range_f32(-jitter, jitter),
-                        ))
-                    .normalize_or_zero();
-                    let color = if faction == Faction::Vanguard {
-                        [0.32, 0.90, 1.0, 1.0]
-                    } else {
-                        [1.0, 0.36, 0.22, 1.0]
-                    };
-                    let vel = dir * 480.0;
-                    push_ai_proj(
-                        &mut spawned,
-                        &origin,
-                        &vel,
-                        faction,
-                        ProjectileKind::Turbolaser,
-                        16.0,
-                        6.0,
-                        1.9,
-                        1.9,
-                        &[2.8, 2.8, 7.5],
-                        &color,
-                        None,
-                    );
                     ship.flak_cooldown = self.rng.range_f32(0.75, 1.35) * cd_mul;
                 }
             }

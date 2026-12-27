@@ -2070,7 +2070,7 @@ fn draw_target_card(b: &mut HudBuilder<'_>, ti: &TargetInfoHud, tx: f32, ty: f32
         Faction::Dominion => (
             HOSTILE_RED,
             0xFF6E_6EFF,
-            if tx >= 0.0 {
+            if tx >= 0.0 && ti.name != "AUTO-TURRET" {
                 "[FOE] ~s"
             } else {
                 "HOSTILE // ~s"
