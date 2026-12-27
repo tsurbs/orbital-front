@@ -233,17 +233,50 @@ pub fn build_shield_dome() -> MeshData {
 }
 
 /// `MeshId::PlanetSphere`: High-resolution UV sphere (`96x54` segments, `radius = 1.0`)
-/// for a razor-smooth curved orbital horizon, with smooth outward normals and rich procedural
-/// planet-biome vertex colors matching the sunlit canyon ochre/rust ground battlefield!
-pub fn build_planet_sphere(terrain_seed: u64) -> MeshData {
+/// for a razor-smooth curved orbital horizon, with smooth outward normals and rich biome-matched
+/// procedural vertex colors seamlessly harmonizing with the active ground battlefield.
+#[inline(never)]
+pub fn build_planet_sphere(map: &crate::terrain_math::MapSpec) -> MeshData {
     let mut b = MeshBuilder::with_capacity(97 * 55, 96 * 54 * 6);
-    let seed = ((terrain_seed % 10_000) as f32) * 0.031;
+    let seed = map.noise.strata_phase * 0.75;
+    let bdef = map.biome.def();
 
-    let ochre = [0.76f32, 0.56, 0.40, 1.0];
-    let rust_canyon = [0.54f32, 0.34, 0.24, 1.0];
-    let basalt = [0.34f32, 0.32, 0.35, 1.0];
-    let dusty_sea = [0.24f32, 0.36, 0.48, 1.0];
-    let cloud_ice = [0.90f32, 0.93, 0.97, 1.0];
+    let pole_col = [
+        bdef.ground_pole[0],
+        bdef.ground_pole[1],
+        bdef.ground_pole[2],
+        1.0,
+    ];
+    let mid_col = [
+        bdef.planet_mid[0],
+        bdef.planet_mid[1],
+        bdef.planet_mid[2],
+        1.0,
+    ];
+    let high_col = [
+        bdef.planet_high[0],
+        bdef.planet_high[1],
+        bdef.planet_high[2],
+        1.0,
+    ];
+    let basalt = [
+        bdef.rock[0] * 0.75,
+        bdef.rock[1] * 0.75,
+        bdef.rock[2] * 0.75,
+        1.0,
+    ];
+    let sea_col = [
+        clamp(bdef.planet_ocean[0].sqrt(), 0.06, 0.92),
+        clamp(bdef.planet_ocean[1].sqrt(), 0.06, 0.92),
+        clamp(bdef.planet_ocean[2].sqrt(), 0.06, 0.92),
+        1.0,
+    ];
+    let cloud_ice = [
+        bdef.cloud_color[0],
+        bdef.cloud_color[1],
+        bdef.cloud_color[2],
+        1.0,
+    ];
 
     b.add_uv_sphere(Vec3::ZERO, 1.0, 96, 54, false, |d| {
         // Seamless 3D trigonometric fBM evaluated directly on unit sphere direction
@@ -255,8 +288,7 @@ pub fn build_planet_sphere(terrain_seed: u64) -> MeshData {
                 .sin()
                 .abs();
 
-        // Keep top cap around (0, +1, 0) predominantly sunlit canyon ochre/sandstone so the
-        // ground battlefield and curved outer terrain apron blend seamlessly into the planet!
+        // Keep top cap around (0, +1, 0) harmonized with the active biome ground apron
         let battlefield_cap = smoothstep(0.68, 0.90, d.y);
         let elevation = clamp(
             0.50 + n1 * 0.24 + n2 * 0.12 + battlefield_cap * 0.24,
@@ -265,28 +297,27 @@ pub fn build_planet_sphere(terrain_seed: u64) -> MeshData {
         );
 
         let mut col = if elevation < 0.28 {
-            lerp_color(dusty_sea, basalt, elevation / 0.28)
+            lerp_color(sea_col, basalt, elevation / 0.28)
         } else if elevation < 0.52 {
-            lerp_color(basalt, rust_canyon, (elevation - 0.28) / 0.24)
+            lerp_color(basalt, mid_col, (elevation - 0.28) / 0.24)
         } else if elevation < 0.78 {
-            lerp_color(rust_canyon, ochre, (elevation - 0.52) / 0.26)
+            lerp_color(mid_col, pole_col, (elevation - 0.52) / 0.26)
         } else {
-            let high_sand = [0.82, 0.64, 0.48, 1.0];
-            lerp_color(ochre, high_sand, (elevation - 0.78) / 0.22)
+            lerp_color(pole_col, high_col, (elevation - 0.78) / 0.22)
         };
 
-        // Carve tectonic red-rust canyon scars across mid continents
+        // Carve tectonic scars across mid continents
         let canyon_mask = smoothstep(0.70, 0.96, ridge) * (1.0 - smoothstep(0.76, 0.92, d.y.abs()));
-        col = lerp_color(col, rust_canyon, canyon_mask * 0.42);
-        // Smoothly harmonize north polar cap under battlefield to matching sunlit sandstone ochre
-        col = lerp_color(col, ochre, battlefield_cap * 0.58);
+        col = lerp_color(col, mid_col, canyon_mask * 0.42);
+        // Harmonize north polar cap under battlefield to match outer terrain apron
+        col = lerp_color(col, pole_col, battlefield_cap * 0.62);
 
-        // Swirling subtle misty cloud bands & cool polar frost caps (keeping north pole clear for battlefield)
+        // Swirling misty cloud bands & south polar cap
         let south_polar = smoothstep(0.72, 0.92, -d.y);
         let swirl =
             (d.x * 4.5 + (d.y * 6.5).sin() * 1.8 + seed).sin() * (d.z * 3.8 + d.y * 5.0).cos();
         let cloud_wisp = smoothstep(0.45, 0.84, swirl) * (1.0 - battlefield_cap) * 0.34;
-        let atm_tint = clamp(south_polar * 0.70 + cloud_wisp, 0.0, 0.78);
+        let atm_tint = clamp(south_polar * 0.68 + cloud_wisp, 0.0, 0.78);
         col = lerp_color(col, cloud_ice, atm_tint);
 
         [col[0], col[1], col[2], 1.0]

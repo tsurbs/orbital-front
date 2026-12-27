@@ -200,6 +200,7 @@ fn run_interactive_mode(
     };
     let mut last_tick = Instant::now();
     let mut accumulator = 0.0f32;
+    let mut uploaded_map_rev = sim.map_generation_rev;
 
     while window.poll_events(&mut input) {
         let frame_start = Instant::now();
@@ -216,6 +217,14 @@ fn run_interactive_mode(
             audio.update_engine(&engine_state);
             input.begin_frame();
             accumulator -= FIXED_DT;
+        }
+
+        // Live < 5 ms GPU hot-swap of Terrain & PlanetSphere on Title reroll (N/B/M) or Rematch (R)
+        if sim.map_generation_rev != uploaded_map_rev {
+            let map_meshes = procgen::build_map_meshes(&sim.world.map);
+            renderer.upload_meshes(&map_meshes);
+            uploaded_map_rev = sim.map_generation_rev;
+            telemetry.record_event(sim.time, "map", "generated", sim.world.map.biome.cli_key());
         }
 
         let (w, h) = window.drawable_size();
@@ -263,12 +272,14 @@ fn run_with_args(args: Vec<String>) -> Result<(), String> {
     let gpu_name = probe_metal_device()?;
     telemetry.record_event(0.0, "system", "metal_device", &gpu_name);
 
-    let meshes = procgen::build_all_meshes(config.seed);
+    let mut sim = Simulation::new_with_overrides(config.seed, config.map_overrides);
+    telemetry.record_event(0.0, "map", "generated", sim.world.map.biome.cli_key());
+
+    let meshes = procgen::build_all_meshes(&sim.world.map);
     let mut renderer = Renderer::new(config.width, config.height, config.is_headless())?;
     renderer.upload_meshes(&meshes);
 
     let mut audio = AudioEngine::new(config.is_headless());
-    let mut sim = Simulation::new(config.seed);
     let aspect = (config.width as f32) / (config.height as f32).max(1.0);
 
     let result = if let Some(capture_dir) = &config.capture_dir {

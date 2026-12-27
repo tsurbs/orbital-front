@@ -8,7 +8,7 @@ using namespace metal;
 struct VertexIn{packed_float3 position;packed_float3 normal;packed_float2 uv;packed_float4 color;};
 struct GpuInstance{float4x4 model;float4 color;float4 material;};
 struct PointLight{float4 pos_radius;float4 color_intensity;};
-struct FrameUniforms{float4x4 view_proj;float4x4 shadow_vp;float4 camera_pos;float4 camera_fwd;float4 camera_right;float4 camera_up;float4 sun_dir;float4 sun_color;float4 screen_params;float4 fx_params;};
+struct FrameUniforms{float4x4 view_proj;float4x4 shadow_vp;float4 camera_pos;float4 camera_fwd;float4 camera_right;float4 camera_up;float4 sun_dir;float4 sun_color;float4 screen_params;float4 fx_params;float4 b_zen;float4 b_hor;float4 b_pol;float4 b_ocn;};
 struct HudQuad{float4 rect;float4 uv_rect;float4 color;float4 params;};
 struct FullscreenOut{float4 position [[position]];float2 uv;};
 struct SceneOut{float4 position [[position]];float3 world_pos;float3 local_pos;float3 world_normal;float2 uv;float4 vert_color;float4 inst_color;float4 material;float4 shadow_pos;};
@@ -24,8 +24,8 @@ static inline float3 to_linear(float3 c){return pow(max(c,float3(0.0)),float3(2.
 vertex float4 vs_shadow(const device VertexIn* verts [[buffer(0)]],const device GpuInstance* insts [[buffer(1)]],constant FrameUniforms& u [[buffer(2)]],uint vid [[vertex_id]],uint iid [[instance_id]]){return u.shadow_vp*(insts[iid].model*float4(float3(verts[vid].position),1.0));}
 vertex FullscreenOut vs_fullscreen(uint vid [[vertex_id]]){FullscreenOut o;if(vid==0){o.position=float4(-1,1,0,1);o.uv=float2(0,0);}else if(vid==1){o.position=float4(-1,-3,0,1);o.uv=float2(0,2);}else{o.position=float4(3,1,0,1);o.uv=float2(2,0);}return o;}
 static inline float3 eval_star_layer(float3 dir,float scale,float density,float time){float3 p=dir*scale,cell=floor(p),f=fract(p)-0.5,rnd=hash33(cell);float exist=step(density,rnd.z);float d=length(f-(rnd-0.5)*0.68);float core=exp(-d*d*85.0)*exist;float tw=0.82+0.18*sin(time*(2.5+rnd.x*5.0)+rnd.y*40.0);float lum=pow(rnd.x,2.0)*5.5+0.45;return mix(float3(0.45,0.72,1.0),float3(1.0,0.72,0.42),rnd.y)*(core*lum*tw);}
-static inline float3 compute_atmo_sky(float3 rd,float3 sd,float3 sc,float alt){float st=smoothstep(900.0,2750.0,alt),ht=smoothstep(200.0,1600.0,alt);float hy=-0.02-0.14*smoothstep(250.0,3200.0,alt);float el=saturate((rd.y-hy)/max(1.0-hy,0.15));float sdot=max(dot(rd,sd),0.0),sh=pow(sdot,3.0);float3 zen=mix(float3(0.010,0.088,0.44),float3(0.002,0.012,0.080),ht);float3 hor=mix(float3(0.10,0.30,0.68),float3(0.76,0.40,0.14),0.20+0.68*sh);float3 sky=mix(hor,zen,pow(el,0.40));if(rd.y<hy){sky=mix(hor,mix(float3(0.18,0.11,0.07),float3(0.025,0.06,0.15),ht),saturate((hy-rd.y)*5.5));}sky+=sc*(pow(sdot,8.0)*0.35+pow(sdot,64.0)*1.10)*(1.0-0.65*st);float lb=exp(-pow((rd.y-hy)*14.0,2.0));float lv=smoothstep(600.0,1800.0,alt)*(1.0-smoothstep(2600.0,3900.0,alt));return sky*(1.0-st)+float3(0.08,0.52,1.35)*lb*lv*(0.45+0.55*sh);}
-fragment float4 fs_sky(FullscreenOut in [[stage_in]],constant FrameUniforms& u [[buffer(0)]]){float2 ndc=float2(in.uv.x*2.0-1.0,1.0-in.uv.y*2.0);float3 rd=normalize(u.camera_fwd.xyz+ndc.x*u.camera_right.w*u.camera_right.xyz+ndc.y*u.camera_up.w*u.camera_up.xyz);float alt=u.camera_pos.w;float3 sd=normalize(u.sun_dir.xyz),sc=to_linear(u.sun_color.rgb);float t=u.sun_color.w;float st=smoothstep(900.0,2750.0,alt),sv=smoothstep(750.0,2400.0,alt);float3 col=compute_atmo_sky(rd,sd,sc,alt);float3 sbg=float3(0.0012,0.0020,0.0055);if(sv>0.005){float gd=dot(rd,normalize(float3(0.32,0.80,-0.50)));float band=exp(-gd*gd*10.0);float nn=fbm3(rd*3.8+float3(1.2,4.5,2.1)),nd=fbm3(rd*9.0-float3(2.0,1.0,3.0));float3 neb=mix(float3(0.008,0.022,0.068),float3(0.042,0.018,0.062),nd)*band*smoothstep(0.30,0.85,nn)*1.25;float3 stars=eval_star_layer(rd,125.0,0.945,t)+eval_star_layer(rd,235.0,0.958,t)*0.75+eval_star_layer(rd,380.0,0.968,t)*0.48;col+=(sbg+neb)*st+stars*(sv*mix(saturate(rd.y*2.5+0.15),1.0,st));}else{col+=sbg*st;}float sdot=max(dot(rd,sd),0.0);col+=sc*(smoothstep(0.9988,0.9996,sdot)*20.0+pow(sdot,280.0)*2.8+pow(sdot,24.0)*0.28*st);return float4(col,1.0);}
+static inline float3 compute_atmo_sky(float3 rd,float3 sd,float3 sc,float alt,float3 bz,float3 bh){float st=smoothstep(900.0,2750.0,alt),ht=smoothstep(200.0,1600.0,alt);float hy=-0.02-0.14*smoothstep(250.0,3200.0,alt);float el=saturate((rd.y-hy)/max(1.0-hy,0.15));float sdot=max(dot(rd,sd),0.0),sh=pow(sdot,3.0);float3 zen=mix(bz,bz*0.18,ht);float3 warm_h=mix(bh*1.35,sc*0.76,0.58);float3 hor=mix(bh,warm_h,0.20+0.68*sh);float3 sky=mix(hor,zen,pow(el,0.40));if(rd.y<hy){sky=mix(hor,mix(bh*0.36,bz*0.42,ht),saturate((hy-rd.y)*5.5));}sky+=sc*(pow(sdot,8.0)*0.35+pow(sdot,64.0)*1.10)*(1.0-0.65*st);float lb=exp(-pow((rd.y-hy)*14.0,2.0));float lv=smoothstep(600.0,1800.0,alt)*(1.0-smoothstep(2600.0,3900.0,alt));return sky*(1.0-st)+mix(float3(0.08,0.52,1.35),bh*2.2,0.35)*lb*lv*(0.45+0.55*sh);}
+fragment float4 fs_sky(FullscreenOut in [[stage_in]],constant FrameUniforms& u [[buffer(0)]]){float2 ndc=float2(in.uv.x*2.0-1.0,1.0-in.uv.y*2.0);float3 rd=normalize(u.camera_fwd.xyz+ndc.x*u.camera_right.w*u.camera_right.xyz+ndc.y*u.camera_up.w*u.camera_up.xyz);float alt=u.camera_pos.w;float3 sd=normalize(u.sun_dir.xyz),sc=to_linear(u.sun_color.rgb);float t=u.sun_color.w;float st=smoothstep(900.0,2750.0,alt),sv=smoothstep(750.0,2400.0,alt);float3 col=compute_atmo_sky(rd,sd,sc,alt,u.b_zen.rgb,u.b_hor.rgb);float3 sbg=float3(0.0012,0.0020,0.0055);if(sv>0.005){float gd=dot(rd,normalize(float3(0.32,0.80,-0.50)));float band=exp(-gd*gd*10.0);float nn=fbm3(rd*3.8+float3(1.2,4.5,2.1)),nd=fbm3(rd*9.0-float3(2.0,1.0,3.0));float3 neb=mix(float3(0.008,0.022,0.068),float3(0.042,0.018,0.062),nd)*band*smoothstep(0.30,0.85,nn)*1.25;float3 stars=eval_star_layer(rd,125.0,0.945,t)+eval_star_layer(rd,235.0,0.958,t)*0.75+eval_star_layer(rd,380.0,0.968,t)*0.48;col+=(sbg+neb)*st+stars*(sv*mix(saturate(rd.y*2.5+0.15),1.0,st));}else{col+=sbg*st;}float sdot=max(dot(rd,sd),0.0);col+=sc*(smoothstep(0.9988,0.9996,sdot)*20.0+pow(sdot,280.0)*2.8+pow(sdot,24.0)*0.28*st);return float4(col,1.0);}
 vertex SceneOut vs_scene(const device VertexIn* verts [[buffer(0)]],const device GpuInstance* insts [[buffer(1)]],constant FrameUniforms& u [[buffer(2)]],uint vid [[vertex_id]],uint iid [[instance_id]]){VertexIn v=verts[vid];GpuInstance inst=insts[iid];float3 lp=float3(v.position),ln=float3(v.normal);float4 wp=inst.model*float4(lp,1.0);float3 wn=cofactor3x3(inst.model)*ln;float wl=length(wn);wn=(wl>1e-5)?(wn/wl):float3(0,1,0);float3 os=float3(length(inst.model[0].xyz),length(inst.model[1].xyz),length(inst.model[2].xyz));SceneOut o;o.position=u.view_proj*wp;o.world_pos=wp.xyz;o.local_pos=lp*os;o.world_normal=wn;o.uv=float2(v.uv);o.vert_color=float4(v.color);o.inst_color=inst.color;o.material=inst.material;o.shadow_pos=u.shadow_vp*wp;return o;}
 constant float2 POISSON_9[9]={float2(0.0,0.0),float2(0.52,0.24),float2(-0.56,0.34),float2(0.14,-0.62),float2(-0.38,-0.52),float2(0.84,-0.32),float2(-0.82,-0.18),float2(0.28,0.86),float2(-0.18,0.82)};
 static inline float sample_shadow_pcf(depth2d<float> stex,float4 sp,float3 wp,float3 N,float3 L,float sf){if(sf<=0.01)return 1.0;float3 pr=sp.xyz/max(sp.w,1e-5);float2 uv=float2(pr.x*0.5+0.5,0.5-pr.y*0.5);if(uv.x<0.01||uv.x>0.99||uv.y<0.01||uv.y>0.99||pr.z<=0.0||pr.z>=1.0)return 1.0;float2 ed=min(uv,1.0-uv);float bf=smoothstep(0.01,0.08,min(ed.x,ed.y));float bias=0.0008+0.0022*(1.0-max(dot(N,L),0.0));float ref=saturate(pr.z-bias);float ang=hash21(floor(wp.xz*2.0))*6.2831853;float s=sin(ang),c=cos(ang);float2x2 rot=float2x2(c,-s,s,c);constexpr sampler ss(coord::normalized,address::clamp_to_edge,filter::linear,compare_func::less_equal);float acc=0.0;for(int i=0;i<9;++i){acc+=stex.sample_compare(ss,uv+(rot*POISSON_9[i])*(1.65/2048.0),ref);}return mix(1.0,acc*(1.0/9.0),sf*bf);}
@@ -43,26 +43,29 @@ float mc=(noise3(in.local_pos*18.0)-0.5)*0.05;alb=saturate(alb*(1.0+mc*1.5));rgh
 x_em+=mix(float3(0.10,0.26,0.55),sc,0.4)*pow(1.0-max(dot(N,V),0.0),3.4)*0.14;
 }else if(did==1){
 float3 wp=in.world_pos;float rr=length(wp.xz);float apron=smoothstep(1250.0,2600.0,rr);
-float is_conc=smoothstep(0.05,-0.02,in.vert_color.r-in.vert_color.b)*smoothstep(0.92,0.98,N.y)*(1.0-apron);
+float3 pl=to_linear(u.b_pol.rgb);
+float is_conc=saturate(in.uv.x)*(1.0-apron);
 float warp=fbm2(wp.xz*0.018)*6.5;float strata=sin(wp.y*0.62+warp)*0.5+0.5;
 float fine=fbm3(wp*0.42),macro=fbm2(wp.xz*0.011),slope=1.0-saturate(N.y);
 float ripple=sin(wp.x*0.72+wp.z*0.35+fbm2(wp.xz*0.14)*4.5)*0.5+0.5;
-float3 rband=mix(float3(0.13,0.055,0.025),float3(0.46,0.23,0.10),strata);
+float3 rband=mix(alb*0.38,alb*1.18,strata);
 float3 sand=mix(alb*0.82,alb*1.18,macro)*(0.92+0.16*ripple);
-float3 desert=mix(sand,alb*0.48+rband*0.62,smoothstep(0.14,0.52,slope));
+float3 desert=mix(sand,alb*0.50+rband*0.56,smoothstep(0.14,0.52,slope));
 desert*=0.80+0.40*fine;
 float2 cg=abs(fract(wp.xz*0.25)-0.5);float cse=smoothstep(0.465,0.496,max(cg.x,cg.y));
 float ctile=(hash21(floor(wp.xz*0.25))-0.5)*0.12;float cgrit=noise2(wp.xz*3.8)*0.10;
 float3 conc=saturate(alb*(1.0+ctile-cse*0.32)+cgrit*0.04);
 alb=mix(desert,conc,is_conc);
 float halt=smoothstep(900.0,2200.0,ca);
-float3 mesa_lift=to_linear(float3(0.56,0.39,0.26))*(0.84+0.32*macro);
-alb=mix(alb,max(alb,mesa_lift),halt*smoothstep(650.0,1750.0,rr)*0.82);
-float3 pole_match=to_linear(float3(0.68,0.48,0.33))*(0.86+0.28*macro);
-alb=mix(alb,pole_match,smoothstep(1800.0,5200.0,rr)*0.78);
+float3 mesa_lift=pl*(0.76+0.32*macro);
+alb=mix(alb,max(alb,mesa_lift),halt*smoothstep(650.0,1750.0,rr)*0.78);
+float3 pole_match=pl*(0.86+0.28*macro);
+alb=mix(alb,pole_match,smoothstep(1800.0,5200.0,rr)*0.80);
+float emb=smoothstep(0.84,0.97,strata)*smoothstep(0.28,0.62,slope)*(1.0-is_conc)*(1.0-apron)*smoothstep(0.7,0.95,u.b_hor.w);
+x_em+=float3(2.2,0.36,0.04)*emb;
 ao=mix(mix(1.0,0.68+0.32*strata,smoothstep(0.18,0.72,slope)),1.0-cse*0.28,is_conc);
 ao=mix(ao,1.0,apron);
-rgh=mix(clamp(mix(0.88,0.70,slope)+(fine-0.5)*0.16,0.45,0.96),clamp(0.76+cse*0.18-cgrit*0.5,0.52,0.94),is_conc);
+rgh=mix(clamp(mix(0.88,0.70,slope)+(fine-0.5)*0.16+u.b_pol.w,0.28,0.96),clamp(0.76+cse*0.18-cgrit*0.5,0.52,0.94),is_conc);
 float nx=noise3(wp*0.52+float3(0.2,0,0))-noise3(wp*0.52-float3(0.2,0,0));
 float nz=noise3(wp*0.52+float3(0,0,0.2))-noise3(wp*0.52-float3(0,0,0.2));
 float rip_d=cos(wp.x*0.72+wp.z*0.35+fbm2(wp.xz*0.14)*4.5)*(1.0-slope)*(1.0-is_conc)*(1.0-apron)*0.08;
@@ -93,32 +96,34 @@ x_em+=mix(float3(1.0,0.72,0.30),float3(0.28,0.82,1.0),step(0.88,wid))*wm*1.9;
 float3 dir=normalize(in.local_pos);
 float cn=fbm3(dir*16.0+float3(2.3,0.7,1.9)),dn=fbm3(dir*42.0-float3(0.5,2.1,1.3));
 float pole_des=smoothstep(0.74,0.92,dir.y);
+float ct=u.b_ocn.w;
 float coast=cn+(dn-0.47)*0.24+pole_des*0.35;
-float lm=smoothstep(0.41,0.47,coast),shw=smoothstep(0.37,0.42,coast)*(1.0-lm);
-float3 oc=mix(float3(0.004,0.025,0.115),float3(0.014,0.11,0.24),shw*0.85+dn*0.25);
-float3 can=mix(float3(0.26,0.11,0.04),float3(0.56,0.28,0.12),dn);
-float3 hi=mix(can,float3(0.11,0.18,0.07),smoothstep(0.56,0.74,cn)*(1.0-pole_des));
+float lm=smoothstep(ct-0.03,ct+0.03,coast),shw=smoothstep(ct-0.07,ct-0.02,coast)*(1.0-lm);
+float3 oc0=u.b_ocn.rgb;
+float3 oc=mix(oc0,oc0*2.4+float3(0.01,0.03,0.05),shw*0.85+dn*0.25);
+float3 hi=alb*(0.82+0.36*dn);
 float3 surf=mix(oc,hi,lm);
-float3 pmatch=to_linear(float3(0.72,0.52,0.36))*(0.84+0.32*dn);
+float3 pmatch=to_linear(u.b_pol.rgb)*(0.84+0.32*dn);
 surf=mix(surf,pmatch,pole_des*0.86);
 float3 cp=dir*24.0+float3(t*0.005,0,-t*0.003);
 float sw=fbm3(cp+float3(fbm3(cp*1.6)*1.1));
 float cld=smoothstep(0.51,0.70,sw)*(1.0-pole_des*0.65);
-surf=mix(surf,float3(0.92,0.95,1.0),cld*0.78);
+surf=mix(surf,float3(0.92,0.95,1.0),cld*0.74);
 float nl=dot(N,Ls),day=smoothstep(-0.18,0.28,nl),sun_set=exp(-pow((nl-0.02)*7.5,2.0));
 float ospec=pow(max(dot(N,normalize(V+Ls)),0.0),44.0)*(1.0-lm)*(1.0-cld)*day*0.85;
 float nv=max(dot(N,V),0.0);
 float rim=pow(1.0-nv,5.4)*smoothstep(0.48,0.04,nv);
 float llit=smoothstep(-0.22,0.35,nl);
-float3 rlimb=float3(0.05,0.50,2.05)*rim*(0.24+2.10*llit);
+float3 rlimb=mix(float3(0.05,0.50,2.05),u.b_hor.rgb*2.8,0.32)*rim*(0.24+2.10*llit);
 float3 slimb=float3(1.10,0.28,0.05)*sun_set*(0.10+0.50*rim);
-return float4(surf*(sc*max(nl,0.0)*2.05+float3(0.012,0.024,0.055))+sc*ospec+rlimb+slimb,1.0);
+float3 lav=oc0*(1.0-lm)*(1.0-cld)*smoothstep(0.7,0.95,u.b_hor.w)*1.4;
+return float4(surf*(sc*max(nl,0.0)*2.05+float3(0.012,0.024,0.055))+sc*ospec+rlimb+slimb+lav,1.0);
 }
 float sh=sample_shadow_pcf(shadow_tex,in.shadow_pos,in.world_pos,N,Ls,u.sun_dir.w);
 float3 Lo=eval_pbr_light(N,V,Ls,sc*3.4,alb,met,rgh)*sh;
 float st=smoothstep(900.0,2700.0,ca);
-float3 samb=mix(float3(0.09,0.20,0.46),float3(0.016,0.028,0.062),st);
-float3 gamb=mix(float3(0.11,0.062,0.035),float3(0.04,0.12,0.28),st);
+float3 samb=mix(u.b_zen.rgb*0.68+u.b_hor.rgb*0.36,float3(0.016,0.028,0.062),st);
+float3 gamb=mix(to_linear(u.b_pol.rgb)*0.24,float3(0.04,0.12,0.28),st);
 Lo+=mix(gamb,samb,N.y*0.5+0.5)*alb*(1.0-met*0.7)*ao;
 float3 R=reflect(-V,N),F0=mix(float3(0.04),alb,met);
 float3 Fibl=F0+(max(float3(1.0-rgh),F0)-F0)*pow(1.0-max(dot(N,V),0.0),5.0);
@@ -126,8 +131,8 @@ Lo+=mix(gamb*0.90,samb*1.45,saturate(R.y*0.5+0.5))*Fibl*(1.0-rgh*0.65)*ao*0.72;
 int lc=min(int(u.fx_params.w),32);
 for(int i=0;i<lc;++i){float3 to_l=lights[i].pos_radius.xyz-in.world_pos;float rad=max(lights[i].pos_radius.w,1.0);float d2=dot(to_l,to_l);if(d2>=rad*rad)continue;float d=sqrt(max(d2,1e-4));float fl=saturate(1.0-d/rad);float att=(fl*fl)/(1.0+0.030*d2);Lo+=eval_pbr_light(N,V,to_l/d,to_linear(lights[i].color_intensity.rgb)*(lights[i].color_intensity.w*att*2.6),alb,met,rgh);}
 Lo+=alb*em+x_em;
-if(did!=3){float af=1.0-smoothstep(650.0,1550.0,ca);if(af>0.005){float ft=(1.0-exp(-max(dist-160.0,0.0)*0.00030))*af*0.84;float sa=pow(max(dot(normalize(in.world_pos-ce),Ls),0.0),4.0);Lo=mix(Lo,mix(float3(0.16,0.34,0.62),float3(0.68,0.40,0.18),0.22+0.58*sa),ft);}}
-if(did==1&&ca>1500.0){float ov=smoothstep(1500.0,3000.0,ca);float nv=max(dot(pN,V),0.0);float rim=pow(1.0-nv,5.2)*smoothstep(0.46,0.04,nv);Lo+=float3(0.05,0.48,1.95)*rim*ov*1.8;}
+if(did!=3){float af=1.0-smoothstep(650.0,1550.0,ca);if(af>0.005){float ft=(1.0-exp(-max(dist-160.0,0.0)*0.00030*u.b_zen.w))*af*0.84;float sa=pow(max(dot(normalize(in.world_pos-ce),Ls),0.0),4.0);Lo=mix(Lo,mix(u.b_hor.rgb,mix(u.b_hor.rgb,sc*0.70,0.58),0.22+0.58*sa),ft);}}
+if(did==1&&ca>1500.0){float ov=smoothstep(1500.0,3000.0,ca);float nv=max(dot(pN,V),0.0);float rim=pow(1.0-nv,5.2)*smoothstep(0.46,0.04,nv);Lo+=mix(float3(0.05,0.48,1.95),u.b_hor.rgb*2.6,0.30)*rim*ov*1.8;}
 return float4(Lo,1.0);}
 fragment float4 fs_transparent(SceneOut in [[stage_in]],bool ff [[front_facing]],constant FrameUniforms& u [[buffer(0)]]){
 if(!ff)discard_fragment();

@@ -591,6 +591,12 @@ pub struct HudState {
     pub nearest_pad_angle_rad: f32,
     pub secondary_name: &'static str,
     pub cursor_locked: bool,
+    // Seeded Procedural Maps metadata (PRD 011)
+    pub map_seed: u64,
+    pub sector_code: &'static str,
+    pub sector_num: u8,
+    pub biome_label: &'static str,
+    pub archetype_label: &'static str,
 }
 
 impl Default for HudState {
@@ -666,6 +672,11 @@ impl Default for HudState {
             nearest_pad_angle_rad: 0.0,
             secondary_name: InfantryClass::Trooper.secondary_name(),
             cursor_locked: false,
+            map_seed: 42,
+            sector_code: "KESTREL",
+            sector_num: 42,
+            biome_label: "RED CANYON",
+            archetype_label: "CANYON CITADEL",
         }
     }
 }
@@ -679,6 +690,7 @@ pub struct SceneSnapshot {
     pub camera_altitude: f32,
     pub sun_dir: Vec3,
     pub sun_color: [f32; 3],
+    pub biome_uniforms: [[f32; 4]; 4],
     pub opaque: Vec<RenderInstance>,
     pub additive: Vec<RenderInstance>,
     pub lights: Vec<PointLight>,
@@ -699,6 +711,12 @@ impl Default for SceneSnapshot {
             camera_altitude: 90.0,
             sun_dir: Vec3::new(0.55, 0.68, -0.48).normalize(),
             sun_color: [1.0, 0.94, 0.84],
+            biome_uniforms: [
+                [0.010, 0.088, 0.44, 1.00],
+                [0.16, 0.34, 0.62, 0.00],
+                [0.72, 0.52, 0.36, 0.00],
+                [0.005, 0.028, 0.125, 0.43],
+            ],
             opaque: Vec::new(),
             additive: Vec::new(),
             lights: Vec::new(),
@@ -750,10 +768,13 @@ pub enum Key {
     BracketRight = 33,
     T = 34,
     P = 35,
+    N = 36,
+    B = 37,
+    M = 38,
 }
 
 impl Key {
-    pub const COUNT: usize = 36;
+    pub const COUNT: usize = 39;
 
     #[inline]
     pub const fn index(self) -> usize {
@@ -1000,7 +1021,7 @@ mod tests {
     #[test]
     fn input_state_trackpad_helpers_scroll_reset_and_focus_clear_work() {
         let mut input = InputState::default();
-        assert_eq!(Key::P.index() + 1, Key::COUNT);
+        assert_eq!(Key::M.index() + 1, Key::COUNT);
         assert!(!input.has_precise_scroll);
         assert_eq!(input.scroll_delta_x, 0.0);
 

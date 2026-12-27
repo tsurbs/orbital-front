@@ -126,6 +126,10 @@ struct FrameUniforms {
     sun_color: [f32; 4],
     screen_params: [f32; 4],
     fx_params: [f32; 4],
+    biome_zenith: [f32; 4],
+    biome_horizon: [f32; 4],
+    biome_pole: [f32; 4],
+    biome_ocean: [f32; 4],
 }
 
 struct GpuMesh {
@@ -335,6 +339,7 @@ impl MetalRenderer {
 
     pub fn upload_meshes(&mut self, meshes: &[(MeshId, MeshData)]) {
         let _pool = AutoreleasePool::new();
+        self.wait_all_slots();
         unsafe {
             for (mesh_id, data) in meshes {
                 let idx = mesh_id.index();
@@ -640,6 +645,10 @@ impl MetalRenderer {
                 snapshot.speed_factor,
                 light_count as f32,
             ],
+            biome_zenith: snapshot.biome_uniforms[0],
+            biome_horizon: snapshot.biome_uniforms[1],
+            biome_pole: snapshot.biome_uniforms[2],
+            biome_ocean: snapshot.biome_uniforms[3],
         };
 
         // 2. Partition instances into shadow, opaque, sorted transparent (CloudPuff/ShieldDome), & additive.
@@ -1739,7 +1748,7 @@ unsafe fn draw_mesh_batch(
 const _: () = {
     assert!(size_of::<Vertex>() == 48);
     assert!(size_of::<GpuInstance>() == 96);
-    assert!(size_of::<FrameUniforms>() == 256);
+    assert!(size_of::<FrameUniforms>() == 320);
     assert!(size_of::<PointLight>() == 32);
     assert!(size_of::<HudQuad>() == 64);
 };
@@ -1752,7 +1761,11 @@ mod tests {
     #[test]
     fn offscreen_metal_render_produces_valid_non_blank_png() {
         let mut renderer = MetalRenderer::new(320, 180, true).expect("MetalRenderer::new");
-        let meshes = crate::procgen::build_all_meshes(42);
+        let map = crate::terrain_math::MapSpec::generate(
+            42,
+            crate::terrain_math::MapOverrides::default(),
+        );
+        let meshes = crate::procgen::build_all_meshes(&map);
         renderer.upload_meshes(&meshes);
 
         let mut snap = SceneSnapshot::default();
@@ -1835,7 +1848,9 @@ mod tests {
     #[test]
     fn offscreen_metal_render_handles_orbit_and_reentry_regimes() {
         let mut renderer = MetalRenderer::new(256, 144, true).expect("MetalRenderer::new");
-        let meshes = crate::procgen::build_all_meshes(7);
+        let map =
+            crate::terrain_math::MapSpec::generate(7, crate::terrain_math::MapOverrides::default());
+        let meshes = crate::procgen::build_all_meshes(&map);
         renderer.upload_meshes(&meshes);
 
         // High orbit with planet sphere + capital cruiser + re-entry intensity
@@ -1915,7 +1930,11 @@ mod tests {
             (320, 180)
         };
         let mut renderer = MetalRenderer::new(w, h, true).expect("MetalRenderer::new");
-        let mut meshes = crate::procgen::build_all_meshes(42);
+        let map = crate::terrain_math::MapSpec::generate(
+            42,
+            crate::terrain_math::MapOverrides::default(),
+        );
+        let mut meshes = crate::procgen::build_all_meshes(&map);
         let sphere = make_test_uv_sphere(20, 32);
         for (id, data) in &mut meshes {
             if matches!(
