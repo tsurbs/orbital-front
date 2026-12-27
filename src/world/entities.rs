@@ -629,7 +629,10 @@ pub enum FighterAiRole {
 pub enum LockTarget {
     Starfighter(u32),
     CruiserSubsystem(usize, usize),
+    CruiserInternalSubsystem(usize, usize),
+    CruiserHull(usize),
     HoverTank(u32),
+    Trooper(u32),
 }
 
 #[derive(Debug, Clone)]
@@ -669,6 +672,8 @@ pub struct Starfighter {
     pub missile_cooldown: f32,
     pub missile_lock: f32,
     pub locked_target: Option<LockTarget>,
+    pub lock_lost_timer: f32,
+    pub lock_tone_played: bool,
     pub reentry_intensity: f32,
     pub hit_flash: f32,
     pub scrape_cooldown: f32,
@@ -730,6 +735,8 @@ impl Starfighter {
             missile_cooldown: 0.0,
             missile_lock: 0.0,
             locked_target: None,
+            lock_lost_timer: 0.0,
+            lock_tone_played: false,
             reentry_intensity: 0.0,
             hit_flash: 0.0,
             scrape_cooldown: 0.0,
@@ -823,6 +830,7 @@ pub struct HoverTank {
     pub shield_regen_delay: f32,
     pub fire_cooldown: f32,
     pub coax_cooldown: f32,
+    pub missile_cooldown: f32,
     pub weapon_heat: f32,
     pub overheated: bool,
     pub boost: f32,
@@ -870,6 +878,7 @@ impl HoverTank {
             shield_regen_delay: 0.0,
             fire_cooldown: 0.0,
             coax_cooldown: 0.0,
+            missile_cooldown: 0.0,
             weapon_heat: 0.0,
             overheated: false,
             boost: 1.0,
