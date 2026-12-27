@@ -234,16 +234,10 @@ impl Simulation {
 
     pub fn reset_match(&mut self) {
         let seed = self.world.seed.wrapping_add(1);
-        let keep_indoor =
-            if self.world.map.archetype == crate::terrain_math::MapArchetype::IndoorBase {
-                Some(crate::terrain_math::MapArchetype::IndoorBase)
-            } else {
-                None
-            };
         let ovr = MapOverrides {
-            archetype: keep_indoor,
             symmetry: self.map_overrides.symmetry,
             building_density: self.map_overrides.building_density,
+            map_size: self.map_overrides.map_size,
             ..MapOverrides::default()
         };
         self.rebuild_map(seed, ovr, GamePhase::Playing);
@@ -477,17 +471,10 @@ impl Simulation {
                         .wrapping_add(1_442_695_040_888_963_407)
                         % 99_999
                         + 1;
-                    let keep_indoor = if self.world.map.archetype
-                        == crate::terrain_math::MapArchetype::IndoorBase
-                    {
-                        Some(crate::terrain_math::MapArchetype::IndoorBase)
-                    } else {
-                        None
-                    };
                     let ovr = MapOverrides {
-                        archetype: keep_indoor,
                         symmetry: self.map_overrides.symmetry,
                         building_density: self.map_overrides.building_density,
+                        map_size: self.map_overrides.map_size,
                         ..MapOverrides::default()
                     };
                     self.rebuild_map(next_seed, ovr, GamePhase::Title);
@@ -495,14 +482,14 @@ impl Simulation {
                 } else if input.just_pressed(Key::B) {
                     let mut ovr = self.map_overrides;
                     ovr.biome = Some(self.world.map.biome.next());
-                    if self.world.map.archetype == crate::terrain_math::MapArchetype::IndoorBase {
-                        ovr.archetype = Some(crate::terrain_math::MapArchetype::IndoorBase);
-                    }
                     self.rebuild_map(self.world.seed, ovr, GamePhase::Title);
                     return (sounds, self.build_engine_audio_state());
                 } else if input.just_pressed(Key::M) {
                     let mut ovr = self.map_overrides;
                     ovr.archetype = Some(self.world.map.archetype.next());
+                    if self.world.map.is_indoor() {
+                        ovr.building_density = Some(crate::terrain_math::BuildingDensity::Mixed);
+                    }
                     self.rebuild_map(self.world.seed, ovr, GamePhase::Title);
                     return (sounds, self.build_engine_audio_state());
                 } else if input.just_pressed(Key::W) {
@@ -515,12 +502,17 @@ impl Simulation {
                     ovr.building_density = Some(self.world.map.building_density.next());
                     self.rebuild_map(self.world.seed, ovr, GamePhase::Title);
                     return (sounds, self.build_engine_audio_state());
-                } else if input.just_pressed(Key::L)
-                    && self.world.map.archetype == crate::terrain_math::MapArchetype::IndoorBase
-                {
+                } else if input.just_pressed(Key::S) {
                     let mut ovr = self.map_overrides;
-                    ovr.archetype = Some(crate::terrain_math::MapArchetype::IndoorBase);
-                    ovr.indoor_layout = Some(self.world.map.indoor_layout.next());
+                    ovr.map_size = Some(self.world.map.map_size.next());
+                    self.rebuild_map(self.world.seed, ovr, GamePhase::Title);
+                    return (sounds, self.build_engine_audio_state());
+                } else if input.just_pressed(Key::L) {
+                    let mut ovr = self.map_overrides;
+                    if self.world.map.is_indoor() {
+                        ovr.indoor_layout = Some(self.world.map.indoor_layout.next());
+                    }
+                    ovr.building_density = Some(crate::terrain_math::BuildingDensity::Indoor);
                     self.rebuild_map(self.world.seed, ovr, GamePhase::Title);
                     return (sounds, self.build_engine_audio_state());
                 } else if input.just_pressed(Key::Enter)
@@ -1662,13 +1654,14 @@ impl Simulation {
     #[inline(never)]
     pub fn respawn_map_extent(&self) -> f32 {
         if self.world.arch.is_indoor_base {
-            return 134.0;
+            let (_, gh) = self.world.map.map_size.indoor_dims();
+            return (gh as f32) * crate::world::floorplan::CELL_SIZE * 0.5 + 20.0;
         }
         let mut max_abs = 0.0f32;
         for cp in self.world.map.cps() {
             max_abs = max_abs.max(cp.x.abs()).max(cp.z.abs());
         }
-        (max_abs * 1.30).max(420.0)
+        (max_abs * 1.30).max(320.0 * self.world.map.map_size.outdoor_scale())
     }
 
     #[inline]
@@ -2664,8 +2657,9 @@ impl Simulation {
             }
             let focus_y = self.world.map.terrain_height(hero.x, hero.y);
             let a = self.time * 0.14 - 2.25 + self.world.map.axis_yaw;
-            let ex = hero.x + a.cos() * 340.0;
-            let ez = hero.y + a.sin() * 340.0;
+            let orbit_r = 340.0 * self.world.map.map_size.outdoor_scale().clamp(0.76, 1.24);
+            let ex = hero.x + a.cos() * orbit_r;
+            let ez = hero.y + a.sin() * orbit_r;
             let ground_clear = self.world.map.terrain_height(ex, ez) + 54.0;
             let ey = (focus_y + 82.0 + (self.time * 0.3).sin() * 14.0).max(ground_clear);
             return CameraOverride {
@@ -2969,7 +2963,11 @@ impl Simulation {
         hud.sector_code = self.world.map.sector_code;
         hud.sector_num = self.world.map.sector_num;
         hud.biome_label = self.world.map.biome.label();
-        hud.archetype_label = self.world.map.archetype.label();
+        hud.archetype_label = if self.world.arch.is_indoor_base {
+            "INDOOR BASE"
+        } else {
+            self.world.map.archetype.label()
+        };
         hud.layout_label = if self.world.arch.is_indoor_base {
             self.world.map.indoor_layout.label()
         } else {
@@ -2977,6 +2975,7 @@ impl Simulation {
         };
         hud.weather_label = self.world.weather.kind.label();
         hud.density_label = self.world.map.building_density.label();
+        hud.map_size_label = self.world.map.map_size.label();
 
         // Interactive Tactical Respawn Map state (populated strictly during GamePhase::Respawn)
         hud.respawn_dots.clear();
@@ -7364,7 +7363,7 @@ mod tests {
         assert_eq!(sim.world.map.biome, biome0.next());
         assert_eq!(sim.map_generation_rev, rev0 + 1);
 
-        // [M] cycles terrain archetype live on Title screen (MountainPass -> IndoorBase -> CanyonCitadel)
+        // [M] cycles the 5 outdoor terrain archetypes live on Title screen
         inp.begin_frame();
         inp.set_key(Key::B, false);
         inp.set_key(Key::M, true);
@@ -7372,33 +7371,7 @@ mod tests {
         assert_eq!(sim.world.map.archetype, arch0.next());
         assert_eq!(sim.map_generation_rev, rev0 + 2);
 
-        // If cycling reached IndoorBase, [N] stays in IndoorBase and rolls a fresh floorplan seed;
-        // cycling [M] once more to an outdoor archetype lets [N] clear manual overrides cleanly.
         let mut expected_rev = rev0 + 2;
-        if sim.world.map.archetype == crate::terrain_math::MapArchetype::IndoorBase {
-            let pre_indoor_seed = sim.world.seed;
-            inp.begin_frame();
-            inp.set_key(Key::M, false);
-            inp.set_key(Key::N, true);
-            sim.step(1.0 / 60.0, &inp);
-            expected_rev += 1;
-            assert_ne!(sim.world.seed, pre_indoor_seed);
-            assert_eq!(
-                sim.world.map.archetype,
-                crate::terrain_math::MapArchetype::IndoorBase
-            );
-            assert_eq!(sim.map_generation_rev, expected_rev);
-
-            inp.begin_frame();
-            inp.set_key(Key::N, false);
-            inp.set_key(Key::M, true);
-            sim.step(1.0 / 60.0, &inp);
-            expected_rev += 1;
-            assert_ne!(
-                sim.world.map.archetype,
-                crate::terrain_math::MapArchetype::IndoorBase
-            );
-        }
 
         // [N] rolls a brand-new seed and clears manual outdoor biome/archetype overrides
         let pre_outdoor_seed = sim.world.seed;
@@ -10025,49 +9998,31 @@ mod tests {
                 assert_eq!(snap_resp.hud.respawn_cp_map_pos, cp_pos);
                 assert_eq!(snap_resp.hud.respawn_cp_count, cp_n);
                 assert!(snap_resp.hud.orbital_spawn_available);
-                if arch != MapArchetype::IndoorBase {
-                    assert!(snap_resp.hud.respawn_corridor_count >= cp_n - 1);
-                    assert!(
-                        snap_resp.hud.respawn_corridors[..snap_resp.hud.respawn_corridor_count]
-                            .iter()
-                            .all(|(a, b)| (*b - *a).length_sq() > 1e-4),
-                        "all active outdoor corridors must project as non-degenerate segments"
-                    );
-                }
-                if arch == MapArchetype::IndoorBase {
-                    assert!(snap_resp.hud.is_indoor_base);
-                    assert!(
-                        !snap_resp.hud.respawn_floorplan.is_empty(),
-                        "IndoorBase respawn map must emit procedural floorplan rects"
-                    );
-                    assert!(
-                        snap_resp
+                assert!(snap_resp.hud.respawn_corridor_count >= cp_n - 1);
+                assert!(
+                    snap_resp.hud.respawn_corridors[..snap_resp.hud.respawn_corridor_count]
+                        .iter()
+                        .all(|(a, b)| (*b - *a).length_sq() > 1e-4),
+                    "all active outdoor corridors must project as non-degenerate segments"
+                );
+                assert!(
+                    snap_resp
+                        .hud
+                        .respawn_dots
+                        .iter()
+                        .any(|d| d.kind == RadarBlipKind::Infantry)
+                        && snap_resp
                             .hud
                             .respawn_dots
                             .iter()
-                            .any(|d| d.kind == RadarBlipKind::Infantry),
-                        "IndoorBase respawn map dots must include indoor infantry"
-                    );
-                } else {
-                    assert!(
-                        snap_resp
+                            .any(|d| d.kind == RadarBlipKind::HoverTank)
+                        && snap_resp
                             .hud
                             .respawn_dots
                             .iter()
-                            .any(|d| d.kind == RadarBlipKind::Infantry)
-                            && snap_resp
-                                .hud
-                                .respawn_dots
-                                .iter()
-                                .any(|d| d.kind == RadarBlipKind::HoverTank)
-                            && snap_resp
-                                .hud
-                                .respawn_dots
-                                .iter()
-                                .any(|d| d.kind == RadarBlipKind::Starfighter),
-                        "respawn map dots must include infantry, hover tanks, and landing pads"
-                    );
-                }
+                            .any(|d| d.kind == RadarBlipKind::Starfighter),
+                    "respawn map dots must include infantry, hover tanks, and landing pads"
+                );
             }
         }
     }
@@ -11938,23 +11893,24 @@ mod tests {
     }
 
     #[test]
-    fn building_density_title_key_d_cycles_tiers_updates_hud_spawns_and_render_caps() {
-        use crate::terrain_math::BuildingDensity;
+    fn unified_density_and_map_size_title_keys_d_s_l_m_cycle_live_and_update_hud_and_caps() {
+        use crate::terrain_math::{BuildingDensity, MapSize};
 
         let mut sim = Simulation::new(42);
         assert_eq!(sim.game_phase, GamePhase::Title);
-        assert_eq!(sim.world.map.building_density, BuildingDensity::Normal);
+        assert_eq!(sim.world.map.building_density, BuildingDensity::Mixed);
+        assert_eq!(sim.world.map.map_size, MapSize::Medium);
 
         let tel = TelemetrySnapshot::default();
         let snap0 = sim.build_snapshot(&tel, 16.0 / 9.0);
-        assert_eq!(snap0.hud.density_label, "NORMAL");
+        assert_eq!(snap0.hud.density_label, "MIXED");
+        assert_eq!(snap0.hud.map_size_label, "MEDIUM");
 
-        // Pressing [D] on Title screen cycles Normal -> Dense -> Urban -> Sparse -> Normal live
+        // Pressing [D] on Title screen cycles Mixed -> Indoor -> Outdoor -> Mixed live!
         let expected_cycle = [
-            BuildingDensity::Dense,
-            BuildingDensity::Urban,
-            BuildingDensity::Sparse,
-            BuildingDensity::Normal,
+            BuildingDensity::Indoor,
+            BuildingDensity::Outdoor,
+            BuildingDensity::Mixed,
         ];
         let mut prev_rev = sim.map_generation_rev;
         for expected in expected_cycle {
@@ -11964,6 +11920,7 @@ mod tests {
 
             assert_eq!(sim.game_phase, GamePhase::Title);
             assert_eq!(sim.world.map.building_density, expected);
+            assert_eq!(sim.world.arch.is_indoor_base, expected.is_indoor());
             assert!(
                 sim.map_generation_rev > prev_rev,
                 "Title [D] must bump map_generation_rev for {expected:?}"
@@ -11972,6 +11929,7 @@ mod tests {
 
             let snap = sim.build_snapshot(&tel, 16.0 / 9.0);
             assert_eq!(snap.hud.density_label, expected.label());
+            assert_eq!(snap.hud.is_indoor_base, expected.is_indoor());
 
             // Render snapshot stays cleanly within Metal instance caps and has zero NaN
             assert!(
@@ -11986,7 +11944,7 @@ mod tests {
                 "{expected:?} snapshot emitted non-finite matrix"
             );
 
-            // HUD builds cleanly on Title screen across all 4 density tiers
+            // HUD builds cleanly on Title screen across all 3 unified modes
             let mut quads = Vec::new();
             crate::render::hud::build_hud_quads(
                 &snap.hud,
@@ -12019,59 +11977,82 @@ mod tests {
                 );
             }
         }
+
+        // Pressing [S] on Title screen cycles Medium -> Large -> Small -> Medium live!
+        for expected_sz in [MapSize::Large, MapSize::Small, MapSize::Medium] {
+            let mut input = InputState::default();
+            input.set_key(Key::S, true);
+            sim.step(1.0 / 60.0, &input);
+            assert_eq!(sim.world.map.map_size, expected_sz);
+            let snap = sim.build_snapshot(&tel, 16.0 / 9.0);
+            assert_eq!(snap.hud.map_size_label, expected_sz.label());
+        }
+
+        // Pressing [L] while in Mixed cleanly enters Indoor mode, and pressing [L] again cycles layout!
+        assert!(!sim.world.map.is_indoor());
+        let mut press_l = InputState::default();
+        press_l.set_key(Key::L, true);
+        sim.step(1.0 / 60.0, &press_l);
+        assert!(sim.world.map.is_indoor());
+        let layout0 = sim.world.map.indoor_layout;
+        let mut press_l2 = InputState::default();
+        press_l2.set_key(Key::L, true);
+        sim.step(1.0 / 60.0, &press_l2);
+        assert!(sim.world.map.is_indoor());
+        assert_eq!(sim.world.map.indoor_layout, layout0.next());
+
+        // Pressing [M] while in Indoor mode exits cleanly into Mixed outdoor terrain!
+        let mut press_m = InputState::default();
+        press_m.set_key(Key::M, true);
+        sim.step(1.0 / 60.0, &press_m);
+        assert_eq!(sim.world.map.building_density, BuildingDensity::Mixed);
+        assert!(!sim.world.arch.is_indoor_base);
     }
 
     #[test]
     fn indoor_base_title_cycling_reroll_and_biome_retheme() {
-        use crate::terrain_math::{BiomeId, MapArchetype};
+        use crate::terrain_math::{BiomeId, BuildingDensity, MapArchetype};
 
         let mut sim = Simulation::new_with_overrides(
             42,
             MapOverrides {
                 archetype: Some(MapArchetype::CanyonCitadel),
+                building_density: Some(BuildingDensity::Mixed),
                 ..MapOverrides::default()
             },
         );
         assert_eq!(sim.game_phase, GamePhase::Title);
 
-        // Press [M] repeatedly (press & release) until we reach INDOOR BASE
-        let mut reached = false;
+        // Press [D] to switch Mixed -> Indoor live!
         let mut inp = InputState::default();
-        for _ in 0..MapArchetype::ALL.len() {
-            inp.begin_frame();
-            inp.set_key(Key::M, true);
-            sim.step(1.0 / 60.0, &inp);
-            inp.begin_frame();
-            inp.set_key(Key::M, false);
-            if sim.world.map.archetype == MapArchetype::IndoorBase {
-                reached = true;
-                break;
-            }
-        }
-        assert!(reached, "[M] must cycle cleanly into INDOOR BASE");
-        assert_eq!(sim.world.map.archetype.label(), "INDOOR BASE");
+        inp.set_key(Key::D, true);
+        sim.step(1.0 / 60.0, &inp);
+        inp.begin_frame();
+        inp.set_key(Key::D, false);
+        assert!(sim.world.map.is_indoor());
         assert!(sim.world.arch.is_indoor_base);
 
-        // Title camera sits inside the soaring Central Reactor Atrium
+        // Title camera sits inside the generated hero chamber
         let tel = TelemetrySnapshot::default();
         let snap = sim.build_snapshot(&tel, 16.0 / 9.0);
+        assert_eq!(snap.hud.archetype_label, "INDOOR BASE");
+        assert_eq!(snap.hud.density_label, "INDOOR");
         assert!(
             sim.world.arch.is_indoors(snap.camera_eye),
-            "IndoorBase Title camera must be inside Central Atrium, got {:?}",
+            "IndoorBase Title camera must be inside hero chamber, got {:?}",
             snap.camera_eye
         );
 
-        // [N] live-generates a brand-new seeded procedural indoor base floorplan
+        // [N] live-generates a brand-new seeded procedural indoor base floorplan while staying Indoor
         let prev_seed = sim.world.seed;
         inp.begin_frame();
-        inp.set_key(Key::M, false);
         inp.set_key(Key::N, true);
         sim.step(1.0 / 60.0, &inp);
         assert_ne!(sim.world.seed, prev_seed);
-        assert_eq!(sim.world.map.archetype, MapArchetype::IndoorBase);
+        assert!(sim.world.map.is_indoor());
         assert!(sim.world.arch.is_indoor_base);
 
-        // [B] live-rethemes across all 5 facility interior palettes while staying in IndoorBase
+        // [B] live-rethemes across all 5 facility interior palettes while staying in Indoor mode
         let mut seen = [false; 5];
         for _ in 0..BiomeId::ALL.len() {
             seen[sim.world.map.biome as usize] = true;
@@ -12081,23 +12062,23 @@ mod tests {
             sim.step(1.0 / 60.0, &inp);
             inp.begin_frame();
             inp.set_key(Key::B, false);
-            assert_eq!(sim.world.map.archetype, MapArchetype::IndoorBase);
+            assert!(sim.world.map.is_indoor());
         }
         assert!(
             seen.iter().all(|&v| v),
-            "[B] must cycle all 5 biomes in IndoorBase"
+            "[B] must cycle all 5 biomes in Indoor mode"
         );
     }
 
     #[test]
     fn indoor_base_timed_blast_doors_timing_physics_ballistics_and_anti_crush() {
-        use crate::terrain_math::MapArchetype;
+        use crate::terrain_math::BuildingDensity;
         use crate::world::BlastDoorState;
 
         let mut sim = Simulation::new_with_overrides(
             42,
             MapOverrides {
-                archetype: Some(MapArchetype::IndoorBase),
+                building_density: Some(BuildingDensity::Indoor),
                 ..MapOverrides::default()
             },
         );
@@ -12217,12 +12198,12 @@ mod tests {
 
     #[test]
     fn indoor_base_hangar_starfighter_launch_land_magcon_and_hull_solidity() {
-        use crate::terrain_math::MapArchetype;
+        use crate::terrain_math::BuildingDensity;
 
         let mut sim = Simulation::new_with_overrides(
             42,
             MapOverrides {
-                archetype: Some(MapArchetype::IndoorBase),
+                building_density: Some(BuildingDensity::Indoor),
                 ..MapOverrides::default()
             },
         );
@@ -12329,14 +12310,14 @@ mod tests {
 
     #[test]
     fn indoor_base_25s_live_battle_stress_test_across_three_seeds() {
-        use crate::terrain_math::MapArchetype;
+        use crate::terrain_math::BuildingDensity;
         use crate::world::floorplan::{BASE_FLOOR_Y, CEIL_HANGAR};
 
         for &seed in &[42u64, 7, 1337] {
             let mut sim = Simulation::new_with_overrides(
                 seed,
                 MapOverrides {
-                    archetype: Some(MapArchetype::IndoorBase),
+                    building_density: Some(BuildingDensity::Indoor),
                     ..MapOverrides::default()
                 },
             );
@@ -12465,18 +12446,23 @@ mod tests {
     }
 
     #[test]
-    fn all_six_indoor_topologies_launch_starfighters_cleanly_from_both_hangar_bays_and_title_camera_valid()
-     {
-        use crate::terrain_math::{IndoorLayoutKind, MapArchetype};
+    fn all_six_indoor_topologies_launch_starfighters_cleanly_across_small_medium_large() {
+        use crate::terrain_math::{BuildingDensity, IndoorLayoutKind, MapSize};
 
-        for layout in IndoorLayoutKind::ALL {
-            for &seed in &[42u64, 77] {
+        for map_size in MapSize::ALL {
+            for layout in IndoorLayoutKind::ALL {
+                let cp_n = match map_size {
+                    MapSize::Small => 5,
+                    MapSize::Medium => 7,
+                    MapSize::Large => 8,
+                };
                 let mut sim = Simulation::new_with_overrides(
-                    seed,
+                    42,
                     MapOverrides {
-                        archetype: Some(MapArchetype::IndoorBase),
+                        building_density: Some(BuildingDensity::Indoor),
+                        map_size: Some(map_size),
                         indoor_layout: Some(layout),
-                        cp_count: Some(7),
+                        cp_count: Some(cp_n),
                         ..MapOverrides::default()
                     },
                 );
@@ -12486,6 +12472,7 @@ mod tests {
                 let snap = sim.build_snapshot(&tel, 16.0 / 9.0);
                 assert!(snap.camera_eye.x.is_finite() && snap.camera_eye.y.is_finite());
                 assert_eq!(snap.hud.layout_label, layout.label());
+                assert_eq!(snap.hud.map_size_label, map_size.label());
                 assert!(
                     sim.world
                         .arch
@@ -12494,12 +12481,12 @@ mod tests {
                             sim.world.map.hero_focus_xz.y
                         )
                         .is_some(),
-                    "{layout:?}/seed={seed}: hero_focus_xz must be walkable"
+                    "{layout:?}/{map_size:?}: hero_focus_xz must be walkable"
                 );
                 if layout == IndoorLayoutKind::RingComplex {
                     assert!(
                         sim.world.arch.ground_floor_y(0.0, 0.0).is_none(),
-                        "RingComplex center (0,0) must be a sealed solid void"
+                        "RingComplex ({map_size:?}) center (0,0) must be a sealed solid void"
                     );
                 }
 
@@ -12519,7 +12506,6 @@ mod tests {
                     let max_sh = sim.world.starfighters[ship_idx].max_shield;
                     sim.world.starfighters[ship_idx].pilot = PilotKind::Player;
                     sim.world.player_mut().in_ship_id = Some(ship_id);
-                    // Clear AI fire during pure launch-clearance check
                     for t in sim.world.troopers.iter_mut().skip(1) {
                         t.alive = false;
                     }
@@ -12535,12 +12521,12 @@ mod tests {
                     let out_progress = (launched.position - bay.mouth_center).dot(bay.launch_dir);
                     assert!(
                         out_progress > 80.0,
-                        "{layout:?}/seed={seed} bay {bay_idx}: Starfighter failed to exit mouth (progress={out_progress:.1}m)"
+                        "{layout:?}/{map_size:?} bay {bay_idx}: Starfighter failed to exit mouth (progress={out_progress:.1}m)"
                     );
                     assert!(
                         (launched.health - max_hp).abs() < 1e-3
                             && (launched.shield - max_sh).abs() < 1e-3,
-                        "{layout:?}/seed={seed} bay {bay_idx}: Hangar launch suffered collision damage (hp={}, sh={})",
+                        "{layout:?}/{map_size:?} bay {bay_idx}: Hangar launch suffered collision damage (hp={}, sh={})",
                         launched.health,
                         launched.shield
                     );
@@ -12551,12 +12537,12 @@ mod tests {
 
     #[test]
     fn respawn_supports_9_cps_and_direct_a_through_i_hotkeys() {
-        use crate::terrain_math::{IndoorLayoutKind, MapArchetype};
+        use crate::terrain_math::{BuildingDensity, IndoorLayoutKind};
 
         let mut sim = Simulation::new_with_overrides(
             1337,
             MapOverrides {
-                archetype: Some(MapArchetype::IndoorBase),
+                building_density: Some(BuildingDensity::Indoor),
                 indoor_layout: Some(IndoorLayoutKind::RingComplex),
                 cp_count: Some(9),
                 ..MapOverrides::default()
@@ -12586,11 +12572,24 @@ mod tests {
                 "hotkey {key:?} must select CP {expected_idx}"
             );
         }
+
+        // Also confirm IndoorBase respawn map emits floorplan rects & indoor infantry dots
+        let tel = TelemetrySnapshot::default();
+        let snap_resp = sim.build_snapshot(&tel, 16.0 / 9.0);
+        assert!(snap_resp.hud.is_indoor_base);
+        assert!(!snap_resp.hud.respawn_floorplan.is_empty());
+        assert!(
+            snap_resp
+                .hud
+                .respawn_dots
+                .iter()
+                .any(|d| d.kind == RadarBlipKind::Infantry)
+        );
     }
 
     #[test]
     fn multi_front_ai_dispersion_stress_test_on_ring_complex_and_twin_atriums() {
-        use crate::terrain_math::{IndoorLayoutKind, MapArchetype};
+        use crate::terrain_math::{BuildingDensity, IndoorLayoutKind};
         use crate::world::floorplan::{BASE_FLOOR_Y, CEIL_HANGAR};
 
         for &(layout, cp_n, seed) in &[
@@ -12600,7 +12599,7 @@ mod tests {
             let mut sim = Simulation::new_with_overrides(
                 seed,
                 MapOverrides {
-                    archetype: Some(MapArchetype::IndoorBase),
+                    building_density: Some(BuildingDensity::Indoor),
                     indoor_layout: Some(layout),
                     cp_count: Some(cp_n),
                     ..MapOverrides::default()

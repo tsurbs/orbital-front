@@ -2788,21 +2788,29 @@ fn draw_title_overlay(b: &mut HudBuilder<'_>, hud: &HudState) {
     b.run_ops(cx, 0.0, 0, &OPS);
     b.draw_centered_rows(0.0, &TITLE_ROWS);
 
-    // Live Sector Identity & Seeded Map Preview Banner (shows layout topology & dynamic CP count!)
+    // Live Sector Identity & Seeded Map Preview Banner (shows mode, size, layout & dynamic CP count!)
     b.buf.len = 0;
     b.buf.push_bytes(b"SECTOR ");
     b.buf.push_bytes(hud.sector_code.as_bytes());
     b.buf.push(b'-');
     fmt_fixed_bytes(&mut b.buf, hud.sector_num as f32, 0, 0, false, false);
-    b.buf.push_bytes(b"  //  ");
+    b.buf.push_bytes(b" // ");
     b.buf.push_bytes(hud.biome_label.as_bytes());
-    b.buf.push_bytes(b"  //  ");
-    b.buf.push_bytes(hud.archetype_label.as_bytes());
-    if !hud.layout_label.is_empty() {
+    b.buf.push_bytes(b" // ");
+    if hud.is_indoor_base {
+        b.buf.push_bytes(hud.density_label.as_bytes());
+        if !hud.layout_label.is_empty() {
+            b.buf.push_bytes(b" // ");
+            b.buf.push_bytes(hud.layout_label.as_bytes());
+        }
+    } else {
+        b.buf.push_bytes(hud.archetype_label.as_bytes());
         b.buf.push_bytes(b" // ");
-        b.buf.push_bytes(hud.layout_label.as_bytes());
+        b.buf.push_bytes(hud.density_label.as_bytes());
     }
-    b.buf.push_bytes(b"  //  ");
+    b.buf.push_bytes(b" // ");
+    b.buf.push_bytes(hud.map_size_label.as_bytes());
+    b.buf.push_bytes(b" // ");
     fmt_fixed_bytes(
         &mut b.buf,
         hud.command_posts.len().max(hud.respawn_cp_count) as f32,
@@ -2813,12 +2821,10 @@ fn draw_title_overlay(b: &mut HudBuilder<'_>, hud: &HudState) {
     );
     b.buf.push_bytes(b" CPS");
     if !hud.is_indoor_base {
-        b.buf.push_bytes(b"  //  ");
+        b.buf.push_bytes(b" // ");
         b.buf.push_bytes(hud.weather_label.as_bytes());
-        b.buf.push_bytes(b"  //  ");
-        b.buf.push_bytes(hud.density_label.as_bytes());
     }
-    b.buf.push_bytes(b"  //  SEED ");
+    b.buf.push_bytes(b" // SEED ");
     fmt_fixed_bytes(
         &mut b.buf,
         (hud.map_seed % 1_000_000) as f32,
@@ -2834,9 +2840,9 @@ fn draw_title_overlay(b: &mut HudBuilder<'_>, hud: &HudState) {
         108.0,
         AMBER_ACCENT,
         if hud.is_indoor_base {
-            "[N] NEW SEED   [L] LAYOUT   [B] BIOME   [M] TERRAIN"
+            "[D] MODE   [S] SIZE   [L] LAYOUT   [N] SEED   [B] BIOME   [M] TERRAIN"
         } else {
-            "[N] NEW SEED   [B] BIOME   [M] TERRAIN   [W] WEATHER   [D] DENSITY"
+            "[D] MODE   [S] SIZE   [M] TERRAIN   [N] SEED   [B] BIOME   [W] WEATHER"
         },
         S12 | ALIGN_CENTER,
     );
