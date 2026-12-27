@@ -37,37 +37,33 @@ impl World {
     pub fn new(seed: u64) -> Self {
         let mut rng = Rng::from_seed(seed ^ 0x574F_524C_445F_3031);
 
-        let command_posts: Vec<CommandPostState> = command_post_coords()
-            .into_iter()
-            .map(|spec| {
-                let y = terrain_height(spec.x, spec.z);
-                let progress = match spec.initial_faction {
-                    Faction::Vanguard => 1.0,
-                    Faction::Dominion => -1.0,
-                    Faction::Neutral => 0.0,
-                };
-                CommandPostState {
-                    spec,
-                    position: Vec3::new(spec.x, y, spec.z),
-                    owner: spec.initial_faction,
-                    capture_progress: progress,
-                    contested: false,
-                    capture_tick_accum: 0.0,
-                }
-            })
-            .collect();
+        let mut command_posts = Vec::with_capacity(5);
+        for spec in command_post_coords() {
+            let y = terrain_height(spec.x, spec.z);
+            let progress = match spec.initial_faction {
+                Faction::Vanguard => 1.0,
+                Faction::Dominion => -1.0,
+                Faction::Neutral => 0.0,
+            };
+            command_posts.push(CommandPostState {
+                spec,
+                position: Vec3::new(spec.x, y, spec.z),
+                owner: spec.initial_faction,
+                capture_progress: progress,
+                contested: false,
+                capture_tick_accum: 0.0,
+            });
+        }
 
-        let landing_pads: Vec<LandingPadState> = landing_pad_coords()
-            .into_iter()
-            .map(|spec| {
-                let y = terrain_height(spec.x, spec.z);
-                LandingPadState {
-                    spec,
-                    position: Vec3::new(spec.x, y, spec.z),
-                    yaw: spec.yaw,
-                }
-            })
-            .collect();
+        let mut landing_pads = Vec::with_capacity(6);
+        for spec in landing_pad_coords() {
+            let y = terrain_height(spec.x, spec.z);
+            landing_pads.push(LandingPadState {
+                spec,
+                position: Vec3::new(spec.x, y, spec.z),
+                yaw: spec.yaw,
+            });
+        }
 
         let structures = build_fortifications(&command_posts);
         let clouds = build_cloud_deck(&mut rng);
@@ -127,6 +123,7 @@ impl World {
         );
         // Face inward toward Central Citadel (+Z is PI in our -Z forward convention)
         player.yaw = PI;
+        player.legs_yaw = PI;
         self.troopers.push(player);
 
         // 2. 28 Autonomous AI Infantry (14 Vanguard, 14 Dominion)
@@ -137,63 +134,60 @@ impl World {
             InfantryClass::Marksman,
             InfantryClass::Engineer,
         ];
-        for i in 0..14 {
-            let class = classes[i % classes.len()];
-            // Stage initial squads right into action across Central Citadel approaches & outposts!
-            let (base_x, base_z, target_cp) = match i {
-                0..=5 => (rng.range_f32(-48.0, 48.0), rng.range_f32(-95.0, -28.0), 2),
-                6..=9 => (
-                    -520.0 + rng.range_f32(-42.0, 52.0),
-                    -140.0 + rng.range_f32(-42.0, 42.0),
-                    2,
-                ),
-                _ => (
-                    rng.range_f32(-54.0, 54.0),
-                    -680.0 + rng.range_f32(-36.0, 46.0),
-                    1,
-                ),
+        for f_idx in 0..2 {
+            let (faction, sign, yaw) = if f_idx == 0 {
+                (Faction::Vanguard, -1.0f32, PI)
+            } else {
+                (Faction::Dominion, 1.0f32, 0.0)
             };
-            let pos = Vec3::new(base_x, terrain_height(base_x, base_z), base_z);
-            let mut t = Trooper::new(self.alloc_id(), false, Faction::Vanguard, class, pos);
-            t.target_cp = target_cp;
-            t.yaw = PI;
-            t.patrol_offset =
-                Vec3::new(rng.range_f32(-22.0, 22.0), 0.0, rng.range_f32(-22.0, 22.0));
-            self.troopers.push(t);
-        }
-
-        for i in 0..14 {
-            let class = classes[i % classes.len()];
-            let (base_x, base_z, target_cp) = match i {
-                0..=5 => (rng.range_f32(-48.0, 48.0), rng.range_f32(28.0, 95.0), 2),
-                6..=9 => (
-                    520.0 + rng.range_f32(-52.0, 42.0),
-                    140.0 + rng.range_f32(-42.0, 42.0),
-                    2,
-                ),
-                _ => (
-                    rng.range_f32(-54.0, 54.0),
-                    680.0 + rng.range_f32(-46.0, 36.0),
-                    3,
-                ),
-            };
-            let pos = Vec3::new(base_x, terrain_height(base_x, base_z), base_z);
-            let mut t = Trooper::new(self.alloc_id(), false, Faction::Dominion, class, pos);
-            t.target_cp = target_cp;
-            t.yaw = 0.0;
-            t.patrol_offset =
-                Vec3::new(rng.range_f32(-22.0, 22.0), 0.0, rng.range_f32(-22.0, 22.0));
-            self.troopers.push(t);
+            for i in 0..14 {
+                let class = classes[i % classes.len()];
+                let (base_x, base_z, target_cp) = match i {
+                    0..=5 => (
+                        rng.range_f32(-48.0, 48.0),
+                        if f_idx == 0 {
+                            rng.range_f32(-95.0, -28.0)
+                        } else {
+                            rng.range_f32(28.0, 95.0)
+                        },
+                        2,
+                    ),
+                    6..=9 => (
+                        sign * 520.0
+                            + if f_idx == 0 {
+                                rng.range_f32(-42.0, 52.0)
+                            } else {
+                                rng.range_f32(-52.0, 42.0)
+                            },
+                        sign * 140.0 + rng.range_f32(-42.0, 42.0),
+                        2,
+                    ),
+                    _ => (
+                        rng.range_f32(-54.0, 54.0),
+                        sign * 680.0
+                            + if f_idx == 0 {
+                                rng.range_f32(-36.0, 46.0)
+                            } else {
+                                rng.range_f32(-46.0, 36.0)
+                            },
+                        if f_idx == 0 { 1 } else { 3 },
+                    ),
+                };
+                let pos = Vec3::new(base_x, terrain_height(base_x, base_z), base_z);
+                let mut t = Trooper::new(self.alloc_id(), false, faction, class, pos);
+                t.target_cp = target_cp;
+                t.yaw = yaw;
+                t.legs_yaw = yaw;
+                t.patrol_offset =
+                    Vec3::new(rng.range_f32(-22.0, 22.0), 0.0, rng.range_f32(-22.0, 22.0));
+                self.troopers.push(t);
+            }
         }
 
         // 3. Parked flyable starfighters on all 6 ground Landing Pads (facing inward toward (0,0))
-        let pad_specs: Vec<(usize, Vec3, usize)> = self
-            .landing_pads
-            .iter()
-            .enumerate()
-            .map(|(i, p)| (i, p.position, p.spec.owner_cp))
-            .collect();
-        for (pad_idx, pad_pos, owner_cp) in pad_specs {
+        for pad_idx in 0..self.landing_pads.len() {
+            let pad_pos = self.landing_pads[pad_idx].position;
+            let owner_cp = self.landing_pads[pad_idx].spec.owner_cp;
             let faction = self.command_posts[owner_cp].owner;
             let to_center = Vec3::new(-pad_pos.x, 0.0, -pad_pos.z).normalize_or_zero();
             let rot = Quat::looking_to(to_center, Vec3::UP);
@@ -275,27 +269,14 @@ impl World {
         }
 
         // 5. 2 Patrol Hover Tanks (1 Vanguard, 1 Dominion) rumbling through the central valley
-        let van_tank_x = -38.0;
-        let van_tank_z = -240.0;
-        let van_tank_pos = Vec3::new(
-            van_tank_x,
-            terrain_height(van_tank_x, van_tank_z) + 1.35,
-            van_tank_z,
-        );
-        let id_v = self.alloc_id();
-        self.hover_tanks
-            .push(HoverTank::new(id_v, Faction::Vanguard, van_tank_pos, 0.0));
-
-        let dom_tank_x = 38.0;
-        let dom_tank_z = 240.0;
-        let dom_tank_pos = Vec3::new(
-            dom_tank_x,
-            terrain_height(dom_tank_x, dom_tank_z) + 1.35,
-            dom_tank_z,
-        );
-        let id_d = self.alloc_id();
-        self.hover_tanks
-            .push(HoverTank::new(id_d, Faction::Dominion, dom_tank_pos, PI));
+        for &(fac, x, z, phase) in &[
+            (Faction::Vanguard, -38.0f32, -240.0f32, 0.0f32),
+            (Faction::Dominion, 38.0, 240.0, PI),
+        ] {
+            let pos = Vec3::new(x, terrain_height(x, z) + 1.35, z);
+            let id = self.alloc_id();
+            self.hover_tanks.push(HoverTank::new(id, fac, pos, phase));
+        }
     }
 
     pub fn spawn_point_for_cp(&self, cp_idx: usize, offset: Vec3) -> Vec3 {
@@ -409,6 +390,7 @@ impl World {
         None
     }
 
+    #[inline(never)]
     pub fn spawn_explosion(
         &mut self,
         position: Vec3,
@@ -416,19 +398,16 @@ impl World {
         color: [f32; 4],
         duration: f32,
     ) {
-        if self.explosions.len() >= 48 {
-            self.explosions.remove(0);
-        }
-        self.explosions.push(Explosion {
-            position,
-            age: 0.0,
-            duration,
+        push_explosion(
+            &mut self.explosions,
+            &position,
             max_radius,
-            color,
-            light_intensity: clamp(max_radius * 0.45, 4.0, 26.0),
-        });
+            &color,
+            duration,
+        );
     }
 
+    #[inline(never)]
     pub fn spawn_projectile(&mut self, proj: Projectile) {
         if self.projectiles.len() >= 220 {
             self.projectiles.remove(0);
@@ -453,57 +432,106 @@ impl World {
     }
 }
 
-fn make_bunker(x: f32, z: f32, yaw: f32, tint: [f32; 4]) -> StructureProp {
-    let y = terrain_height(x, z);
-    let pos = Vec3::new(x, y, z);
-    // Conservative world AABB for bunker footprint (~16m x 5.5m x 12m)
-    let half = Vec3::new(7.4, 2.8, 7.4);
-    StructureProp {
-        mesh: MeshId::Bunker,
-        position: pos,
-        rotation: Quat::from_rotation_y(yaw),
-        scale: Vec3::ONE,
-        color: tint,
-        material: [0.32, 0.58, 0.0, 2.0],
-        aabb: Aabb::from_center_half_extents(pos + Vec3::new(0.0, 2.7, 0.0), half),
-        blocks_movement: true,
+/// Shared compact explosion pusher usable directly on `&mut world.explosions` for disjoint borrows.
+#[inline(never)]
+pub fn push_explosion(
+    explosions: &mut Vec<Explosion>,
+    pos: &Vec3,
+    max_radius: f32,
+    color: &[f32; 4],
+    duration: f32,
+) {
+    if explosions.len() >= 48 {
+        explosions.remove(0);
     }
+    explosions.push(Explosion {
+        position: *pos,
+        age: 0.0,
+        duration,
+        max_radius,
+        color: *color,
+        light_intensity: clamp(max_radius * 0.45, 4.0, 26.0),
+    });
 }
 
-fn make_tower(x: f32, z: f32, yaw: f32, tint: [f32; 4]) -> StructureProp {
+// Structure kinds: 0 = Bunker, 1 = Tower, 2 = Barricade.
+#[inline(never)]
+fn push_struct(out: &mut Vec<StructureProp>, kind: u8, x: f32, z: f32, yaw: f32, tint: &[f32; 4]) {
     let y = terrain_height(x, z);
-    let pos = Vec3::new(x, y, z);
-    let half = Vec3::new(4.2, 13.0, 4.2);
-    StructureProp {
-        mesh: MeshId::Tower,
-        position: pos,
-        rotation: Quat::from_rotation_y(yaw),
-        scale: Vec3::ONE,
-        color: tint,
-        material: [0.46, 0.44, 0.0, 2.0],
-        aabb: Aabb::from_center_half_extents(pos + Vec3::new(0.0, 13.0, 0.0), half),
-        blocks_movement: true,
-    }
-}
-
-fn make_barricade(x: f32, z: f32, yaw: f32, tint: [f32; 4]) -> StructureProp {
-    let y = terrain_height(x, z);
-    let pos = Vec3::new(x, y + 0.65, z);
-    let scale = Vec3::new(5.6, 1.35, 1.25);
-    let half = Vec3::new(2.2, 0.7, 2.2);
-    StructureProp {
-        mesh: MeshId::Cube,
+    let (mesh, y_off, scale, half, aabb_y, material) = match kind {
+        0 => (
+            MeshId::Bunker,
+            0.0,
+            Vec3::ONE,
+            Vec3::new(7.4, 2.8, 7.4),
+            2.7,
+            [0.32, 0.58, 0.0, 2.0],
+        ),
+        1 => (
+            MeshId::Tower,
+            0.0,
+            Vec3::ONE,
+            Vec3::new(4.2, 13.0, 4.2),
+            13.0,
+            [0.46, 0.44, 0.0, 2.0],
+        ),
+        _ => (
+            MeshId::Cube,
+            0.65,
+            Vec3::new(5.6, 1.35, 1.25),
+            Vec3::new(2.2, 0.7, 2.2),
+            0.0,
+            [0.35, 0.56, 0.0, 2.0],
+        ),
+    };
+    let pos = Vec3::new(x, y + y_off, z);
+    out.push(StructureProp {
+        mesh,
         position: pos,
         rotation: Quat::from_rotation_y(yaw),
         scale,
-        color: tint,
-        material: [0.35, 0.56, 0.0, 2.0],
-        aabb: Aabb::from_center_half_extents(pos, half),
+        color: *tint,
+        material,
+        aabb: Aabb::from_center_half_extents(pos + Vec3::new(0.0, aabb_y, 0.0), half),
         blocks_movement: true,
-    }
+    });
 }
 
 fn build_fortifications(command_posts: &[CommandPostState]) -> Vec<StructureProp> {
+    const CITADEL: [(u8, f32, f32, f32); 6] = [
+        (0, -38.0, -34.0, -0.78),
+        (0, 38.0, -34.0, 0.78),
+        (0, -38.0, 34.0, -2.35),
+        (0, 38.0, 34.0, 2.35),
+        (1, -52.0, 0.0, 0.0),
+        (1, 52.0, 0.0, PI),
+    ];
+    const BASE: [(u8, f32, f32, f32); 7] = [
+        (0, -38.0, 36.0, -0.25),
+        (0, 38.0, 36.0, 0.25),
+        (0, 0.0, -48.0, 0.0),
+        (1, -56.0, 8.0, 0.0),
+        (1, 56.0, 8.0, 0.0),
+        (2, -22.0, 24.0, 0.0),
+        (2, 22.0, 24.0, 0.0),
+    ];
+    const FLANK: [(u8, f32, f32, f32); 6] = [
+        (0, 32.0, -24.0, -0.35),
+        (0, 32.0, 24.0, 0.35),
+        (1, -34.0, 0.0, 0.0),
+        (2, 18.0, 0.0, 0.0),
+        (2, 0.0, -20.0, 1.2),
+        (2, 0.0, 20.0, -1.2),
+    ];
+    const VALLEY: [(u8, f32, f32, f32); 6] = [
+        (0, -68.0, -310.0, PI - 0.35),
+        (0, 68.0, -310.0, PI + 0.35),
+        (0, -68.0, 310.0, 0.35),
+        (0, 68.0, 310.0, -0.35),
+        (2, -22.0, -185.0, PI),
+        (2, 22.0, 185.0, 0.0),
+    ];
+
     let mut props = Vec::with_capacity(72);
 
     for cp in command_posts {
@@ -512,132 +540,160 @@ fn build_fortifications(command_posts: &[CommandPostState]) -> Vec<StructureProp
             Faction::Dominion => [0.68, 0.62, 0.64, 1.0],
             Faction::Neutral => [0.80, 0.76, 0.70, 1.0],
         };
-        let cx = cp.position.x;
-        let cz = cp.position.z;
+        let (cx, cz) = (cp.position.x, cp.position.z);
 
         match cp.spec.id {
-            // Central Citadel: grand symmetric fortress ring
             2 => {
-                let bunker_offsets = [
-                    (-38.0, -34.0, -0.78),
-                    (38.0, -34.0, 0.78),
-                    (-38.0, 34.0, -2.35),
-                    (38.0, 34.0, 2.35),
-                ];
-                for (ox, oz, yaw) in bunker_offsets {
-                    props.push(make_bunker(cx + ox, cz + oz, yaw, tint));
+                for &(k, ox, oz, yaw) in &CITADEL {
+                    push_struct(&mut props, k, cx + ox, cz + oz, yaw, &tint);
                 }
-                props.push(make_tower(cx - 52.0, cz, 0.0, tint));
-                props.push(make_tower(cx + 52.0, cz, PI, tint));
                 for k in 0..6 {
                     let a = (k as f32) * (TAU / 6.0) + 0.3;
-                    let r = 23.0;
-                    props.push(make_barricade(
-                        cx + a.cos() * r,
-                        cz + a.sin() * r,
+                    push_struct(
+                        &mut props,
+                        2,
+                        cx + a.cos() * 23.0,
+                        cz + a.sin() * 23.0,
                         -a + PI * 0.5,
-                        tint,
-                    ));
+                        &tint,
+                    );
                 }
             }
-            // Vanguard Forward Base & Dominion Garrison
             0 | 4 => {
                 let sign = if cp.spec.id == 0 { 1.0 } else { -1.0 };
                 let face_yaw = if cp.spec.id == 0 { PI } else { 0.0 };
-                props.push(make_bunker(
-                    cx - 38.0,
-                    cz + sign * 36.0,
-                    face_yaw - 0.25,
-                    tint,
-                ));
-                props.push(make_bunker(
-                    cx + 38.0,
-                    cz + sign * 36.0,
-                    face_yaw + 0.25,
-                    tint,
-                ));
-                props.push(make_bunker(cx, cz - sign * 48.0, face_yaw, tint));
-                props.push(make_tower(cx - 56.0, cz + sign * 8.0, face_yaw, tint));
-                props.push(make_tower(cx + 56.0, cz + sign * 8.0, face_yaw, tint));
-                for &ox in &[-22.0f32, 22.0] {
-                    props.push(make_barricade(cx + ox, cz + sign * 24.0, face_yaw, tint));
+                for &(k, ox, oz, dyaw) in &BASE {
+                    push_struct(
+                        &mut props,
+                        k,
+                        cx + ox,
+                        cz + sign * oz,
+                        face_yaw + dyaw,
+                        &tint,
+                    );
                 }
             }
-            // West Canyon Outpost & East Mesa Battery
             _ => {
                 let to_center_yaw = (-cx).atan2(-cz) + PI;
                 let sign_x = if cx < 0.0 { 1.0 } else { -1.0 };
-                props.push(make_bunker(
-                    cx + sign_x * 32.0,
-                    cz - 24.0,
-                    to_center_yaw - 0.35,
-                    tint,
-                ));
-                props.push(make_bunker(
-                    cx + sign_x * 32.0,
-                    cz + 24.0,
-                    to_center_yaw + 0.35,
-                    tint,
-                ));
-                props.push(make_tower(cx - sign_x * 34.0, cz, to_center_yaw, tint));
-                props.push(make_barricade(cx + sign_x * 18.0, cz, to_center_yaw, tint));
-                props.push(make_barricade(cx, cz - 20.0, to_center_yaw + 1.2, tint));
-                props.push(make_barricade(cx, cz + 20.0, to_center_yaw - 1.2, tint));
+                for &(k, ox, oz, dyaw) in &FLANK {
+                    push_struct(
+                        &mut props,
+                        k,
+                        cx + sign_x * ox,
+                        cz + oz,
+                        to_center_yaw + dyaw,
+                        &tint,
+                    );
+                }
             }
         }
     }
 
-    // Mid-valley tactical bunkers & cover along the north/south assault highway
     let valley_tint = [0.74, 0.70, 0.65, 1.0];
-    props.push(make_bunker(-68.0, -310.0, PI - 0.35, valley_tint));
-    props.push(make_bunker(68.0, -310.0, PI + 0.35, valley_tint));
-    props.push(make_bunker(-68.0, 310.0, 0.35, valley_tint));
-    props.push(make_bunker(68.0, 310.0, -0.35, valley_tint));
-    props.push(make_barricade(-22.0, -185.0, PI, valley_tint));
-    props.push(make_barricade(22.0, 185.0, 0.0, valley_tint));
+    for &(k, x, z, yaw) in &VALLEY {
+        push_struct(&mut props, k, x, z, yaw, &valley_tint);
+    }
 
     props
 }
 
 fn build_cloud_deck(rng: &mut Rng) -> Vec<CloudBank> {
+    struct RingCfg {
+        count: usize,
+        ang_jit: f32,
+        y_lo: f32,
+        y_hi: f32,
+        sx_lo: f32,
+        sx_hi: f32,
+        sy_lo: f32,
+        sy_hi: f32,
+        sz_lo: f32,
+        sz_hi: f32,
+        vx_lo: f32,
+        vx_hi: f32,
+        vz_lo: f32,
+        vz_hi: f32,
+        a_lo: f32,
+        a_hi: f32,
+        rgb: [f32; 3],
+    }
+    const RINGS: [RingCfg; 2] = [
+        RingCfg {
+            count: 18,
+            ang_jit: 0.1,
+            y_lo: 1080.0,
+            y_hi: 1520.0,
+            sx_lo: 130.0,
+            sx_hi: 230.0,
+            sy_lo: 46.0,
+            sy_hi: 78.0,
+            sz_lo: 130.0,
+            sz_hi: 230.0,
+            vx_lo: 2.0,
+            vx_hi: 5.5,
+            vz_lo: -1.5,
+            vz_hi: 2.5,
+            a_lo: 0.72,
+            a_hi: 0.84,
+            rgb: [0.99, 0.98, 0.96],
+        },
+        RingCfg {
+            count: 58,
+            ang_jit: 0.15,
+            y_lo: CLOUD_DECK_MIN_Y + 50.0,
+            y_hi: CLOUD_DECK_MAX_Y - 50.0,
+            sx_lo: 150.0,
+            sx_hi: 320.0,
+            sy_lo: 48.0,
+            sy_hi: 90.0,
+            sz_lo: 145.0,
+            sz_hi: 310.0,
+            vx_lo: 2.5,
+            vx_hi: 6.5,
+            vz_lo: -2.0,
+            vz_hi: 2.0,
+            a_lo: 0.70,
+            a_hi: 0.86,
+            rgb: [0.98, 0.97, 0.95],
+        },
+    ];
     let mut clouds = Vec::with_capacity(78);
-
-    // 1. Scenic inner cathedral ring framing the sunlit shaft over Central Citadel (18 clouds)
-    //    Allows dramatic cloud fly-through at y = 1120..1480m while preserving sightlines to ground!
-    for i in 0..18 {
-        let a = (i as f32) * (TAU / 18.0) + rng.range_f32(-0.1, 0.1);
-        let r = rng.range_f32(230.0, 620.0);
-        let y = rng.range_f32(1080.0, 1520.0);
-        let sx = rng.range_f32(130.0, 230.0);
-        let sy = rng.range_f32(46.0, 78.0);
-        let sz = rng.range_f32(130.0, 230.0);
-        clouds.push(CloudBank {
-            position: Vec3::new(a.cos() * r, y, a.sin() * r),
-            scale: Vec3::new(sx, sy, sz),
-            rotation: Quat::from_rotation_y(rng.range_f32(0.0, TAU)),
-            drift_vel: Vec3::new(rng.range_f32(2.0, 5.5), 0.0, rng.range_f32(-1.5, 2.5)),
-            color: [0.99, 0.98, 0.96, rng.range_f32(0.72, 0.84)],
-        });
+    for (ring, cfg) in RINGS.iter().enumerate() {
+        for i in 0..cfg.count {
+            let fi = i as f32;
+            let (a, r) = if ring == 0 {
+                (
+                    fi * (TAU / 18.0) + rng.range_f32(-cfg.ang_jit, cfg.ang_jit),
+                    rng.range_f32(230.0, 620.0),
+                )
+            } else {
+                (
+                    fi * 2.399_963 + rng.range_f32(-cfg.ang_jit, cfg.ang_jit),
+                    640.0 + ((fi + 0.5) / 58.0).sqrt() * 2650.0,
+                )
+            };
+            let y = rng.range_f32(cfg.y_lo, cfg.y_hi);
+            let scale = Vec3::new(
+                rng.range_f32(cfg.sx_lo, cfg.sx_hi),
+                rng.range_f32(cfg.sy_lo, cfg.sy_hi),
+                rng.range_f32(cfg.sz_lo, cfg.sz_hi),
+            );
+            let drift_vel = Vec3::new(
+                rng.range_f32(cfg.vx_lo, cfg.vx_hi),
+                0.0,
+                rng.range_f32(cfg.vz_lo, cfg.vz_hi),
+            );
+            let alpha = rng.range_f32(cfg.a_lo, cfg.a_hi);
+            clouds.push(CloudBank {
+                position: Vec3::new(a.cos() * r, y, a.sin() * r),
+                scale,
+                rotation: Quat::from_rotation_y(rng.range_f32(0.0, TAU)),
+                drift_vel,
+                color: [cfg.rgb[0], cfg.rgb[1], cfg.rgb[2], alpha],
+            });
+        }
     }
-
-    // 2. Broad mid & outer volumetric cloud banks across the sky dome (58 clouds)
-    for i in 0..58 {
-        let a = (i as f32) * 2.399_963 + rng.range_f32(-0.15, 0.15); // golden-angle spiral
-        let t = ((i as f32) + 0.5) / 58.0;
-        let r = 640.0 + t.sqrt() * 2650.0;
-        let y = rng.range_f32(CLOUD_DECK_MIN_Y + 50.0, CLOUD_DECK_MAX_Y - 50.0);
-        let sx = rng.range_f32(150.0, 320.0);
-        let sy = rng.range_f32(48.0, 90.0);
-        let sz = rng.range_f32(145.0, 310.0);
-        clouds.push(CloudBank {
-            position: Vec3::new(a.cos() * r, y, a.sin() * r),
-            scale: Vec3::new(sx, sy, sz),
-            rotation: Quat::from_rotation_y(rng.range_f32(0.0, TAU)),
-            drift_vel: Vec3::new(rng.range_f32(2.5, 6.5), 0.0, rng.range_f32(-2.0, 2.0)),
-            color: [0.98, 0.97, 0.95, rng.range_f32(0.70, 0.86)],
-        });
-    }
-
     clouds
 }
 

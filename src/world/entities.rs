@@ -103,56 +103,39 @@ impl CapitalShip {
         flat_dir.y = 0.0;
         let rotation = Quat::looking_to(flat_dir.normalize_or_zero(), Vec3::UP);
 
-        let subsystems = [
-            SubsystemState {
-                kind: SubsystemKind::ShieldGenerator,
-                faction,
-                local_offset: Vec3::new(0.0, 36.0, 26.0),
-                scale: Vec3::splat(1.15),
-                radius: 22.0,
-                health: 400.0,
-                max_health: 400.0,
-                destroyed: false,
-                hit_flash: 0.0,
-                smoke_timer: 0.0,
-            },
-            SubsystemState {
-                kind: SubsystemKind::Bridge,
-                faction,
-                local_offset: Vec3::new(0.0, 56.0, 104.0),
-                scale: Vec3::splat(1.25),
-                radius: 24.0,
-                health: 450.0,
-                max_health: 450.0,
-                destroyed: false,
-                hit_flash: 0.0,
-                smoke_timer: 0.0,
-            },
-            SubsystemState {
-                kind: SubsystemKind::Engines,
-                faction,
-                local_offset: Vec3::new(0.0, 4.0, 198.0),
-                scale: Vec3::splat(1.35),
-                radius: 28.0,
-                health: 420.0,
-                max_health: 420.0,
-                destroyed: false,
-                hit_flash: 0.0,
-                smoke_timer: 0.0,
-            },
-            SubsystemState {
-                kind: SubsystemKind::Turrets,
-                faction,
-                local_offset: Vec3::new(0.0, 24.0, -76.0),
-                scale: Vec3::splat(1.05),
-                radius: 22.0,
-                health: 360.0,
-                max_health: 360.0,
-                destroyed: false,
-                hit_flash: 0.0,
-                smoke_timer: 0.0,
-            },
+        const SUB_CFG: [(SubsystemKind, [f32; 3], f32, f32, f32); 4] = [
+            (
+                SubsystemKind::ShieldGenerator,
+                [0.0, 36.0, 26.0],
+                1.15,
+                22.0,
+                400.0,
+            ),
+            (SubsystemKind::Bridge, [0.0, 56.0, 104.0], 1.25, 24.0, 450.0),
+            (SubsystemKind::Engines, [0.0, 4.0, 198.0], 1.35, 28.0, 420.0),
+            (
+                SubsystemKind::Turrets,
+                [0.0, 24.0, -76.0],
+                1.05,
+                22.0,
+                360.0,
+            ),
         ];
+        let subsystems = core::array::from_fn(|i| {
+            let (kind, off, sc, radius, hp) = SUB_CFG[i];
+            SubsystemState {
+                kind,
+                faction,
+                local_offset: Vec3::from_array(off),
+                scale: Vec3::splat(sc),
+                radius,
+                health: hp,
+                max_health: hp,
+                destroyed: false,
+                hit_flash: 0.0,
+                smoke_timer: 0.0,
+            }
+        });
 
         Self {
             id,
@@ -292,6 +275,16 @@ pub struct Trooper {
     pub jet_fuel: f32,
     pub walk_phase: f32,
     pub hit_flash: f32,
+    // Movement feel & procedural animation state (PRD 008)
+    pub legs_yaw: f32,
+    pub recoil_timer: f32,
+    pub muzzle_flash_timer: f32,
+    pub landing_squash: f32,
+    pub jet_active: bool,
+    pub air_time: f32,
+    pub coyote_timer: f32,
+    pub jump_buffer: f32,
+    pub last_fire_cd: f32,
     pub in_ship_id: Option<u32>,
     pub on_cruiser_hangar: Option<usize>,
     // AI fields
@@ -312,6 +305,11 @@ impl Trooper {
         class: InfantryClass,
         pos: Vec3,
     ) -> Self {
+        let initial_yaw = if faction == Faction::Vanguard {
+            core::f32::consts::PI
+        } else {
+            0.0
+        };
         Self {
             id,
             is_player,
@@ -321,11 +319,7 @@ impl Trooper {
             respawn_timer: 0.0,
             position: pos,
             velocity: Vec3::ZERO,
-            yaw: if faction == Faction::Vanguard {
-                core::f32::consts::PI
-            } else {
-                0.0
-            },
+            yaw: initial_yaw,
             pitch: 0.0,
             grounded: true,
             health: class.max_health(),
@@ -345,6 +339,15 @@ impl Trooper {
             jet_fuel: 1.0,
             walk_phase: 0.0,
             hit_flash: 0.0,
+            legs_yaw: initial_yaw,
+            recoil_timer: 0.0,
+            muzzle_flash_timer: 0.0,
+            landing_squash: 0.0,
+            jet_active: false,
+            air_time: 0.0,
+            coyote_timer: 0.0,
+            jump_buffer: 0.0,
+            last_fire_cd: 0.0,
             in_ship_id: None,
             on_cruiser_hangar: None,
             ai_state: InfantryAiState::AdvanceToObjective,
@@ -421,24 +424,12 @@ impl Trooper {
         }
         self.shield_regen_delay = 3.2;
         self.hit_flash = 0.22;
-        let mut remaining = amount;
-        let mut shield_hit = false;
-        if self.shield > 0.0 {
-            shield_hit = true;
-            let absorbed = self.shield.min(remaining);
-            self.shield -= absorbed;
-            remaining -= absorbed;
-        }
-        if remaining > 0.0 {
-            self.health = (self.health - remaining).max(0.0);
-        }
-        if self.health <= 0.0 {
+        let (shield_hit, killed) = absorb_shield_health(&mut self.health, &mut self.shield, amount);
+        if killed {
             self.alive = false;
             self.respawn_timer = if self.is_player { 3.5 } else { 4.5 };
-            (shield_hit, true)
-        } else {
-            (shield_hit, false)
         }
+        (shield_hit, killed)
     }
 }
 
@@ -479,6 +470,8 @@ pub struct Starfighter {
     pub pitch: f32,
     pub roll: f32,
     pub visual_bank: f32,
+    pub yaw_rate: f32,
+    pub pitch_rate: f32,
     pub throttle: f32,
     pub speed: f32,
     pub boost: f32,
@@ -498,6 +491,8 @@ pub struct Starfighter {
     pub locked_target: Option<LockTarget>,
     pub reentry_intensity: f32,
     pub hit_flash: f32,
+    pub muzzle_flash_timer: f32,
+    pub last_fire_cd: f32,
     pub gun_side: f32,
     // AI fields
     pub ai_role: FighterAiRole,
@@ -533,6 +528,8 @@ impl Starfighter {
             pitch: 0.0,
             roll: 0.0,
             visual_bank: 0.0,
+            yaw_rate: 0.0,
+            pitch_rate: 0.0,
             throttle: 0.0,
             speed: 0.0,
             boost: 1.0,
@@ -552,6 +549,8 @@ impl Starfighter {
             locked_target: None,
             reentry_intensity: 0.0,
             hit_flash: 0.0,
+            muzzle_flash_timer: 0.0,
+            last_fire_cd: 0.0,
             gun_side: 1.0,
             ai_role: FighterAiRole::OrbitalDogfight,
             orbit_angle: 0.0,
@@ -597,28 +596,16 @@ impl Starfighter {
         }
         self.shield_regen_delay = 3.5;
         self.hit_flash = 0.25;
-        let mut remaining = amount;
-        let mut shield_hit = false;
-        if self.shield > 0.0 {
-            shield_hit = true;
-            let absorbed = self.shield.min(remaining);
-            self.shield -= absorbed;
-            remaining -= absorbed;
-        }
-        if remaining > 0.0 {
-            self.health = (self.health - remaining).max(0.0);
-        }
-        if self.health <= 0.0 {
+        let (shield_hit, killed) = absorb_shield_health(&mut self.health, &mut self.shield, amount);
+        if killed {
             self.alive = false;
             self.respawn_timer = if self.pilot == PilotKind::Parked {
                 12.0
             } else {
                 8.0
             };
-            (shield_hit, true)
-        } else {
-            (shield_hit, false)
         }
+        (shield_hit, killed)
     }
 
     pub fn repair(&mut self, amount: f32) {
@@ -637,6 +624,8 @@ pub struct HoverTank {
     pub velocity: Vec3,
     pub yaw: f32,
     pub turret_yaw: f32,
+    pub prev_yaw: f32,
+    pub visual_bank: f32,
     pub health: f32,
     pub max_health: f32,
     pub shield: f32,
@@ -649,6 +638,11 @@ pub struct HoverTank {
 
 impl HoverTank {
     pub fn new(id: u32, faction: Faction, pos: Vec3, patrol_phase: f32) -> Self {
+        let initial_yaw = if faction == Faction::Vanguard {
+            core::f32::consts::PI
+        } else {
+            0.0
+        };
         Self {
             id,
             faction,
@@ -656,12 +650,10 @@ impl HoverTank {
             respawn_timer: 0.0,
             position: pos,
             velocity: Vec3::ZERO,
-            yaw: if faction == Faction::Vanguard {
-                core::f32::consts::PI
-            } else {
-                0.0
-            },
+            yaw: initial_yaw,
             turret_yaw: 0.0,
+            prev_yaw: initial_yaw,
+            visual_bank: 0.0,
             health: 480.0,
             max_health: 480.0,
             shield: 180.0,
@@ -679,25 +671,28 @@ impl HoverTank {
         }
         self.shield_regen_delay = 4.0;
         self.hit_flash = 0.25;
-        let mut remaining = amount;
-        let mut shield_hit = false;
-        if self.shield > 0.0 {
-            shield_hit = true;
-            let absorbed = self.shield.min(remaining);
-            self.shield -= absorbed;
-            remaining -= absorbed;
-        }
-        if remaining > 0.0 {
-            self.health = (self.health - remaining).max(0.0);
-        }
-        if self.health <= 0.0 {
+        let (shield_hit, killed) = absorb_shield_health(&mut self.health, &mut self.shield, amount);
+        if killed {
             self.alive = false;
             self.respawn_timer = 16.0;
-            (shield_hit, true)
-        } else {
-            (shield_hit, false)
         }
+        (shield_hit, killed)
     }
+}
+
+#[inline(never)]
+fn absorb_shield_health(health: &mut f32, shield: &mut f32, amount: f32) -> (bool, bool) {
+    let mut rem = amount;
+    let shield_hit = *shield > 0.0;
+    if shield_hit {
+        let abs = (*shield).min(rem);
+        *shield -= abs;
+        rem -= abs;
+    }
+    if rem > 0.0 {
+        *health = (*health - rem).max(0.0);
+    }
+    (shield_hit, *health <= 0.0)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
