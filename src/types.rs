@@ -620,6 +620,162 @@ pub mod respawn_layout {
     }
 }
 
+/// Shared pure-math logical layout and pixel-accurate hit-testing for `GamePhase::Paused`
+/// and `GamePhase::Victory | GamePhase::Defeat` action buttons (PRD 030).
+pub mod menu_layout {
+    pub use super::respawn_layout::UiRect;
+    use crate::math::{Vec2, clamp};
+
+    #[inline]
+    fn screen_metrics(width_px: f32, height_px: f32) -> (f32, f32, f32) {
+        let w = if width_px > 64.0 { width_px } else { 1280.0 };
+        let h = if height_px > 64.0 { height_px } else { 720.0 };
+        let s = clamp(h / 720.0, 0.75, 2.5);
+        (w / s, h / s, s)
+    }
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub enum PauseButton {
+        Resume = 0,
+        Restart = 1,
+        MainMenu = 2,
+    }
+
+    #[derive(Debug, Clone, Copy)]
+    pub struct PauseMenuLayout {
+        pub scale: f32,
+        pub card: UiRect,
+        pub resume_btn: UiRect,
+        pub restart_btn: UiRect,
+        pub main_menu_btn: UiRect,
+    }
+
+    impl PauseMenuLayout {
+        #[inline(never)]
+        pub fn from_logical(vw: f32, vh: f32, scale: f32) -> Self {
+            let cx = vw * 0.5;
+            let cw = 620.0;
+            let ch = 274.0;
+            let py = vh * 0.5 - ch * 0.5;
+            let bw = 360.0;
+            let bx = cx - bw * 0.5;
+            Self {
+                scale,
+                card: UiRect::new(cx - cw * 0.5, py, cw, ch),
+                resume_btn: UiRect::new(bx, py + 76.0, bw, 42.0),
+                restart_btn: UiRect::new(bx, py + 128.0, bw, 38.0),
+                main_menu_btn: UiRect::new(bx, py + 176.0, bw, 38.0),
+            }
+        }
+
+        #[inline(never)]
+        pub fn from_screen(width_px: f32, height_px: f32) -> Self {
+            let (vw, vh, s) = screen_metrics(width_px, height_px);
+            Self::from_logical(vw, vh, s)
+        }
+
+        #[inline]
+        pub fn to_logical(&self, mouse_px: Vec2) -> Vec2 {
+            mouse_px / self.scale.max(0.01)
+        }
+
+        #[inline]
+        pub fn button_rect(&self, btn: PauseButton) -> UiRect {
+            match btn {
+                PauseButton::Resume => self.resume_btn,
+                PauseButton::Restart => self.restart_btn,
+                PauseButton::MainMenu => self.main_menu_btn,
+            }
+        }
+
+        #[inline]
+        pub fn button_center_px(&self, btn: PauseButton) -> Vec2 {
+            self.button_rect(btn).center() * self.scale
+        }
+
+        #[inline]
+        pub fn hit_test(&self, mp_logical: Vec2) -> Option<PauseButton> {
+            if self.resume_btn.contains(mp_logical) {
+                Some(PauseButton::Resume)
+            } else if self.restart_btn.contains(mp_logical) {
+                Some(PauseButton::Restart)
+            } else if self.main_menu_btn.contains(mp_logical) {
+                Some(PauseButton::MainMenu)
+            } else {
+                None
+            }
+        }
+    }
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub enum EndgameButton {
+        Rematch = 0,
+        MainMenu = 1,
+    }
+
+    #[derive(Debug, Clone, Copy)]
+    pub struct EndgameLayout {
+        pub scale: f32,
+        pub banner: UiRect,
+        pub rematch_btn: UiRect,
+        pub main_menu_btn: UiRect,
+    }
+
+    impl EndgameLayout {
+        #[inline(never)]
+        pub fn from_logical(vw: f32, vh: f32, scale: f32) -> Self {
+            let cx = vw * 0.5;
+            let bh = 240.0;
+            let by = vh * 0.5 - bh * 0.5;
+            let bw = 250.0;
+            let gap = 24.0;
+            let btn_y = by + 162.0;
+            let btn_h = 44.0;
+            Self {
+                scale,
+                banner: UiRect::new(0.0, by, vw, bh),
+                rematch_btn: UiRect::new(cx - bw - gap * 0.5, btn_y, bw, btn_h),
+                main_menu_btn: UiRect::new(cx + gap * 0.5, btn_y, bw, btn_h),
+            }
+        }
+
+        #[inline(never)]
+        pub fn from_screen(width_px: f32, height_px: f32) -> Self {
+            let (vw, vh, s) = screen_metrics(width_px, height_px);
+            Self::from_logical(vw, vh, s)
+        }
+
+        #[inline]
+        pub fn to_logical(&self, mouse_px: Vec2) -> Vec2 {
+            mouse_px / self.scale.max(0.01)
+        }
+
+        #[inline]
+        pub fn button_rect(&self, btn: EndgameButton) -> UiRect {
+            match btn {
+                EndgameButton::Rematch => self.rematch_btn,
+                EndgameButton::MainMenu => self.main_menu_btn,
+            }
+        }
+
+        #[inline]
+        pub fn button_center_px(&self, btn: EndgameButton) -> Vec2 {
+            self.button_rect(btn).center() * self.scale
+        }
+
+        #[inline]
+        pub fn hit_test(&self, mp_logical: Vec2) -> Option<EndgameButton> {
+            if self.rematch_btn.contains(mp_logical) {
+                Some(EndgameButton::Rematch)
+            } else if self.main_menu_btn.contains(mp_logical) {
+                Some(EndgameButton::MainMenu)
+            } else {
+                None
+            }
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, Default)]
 pub struct TelemetrySnapshot {
     pub fps: f32,
@@ -865,6 +1021,7 @@ pub struct HudState {
     pub respawn_floorplan: Vec<FloorplanRect>,
     pub is_indoor_base: bool,
     pub hovered_spawn_id: Option<usize>,
+    pub hovered_menu_btn: Option<u8>,
     pub orbital_spawn_available: bool,
     pub weather_label: &'static str,
     pub density_label: &'static str,
@@ -976,6 +1133,7 @@ impl Default for HudState {
             respawn_floorplan: Vec::new(),
             is_indoor_base: false,
             hovered_spawn_id: None,
+            hovered_menu_btn: None,
             orbital_spawn_available: false,
             weather_label: "CLEAR SKIES",
             density_label: "MIXED",
@@ -1531,6 +1689,41 @@ mod tests {
             }
             let dep_mp = layout.to_logical(layout.deploy_btn.center() * layout.scale);
             assert!(layout.hit_test_deploy(dep_mp));
+        }
+    }
+
+    #[test]
+    fn menu_layouts_hit_test_accurately_across_standard_and_retina_resolutions() {
+        use menu_layout::{EndgameButton, EndgameLayout, PauseButton, PauseMenuLayout};
+        for &(w, h) in &[
+            (1280.0f32, 720.0f32),
+            (1920.0, 1080.0),
+            (2560.0, 1440.0),
+            (2880.0, 1800.0),
+            (3024.0, 1964.0),
+        ] {
+            let pl = PauseMenuLayout::from_screen(w, h);
+            assert!(pl.resume_btn.y + pl.resume_btn.h < pl.restart_btn.y);
+            assert!(pl.restart_btn.y + pl.restart_btn.h < pl.main_menu_btn.y);
+            assert!(pl.main_menu_btn.y + pl.main_menu_btn.h < pl.card.y + pl.card.h);
+            for btn in [
+                PauseButton::Resume,
+                PauseButton::Restart,
+                PauseButton::MainMenu,
+            ] {
+                let mp = pl.to_logical(pl.button_center_px(btn));
+                assert_eq!(pl.hit_test(mp), Some(btn));
+            }
+            assert_eq!(pl.hit_test(Vec2::new(4.0, 4.0)), None);
+
+            let el = EndgameLayout::from_screen(w, h);
+            assert!(el.rematch_btn.x + el.rematch_btn.w < el.main_menu_btn.x);
+            assert!(el.rematch_btn.y + el.rematch_btn.h < el.banner.y + el.banner.h);
+            for btn in [EndgameButton::Rematch, EndgameButton::MainMenu] {
+                let mp = el.to_logical(el.button_center_px(btn));
+                assert_eq!(el.hit_test(mp), Some(btn));
+            }
+            assert_eq!(el.hit_test(Vec2::new(4.0, 4.0)), None);
         }
     }
 }
