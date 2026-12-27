@@ -1,4 +1,8 @@
 use crate::math::{Vec2, Vec3, clamp};
+use crate::sim::weapons::{
+    FLAG_AMBUSH, FLAG_MK3_AERIAL_SURGE, FLAG_MK3_PHANTOM_RESET, FLAG_MK3_RAPID_VENT,
+    FLAG_MK3_SPARK_SPLASH, FLAG_SHIELD_BYPASS_HS,
+};
 use crate::types::{AudioCue, Faction, KillFeedEntry, ScorePopup, SoundEvent};
 use crate::world::{PilotKind, ProjectileKind, World, push_explosion as push_exp};
 
@@ -245,7 +249,8 @@ pub fn step_projectiles_and_explosions(dt: f32, world: &mut World, state: &mut M
         proj.ttl -= dt;
         if proj.ttl <= 0.0 {
             if proj.splash_radius > 0.0
-                && matches!(proj.kind, ProjectileKind::Grenade | ProjectileKind::Missile)
+                && (matches!(proj.kind, ProjectileKind::Grenade | ProjectileKind::Missile)
+                    || proj.is_arc_mortar())
             {
                 detonate_splash(
                     world,
@@ -261,9 +266,10 @@ pub fn step_projectiles_and_explosions(dt: f32, world: &mut World, state: &mut M
             continue;
         }
 
-        // Ballistic gravity for thermal grenades
-        if proj.kind == ProjectileKind::Grenade {
-            proj.velocity.y -= 24.0 * dt;
+        // Ballistic gravity for thermal grenades & Heavy Plasma Mortar shells
+        let grav = proj.gravity();
+        if grav > 0.0 {
+            proj.velocity.y -= grav * dt;
         }
 
         // Calibrated angularly-clamped homing guidance for locked missiles & rockets (PRD 032)
@@ -315,15 +321,24 @@ pub fn step_projectiles_and_explosions(dt: f32, world: &mut World, state: &mut M
                     hp.distance_sq(prev_pos) + 1e-3 < hit_pos.distance_sq(prev_pos)
                 });
                 if !solid_earlier {
+                    if try_bounce_weapon_shot(&mut proj, hit_pos, Vec3::UP, &mut world.explosions) {
+                        survivors.push(proj);
+                        continue;
+                    }
                     if proj.splash_radius > 0.0 {
+                        let scale = if (proj.weapon_flags() & FLAG_MK3_SPARK_SPLASH) != 0 {
+                            0.45
+                        } else {
+                            1.0
+                        };
                         detonate_splash(
                             world,
                             &proj,
                             hit_pos,
-                            1.0,
-                            proj.splash_radius.max(4.5),
+                            scale,
+                            proj.splash_radius.max(3.0),
                             0.65,
-                            proj.owner_is_player || proj.splash_radius >= 6.0,
+                            proj.owner_is_player || proj.splash_radius >= 4.5,
                             state,
                         );
                     } else {
@@ -394,7 +409,8 @@ pub fn step_projectiles_and_explosions(dt: f32, world: &mut World, state: &mut M
 
                 if in_shield {
                     ship.shield = (ship.shield - proj.damage * proj.shield_multiplier()).max(0.0);
-                    ship.shield_regen_delay = 4.0;
+                    ship.shield_regen_delay =
+                        ship.shield_regen_delay.max(4.0 + proj.emp_stall_sec());
                     ship.shield_flash = 0.28;
                     let fc = ship.faction.color();
                     push_exp(&mut world.explosions, &next_pos, 10.0, &fc, 0.42);
@@ -430,10 +446,7 @@ pub fn step_projectiles_and_explosions(dt: f32, world: &mut World, state: &mut M
             }
             if let Some((ci, si, impact_pos, is_internal)) = hit_sub {
                 let mut sub_mul = proj.subsystem_multiplier();
-                if proj.owner_is_player
-                    && player_is_infiltrator
-                    && proj.kind != ProjectileKind::SuppressedBolt
-                {
+                if proj.owner_is_player && player_is_infiltrator && !proj.is_suppressed() {
                     sub_mul *= 1.35;
                 }
                 let sub_dmg = proj.effective_damage(impact_pos) * sub_mul;
@@ -545,14 +558,15 @@ pub fn step_projectiles_and_explosions(dt: f32, world: &mut World, state: &mut M
                 let is_player_tank = tank.pilot == PilotKind::Player;
                 let victim_fac = tank.faction;
                 let mut tank_mul = proj.armor_multiplier_tank();
-                if proj.owner_is_player
-                    && player_is_infiltrator
-                    && proj.kind != ProjectileKind::SuppressedBolt
-                {
+                if proj.owner_is_player && player_is_infiltrator && !proj.is_suppressed() {
                     tank_mul *= 1.35;
                 }
                 let tank_dmg = proj.effective_damage(center) * tank_mul;
                 let (shield_hit, killed) = tank.take_damage(tank_dmg);
+                if proj.emp_stall_sec() > 0.0 {
+                    tank.shield_regen_delay =
+                        tank.shield_regen_delay.max(4.0 + proj.emp_stall_sec());
+                }
                 if is_player_tank {
                     state.on_player_damaged(0.42, -proj.velocity, shield_hit);
                 }
@@ -587,12 +601,29 @@ pub fn step_projectiles_and_explosions(dt: f32, world: &mut World, state: &mut M
             continue;
         }
 
-        // 5. Check Infantry Troopers
+        // 5. Check Infantry Troopers (with multi-target corridor piercing for charged Rail Beams!)
         if next_pos.y < 1400.0 || next_pos.y > 3100.0 {
             let mut splash_center: Option<Vec3> = None;
-            let hit_r = if proj.splash_radius > 0.0 { 1.6 } else { 1.15 };
-            for t in &mut world.troopers {
+            let hit_r = if proj.splash_radius > 0.0 && !proj.can_headshot() {
+                1.6
+            } else {
+                1.15
+            };
+            let (mut pierce_left, mut last_hit_id) = match proj.kind {
+                ProjectileKind::WeaponShot {
+                    pierce_left,
+                    last_hit_id,
+                    ..
+                } => (pierce_left, last_hit_id),
+                _ => (0, u8::MAX),
+            };
+            let mut hits: [(usize, f32, bool); 4] = [(0, 0.0, false); 4];
+            let mut hit_n = 0usize;
+            for (ti, t) in world.troopers.iter().enumerate() {
                 if !t.alive || t.in_vehicle() || t.faction == proj.faction {
+                    continue;
+                }
+                if last_hit_id != u8::MAX && (t.id as u8) == last_hit_id {
                     continue;
                 }
                 let head = t.position + Vec3::new(0.0, 1.62, 0.0);
@@ -600,84 +631,141 @@ pub fn step_projectiles_and_explosions(dt: f32, world: &mut World, state: &mut M
                 let headshot =
                     proj.can_headshot() && segment_sphere_hit(prev_pos, seg_end, head, 0.36);
                 if headshot || segment_sphere_hit(prev_pos, seg_end, chest, hit_r) {
-                    let hit_pt = if headshot { head } else { chest };
-                    let mut dmg = proj.effective_damage(hit_pt);
-                    if headshot {
-                        dmg *= proj.headshot_multiplier();
+                    let d2 = prev_pos.distance_sq(if headshot { head } else { chest });
+                    if hit_n < hits.len() {
+                        hits[hit_n] = (ti, d2, headshot);
+                        hit_n += 1;
                     }
-                    let is_player_victim = t.is_player;
-                    let victim_fac = t.faction;
-                    let victim_class = t.class.name();
-                    let was_protected = t.spawn_invuln_timer > 0.0;
-                    let (shield_hit, killed) =
-                        t.take_damage_with_shield_mul(dmg, proj.shield_multiplier());
-
-                    if !was_protected {
-                        if is_player_victim {
-                            state.on_player_damaged(
-                                if headshot { 0.48 } else { 0.36 },
-                                -proj.velocity,
-                                shield_hit,
-                            );
-                        }
-                        if proj.owner_is_player {
-                            state.on_player_hit(
-                                shield_hit,
-                                if headshot { 0.36 } else { 0.22 },
-                                t.health + t.shield,
-                                t.max_health + t.max_shield,
-                                killed,
-                                headshot,
-                            );
-                        }
+                    if pierce_left == 0 {
+                        break;
                     }
-
-                    if killed {
-                        push_exp(
-                            &mut world.explosions,
-                            &hit_pt,
-                            if headshot { 3.0 } else { 2.4 },
-                            &ORANGE,
-                            0.35,
-                        );
-                        if proj.owner_is_player {
-                            let (km, lbl, pts, verb) = if headshot {
-                                (0.58, "HEADSHOT", 125, "PLAYER HEADSHOT ")
-                            } else {
-                                (0.4, "ELIMINATION", 100, "PLAYER ELIMINATED ")
-                            };
-                            state.on_player_kill(km, lbl, pts, proj.faction);
-                            state.push_feed_parts(
-                                &[verb, victim_fac.name(), " ", victim_class],
-                                proj.faction,
-                            );
-                        }
-                    } else {
-                        push_exp(
-                            &mut world.explosions,
-                            &next_pos,
-                            if headshot { 1.4 } else { 0.9 },
-                            &proj.color,
-                            0.16,
-                        );
-                    }
-
-                    if proj.splash_radius > 0.0 {
-                        splash_center = Some(chest);
-                    }
-                    hit_entity = true;
-                    break;
                 }
             }
+            if hit_n > 1 {
+                hits[..hit_n].sort_by(|a, b| a.1.total_cmp(&b.1));
+            }
+            let flags = proj.weapon_flags();
+            let emp_stall = proj.emp_stall_sec();
+            let shield_mul = proj.shield_multiplier();
+            let mut player_got_kill = false;
+            let max_hits = if pierce_left > 0 {
+                (pierce_left as usize).min(hit_n)
+            } else {
+                hit_n.min(1)
+            };
+            for &(ti, _, headshot) in &hits[..max_hits] {
+                let t = &mut world.troopers[ti];
+                let head = t.position + Vec3::new(0.0, 1.62, 0.0);
+                let chest = t.position + Vec3::new(0.0, 1.05, 0.0);
+                let hit_pt = if headshot { head } else { chest };
+                let mut dmg = proj.effective_damage(hit_pt);
+                if headshot {
+                    dmg *= proj.headshot_multiplier();
+                }
+                let bypass_shield = headshot
+                    && (flags & (FLAG_AMBUSH | FLAG_SHIELD_BYPASS_HS))
+                        == (FLAG_AMBUSH | FLAG_SHIELD_BYPASS_HS);
+                let is_player_victim = t.is_player;
+                let victim_fac = t.faction;
+                let victim_class = t.class.name();
+                let was_protected = t.spawn_invuln_timer > 0.0;
+                let (shield_hit, killed) =
+                    t.take_damage_with_effects(dmg, shield_mul, bypass_shield, emp_stall);
+                last_hit_id = t.id as u8;
+
+                if !was_protected {
+                    if is_player_victim {
+                        state.on_player_damaged(
+                            if headshot { 0.48 } else { 0.36 },
+                            -proj.velocity,
+                            shield_hit,
+                        );
+                    }
+                    if proj.owner_is_player {
+                        state.on_player_hit(
+                            shield_hit,
+                            if headshot { 0.36 } else { 0.22 },
+                            t.health + t.shield,
+                            t.max_health + t.max_shield,
+                            killed,
+                            headshot,
+                        );
+                    }
+                }
+
+                if killed {
+                    push_exp(
+                        &mut world.explosions,
+                        &hit_pt,
+                        if headshot { 3.0 } else { 2.4 },
+                        &ORANGE,
+                        0.35,
+                    );
+                    if proj.owner_is_player {
+                        player_got_kill = true;
+                        let (km, lbl, pts, verb) = if headshot {
+                            (0.58, "HEADSHOT", 125, "PLAYER HEADSHOT ")
+                        } else {
+                            (0.4, "ELIMINATION", 100, "PLAYER ELIMINATED ")
+                        };
+                        state.on_player_kill(km, lbl, pts, proj.faction);
+                        state.push_feed_parts(
+                            &[verb, victim_fac.name(), " ", victim_class],
+                            proj.faction,
+                        );
+                    }
+                } else {
+                    push_exp(
+                        &mut world.explosions,
+                        &hit_pt,
+                        if headshot { 1.4 } else { 0.9 },
+                        &proj.color,
+                        0.16,
+                    );
+                }
+
+                if proj.splash_radius > 0.0 {
+                    splash_center = Some(chest);
+                }
+                if pierce_left > 0 {
+                    pierce_left -= 1;
+                } else {
+                    hit_entity = true;
+                }
+            }
+            if player_got_kill {
+                apply_player_kill_perks(world, flags);
+            }
+            if let ProjectileKind::WeaponShot {
+                pierce_left: ref mut pl,
+                last_hit_id: ref mut lid,
+                ..
+            } = proj.kind
+            {
+                *pl = pierce_left;
+                *lid = last_hit_id;
+            }
+            if max_hits > 0 && pierce_left == 0 {
+                hit_entity = true;
+            }
             if let Some(chest) = splash_center {
+                let scale = if (flags & FLAG_MK3_SPARK_SPLASH) != 0 {
+                    0.45
+                } else {
+                    0.65
+                };
                 detonate_splash(
                     world,
                     &proj,
                     chest,
-                    0.65,
+                    scale,
                     proj.splash_radius,
-                    0.55,
-                    true,
+                    if (flags & FLAG_MK3_SPARK_SPLASH) != 0 {
+                        0.28
+                    } else {
+                        0.55
+                    },
+                    (flags & FLAG_MK3_SPARK_SPLASH) == 0,
                     state,
                 );
             }
@@ -686,7 +774,7 @@ pub fn step_projectiles_and_explosions(dt: f32, world: &mut World, state: &mut M
             }
         }
 
-        // 6. Swept Fortification & Indoor Architecture Wall/Roof Hits (plus Grenade corner-banking!)
+        // 6. Swept Fortification & Indoor Architecture Wall/Roof Hits (plus Grenade/Mortar/MK III Flechette bounce!)
         if let Some((hit_point, hit_normal)) = solid_hit {
             if proj.kind == ProjectileKind::Grenade && hit_normal.y.abs() < 0.65 && proj.ttl > 0.15
             {
@@ -695,16 +783,30 @@ pub fn step_projectiles_and_explosions(dt: f32, world: &mut World, state: &mut M
                 survivors.push(proj);
                 continue;
             }
+            if try_bounce_weapon_shot(&mut proj, hit_point, hit_normal, &mut world.explosions) {
+                survivors.push(proj);
+                continue;
+            }
             if proj.splash_radius > 0.0 {
                 let blast_pt = hit_point + hit_normal * 0.12;
+                let scale = if (proj.weapon_flags() & FLAG_MK3_SPARK_SPLASH) != 0 {
+                    0.45
+                } else {
+                    1.0
+                };
                 detonate_splash(
                     world,
                     &proj,
                     blast_pt,
-                    1.0,
+                    scale,
                     proj.splash_radius,
-                    0.55,
-                    proj.owner_is_player || proj.splash_radius >= 6.0,
+                    if (proj.weapon_flags() & FLAG_MK3_SPARK_SPLASH) != 0 {
+                        0.28
+                    } else {
+                        0.55
+                    },
+                    (proj.weapon_flags() & FLAG_MK3_SPARK_SPLASH) == 0
+                        && (proj.owner_is_player || proj.splash_radius >= 4.5),
                     state,
                 );
             } else {
@@ -717,6 +819,60 @@ pub fn step_projectiles_and_explosions(dt: f32, world: &mut World, state: &mut M
     }
 
     world.projectiles = survivors;
+}
+
+/// Applies signature `MK III` on-kill mechanical perks to the player trooper.
+#[inline(never)]
+fn apply_player_kill_perks(world: &mut World, flags: u8) {
+    if flags == 0 {
+        return;
+    }
+    let p = world.player_mut();
+    if (flags & FLAG_MK3_RAPID_VENT) != 0 {
+        p.weapon_heat = (p.weapon_heat - 0.35).max(0.0);
+        if p.weapon_heat <= 0.12 {
+            p.overheated = false;
+        }
+    }
+    if (flags & FLAG_MK3_AERIAL_SURGE) != 0 {
+        p.jet_fuel = (p.jet_fuel + 0.35).min(1.0);
+    }
+    if (flags & FLAG_MK3_PHANTOM_RESET) != 0 && (flags & FLAG_AMBUSH) != 0 {
+        p.secondary_cooldown *= 0.5;
+    }
+}
+
+/// Handles single wall/floor bounce for Plasma Mortar shells and `MK III` Scattergun Ricochet Flechettes.
+#[inline(never)]
+fn try_bounce_weapon_shot(
+    proj: &mut crate::world::Projectile,
+    hit_point: Vec3,
+    hit_normal: Vec3,
+    explosions: &mut Vec<crate::world::Explosion>,
+) -> bool {
+    if proj.ttl <= 0.12 {
+        return false;
+    }
+    let is_mortar = proj.is_arc_mortar();
+    let ProjectileKind::WeaponShot {
+        bounces_left: ref mut b,
+        ..
+    } = proj.kind
+    else {
+        return false;
+    };
+    if *b == 0 {
+        return false;
+    }
+    *b -= 1;
+    let restitution = if is_mortar { 0.58 } else { 0.85 };
+    proj.velocity = proj.velocity.reflect(hit_normal) * restitution;
+    proj.position = hit_point + hit_normal * 0.18;
+    if !is_mortar {
+        proj.damage *= 0.85;
+    }
+    push_exp(explosions, &hit_point, 0.9, &proj.color, 0.14);
+    true
 }
 
 /// Calibrated angularly-clamped homing guidance (exact unit-sphere slerp) with seeker FOV
@@ -973,6 +1129,8 @@ fn detonate_splash(
             };
         }
     };
+    let mut splash_player_kill = false;
+    let emp_stall = proj.emp_stall_sec();
     for t in &mut world.troopers {
         if !t.alive || t.in_vehicle() || t.faction == attacker_faction {
             continue;
@@ -1010,7 +1168,8 @@ fn detonate_splash(
             let victim_pos = t.position;
             let victim_fac = t.faction;
             let was_protected = t.spawn_invuln_timer > 0.0;
-            let (shield_hit, killed) = t.take_damage_with_shield_mul(dmg, proj.shield_multiplier());
+            let (shield_hit, killed) =
+                t.take_damage_with_effects(dmg, proj.shield_multiplier(), false, emp_stall);
             if !was_protected {
                 if is_player_victim {
                     state.on_player_damaged(0.35, center - victim_pos, shield_hit);
@@ -1023,6 +1182,7 @@ fn detonate_splash(
                         killed,
                     );
                     if killed {
+                        splash_player_kill = true;
                         state.on_player_kill(0.42, "ELIMINATION", 100, attacker_faction);
                         state.push_feed_parts(
                             &["PLAYER BLASTED ", victim_fac.name(), " TROOPER"],
@@ -1032,6 +1192,9 @@ fn detonate_splash(
                 }
             }
         }
+    }
+    if splash_player_kill {
+        apply_player_kill_perks(world, proj.weapon_flags());
     }
 
     for tank in &mut world.hover_tanks {
@@ -1077,7 +1240,7 @@ fn detonate_splash(
         let mut sub_hits: [(usize, usize, f32, Vec3); 4] = [(0, 0, 0.0, Vec3::ZERO); 4];
         let mut sub_hit_n = 0usize;
         let mut sub_mul = proj.subsystem_multiplier();
-        if by_player && player_is_infiltrator && proj.kind != ProjectileKind::SuppressedBolt {
+        if by_player && player_is_infiltrator && !proj.is_suppressed() {
             sub_mul *= 1.35;
         }
         for (ci, ship) in world.capital_ships.iter().enumerate() {

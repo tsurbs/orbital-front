@@ -2,6 +2,7 @@ pub mod capture;
 pub mod combat;
 pub mod flight;
 pub mod tank;
+pub mod weapons;
 
 use crate::ai::AiController;
 use crate::math::{
@@ -10,12 +11,12 @@ use crate::math::{
 use crate::platform::gamepad::{GamepadButton, ads_sensitivity_scale};
 use crate::terrain_math::{MAX_CORRIDORS, MAX_CPS, MapOverrides, MapSpec};
 use crate::types::{
-    ActiveCaptureHud, AlertSeverity, AltitudeRegime, AudioCue, BlastDoorHud, CapitalShipHud,
-    CaptureShot, CombatAlert, CommandPostHud, DamageIndicator, EngineAudioState, Faction,
-    FloorplanRect, GamePhase, IffMarker, InfantryClass, InputState, Key, KillFeedEntry, MeshId,
-    MinimapBox, ORBITAL_SPAWN_ID, OffscreenMarker, OffscreenMarkerKind, PointLight, RadarBlip,
-    RadarBlipKind, RenderInstance, RespawnMapDot, SceneSnapshot, ScorePopup, SoundEvent,
-    SubsystemHud, TargetInfoHud, TelemetrySnapshot, menu_layout, respawn_layout,
+    ActiveCaptureHud, AlertSeverity, AltitudeRegime, AudioCue, AwardTier, BlastDoorHud,
+    CapitalShipHud, CaptureShot, CombatAlert, CommandPostHud, DamageIndicator, EngineAudioState,
+    Faction, FloorplanRect, GamePhase, IffMarker, InfantryClass, InputState, Key, KillFeedEntry,
+    MeshId, MinimapBox, ORBITAL_SPAWN_ID, OffscreenMarker, OffscreenMarkerKind, PointLight,
+    RadarBlip, RadarBlipKind, RenderInstance, RespawnMapDot, SceneSnapshot, ScorePopup, SoundEvent,
+    SubsystemHud, TargetInfoHud, TelemetrySnapshot, WeaponVariant, menu_layout, respawn_layout,
 };
 use crate::world::{
     BlastDoorState, BoardingKind, HoverTank, LockTarget, MAX_SECONDARY_AMMO, PLANET_CENTER,
@@ -119,6 +120,8 @@ pub struct Simulation {
     pub vanguard_tickets: i32,
     pub dominion_tickets: i32,
     pub selected_class: InfantryClass,
+    pub selected_weapon_variant: [WeaponVariant; 6],
+    pub class_mastery: [u32; 6],
     pub selected_spawn_cp: usize,
     pub hovered_spawn_id: Option<usize>,
     pub hovered_menu_btn: Option<u8>,
@@ -151,6 +154,9 @@ pub struct Simulation {
     sens_step: i8,
     control_alert_text: &'static str,
     control_alert_timer: f32,
+    upgrade_alert_text: &'static str,
+    upgrade_alert_timer: f32,
+    spool_audio_timer: f32,
     smooth_mouse_delta: Vec2,
     kb_look_ramp: f32,
     scroll_class_accum: f32,
@@ -182,6 +188,8 @@ impl Simulation {
             vanguard_tickets: INITIAL_TICKETS,
             dominion_tickets: INITIAL_TICKETS,
             selected_class: InfantryClass::Trooper,
+            selected_weapon_variant: [WeaponVariant::PrimaryA; 6],
+            class_mastery: [0; 6],
             selected_spawn_cp: 0,
             hovered_spawn_id: None,
             hovered_menu_btn: None,
@@ -214,6 +222,9 @@ impl Simulation {
             sens_step: 3,
             control_alert_text: "",
             control_alert_timer: 0.0,
+            upgrade_alert_text: "",
+            upgrade_alert_timer: 0.0,
+            spool_audio_timer: 0.0,
             smooth_mouse_delta: Vec2::ZERO,
             kb_look_ramp: 0.0,
             scroll_class_accum: 0.0,
@@ -324,6 +335,62 @@ impl Simulation {
         }
     }
 
+    #[inline]
+    pub fn active_weapon_variant(&self, class: InfantryClass) -> WeaponVariant {
+        self.selected_weapon_variant[class as usize]
+    }
+
+    #[inline]
+    pub fn active_weapon_tier(&self, class: InfantryClass) -> AwardTier {
+        AwardTier::from_mastery(self.class_mastery[class as usize])
+    }
+
+    #[inline(never)]
+    pub fn set_class_weapon(&mut self, class: InfantryClass, variant: WeaponVariant) {
+        let ci = class as usize;
+        self.selected_weapon_variant[ci] = variant;
+        let p = self.world.player_mut();
+        if p.class == class {
+            p.weapon_variant = variant;
+            p.spool_frac = 0.0;
+            p.charge_frac = 0.0;
+            p.burst_shots_left = 0;
+            p.burst_shot_timer = 0.0;
+        }
+    }
+
+    #[inline(never)]
+    pub fn toggle_class_weapon(&mut self, class: InfantryClass) {
+        let next = self.selected_weapon_variant[class as usize].toggle();
+        self.set_class_weapon(class, next);
+    }
+
+    #[inline(never)]
+    fn sync_class_mastery(&mut self, prev_score: u32, sounds: &mut Vec<AudioCue>) {
+        if self.player_score <= prev_score {
+            return;
+        }
+        let delta = self.player_score - prev_score;
+        let ci = self.selected_class as usize;
+        let prev_tier = AwardTier::from_mastery(self.class_mastery[ci]);
+        self.class_mastery[ci] = self.class_mastery[ci].saturating_add(delta);
+        let new_tier = AwardTier::from_mastery(self.class_mastery[ci]);
+        if new_tier > prev_tier {
+            let spec = weapons::weapon_spec(self.selected_class, self.selected_weapon_variant[ci]);
+            self.upgrade_alert_text = weapons::upgrade_alert_for(spec, new_tier);
+            self.upgrade_alert_timer = 3.8;
+            AudioCue::push_ui_pitched(
+                sounds,
+                SoundEvent::CaptureComplete,
+                if new_tier == AwardTier::Mk3 {
+                    1.40
+                } else {
+                    1.24
+                },
+            );
+        }
+    }
+
     #[inline(never)]
     fn try_select_class(&mut self, new_class: InfantryClass, apply_live: bool) {
         if !self.is_class_unlocked(new_class) {
@@ -337,7 +404,10 @@ impl Simulation {
         }
         self.selected_class = new_class;
         if apply_live && self.world.player().alive && !self.world.player().in_vehicle() {
-            self.world.player_mut().apply_class(new_class);
+            let var = self.selected_weapon_variant[new_class as usize];
+            let p = self.world.player_mut();
+            p.apply_class(new_class);
+            p.weapon_variant = var;
         }
     }
 
@@ -484,6 +554,7 @@ impl Simulation {
 
         let dt = clamp(dt, 0.0001, 0.05);
         self.time += dt;
+        let prev_score = self.player_score;
 
         let mut sounds: Vec<AudioCue> = Vec::with_capacity(8);
 
@@ -524,6 +595,7 @@ impl Simulation {
         self.damage_flash = (self.damage_flash - dt).max(0.0);
         self.fire_bloom = (self.fire_bloom - dt * 2.4).max(0.0);
         self.control_alert_timer = (self.control_alert_timer - dt).max(0.0);
+        self.upgrade_alert_timer = (self.upgrade_alert_timer - dt).max(0.0);
         self.orbit_achieved_timer = (self.orbit_achieved_timer - dt).max(0.0);
         self.reentry_sound_cooldown = (self.reentry_sound_cooldown - dt).max(0.0);
         for entry in &mut self.kill_feed {
@@ -568,6 +640,7 @@ impl Simulation {
         }
 
         // Check score-driven unlocks and handle class selection keys 1..6
+        self.sync_class_mastery(prev_score, &mut sounds);
         self.check_bonus_unlocks(&mut sounds);
         if let Some(new_class) = read_class_hotkey(input) {
             self.try_select_class(new_class, true);
@@ -736,6 +809,12 @@ impl Simulation {
                     self.cycle_unlocked_class(-1, false);
                 }
 
+                // Toggle Primary A / Primary B for currently highlighted class via [R] or Xbox [Y]
+                if input.just_pressed(Key::R) || gp.pressed(GamepadButton::Y) {
+                    self.toggle_class_weapon(self.selected_class);
+                    AudioCue::push_ui(&mut sounds, SoundEvent::CaptureTick);
+                }
+
                 let mut trigger_deploy = timer <= 0.0
                     && (input.just_pressed(Key::Enter)
                         || input.just_pressed(Key::Space)
@@ -747,6 +826,9 @@ impl Simulation {
                         } else {
                             self.selected_spawn_cp = id;
                         }
+                    } else if let Some(var) = layout.hit_test_weapon(mp) {
+                        self.set_class_weapon(self.selected_class, var);
+                        AudioCue::push_ui(&mut sounds, SoundEvent::CaptureTick);
                     } else if let Some(cls_idx) = layout.hit_test_class(mp) {
                         if let Some(&cls) = InfantryClass::ALL.get(cls_idx) {
                             self.try_select_class(cls, false);
@@ -943,6 +1025,7 @@ impl Simulation {
                 );
             }
         }
+        self.sync_class_mastery(prev_score, &mut sounds);
         self.check_bonus_unlocks(&mut sounds);
 
         // If enemy fire destroyed the player's Hover Tank this tick, enter Respawn immediately
@@ -1127,6 +1210,7 @@ impl Simulation {
         let right_in = clamp(kb_right + input.gamepad.move_stick.x, -1.0, 1.0);
 
         let mut fire_primary = false;
+        let mut fire_charge = 0.0f32;
         let mut ambush_shot = false;
         let mut fire_secondary = false;
         let mut did_dodge = false;
@@ -1137,6 +1221,7 @@ impl Simulation {
         let is_aiming_now;
         let wants_aim = input.secondary_aim_down();
         let wants_fire = input.primary_fire_down();
+        let pressed_fire = input.primary_fire_pressed();
         let jump_pressed =
             input.just_pressed(Key::Space) || input.gamepad.pressed(GamepadButton::A);
         let jump_down = input.is_down(Key::Space) || input.gamepad.down(GamepadButton::A);
@@ -1157,6 +1242,27 @@ impl Simulation {
             || input.gamepad.down(GamepadButton::L3)
             || self.gamepad_sprint_latched;
 
+        // Live Primary A/B weapon swap via [R] at friendly Command Post / Cruiser Hangar when cool
+        if input.just_pressed(Key::R) && self.player_can_switch_class() {
+            let can_swap = {
+                let p = self.world.player();
+                !p.overheated && p.weapon_heat <= 0.25
+            };
+            if can_swap {
+                let cls = self.world.player().class;
+                self.toggle_class_weapon(cls);
+                let next_var = self.active_weapon_variant(cls);
+                self.control_alert_text = weapons::weapon_spec(cls, next_var).name;
+                self.control_alert_timer = 1.8;
+                AudioCue::push_ui(sounds, SoundEvent::CaptureTick);
+            }
+        }
+
+        let active_class = self.world.player().class;
+        let active_variant = self.active_weapon_variant(active_class);
+        let active_tier = self.active_weapon_tier(active_class);
+        let active_spec = weapons::weapon_spec(active_class, active_variant);
+
         let (pre_hangar, prev_grounded, pre_land_vy) = {
             let p = self.world.player();
             let (_, h) = self.world.support_surface_y(p.position);
@@ -1166,6 +1272,7 @@ impl Simulation {
         let (liq_kind, liq_level) = (self.world.map.liquid_kind, self.world.map.liquid_level);
         {
             let p = self.world.player_mut();
+            p.weapon_variant = active_variant;
             p.fire_cooldown = (p.fire_cooldown - dt).max(0.0);
             p.secondary_cooldown = (p.secondary_cooldown - dt).max(0.0);
             p.hit_flash = (p.hit_flash - dt).max(0.0);
@@ -1174,6 +1281,7 @@ impl Simulation {
             p.recoil_timer = (p.recoil_timer - dt).max(0.0);
             p.muzzle_flash_timer = (p.muzzle_flash_timer - dt).max(0.0);
             p.landing_squash = (p.landing_squash - dt * 4.5).max(0.0);
+            p.last_loud_fire_timer = (p.last_loud_fire_timer - dt).max(0.0);
 
             if p.shield_regen_delay > 0.0 {
                 p.shield_regen_delay -= dt;
@@ -1181,7 +1289,8 @@ impl Simulation {
                 p.shield = (p.shield + 12.0 * dt).min(p.max_shield);
             }
 
-            let cool_rate = if p.overheated { 0.34 } else { 0.45 };
+            let cool_rate =
+                if p.overheated { 0.34 } else { 0.45 } * weapons::tier_cool_mul(active_tier);
             p.weapon_heat = (p.weapon_heat - cool_rate * dt).max(0.0);
             if p.overheated && p.weapon_heat <= 0.12 {
                 p.overheated = false;
@@ -1312,19 +1421,43 @@ impl Simulation {
                 p.on_cruiser_hangar = None;
             }
 
-            let (cd, heat, sec_cd) = class_fire_params(p.class);
-            // Primary weapon fire (LMB, clickless F, or Xbox RT)
-            if wants_fire && !p.overheated && p.fire_cooldown <= 0.0 {
+            let (_, _, sec_cd) = class_fire_params(p.class);
+            // Primary weapon trigger state machine (spool, ADS charge, bursts, semi-auto, auto; LMB/F/RT)
+            let trig = weapons::step_player_trigger(
+                dt,
+                active_spec,
+                active_tier,
+                wants_fire,
+                pressed_fire,
+                p.aiming,
+                p.overheated,
+                &mut p.fire_cooldown,
+                &mut p.spool_frac,
+                &mut p.charge_frac,
+                &mut p.burst_shots_left,
+                &mut p.burst_shot_timer,
+                &mut self.spool_audio_timer,
+            );
+            if trig.emit_spool_cue {
+                AudioCue::push_ui_pitched(sounds, SoundEvent::WeaponSpool, trig.spool_pitch);
+            }
+            if trig.fire_now {
                 fire_primary = true;
+                fire_charge = trig.charge_used;
                 if p.cloak_timer > 0.0 {
                     ambush_shot = true;
                     p.cloak_timer = 0.0;
                 }
+                if !active_spec.suppressed {
+                    p.last_loud_fire_timer = 3.0;
+                }
+                if active_spec.behavior == weapons::FireBehavior::TwinAlternating {
+                    p.gun_side = -p.gun_side;
+                }
                 p.spawn_invuln_timer = 0.0;
-                p.fire_cooldown = cd;
                 p.recoil_timer = 0.12;
                 p.muzzle_flash_timer = 0.055;
-                p.weapon_heat = (p.weapon_heat + heat).min(1.0);
+                p.weapon_heat = (p.weapon_heat + active_spec.heat).min(1.0);
                 if p.weapon_heat >= 0.99 {
                     p.overheated = true;
                 }
@@ -1472,71 +1605,41 @@ impl Simulation {
         }
 
         if fire_primary {
-            let (class, faction, aim, right_h, muzzle) = {
+            let (faction, aim, right_h, muzzle, airborne) = {
                 let p = self.world.player();
                 let aim = p.aim_dir();
                 let right_h = p.right_horizontal();
-                let muzzle = p.eye_pos() + right_h * 0.24 + aim * 0.7;
-                (p.class, p.faction, aim, right_h, muzzle)
-            };
-            let (bloom_kick, recoil_kick) = class_recoil_kicks(class);
-            self.fire_bloom = (self.fire_bloom + bloom_kick).min(1.0);
-            self.cam_rig.recoil_pitch = (self.cam_rig.recoil_pitch + recoil_kick).min(0.085);
-
-            let spec = player_primary_weapon(class);
-            let dmg_mul = if ambush_shot { 1.35 } else { 1.0 };
-            let up_aim = right_h.cross(aim).normalize_or_zero();
-            if class == InfantryClass::Engineer {
-                const STAR: [(f32, f32); 5] = [
-                    (0.0, 0.0),
-                    (-0.032, 0.0),
-                    (0.032, 0.0),
-                    (0.0, 0.032),
-                    (0.0, -0.032),
-                ];
-                for &(ox, oy) in &STAR {
-                    let d = (aim + right_h * ox + up_aim * oy).normalize_or_zero();
-                    spawn_weapon_proj(
-                        &mut self.world,
-                        muzzle,
-                        d * spec.speed,
-                        faction,
-                        spec,
-                        1.0,
-                        None,
-                    );
-                }
-            } else {
-                let d = if class == InfantryClass::Heavy {
-                    let h = self.time.to_bits().wrapping_mul(0x9E37_79B9)
-                        ^ (self.world.projectiles.len() as u32).wrapping_mul(0x85EB_CA6B);
-                    let u1 = ((h & 0xFFFF) as f32) * (2.0 / 65535.0) - 1.0;
-                    let u2 = (((h >> 16) & 0xFFFF) as f32) * (2.0 / 65535.0) - 1.0;
-                    let spread = lerp(0.030, 0.015, self.ads_factor)
-                        * clamp(0.35 + self.fire_bloom * 0.65, 0.35, 1.0);
-                    (aim + right_h * (u1 * spread) + up_aim * (u2 * spread)).normalize_or_zero()
+                let side_off = if active_spec.behavior == weapons::FireBehavior::TwinAlternating {
+                    0.28 * p.gun_side
                 } else {
-                    aim
+                    0.24
                 };
-                spawn_weapon_proj(
-                    &mut self.world,
-                    muzzle,
-                    d * spec.speed,
-                    faction,
-                    spec,
-                    dmg_mul,
-                    None,
-                );
-            }
-            AudioCue::push_ui_pitched(
-                sounds,
-                spec.sound,
-                if class == InfantryClass::Infiltrator {
-                    1.32
-                } else {
-                    1.0
-                },
+                let muzzle = p.eye_pos() + right_h * side_off + aim * 0.7;
+                (p.faction, aim, right_h, muzzle, !p.grounded)
+            };
+            self.fire_bloom = (self.fire_bloom + active_spec.recoil_bloom).min(1.0);
+            self.cam_rig.recoil_pitch =
+                (self.cam_rig.recoil_pitch + active_spec.recoil_pitch).min(0.085);
+
+            let seed_bits = self.time.to_bits().wrapping_mul(0x9E37_79B9)
+                ^ (self.world.projectiles.len() as u32).wrapping_mul(0x85EB_CA6B);
+            let cue = weapons::spawn_weapon_shots(
+                &mut self.world,
+                active_spec,
+                active_tier,
+                faction,
+                true,
+                muzzle,
+                aim,
+                right_h,
+                self.ads_factor,
+                self.fire_bloom,
+                airborne,
+                ambush_shot,
+                fire_charge,
+                seed_bits,
             );
+            sounds.push(cue);
         }
 
         if fire_secondary {
@@ -2018,6 +2121,7 @@ impl Simulation {
             (pos, yaw, None)
         };
         let class = self.selected_class;
+        let var = self.selected_weapon_variant[class as usize];
         let p = self.world.player_mut();
         p.alive = true;
         p.in_ship_id = None;
@@ -2039,6 +2143,7 @@ impl Simulation {
         p.weapon_heat = 0.0;
         p.overheated = false;
         p.apply_class(class);
+        p.weapon_variant = var;
         p.spawn_invuln_timer = 1.5;
         p.resupply_timer = 0.0;
         self.stamina = 1.0;
@@ -2658,20 +2763,27 @@ impl Simulation {
             emit_trooper_instances(t, self.time, &mut snap.opaque, &mut snap.additive);
         }
 
-        // 12. Active Glowing Blaster Bolts, Turbolasers & Missiles
+        // 12. Active Glowing Blaster Bolts, Turbolasers, Plasma Mortars & Missiles
         for proj in &self.world.projectiles {
             let rot = Quat::looking_to(proj.velocity.normalize_or_zero(), Vec3::UP);
+            let is_mortar = proj.is_arc_mortar();
             let (emissive, radius) = match proj.kind {
                 ProjectileKind::Turbolaser => (5.0, 85.0),
                 ProjectileKind::FighterLaser => (4.6, 18.0),
                 ProjectileKind::Missile | ProjectileKind::TankShell => (4.6, 32.0),
+                ProjectileKind::WeaponShot { tier, .. } if is_mortar || tier >= 2 => (5.2, 24.0),
                 _ => (4.2, 18.0),
+            };
+            let mesh = if is_mortar {
+                MeshId::ExplosionSphere
+            } else {
+                MeshId::BlasterBolt
             };
             let sc = proj.scale.to_array();
             let pm = [0.0, 1.0, emissive, 3.0];
             push_inst(
                 &mut snap.additive,
-                MeshId::BlasterBolt,
+                mesh,
                 &proj.position,
                 &rot,
                 &sc,
@@ -3444,6 +3556,22 @@ impl Simulation {
         // Player / Ship HUD vitals & flight telemetry
         let player = self.world.player();
         hud.player_class = self.selected_class;
+        hud.class_weapon_variants = self.selected_weapon_variant;
+        hud.class_mastery = self.class_mastery;
+        let w_var = self.active_weapon_variant(self.selected_class);
+        let w_spec = weapons::weapon_spec(self.selected_class, w_var);
+        hud.weapon_variant = w_var;
+        hud.weapon_name = w_spec.name;
+        hud.weapon_tier = self.active_weapon_tier(self.selected_class);
+        hud.weapon_mastery_pts = self.class_mastery[self.selected_class as usize];
+        hud.weapon_charge_is_spool = w_spec.behavior == weapons::FireBehavior::SpoolRotary;
+        hud.weapon_charge = if hud.weapon_charge_is_spool {
+            player.spool_frac
+        } else if w_spec.behavior == weapons::FireBehavior::ChargeRail {
+            player.charge_frac
+        } else {
+            0.0
+        };
         hud.respawn_timer = player.respawn_timer;
         hud.jet_fuel = player.jet_fuel;
         hud.cloak_frac = clamp(
@@ -3854,6 +3982,14 @@ impl Simulation {
                     "ORBIT ACHIEVED",
                     AlertSeverity::Info,
                     clamp(self.orbit_achieved_timer / 3.2, 0.20, 1.0),
+                );
+            }
+            if self.upgrade_alert_timer > 0.0 && !self.upgrade_alert_text.is_empty() {
+                push_alert(
+                    alerts,
+                    self.upgrade_alert_text,
+                    AlertSeverity::Award,
+                    clamp(self.upgrade_alert_timer / 3.8, 0.35, 1.0),
                 );
             }
             if self.control_alert_timer > 0.0 && !self.control_alert_text.is_empty() {
@@ -4743,19 +4879,6 @@ fn class_fire_params(class: InfantryClass) -> (f32, f32, f32) {
     TABLE[class as usize]
 }
 
-#[inline(never)]
-fn class_recoil_kicks(class: InfantryClass) -> (f32, f32) {
-    const TABLE: [(f32, f32); 6] = [
-        (0.26, 0.016),
-        (0.22, 0.014),
-        (0.48, 0.036),
-        (0.34, 0.022),
-        (0.18, 0.012),
-        (0.14, 0.010),
-    ];
-    TABLE[class as usize]
-}
-
 struct WeaponSpec {
     kind: ProjectileKind,
     speed: f32,
@@ -4766,69 +4889,6 @@ struct WeaponSpec {
     color: [f32; 4],
     sound: SoundEvent,
 }
-
-const PRIMARY_WEAPONS: [WeaponSpec; 6] = [
-    WeaponSpec {
-        kind: ProjectileKind::InfantryBlaster,
-        speed: 265.0,
-        dmg: 28.0,
-        splash: 0.0,
-        ttl: 1.8,
-        scale: [0.72, 0.72, 1.55],
-        color: [0.24, 0.90, 1.0, 1.0],
-        sound: SoundEvent::BlasterFire,
-    },
-    WeaponSpec {
-        kind: ProjectileKind::HeavyBolt,
-        speed: 240.0,
-        dmg: 19.0,
-        splash: 0.0,
-        ttl: 1.8,
-        scale: [0.82, 0.82, 1.55],
-        color: [0.22, 0.82, 1.0, 1.0],
-        sound: SoundEvent::HeavyFire,
-    },
-    WeaponSpec {
-        kind: ProjectileKind::SniperBolt,
-        speed: 520.0,
-        dmg: 85.0,
-        splash: 0.0,
-        ttl: 2.2,
-        scale: [0.65, 0.65, 2.8],
-        color: [0.55, 0.98, 1.0, 1.0],
-        sound: SoundEvent::SniperFire,
-    },
-    WeaponSpec {
-        kind: ProjectileKind::ScatterPellet,
-        speed: 215.0,
-        dmg: 20.0,
-        splash: 0.0,
-        ttl: 1.2,
-        scale: [0.64, 0.64, 1.15],
-        color: [0.32, 0.94, 1.0, 1.0],
-        sound: SoundEvent::BlasterFire,
-    },
-    WeaponSpec {
-        kind: ProjectileKind::InfantryBlaster,
-        speed: 300.0,
-        dmg: 25.0,
-        splash: 0.0,
-        ttl: 1.8,
-        scale: [0.68, 0.68, 1.50],
-        color: [0.36, 0.96, 1.0, 1.0],
-        sound: SoundEvent::BlasterFire,
-    },
-    WeaponSpec {
-        kind: ProjectileKind::SuppressedBolt,
-        speed: 290.0,
-        dmg: 21.0,
-        splash: 0.0,
-        ttl: 1.6,
-        scale: [0.52, 0.52, 1.25],
-        color: [0.54, 0.74, 1.0, 1.0],
-        sound: SoundEvent::BlasterFire,
-    },
-];
 
 const SECONDARY_WEAPONS: [WeaponSpec; 4] = [
     WeaponSpec {
@@ -4872,10 +4932,6 @@ const SECONDARY_WEAPONS: [WeaponSpec; 4] = [
         sound: SoundEvent::MissileLaunch,
     },
 ];
-
-const fn player_primary_weapon(class: InfantryClass) -> &'static WeaponSpec {
-    &PRIMARY_WEAPONS[class as usize]
-}
 
 const fn player_secondary_weapon(class: InfantryClass) -> Option<&'static WeaponSpec> {
     match class {
@@ -8238,11 +8294,11 @@ mod tests {
         sim.world.player_mut().recoil_timer = 0.10;
         let heavy_firing = sim.world.player().move_speed();
         assert!(
-            ((heavy_firing / heavy_walk) - 0.84).abs() < 1e-3,
-            "Heavy should move at 0.84x speed while actively firing"
+            ((heavy_firing / heavy_walk) - 0.75).abs() < 1e-3,
+            "Heavy Rotary Chaingun should move at 0.75x speed while spooled/firing"
         );
 
-        // 2. Engineer 5-pellet Scatter Blaster star pattern & smooth range falloff (<=28m vs >=65m)
+        // 2. Engineer 7-pellet Arc Scattergun conical pattern & smooth range falloff (<=26m vs >=56m)
         sim.selected_class = InfantryClass::Engineer;
         sim.world.player_mut().apply_class(InfantryClass::Engineer);
         sim.world.projectiles.clear();
@@ -8253,21 +8309,21 @@ mod tests {
             .world
             .projectiles
             .iter()
-            .filter(|p| p.kind == ProjectileKind::ScatterPellet)
+            .filter(|p| matches!(p.kind, ProjectileKind::WeaponShot { weapon_id: 6, .. }))
             .collect();
         assert_eq!(
             pellets.len(),
-            5,
-            "Engineer Scatter Blaster must fire 5 pellets"
+            7,
+            "Engineer Arc Scattergun must fire 7 pellets"
         );
         let close_dmg = pellets[0].effective_damage(pellets[0].origin + Vec3::new(0.0, 0.0, 12.0));
-        let mid_dmg = pellets[0].effective_damage(pellets[0].origin + Vec3::new(0.0, 0.0, 46.5));
-        let far_dmg = pellets[0].effective_damage(pellets[0].origin + Vec3::new(0.0, 0.0, 80.0));
-        assert!((close_dmg - 20.0).abs() < 1e-3);
+        let mid_dmg = pellets[0].effective_damage(pellets[0].origin + Vec3::new(0.0, 0.0, 41.0));
+        let far_dmg = pellets[0].effective_damage(pellets[0].origin + Vec3::new(0.0, 0.0, 70.0));
+        assert!((close_dmg - 16.5).abs() < 1e-3);
         assert!(mid_dmg < close_dmg && mid_dmg > far_dmg);
         assert!(
-            (far_dmg - 7.0).abs() < 1e-3,
-            "expected 0.35x far falloff (7.0), got {far_dmg}"
+            (far_dmg - 16.5 * 0.30).abs() < 1e-3,
+            "expected 0.30x far falloff, got {far_dmg}"
         );
 
         // 3. Marksman 1.6x headshot (>= 135 dmg) & +125 HEADSHOT kill popup vs Trooper 1.4x headshot
@@ -11869,8 +11925,8 @@ mod tests {
             .world
             .projectiles
             .iter()
-            .find(|p| p.kind == ProjectileKind::SuppressedBolt)
-            .expect("expected SuppressedBolt")
+            .find(|p| p.is_suppressed())
+            .expect("expected Suppressed SMG shot")
             .damage;
         assert!(
             (ambush_dmg - 21.0 * 1.35).abs() < 1e-3,
@@ -11885,8 +11941,8 @@ mod tests {
             .world
             .projectiles
             .iter()
-            .find(|p| p.kind == ProjectileKind::SuppressedBolt)
-            .expect("expected follow-up SuppressedBolt")
+            .find(|p| p.is_suppressed())
+            .expect("expected follow-up Suppressed SMG shot")
             .damage;
         assert!((normal_dmg - 21.0).abs() < 1e-3);
 
@@ -13069,6 +13125,7 @@ mod tests {
                     sim.world.player_mut().in_ship_id = Some(ship_id);
                     for t in sim.world.troopers.iter_mut().skip(1) {
                         t.alive = false;
+                        t.respawn_timer = 999.0;
                     }
                     sim.world.projectiles.clear();
 
@@ -14004,7 +14061,7 @@ mod tests {
         step_gp(&mut sim, &mut input, GamepadSnapshot { a: true, ..idle_gp });
         assert_eq!(sim.game_phase, GamePhase::Playing, "[A] must resume");
 
-        // 6. Redeployment screen: LB/RB class cycle, D-Pad spawn cycle, [A] deploy
+        // 6. Redeployment screen: LB/RB class cycle, D-Pad spawn cycle, [Y] Primary A/B toggle, [A] deploy
         sim.game_phase = GamePhase::Respawn;
         sim.world.player_mut().alive = false;
         sim.world.player_mut().in_ship_id = None;
@@ -14029,6 +14086,14 @@ mod tests {
             sim.selected_spawn_cp, rcp0,
             "[D-Pad Right] must cycle friendly spawn on Redeploy"
         );
+        let wvar0 = sim.active_weapon_variant(sim.selected_class);
+        step_gp(&mut sim, &mut input, idle_gp);
+        step_gp(&mut sim, &mut input, GamepadSnapshot { y: true, ..idle_gp });
+        assert_ne!(
+            sim.active_weapon_variant(sim.selected_class),
+            wvar0,
+            "[Y] on Redeploy must toggle Primary A/B weapon"
+        );
         step_gp(&mut sim, &mut input, idle_gp);
         step_gp(&mut sim, &mut input, GamepadSnapshot { a: true, ..idle_gp });
         assert_eq!(
@@ -14037,6 +14102,7 @@ mod tests {
             "[A] must deploy from Redeploy"
         );
         assert!(sim.world.player().alive);
+        assert_eq!(sim.world.player().weapon_variant, wvar0.toggle());
 
         // 7. Victory screen: [B] returns to Main Menu, and keyboard flips using_gamepad = false
         sim.game_phase = GamePhase::Victory;
@@ -14069,6 +14135,580 @@ mod tests {
             "Disconnect must zero held triggers immediately"
         );
         assert_eq!(input.gamepad.move_stick, Vec2::ZERO);
+
+        if let Ok(dir) = std::env::var("CAPTURE_PRD034_DIR") {
+            let mut sim_vis = Simulation::new(42);
+            let mut gp_in = InputState::default();
+            gp_in.apply_gamepad_snapshot(&GamepadSnapshot {
+                connected: true,
+                lx: 0.25,
+                ..GamepadSnapshot::default()
+            });
+            sim_vis.step(dt, &gp_in);
+            let tel = TelemetrySnapshot::default();
+            let snap = sim_vis.build_snapshot(&tel, 16.0 / 9.0);
+            assert!(snap.hud.gamepad_connected && snap.hud.using_gamepad);
+            let dir_path = std::path::Path::new(&dir);
+            let _ = std::fs::create_dir_all(dir_path);
+            let meshes = crate::procgen::build_all_meshes(&sim_vis.world.map);
+            let mut renderer = crate::render::Renderer::new(1920, 1080, true).unwrap();
+            renderer.upload_meshes(&meshes);
+            renderer
+                .render_to_png(&snap, &dir_path.join("xbox_hud_prompts.png"))
+                .unwrap();
+        }
+    }
+
+    #[test]
+    fn prd033_multi_dimensional_weapons_mechanics_and_mk3_perks_work() {
+        let mut sim = Simulation::new(42);
+        sim.game_phase = GamePhase::Playing;
+        sim.player_score = 800;
+        sim.unlocked_jet = true;
+        sim.unlocked_infiltrator = true;
+        // Neutralize ambient AI so ballistic assertions are deterministic
+        for t in sim.world.troopers.iter_mut().skip(1) {
+            t.alive = false;
+            t.respawn_timer = 999.0;
+        }
+        let idle = InputState::default();
+
+        // 1. Heavy Rotary Chaingun: 0.42s spool-up + WeaponSpool cue + 0.75x slow
+        sim.try_select_class(InfantryClass::Heavy, true);
+        sim.set_class_weapon(InfantryClass::Heavy, WeaponVariant::PrimaryA);
+        sim.world.projectiles.clear();
+        let mut fire_hold = InputState::default();
+        fire_hold.set_key(Key::F, true);
+        let mut saw_spool_cue = false;
+        for _ in 0..18 {
+            let (cues, _) = sim.step(1.0 / 60.0, &fire_hold);
+            if cues.iter().any(|c| c.event == SoundEvent::WeaponSpool) {
+                saw_spool_cue = true;
+            }
+        }
+        assert!(saw_spool_cue, "Rotary Chaingun must emit WeaponSpool cue");
+        assert!(
+            sim.world.projectiles.is_empty(),
+            "Rotary Chaingun must NOT fire before 0.42s spool completes"
+        );
+        let snap_spool = sim.build_snapshot(&TelemetrySnapshot::default(), 16.0 / 9.0);
+        assert!(snap_spool.hud.weapon_charge_is_spool && snap_spool.hud.weapon_charge > 0.5);
+        for _ in 0..15 {
+            sim.step(1.0 / 60.0, &fire_hold);
+        }
+        assert!(
+            !sim.world.projectiles.is_empty(),
+            "Rotary Chaingun must fire rapid stream after spool completes"
+        );
+
+        // 2. Heavy Plasma Mortar: gravity arc (16 m/s^2) + single bounce + splash (4.5m -> 5.8m MK III)
+        sim.set_class_weapon(InfantryClass::Heavy, WeaponVariant::PrimaryB);
+        sim.world.player_mut().fire_cooldown = 0.0;
+        sim.world.player_mut().weapon_heat = 0.0;
+        sim.world.projectiles.clear();
+        let mut fire_tap = InputState::default();
+        fire_tap.set_key(Key::F, true);
+        sim.step(1.0 / 60.0, &fire_tap);
+        let mortar = sim
+            .world
+            .projectiles
+            .iter()
+            .find(|p| p.is_arc_mortar())
+            .expect("Plasma Mortar must spawn arcing mortar shell");
+        assert!((mortar.gravity() - 16.0).abs() < 1e-3);
+        assert!((mortar.splash_radius - 4.5).abs() < 1e-3);
+        // Bounce test off ground
+        let ppos = sim.world.player().position;
+        let gy = sim.world.map.terrain_height(ppos.x, ppos.z);
+        sim.world.projectiles.clear();
+        sim.world.spawn_projectile(Projectile {
+            position: Vec3::new(ppos.x, gy + 0.4, ppos.z),
+            origin: Vec3::new(ppos.x, gy + 0.4, ppos.z),
+            velocity: Vec3::new(18.0, -30.0, 0.0),
+            faction: Faction::Vanguard,
+            kind: ProjectileKind::WeaponShot {
+                weapon_id: 3,
+                tier: 0,
+                bounces_left: 1,
+                pierce_left: 0,
+                flags: 0,
+                last_hit_id: u8::MAX,
+            },
+            owner_is_player: true,
+            damage: 68.0,
+            splash_radius: 4.5,
+            ttl: 2.0,
+            max_ttl: 3.4,
+            scale: Vec3::splat(0.95),
+            color: [0.28, 0.94, 1.0, 1.0],
+            homing_target: None,
+        });
+        sim.step(1.0 / 60.0, &idle);
+        let bounced = sim
+            .world
+            .projectiles
+            .iter()
+            .find(|p| p.is_arc_mortar())
+            .expect("Plasma Mortar must survive first ground/wall bounce");
+        assert!(
+            bounced.velocity.y > 0.0,
+            "bounced mortar must rebound upward"
+        );
+        assert!(matches!(
+            bounced.kind,
+            ProjectileKind::WeaponShot {
+                bounces_left: 0,
+                ..
+            }
+        ));
+
+        // 3. Marksman Charge Rail Rifle: ADS charge 0->1.0s + 3-enemy corridor pierce
+        sim.try_select_class(InfantryClass::Marksman, true);
+        sim.set_class_weapon(InfantryClass::Marksman, WeaponVariant::PrimaryA);
+        let mut ads_in = InputState::default();
+        ads_in.set_key(Key::Z, true);
+        for _ in 0..64 {
+            sim.step(1.0 / 60.0, &ads_in);
+        }
+        assert!(
+            sim.world.player().charge_frac >= 0.99,
+            "holding ADS 1.0s must charge Rail Rifle to 100%"
+        );
+        // Place 3 aligned Dominion troopers in front of a charged Rail Beam
+        let base = Vec3::new(ppos.x, gy, ppos.z);
+        for k in 0..3usize {
+            let t = &mut sim.world.troopers[1 + k];
+            t.alive = true;
+            t.faction = Faction::Dominion;
+            t.apply_class(InfantryClass::Marksman);
+            t.spawn_invuln_timer = 0.0;
+            t.shield = 0.0;
+            t.health = 50.0;
+            t.position = base + Vec3::new(0.0, 0.0, -4.0 - (k as f32) * 2.5);
+            t.velocity = Vec3::ZERO;
+        }
+        sim.world.projectiles.clear();
+        sim.world.spawn_projectile(Projectile {
+            position: base + Vec3::new(0.0, 1.05, -1.0),
+            origin: base + Vec3::new(0.0, 1.05, -1.0),
+            velocity: Vec3::new(0.0, 0.0, -680.0),
+            faction: Faction::Vanguard,
+            kind: ProjectileKind::WeaponShot {
+                weapon_id: 4,
+                tier: 2,
+                bounces_left: 0,
+                pierce_left: 3,
+                flags: weapons::FLAG_CHARGED,
+                last_hit_id: u8::MAX,
+            },
+            owner_is_player: true,
+            damage: 110.0,
+            splash_radius: 0.0,
+            ttl: 2.0,
+            max_ttl: 2.4,
+            scale: Vec3::new(0.9, 0.9, 4.2),
+            color: [0.68, 1.0, 0.86, 1.0],
+            homing_target: None,
+        });
+        sim.step(1.0 / 60.0, &idle);
+        assert!(
+            !sim.world.troopers[1].alive
+                && !sim.world.troopers[2].alive
+                && !sim.world.troopers[3].alive,
+            "Charged Rail Beam must pierce through all 3 aligned enemies in one corridor!"
+        );
+
+        // 4. Engineer Arc Scattergun MK III: 7 pellets + ScatterFire cue + Ricochet Flechettes
+        sim.class_mastery[InfantryClass::Engineer as usize] = AwardTier::MK3_THRESHOLD;
+        sim.try_select_class(InfantryClass::Engineer, true);
+        sim.set_class_weapon(InfantryClass::Engineer, WeaponVariant::PrimaryA);
+        sim.world.projectiles.clear();
+        let (sc_cues, _) = sim.step(1.0 / 60.0, &fire_tap);
+        assert!(
+            sc_cues.iter().any(|c| c.event == SoundEvent::ScatterFire),
+            "Arc Scattergun must emit ScatterFire synth cue"
+        );
+        let mk3_pellets: Vec<&Projectile> = sim
+            .world
+            .projectiles
+            .iter()
+            .filter(|p| {
+                matches!(
+                    p.kind,
+                    ProjectileKind::WeaponShot {
+                        weapon_id: 6,
+                        tier: 2,
+                        bounces_left: 1,
+                        ..
+                    }
+                )
+            })
+            .collect();
+        assert_eq!(
+            mk3_pellets.len(),
+            7,
+            "MK III Arc Scattergun must emit 7 ricochet-capable flechettes"
+        );
+
+        // 5. Ion Disruptor SMG MK III: +45% shield damage + 2.5s EMP shield-regen stall
+        let emp_t = &mut sim.world.troopers[4];
+        emp_t.alive = true;
+        emp_t.faction = Faction::Dominion;
+        emp_t.apply_class(InfantryClass::Heavy);
+        emp_t.spawn_invuln_timer = 0.0;
+        emp_t.position = base + Vec3::new(0.0, 0.0, -5.0);
+        emp_t.shield = 65.0;
+        emp_t.shield_regen_delay = 0.0;
+        sim.world.projectiles.clear();
+        sim.world.spawn_projectile(Projectile {
+            position: base + Vec3::new(0.0, 1.05, -2.0),
+            origin: base + Vec3::new(0.0, 1.05, -2.0),
+            velocity: Vec3::new(0.0, 0.0, -265.0),
+            faction: Faction::Vanguard,
+            kind: ProjectileKind::WeaponShot {
+                weapon_id: 7,
+                tier: 2,
+                bounces_left: 0,
+                pierce_left: 0,
+                flags: 0,
+                last_hit_id: u8::MAX,
+            },
+            owner_is_player: true,
+            damage: 20.0,
+            splash_radius: 0.0,
+            ttl: 1.5,
+            max_ttl: 1.5,
+            scale: Vec3::splat(0.6),
+            color: [0.68, 1.0, 0.86, 1.0],
+            homing_target: None,
+        });
+        sim.step(1.0 / 60.0, &idle);
+        assert!(
+            (sim.world.troopers[4].shield - (65.0 - 20.0 * 1.45)).abs() < 1e-2,
+            "Ion Disruptor SMG must deal +45% vs shields (sh={})",
+            sim.world.troopers[4].shield
+        );
+        assert!(
+            sim.world.troopers[4].shield_regen_delay >= 5.5,
+            "MK III Ion Disruptor SMG must stall shield regen by +2.5s (delay={})",
+            sim.world.troopers[4].shield_regen_delay
+        );
+        sim.world.troopers[4].alive = false;
+        sim.world.troopers[4].respawn_timer = 999.0;
+
+        // 6. MK III Kill Perks: Breacher Rapid Vent (-35% heat), Jet Aerial Surge (+35% jet_fuel),
+        //    Infiltrator Phantom Reset (-50% cloak CD), Disruptor Pistol Ambush HS Shield Bypass
+        let spawn_kill_shot = |sim: &mut Simulation, wid: u8, flags: u8, head: bool| {
+            let tx = base.x;
+            let tz = base.z - 5.0;
+            let ty = sim.world.ground_support_y(tx, tz);
+            let tpos = Vec3::new(tx, ty, tz);
+            {
+                let t = &mut sim.world.troopers[5];
+                t.alive = true;
+                t.faction = Faction::Dominion;
+                t.apply_class(InfantryClass::Trooper);
+                t.spawn_invuln_timer = 0.0;
+                t.position = tpos;
+                t.velocity = Vec3::ZERO;
+                t.shield = if head { 40.0 } else { 0.0 };
+                t.health = if head { 60.0 } else { 15.0 };
+            }
+            let y_off = if head { 1.62 } else { 1.05 };
+            sim.world.projectiles.clear();
+            sim.world.spawn_projectile(Projectile {
+                position: tpos + Vec3::new(0.0, y_off, 1.5),
+                origin: tpos + Vec3::new(0.0, y_off, 1.5),
+                velocity: Vec3::new(0.0, 0.0, -340.0),
+                faction: Faction::Vanguard,
+                kind: ProjectileKind::WeaponShot {
+                    weapon_id: wid,
+                    tier: 2,
+                    bounces_left: 0,
+                    pierce_left: 0,
+                    flags,
+                    last_hit_id: u8::MAX,
+                },
+                owner_is_player: true,
+                damage: 50.0,
+                splash_radius: 0.0,
+                ttl: 1.5,
+                max_ttl: 1.5,
+                scale: Vec3::splat(0.6),
+                color: [1.0, 0.8, 0.2, 1.0],
+                homing_target: None,
+            });
+            sim.step(1.0 / 60.0, &idle);
+        };
+
+        // 6a. Breacher Carbine MK III: vents 35% weapon heat on kill
+        sim.world.player_mut().weapon_heat = 0.70;
+        spawn_kill_shot(&mut sim, 1, weapons::FLAG_MK3_RAPID_VENT, false);
+        assert!(
+            sim.world.player().weapon_heat <= 0.36,
+            "MK III Breacher kill must vent 35% weapon heat (got {})",
+            sim.world.player().weapon_heat
+        );
+
+        // 6b. Jet Twin Pulse Blasters MK III: restores +35% jet_fuel on kill
+        sim.try_select_class(InfantryClass::Jet, true);
+        sim.world.player_mut().jet_fuel = 0.25;
+        spawn_kill_shot(&mut sim, 8, weapons::FLAG_MK3_AERIAL_SURGE, false);
+        assert!(
+            sim.world.player().jet_fuel >= 0.59,
+            "MK III Jet Twin Pulse kill must restore +35% jet_fuel (got {})",
+            sim.world.player().jet_fuel
+        );
+
+        // 6c. Infiltrator Suppressed SMG MK III: ambush kill refunds 50% cloak CD & stays stealthy
+        sim.try_select_class(InfantryClass::Infiltrator, true);
+        sim.world.player_mut().last_loud_fire_timer = 0.0;
+        sim.world.player_mut().fire_cooldown = 0.0;
+        sim.step(1.0 / 60.0, &fire_tap);
+        assert_eq!(
+            sim.world.player().last_loud_fire_timer,
+            0.0,
+            "Suppressed SMG must NOT trigger loud gunfire alert timer"
+        );
+        sim.world.player_mut().secondary_cooldown = 8.0;
+        spawn_kill_shot(
+            &mut sim,
+            10,
+            weapons::FLAG_AMBUSH | weapons::FLAG_MK3_PHANTOM_RESET,
+            false,
+        );
+        assert!(
+            sim.world.player().secondary_cooldown <= 4.1,
+            "MK III Suppressed SMG ambush kill must refund 50% cloak CD (got {})",
+            sim.world.player().secondary_cooldown
+        );
+
+        // 6d. Disruptor Pistol MK III: ambush headshot bypasses personal shield directly to HP
+        spawn_kill_shot(
+            &mut sim,
+            11,
+            weapons::FLAG_AMBUSH | weapons::FLAG_SHIELD_BYPASS_HS,
+            true,
+        );
+        assert!(
+            !sim.world.troopers[5].alive && (sim.world.troopers[5].shield - 40.0).abs() < 1e-3,
+            "MK III Disruptor Pistol ambush headshot must bypass shield directly to HP (alive={}, sh={})",
+            sim.world.troopers[5].alive,
+            sim.world.troopers[5].shield
+        );
+    }
+
+    #[test]
+    fn prd033_mastery_upgrade_progression_redeploy_toggle_and_ai_variety_work() {
+        let mut sim = Simulation::new(42);
+        sim.game_phase = GamePhase::Playing;
+
+        // AI troopers spawn with a mix of Primary A and Primary B variants
+        let has_ai_a = sim
+            .world
+            .troopers
+            .iter()
+            .skip(1)
+            .any(|t| t.weapon_variant == WeaponVariant::PrimaryA);
+        let has_ai_b = sim
+            .world
+            .troopers
+            .iter()
+            .skip(1)
+            .any(|t| t.weapon_variant == WeaponVariant::PrimaryB);
+        assert!(
+            has_ai_a && has_ai_b,
+            "AI must field both Primary A and Primary B"
+        );
+
+        // Mastery progression: 249 -> 250 (MK II) and 599 -> 600 (MK III) emit one-shot golden alerts
+        sim.try_select_class(InfantryClass::Heavy, true);
+        sim.set_class_weapon(InfantryClass::Heavy, WeaponVariant::PrimaryA);
+        sim.class_mastery[InfantryClass::Heavy as usize] = 249;
+        sim.player_score = 249;
+        let mut sounds = Vec::new();
+        sim.player_score = 250;
+        sim.sync_class_mastery(249, &mut sounds);
+        assert_eq!(sim.active_weapon_tier(InfantryClass::Heavy), AwardTier::Mk2);
+        assert_eq!(
+            sim.upgrade_alert_text,
+            "WEAPON UPGRADED // MK II ROTARY CHAINGUN"
+        );
+        assert!(
+            sounds
+                .iter()
+                .any(|c| c.event == SoundEvent::CaptureComplete && c.pitch_mul > 1.2),
+            "crossing MK II must emit celebratory chime"
+        );
+
+        sounds.clear();
+        sim.class_mastery[InfantryClass::Heavy as usize] = 599;
+        sim.player_score = 600;
+        sim.sync_class_mastery(599, &mut sounds);
+        assert_eq!(sim.active_weapon_tier(InfantryClass::Heavy), AwardTier::Mk3);
+        assert_eq!(
+            sim.upgrade_alert_text,
+            "ELITE AWARD // MK III ROTARY CHAINGUN"
+        );
+        let snap = sim.build_snapshot(&TelemetrySnapshot::default(), 16.0 / 9.0);
+        assert!(snap.hud.combat_alerts.iter().any(|a| {
+            a.severity == AlertSeverity::Award && a.text == "ELITE AWARD // MK III ROTARY CHAINGUN"
+        }));
+
+        // Mastery persists across death & respawn
+        sim.game_phase = GamePhase::Respawn;
+        sim.world.player_mut().alive = false;
+        sim.world.player_mut().respawn_timer = 0.0;
+
+        // Redeployment [R] hotkey and click hit-testing toggle Primary A/B cleanly
+        let mut press_r = InputState::default();
+        press_r.set_key(Key::R, true);
+        sim.step(1.0 / 60.0, &press_r);
+        assert_eq!(
+            sim.active_weapon_variant(InfantryClass::Heavy),
+            WeaponVariant::PrimaryB
+        );
+
+        let layout = respawn_layout::RespawnLayout::from_screen(1920.0, 1080.0);
+        let mut click_a = InputState {
+            window_width: 1920,
+            window_height: 1080,
+            mouse_pos: layout.weapon_btn_a.center() * layout.scale,
+            ..InputState::default()
+        };
+        click_a.set_mouse_left(true);
+        sim.step(1.0 / 60.0, &click_a);
+        assert_eq!(
+            sim.active_weapon_variant(InfantryClass::Heavy),
+            WeaponVariant::PrimaryA
+        );
+
+        sim.respawn_player();
+        assert_eq!(sim.active_weapon_tier(InfantryClass::Heavy), AwardTier::Mk3);
+        assert_eq!(sim.world.player().weapon_variant, WeaponVariant::PrimaryA);
+
+        // Live [R] swap at friendly Command Post when weapon heat is cool
+        let cp0 = sim.world.command_posts[0].position;
+        sim.world.command_posts[0].owner = Faction::Vanguard;
+        sim.world.player_mut().position = cp0;
+        sim.world.player_mut().weapon_heat = 0.0;
+        sim.step(1.0 / 60.0, &press_r);
+        assert_eq!(
+            sim.active_weapon_variant(InfantryClass::Heavy),
+            WeaponVariant::PrimaryB
+        );
+
+        // Rematch resets mastery cleanly to MK I
+        sim.reset_match();
+        assert_eq!(sim.class_mastery, [0; 6]);
+        assert_eq!(sim.active_weapon_tier(InfantryClass::Heavy), AwardTier::Mk1);
+    }
+
+    #[test]
+    fn prd033_visual_verification_scenes_build_and_optionally_render_pngs() {
+        let out_dir = std::env::var("CAPTURE_PRD033_DIR").ok();
+        let tel = TelemetrySnapshot::default();
+        let idle = InputState::default();
+
+        // Scene 1: Redeployment screen showing 2-Primary Weapon Toggle + MK III Heavy badge
+        let mut sim1 = Simulation::new(42);
+        sim1.game_phase = GamePhase::Playing;
+        for _ in 0..90 {
+            sim1.step(1.0 / 60.0, &idle);
+        }
+        sim1.player_score = 820;
+        sim1.unlocked_jet = true;
+        sim1.unlocked_infiltrator = true;
+        sim1.class_mastery = [310, 650, 260, 620, 440, 120];
+        sim1.selected_class = InfantryClass::Heavy;
+        sim1.set_class_weapon(InfantryClass::Heavy, WeaponVariant::PrimaryA);
+        sim1.game_phase = GamePhase::Respawn;
+        sim1.world.player_mut().alive = false;
+        sim1.world.player_mut().respawn_timer = 0.0;
+        let snap1 = sim1.build_snapshot(&tel, 16.0 / 9.0);
+        assert_eq!(snap1.hud.game_phase, GamePhase::Respawn);
+        assert_eq!(snap1.hud.weapon_tier, AwardTier::Mk3);
+
+        // Scene 2: Heavy MK III Rotary Chaingun in active firefight with gold tracers,
+        //          reticle Spool arc, MK III gold HUD badge, and ELITE AWARD golden alert
+        let mut sim2 = Simulation::new(42);
+        sim2.game_phase = GamePhase::Playing;
+        sim2.cursor_locked = true;
+        sim2.player_score = 640;
+        sim2.unlocked_jet = true;
+        sim2.class_mastery[InfantryClass::Heavy as usize] = 640;
+        sim2.try_select_class(InfantryClass::Heavy, true);
+        sim2.set_class_weapon(InfantryClass::Heavy, WeaponVariant::PrimaryA);
+        for _ in 0..60 {
+            sim2.step(1.0 / 60.0, &idle);
+        }
+        let cp_center = sim2.world.command_posts[sim2.world.map.center_cp_idx()].position;
+        let ppos = Vec3::new(
+            cp_center.x - 14.0,
+            sim2.world
+                .ground_support_y(cp_center.x - 14.0, cp_center.z - 14.0),
+            cp_center.z - 14.0,
+        );
+        let aim_dir = (Vec3::new(cp_center.x + 16.0, ppos.y + 1.4, cp_center.z + 6.0)
+            - (ppos + Vec3::new(0.0, 1.62, 0.0)))
+        .normalize_or_zero();
+        let yaw = (-aim_dir.x).atan2(-aim_dir.z);
+        {
+            let p = sim2.world.player_mut();
+            p.position = ppos;
+            p.yaw = yaw;
+            p.legs_yaw = yaw;
+            p.pitch = 0.02;
+            p.weapon_heat = 0.56;
+            p.spool_frac = 0.88;
+            p.muzzle_flash_timer = 0.04;
+            p.recoil_timer = 0.08;
+        }
+        sim2.upgrade_alert_text = "ELITE AWARD // MK III ROTARY CHAINGUN";
+        sim2.upgrade_alert_timer = 3.2;
+        let muzzle = sim2.world.player().eye_pos() + sim2.world.player().right_horizontal() * 0.24;
+        for step in 0..4 {
+            let off = 4.0 + (step as f32) * 7.5;
+            sim2.world.spawn_projectile(Projectile {
+                position: muzzle + aim_dir * off,
+                origin: muzzle,
+                velocity: aim_dir * 245.0,
+                faction: Faction::Vanguard,
+                kind: ProjectileKind::WeaponShot {
+                    weapon_id: 2,
+                    tier: 2,
+                    bounces_left: 0,
+                    pierce_left: 0,
+                    flags: 0,
+                    last_hit_id: u8::MAX,
+                },
+                owner_is_player: true,
+                damage: 19.0,
+                splash_radius: 0.0,
+                ttl: 1.5,
+                max_ttl: 1.8,
+                scale: Vec3::new(0.9, 0.9, 1.8),
+                color: [1.0, 0.78, 0.20, 1.0],
+                homing_target: None,
+            });
+        }
+        let snap2 = sim2.build_snapshot(&tel, 16.0 / 9.0);
+        assert_eq!(snap2.hud.weapon_tier, AwardTier::Mk3);
+        assert!(snap2.hud.weapon_charge_is_spool && snap2.hud.weapon_charge > 0.8);
+
+        if let Some(dir) = out_dir {
+            let dir_path = std::path::Path::new(&dir);
+            let _ = std::fs::create_dir_all(dir_path);
+            for (name, sim_ref, snap) in [
+                ("redeploy_weapon_toggle.png", &sim1, &snap1),
+                ("weapons_mk3_hud.png", &sim2, &snap2),
+            ] {
+                let meshes = crate::procgen::build_all_meshes(&sim_ref.world.map);
+                let mut renderer = crate::render::Renderer::new(1920, 1080, true).unwrap();
+                renderer.upload_meshes(&meshes);
+                renderer.render_to_png(snap, &dir_path.join(name)).unwrap();
+            }
+        }
     }
 
     #[test]

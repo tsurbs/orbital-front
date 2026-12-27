@@ -8,9 +8,9 @@
 use crate::math::{PI, TAU, Vec3, clamp, lerp, saturate};
 use crate::render::font::{GLYPH_ADVANCE, GLYPH_H, GLYPH_W, glyph_uv};
 use crate::types::{
-    ActiveCaptureHud, AlertSeverity, AltitudeRegime, Faction, GamePhase, HudState, InfantryClass,
-    ORBITAL_SPAWN_ID, OffscreenMarkerKind, RadarBlipKind, SubsystemKind, TargetInfoHud,
-    menu_layout, respawn_layout,
+    ActiveCaptureHud, AlertSeverity, AltitudeRegime, AwardTier, Faction, GamePhase, HudState,
+    InfantryClass, ORBITAL_SPAWN_ID, OffscreenMarkerKind, RadarBlipKind, SubsystemKind,
+    TargetInfoHud, WeaponVariant, menu_layout, respawn_layout,
 };
 
 pub const HUD_MODE_RECT: f32 = 0.0;
@@ -1623,7 +1623,7 @@ fn draw_center_avionics(b: &mut HudBuilder<'_>, hud: &HudState, accent: u32) {
                 b.diamond(tx, ty, 11.0, AMBER_ACCENT, 0.78, false);
                 b.arc_at(tx, ty, 20.5, primary_col, 0.85, 0.0, 1.0);
                 if clear_of_reticle {
-                    b.set_str("LOCKED [Q]");
+                    b.set_str(gp_str(hud, "LOCKED [RB]", "LOCKED [Q]"));
                     b.pill(tx, ty + half + 9.0, RED_ACCENT, -1.0);
                 }
             } else {
@@ -1663,7 +1663,12 @@ fn draw_center_avionics(b: &mut HudBuilder<'_>, hud: &HudState, accent: u32) {
             BOX_CHIP,
         );
         if is_locked {
-            b.tc1(cx, chip_y + 3.5, RED_ACCENT, "LOCKED [Q]");
+            b.tc1(
+                cx,
+                chip_y + 3.5,
+                RED_ACCENT,
+                gp_str(hud, "LOCKED [RB]", "LOCKED [Q]"),
+            );
         } else {
             b.tc1(cx, chip_y + 2.5, AMBER_ACCENT, "ACQUIRING");
             b.bar(cx - 40.0, chip_y + 13.0, 80.0, 3.0, lf, AMBER_ACCENT, 0);
@@ -1957,6 +1962,27 @@ fn draw_infantry_reticle_and_arcs(
         if hud.player_class == InfantryClass::Marksman && ads > 0.25 {
             b.run_ops(cx, cy, ca(accent, (ads * 166.0) as u8), &MARKSMAN_OPS);
         }
+
+        // Compact reticle Spool / Charge arc for Rotary Chaingun & Charge Rail Rifle (PRD 033)
+        let chg = saturate(hud.weapon_charge);
+        if chg > 0.01 {
+            let (arc_col, lbl) = if hud.weapon_charge_is_spool {
+                (
+                    if chg >= 0.99 {
+                        0xFFD2_4DFA
+                    } else {
+                        AMBER_ACCENT
+                    },
+                    if chg >= 0.99 { "MAX RPM" } else { "SPOOL" },
+                )
+            } else if chg >= 0.85 {
+                (0xFFD2_4DFA, "RAIL PIERCE")
+            } else {
+                (CYAN_ACCENT, "CHARGE")
+            };
+            b.flank_arc(34.0, 0.78, true, chg, arc_col, 240);
+            b.tc1(cx, cy - 38.0, arc_col, lbl);
+        }
     }
 
     let hp_frac = saturate(hud.player_health / hud.player_max_health.max(1.0));
@@ -2126,10 +2152,11 @@ fn draw_target_card(b: &mut HudBuilder<'_>, ti: &TargetInfoHud, tx: f32, ty: f32
 
 /// Active Command Post Capture Widget (on foot) + Contextual Combat Alerts Stack.
 fn draw_active_capture_and_alerts(b: &mut HudBuilder<'_>, hud: &HudState) -> f32 {
-    const ALERT_CFG: [(u32, u32, u32); 3] = [
+    const ALERT_CFG: [(u32, u32, u32); 4] = [
         (RED_ACCENT, 0x3D08_0AD6, 0xFFDB_D6FA),
         (AMBER_ACCENT, 0x331C_05CC, 0xFFEB_B3FA),
         (CYAN_ACCENT, 0x081A_2EC7, TEXT_WHITE),
+        (0xFFD2_4DFA, 0x3828_04DC, 0xFFF2_B8FA),
     ];
     let cx = b.vw * 0.5;
     let mut alert_y = 108.0;
@@ -2144,6 +2171,7 @@ fn draw_active_capture_and_alerts(b: &mut HudBuilder<'_>, hud: &HudState) -> f32
             AlertSeverity::Critical => 0,
             AlertSeverity::Warning => 1,
             AlertSeverity::Info => 2,
+            AlertSeverity::Award => 3,
         };
         let (bc, bg, txt_col) = ALERT_CFG[idx];
         let border = b.pulse_col(bc, false);
@@ -2866,6 +2894,11 @@ fn draw_status_cluster(b: &mut HudBuilder<'_>, hud: &HudState, accent: u32) {
     b.bar(px + 178.0, sy + 6.5, 98.0, 5.0, s_frac, s_col, 0);
 
     b.run_ops(px, py, accent, &OPS);
+    let tier_col = match hud.weapon_tier {
+        AwardTier::Mk3 => 0xFFD2_4DFA,
+        AwardTier::Mk2 => CYAN_ACCENT,
+        AwardTier::Mk1 => TEXT_MUTED,
+    };
     b.txt(
         px + 12.0,
         py + 8.0,
@@ -2880,18 +2913,53 @@ fn draw_status_cluster(b: &mut HudBuilder<'_>, hud: &HudState, accent: u32) {
         S13,
     );
 
-    let reg_col = ALT_BANDS[regime_idx(hud.regime)].2;
-    b.set_str(hud.regime.label());
-    b.text_box(
-        px + 276.0,
-        py + 6.5,
-        14.0,
-        12.0,
-        GLASS_DARK,
-        reg_col,
-        reg_col,
-        tb_meta(BOX_CHIP, ALIGN_RIGHT, 8),
-    );
+    if !hud.in_ship && !hud.in_tank {
+        let wname = if hud.weapon_name.is_empty() {
+            "PULSE RIFLE"
+        } else {
+            hud.weapon_name
+        };
+        // Compact primary weapon name + MK I/II/III badge (gold highlight at MK III)
+        b.set_str(hud.weapon_tier.badge());
+        let bw = b.text_box(
+            px + 276.0,
+            py + 6.5,
+            14.0,
+            10.0,
+            if hud.weapon_tier == AwardTier::Mk3 {
+                0x3624_04EB
+            } else {
+                GLASS_DARK
+            },
+            tier_col,
+            tier_col,
+            tb_meta(BOX_CHIP, ALIGN_RIGHT, 8),
+        );
+        b.txt(
+            px + 272.0 - bw,
+            py + 9.5,
+            if hud.weapon_tier == AwardTier::Mk3 {
+                0xFFF0_B0FA
+            } else {
+                TEXT_WHITE
+            },
+            wname,
+            S10 | ALIGN_RIGHT,
+        );
+    } else {
+        let reg_col = ALT_BANDS[regime_idx(hud.regime)].2;
+        b.set_str(hud.regime.label());
+        b.text_box(
+            px + 276.0,
+            py + 6.5,
+            14.0,
+            12.0,
+            GLASS_DARK,
+            reg_col,
+            reg_col,
+            tb_meta(BOX_CHIP, ALIGN_RIGHT, 8),
+        );
+    }
 
     // Cleanly separated cyan Shield bar directly above prominent HP strip
     draw_stat_row(
@@ -3819,11 +3887,11 @@ fn draw_respawn_overlay(b: &mut HudBuilder<'_>, hud: &HudState) {
         badge_col,
         tb_meta(BOX_CHIP, ALIGN_RIGHT, 8),
     );
-    b.txt(zi.x + 10.0, zi.y + 29.0, TEXT_WHITE, zone_name, S12);
+    b.txt(zi.x + 10.0, zi.y + 27.0, TEXT_WHITE, zone_name, S12);
     if is_orbital_sel {
         b.t1(
             zi.x + 10.0,
-            zi.y + 52.0,
+            zi.y + 48.0,
             CYAN_ACCENT,
             "HANGAR DECK // STARFIGHTER READY",
         );
@@ -3831,7 +3899,7 @@ fn draw_respawn_overlay(b: &mut HudBuilder<'_>, hud: &HudState) {
         let cp_letter = CP_LABELS[hud.selected_spawn_cp.min(8)];
         b.fmt_txt(
             zi.x + 10.0,
-            zi.y + 52.0,
+            zi.y + 48.0,
             VANGUARD_LABEL,
             S10,
             if hud.using_gamepad {
@@ -3846,7 +3914,7 @@ fn draw_respawn_overlay(b: &mut HudBuilder<'_>, hud: &HudState) {
 
     b.t1(
         zi.x + 2.0,
-        zi.y + zi.h + 10.0,
+        zi.y + zi.h + 7.0,
         TEXT_MUTED,
         if hud.using_gamepad {
             "INFANTRY CLASS [LB/RB]"
@@ -3856,7 +3924,7 @@ fn draw_respawn_overlay(b: &mut HudBuilder<'_>, hud: &HudState) {
     );
     b.num1(
         zi.x + zi.w - 2.0,
-        zi.y + zi.h + 10.0,
+        zi.y + zi.h + 7.0,
         CYAN_ACCENT,
         S10 | ALIGN_RIGHT,
         "PTS ~00",
@@ -3873,6 +3941,7 @@ fn draw_respawn_overlay(b: &mut HudBuilder<'_>, hud: &HudState) {
         let is_bonus = thresh > 0;
         let unlocked = class_unlocked(hud, cls);
         let active = cls == hud.player_class && unlocked;
+        let cls_tier = AwardTier::from_mastery(hud.class_mastery[cls as usize]);
         let accent_bd = if is_bonus { ELITE_GOLD } else { CYAN_ACCENT };
         let (bg, bd, style, tc) = if !unlocked {
             (
@@ -3899,13 +3968,13 @@ fn draw_respawn_overlay(b: &mut HudBuilder<'_>, hud: &HudState) {
                 1.0,
             );
         }
-        const ROLES: &str = "ASSAULTANTI-ARMORLONG RANGEREPAIR / CQBAERIALSTEALTH";
-        const ROLE_SPAN: [(u8, u8); 6] = [(0, 7), (7, 17), (17, 27), (27, 39), (39, 45), (45, 52)];
+        const ROLES: &str = "ASSAULTHEAVY AVSNIPERSUPPORTAERIALSTEALTH";
+        const ROLE_SPAN: [(u8, u8); 6] = [(0, 7), (7, 15), (15, 21), (21, 28), (28, 34), (34, 41)];
         let (ra, rb) = ROLE_SPAN[cls as usize];
         let role = &ROLES[ra as usize..rb as usize];
         b.fmt_txt(
             card.x + 8.0,
-            card.y + 8.0,
+            card.y + 7.0,
             tc,
             S10,
             "[~00] ~s",
@@ -3914,7 +3983,7 @@ fn draw_respawn_overlay(b: &mut HudBuilder<'_>, hud: &HudState) {
         );
         b.t1(
             card.x + 8.0,
-            card.y + 21.0,
+            card.y + 19.0,
             if !unlocked {
                 ca(TEXT_MUTED, 130)
             } else if active {
@@ -3925,12 +3994,12 @@ fn draw_respawn_overlay(b: &mut HudBuilder<'_>, hud: &HudState) {
             role,
         );
         let bar_x = card.x + 8.0;
-        let bar_y = card.y + 62.0;
+        let bar_y = card.y + 58.0;
         let bar_w = card.w - 16.0;
         if !unlocked {
             b.num1(
                 bar_x,
-                card.y + 39.0,
+                card.y + 36.0,
                 AMBER_ACCENT,
                 S10,
                 "LOCKED ~00 PTS",
@@ -3946,10 +4015,22 @@ fn draw_respawn_overlay(b: &mut HudBuilder<'_>, hud: &HudState) {
                 0,
             );
         } else {
-            if is_bonus {
+            if cls_tier != AwardTier::Mk1 {
                 b.txt(
                     card.x + card.w - 8.0,
-                    card.y + 21.0,
+                    card.y + 19.0,
+                    if cls_tier == AwardTier::Mk3 {
+                        ELITE_GOLD
+                    } else {
+                        CYAN_ACCENT
+                    },
+                    cls_tier.badge(),
+                    S10 | ALIGN_RIGHT,
+                );
+            } else if is_bonus {
+                b.txt(
+                    card.x + card.w - 8.0,
+                    card.y + 19.0,
                     ELITE_GOLD,
                     "ELITE",
                     S10 | ALIGN_RIGHT,
@@ -3957,7 +4038,7 @@ fn draw_respawn_overlay(b: &mut HudBuilder<'_>, hud: &HudState) {
             }
             b.fmt_txt(
                 bar_x,
-                card.y + 34.0,
+                card.y + 32.0,
                 GREEN_ACCENT,
                 S10,
                 "HP ~00  SHD ~00",
@@ -3966,7 +4047,7 @@ fn draw_respawn_overlay(b: &mut HudBuilder<'_>, hud: &HudState) {
             );
             b.t1(
                 bar_x,
-                card.y + 47.0,
+                card.y + 44.0,
                 if active { VANGUARD_LABEL } else { TEXT_MUTED },
                 cls.secondary_name(),
             );
@@ -3976,6 +4057,63 @@ fn draw_respawn_overlay(b: &mut HudBuilder<'_>, hud: &HudState) {
             b.rect(bar_x, bar_y, hp_w, 4.0, GREEN_ACCENT, 1.5);
             b.rect(bar_x + hp_w + 1.0, bar_y, sh_w, 4.0, CYAN_ACCENT, 1.5);
         }
+    }
+
+    // Compact 2-Primary Loadout Selector Strip (clickable halves + [R] toggle)
+    let ws = layout.weapon_strip;
+    let sel_var = hud.class_weapon_variants[hud.player_class as usize];
+    let sel_tier = AwardTier::from_mastery(hud.class_mastery[hud.player_class as usize]);
+    let spec_a = crate::sim::weapons::weapon_spec(hud.player_class, WeaponVariant::PrimaryA);
+    let spec_b = crate::sim::weapons::weapon_spec(hud.player_class, WeaponVariant::PrimaryB);
+    b.t1(
+        ws.x + 2.0,
+        ws.y + 2.0,
+        TEXT_MUTED,
+        gp_str(hud, "PRIMARY [Y]", "PRIMARY [R]"),
+    );
+    b.txt(
+        ws.x + ws.w - 2.0,
+        ws.y + 2.0,
+        if sel_tier == AwardTier::Mk3 {
+            ELITE_GOLD
+        } else if sel_tier == AwardTier::Mk2 {
+            CYAN_ACCENT
+        } else {
+            TEXT_MUTED
+        },
+        sel_tier.badge(),
+        S10 | ALIGN_RIGHT,
+    );
+    for (var, btn, spec) in [
+        (WeaponVariant::PrimaryA, layout.weapon_btn_a, spec_a),
+        (WeaponVariant::PrimaryB, layout.weapon_btn_b, spec_b),
+    ] {
+        let is_sel = sel_var == var;
+        let bd = if is_sel {
+            if sel_tier == AwardTier::Mk3 {
+                ELITE_GOLD
+            } else {
+                CYAN_ACCENT
+            }
+        } else {
+            GLASS_BORDER
+        };
+        let bg = if is_sel { 0x163A_66E6 } else { GLASS_DARK };
+        b.box_ui(
+            btn.x,
+            btn.y,
+            btn.w,
+            btn.h,
+            bg,
+            bd,
+            if is_sel { BOX_PANEL } else { BOX_CHIP },
+        );
+        b.tc1(
+            btn.x + btn.w * 0.5,
+            btn.y + 6.0,
+            if is_sel { TEXT_WHITE } else { TEXT_MUTED },
+            spec.short_name,
+        );
     }
 
     // Bottom Deploy CTA Button
@@ -5577,6 +5715,95 @@ mod tests {
                         }
                     }
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn prd033_hud_weapon_badge_spool_charge_arc_and_redeploy_selector_fit_cleanly() {
+        for &(w, h) in &[(1280.0f32, 720.0f32), (1920.0, 1080.0), (2560.0, 1440.0)] {
+            // 1. Playing HUD with MK III Rotary Chaingun + active spool arc + Award alert
+            let mut hud = HudState {
+                game_phase: GamePhase::Playing,
+                player_class: InfantryClass::Heavy,
+                weapon_variant: WeaponVariant::PrimaryA,
+                weapon_name: "ROTARY CHAINGUN",
+                weapon_tier: AwardTier::Mk3,
+                weapon_mastery_pts: 640,
+                weapon_charge: 0.72,
+                weapon_charge_is_spool: true,
+                class_mastery: [0, 640, 0, 0, 0, 0],
+                ..HudState::default()
+            };
+            hud.combat_alerts.push(CombatAlert {
+                text: "ELITE AWARD // MK III ROTARY CHAINGUN",
+                severity: AlertSeverity::Award,
+                pulse: 0.9,
+            });
+            let mut quads = Vec::new();
+            build_hud_quads(&hud, Vec3::ZERO, w, h, 2.5, &mut quads);
+            assert!(!quads.is_empty());
+            let mut has_gold_quad = false;
+            for q in &quads {
+                assert!(q.rect.iter().all(|v| v.is_finite()));
+                assert!(q.color.iter().all(|v| v.is_finite()));
+                if q.color[0] > 0.95 && q.color[1] > 0.75 && q.color[2] < 0.45 {
+                    has_gold_quad = true;
+                }
+            }
+            assert!(
+                has_gold_quad,
+                "MK III badge and Award alert must emit gold accent quads at {w}x{h}"
+            );
+
+            // 2. Playing HUD with Charge Rail Rifle ADS charge arc (100% pierce ready)
+            hud.player_class = InfantryClass::Marksman;
+            hud.weapon_name = "CHARGE RAIL RIFLE";
+            hud.weapon_charge = 0.95;
+            hud.weapon_charge_is_spool = false;
+            quads.clear();
+            build_hud_quads(&hud, Vec3::ZERO, w, h, 3.0, &mut quads);
+            assert!(quads.len() > 80);
+
+            // 3. Redeployment overlay with 2-primary toggle strip across all 6 classes
+            let layout = respawn_layout::RespawnLayout::from_screen(w, h);
+            let s = layout.scale;
+            let (wx0, wy0) = (layout.weapon_strip.x * s, layout.weapon_strip.y * s);
+            let (wx1, wy1) = (
+                (layout.weapon_strip.x + layout.weapon_strip.w) * s,
+                (layout.weapon_strip.y + layout.weapon_strip.h) * s,
+            );
+            for cls in InfantryClass::ALL {
+                let mut rhud = HudState {
+                    game_phase: GamePhase::Respawn,
+                    player_class: cls,
+                    player_score: 800,
+                    unlocked_jet: true,
+                    unlocked_infiltrator: true,
+                    class_weapon_variants: [WeaponVariant::PrimaryB; 6],
+                    class_mastery: [620, 300, 620, 120, 650, 280],
+                    ..HudState::default()
+                };
+                rhud.weapon_name =
+                    crate::sim::weapons::weapon_spec(cls, WeaponVariant::PrimaryB).name;
+                quads.clear();
+                build_hud_quads(&rhud, Vec3::ZERO, w, h, 4.0, &mut quads);
+                let mut strip_glyphs = 0usize;
+                for q in &quads {
+                    assert!(q.rect.iter().all(|v| v.is_finite()));
+                    if q.params[0] == HUD_MODE_GLYPH
+                        && q.rect[0] >= wx0 - 2.0 * s
+                        && q.rect[0] + q.rect[2] <= wx1 + 2.0 * s
+                        && q.rect[1] >= wy0 - 1.0 * s
+                        && q.rect[1] + q.rect[3] <= wy1 + 2.0 * s
+                    {
+                        strip_glyphs += 1;
+                    }
+                }
+                assert!(
+                    strip_glyphs >= 20,
+                    "Redeploy weapon strip must render PRIMARY [R] and both weapon names for {cls:?} (got {strip_glyphs})"
+                );
             }
         }
     }
