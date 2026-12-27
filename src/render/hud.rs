@@ -4275,4 +4275,74 @@ mod tests {
             "Jet Specialist must emit right flanking JET fuel arc at r=68"
         );
     }
+
+    #[test]
+    fn hud_and_respawn_scale_cleanly_for_3_6_and_9_command_posts_without_overlap() {
+        for cp_n in [3usize, 6, 9] {
+            let mut cp_pos = [Vec2::ZERO; crate::terrain_math::MAX_CPS];
+            let mut cps = Vec::with_capacity(cp_n);
+            for (i, slot) in cp_pos.iter_mut().enumerate().take(cp_n) {
+                let frac = (i as f32) / ((cp_n - 1) as f32);
+                *slot = Vec2::new(0.18 + (i % 3) as f32 * 0.30, 0.16 + frac * 0.68);
+                cps.push(CommandPostHud {
+                    id: i,
+                    name: "NORTH VAULT",
+                    world_pos: Vec3::new((i as f32 - 4.0) * 40.0, 24.0, 0.0),
+                    screen_pos: Some(Vec3::new(0.15 + frac * 0.70, 0.45, 0.5)),
+                    owner: if i == 0 {
+                        Faction::Vanguard
+                    } else if i == cp_n - 1 {
+                        Faction::Dominion
+                    } else {
+                        Faction::Neutral
+                    },
+                    capture_progress: 0.0,
+                    contested: i == cp_n / 2,
+                });
+            }
+            for phase in [GamePhase::Title, GamePhase::Playing, GamePhase::Respawn] {
+                let hud = HudState {
+                    game_phase: phase,
+                    command_posts: cps.clone(),
+                    respawn_cp_map_pos: cp_pos,
+                    respawn_cp_count: cp_n,
+                    is_indoor_base: true,
+                    archetype_label: "INDOOR BASE",
+                    layout_label: "RING COMPLEX",
+                    orbital_spawn_available: true,
+                    selected_spawn_cp: 0,
+                    ..HudState::default()
+                };
+                for &(w, h) in &[(1280.0f32, 720.0f32), (1920.0, 1080.0)] {
+                    let mut quads = Vec::new();
+                    build_hud_quads(&hud, Vec3::ZERO, w, h, 1.5, &mut quads);
+                    assert!(!quads.is_empty());
+                    for q in &quads {
+                        assert!(q.rect.iter().all(|v| v.is_finite()));
+                        assert!(q.color.iter().all(|v| v.is_finite()));
+                        assert!(q.params.iter().all(|v| v.is_finite()));
+                    }
+                    // On Playing/Respawn top bar, all CP diamonds must stay cleanly inside [-92..+92]
+                    // logical offset from screen center so they NEVER overlap score counters at +-98!
+                    if phase != GamePhase::Title {
+                        let s = clamp(h / 720.0, 0.75, 2.5);
+                        let cx = w * 0.5;
+                        for q in &quads {
+                            if q.params[0] == HUD_MODE_DIAMOND
+                                && (q.rect[1] + q.rect[3] * 0.5 - 56.0 * s).abs() < 4.0 * s
+                                && q.params[1] < 0.01
+                            {
+                                let left = q.rect[0];
+                                let right = q.rect[0] + q.rect[2];
+                                assert!(
+                                    left >= cx - 94.0 * s && right <= cx + 94.0 * s,
+                                    "{cp_n} CPs top-bar diamond [{left}..{right}] overlaps score counters (cx={cx}, s={s})"
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
 }

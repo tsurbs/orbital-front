@@ -719,4 +719,33 @@ mod tests {
             assert_eq!(c.map_overrides.archetype, Some(MapArchetype::IndoorBase));
         }
     }
+
+    #[test]
+    fn cli_parser_supports_cps_and_indoor_layout_overrides() {
+        for n in 3..=9usize {
+            let ns = n.to_string();
+            let cfg = Config::from_args(["--cps", &ns]).expect("valid --cps");
+            assert_eq!(cfg.map_overrides.cp_count, Some(n));
+        }
+        assert!(Config::from_args(["--cps", "2"]).is_err());
+        assert!(Config::from_args(["--cps", "10"]).is_err());
+        assert!(Config::from_args(["--cps", "abc"]).is_err());
+
+        let auto_cfg = Config::from_args(["--indoor-layout", "auto"]).expect("auto layout");
+        assert_eq!(auto_cfg.map_overrides.indoor_layout, None);
+        for (cli, expected) in [
+            ("ring", IndoorLayoutKind::RingComplex),
+            ("twins", IndoorLayoutKind::TwinAtriums),
+            ("lanes", IndoorLayoutKind::ThreeLaneDeck),
+            ("labyrinth", IndoorLayoutKind::ResearchLabyrinth),
+            ("diagonal", IndoorLayoutKind::DiagonalStronghold),
+            ("hub", IndoorLayoutKind::ReactorHub),
+        ] {
+            let cfg = Config::from_args(["--indoor-layout", cli]).expect("valid layout");
+            assert_eq!(cfg.map_overrides.indoor_layout, Some(expected));
+        }
+        assert!(Config::from_args(["--indoor-layout", "spiral"]).is_err());
+        assert!(Config::usage().contains("--cps"));
+        assert!(Config::usage().contains("--indoor-layout"));
+    }
 }

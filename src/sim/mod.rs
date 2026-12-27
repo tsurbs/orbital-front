@@ -12463,4 +12463,247 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    fn all_six_indoor_topologies_launch_starfighters_cleanly_from_both_hangar_bays_and_title_camera_valid()
+     {
+        use crate::terrain_math::{IndoorLayoutKind, MapArchetype};
+
+        for layout in IndoorLayoutKind::ALL {
+            for &seed in &[42u64, 77] {
+                let mut sim = Simulation::new_with_overrides(
+                    seed,
+                    MapOverrides {
+                        archetype: Some(MapArchetype::IndoorBase),
+                        indoor_layout: Some(layout),
+                        cp_count: Some(7),
+                        ..MapOverrides::default()
+                    },
+                );
+                // 1. Title preview camera must sit on a valid lit room (NOT in a solid void!)
+                sim.game_phase = GamePhase::Title;
+                let tel = TelemetrySnapshot::default();
+                let snap = sim.build_snapshot(&tel, 16.0 / 9.0);
+                assert!(snap.camera_eye.x.is_finite() && snap.camera_eye.y.is_finite());
+                assert_eq!(snap.hud.layout_label, layout.label());
+                assert!(
+                    sim.world
+                        .arch
+                        .ground_floor_y(
+                            sim.world.map.hero_focus_xz.x,
+                            sim.world.map.hero_focus_xz.y
+                        )
+                        .is_some(),
+                    "{layout:?}/seed={seed}: hero_focus_xz must be walkable"
+                );
+                if layout == IndoorLayoutKind::RingComplex {
+                    assert!(
+                        sim.world.arch.ground_floor_y(0.0, 0.0).is_none(),
+                        "RingComplex center (0,0) must be a sealed solid void"
+                    );
+                }
+
+                // 2. Clean unobstructed Starfighter launch straight out of BOTH Hangar Bays!
+                sim.game_phase = GamePhase::Playing;
+                for bay_idx in 0..2usize {
+                    let bay = sim.world.arch.hangar_bays[bay_idx]
+                        .expect("every topology must have both Vanguard & Dominion Hangar Bays");
+                    let ship_idx = sim
+                        .world
+                        .starfighters
+                        .iter()
+                        .position(|s| s.home_indoor_bay == Some(bay_idx))
+                        .expect("parked Starfighter inside Hangar Bay");
+                    let ship_id = sim.world.starfighters[ship_idx].id;
+                    let max_hp = sim.world.starfighters[ship_idx].max_health;
+                    let max_sh = sim.world.starfighters[ship_idx].max_shield;
+                    sim.world.starfighters[ship_idx].pilot = PilotKind::Player;
+                    sim.world.player_mut().in_ship_id = Some(ship_id);
+                    // Clear AI fire during pure launch-clearance check
+                    for t in sim.world.troopers.iter_mut().skip(1) {
+                        t.alive = false;
+                    }
+                    sim.world.projectiles.clear();
+
+                    let mut launch = InputState::default();
+                    launch.set_key(Key::W, true);
+                    launch.set_key(Key::Shift, true);
+                    for _ in 0..90 {
+                        sim.step(1.0 / 60.0, &launch);
+                    }
+                    let launched = &sim.world.starfighters[ship_idx];
+                    let out_progress = (launched.position - bay.mouth_center).dot(bay.launch_dir);
+                    assert!(
+                        out_progress > 80.0,
+                        "{layout:?}/seed={seed} bay {bay_idx}: Starfighter failed to exit mouth (progress={out_progress:.1}m)"
+                    );
+                    assert!(
+                        (launched.health - max_hp).abs() < 1e-3
+                            && (launched.shield - max_sh).abs() < 1e-3,
+                        "{layout:?}/seed={seed} bay {bay_idx}: Hangar launch suffered collision damage (hp={}, sh={})",
+                        launched.health,
+                        launched.shield
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn respawn_supports_9_cps_and_direct_a_through_i_hotkeys() {
+        use crate::terrain_math::{IndoorLayoutKind, MapArchetype};
+
+        let mut sim = Simulation::new_with_overrides(
+            1337,
+            MapOverrides {
+                archetype: Some(MapArchetype::IndoorBase),
+                indoor_layout: Some(IndoorLayoutKind::RingComplex),
+                cp_count: Some(9),
+                ..MapOverrides::default()
+            },
+        );
+        assert_eq!(sim.world.command_posts.len(), 9);
+        for cp in &mut sim.world.command_posts {
+            cp.owner = Faction::Vanguard;
+            cp.capture_progress = 1.0;
+        }
+        sim.game_phase = GamePhase::Respawn;
+        sim.world.player_mut().alive = false;
+        sim.world.player_mut().respawn_timer = 1.0;
+
+        for (expected_idx, key) in [
+            (0usize, Key::A),
+            (3, Key::D),
+            (5, Key::F),
+            (7, Key::H),
+            (8, Key::I),
+        ] {
+            let mut inp = InputState::default();
+            inp.set_key(key, true);
+            sim.step(1.0 / 60.0, &inp);
+            assert_eq!(
+                sim.selected_spawn_cp, expected_idx,
+                "hotkey {key:?} must select CP {expected_idx}"
+            );
+        }
+    }
+
+    #[test]
+    fn multi_front_ai_dispersion_stress_test_on_ring_complex_and_twin_atriums() {
+        use crate::terrain_math::{IndoorLayoutKind, MapArchetype};
+        use crate::world::floorplan::{BASE_FLOOR_Y, CEIL_HANGAR};
+
+        for &(layout, cp_n, seed) in &[
+            (IndoorLayoutKind::RingComplex, 7usize, 42u64),
+            (IndoorLayoutKind::TwinAtriums, 6usize, 77u64),
+        ] {
+            let mut sim = Simulation::new_with_overrides(
+                seed,
+                MapOverrides {
+                    archetype: Some(MapArchetype::IndoorBase),
+                    indoor_layout: Some(layout),
+                    cp_count: Some(cp_n),
+                    ..MapOverrides::default()
+                },
+            );
+            assert_eq!(sim.world.command_posts.len(), cp_n);
+            sim.game_phase = GamePhase::Playing;
+
+            let idle = InputState::default();
+            let n_troopers = sim.world.troopers.len();
+            let mut window_anchor: Vec<Vec3> =
+                sim.world.troopers.iter().map(|t| t.position).collect();
+            let mut window_secs = vec![0.0f32; n_troopers];
+            let mut pinned_events = 0usize;
+            let mut active_cp_touched = [false; crate::terrain_math::MAX_CPS];
+            let mut max_simultaneous_targeted_cps = 0usize;
+            let dt = 1.0 / 60.0;
+
+            for tick in 0..1500usize {
+                sim.step(dt, &idle);
+
+                if tick % 30 == 0 {
+                    let mut targeted = [false; crate::terrain_math::MAX_CPS];
+                    for t in sim.world.troopers.iter().skip(1) {
+                        if t.alive && t.cruiser_home.is_none() && t.target_cp < cp_n {
+                            targeted[t.target_cp] = true;
+                        }
+                    }
+                    let sim_t = targeted[..cp_n].iter().filter(|&&v| v).count();
+                    max_simultaneous_targeted_cps = max_simultaneous_targeted_cps.max(sim_t);
+
+                    for (ci, cp) in sim.world.command_posts.iter().enumerate() {
+                        if cp.contested
+                            || cp.owner != cp.spec.initial_faction
+                            || (cp.spec.initial_faction == Faction::Neutral
+                                && cp.capture_progress.abs() > 0.05)
+                        {
+                            active_cp_touched[ci] = true;
+                        }
+                    }
+                }
+
+                for (i, t) in sim.world.troopers.iter().enumerate().skip(1) {
+                    if t.cruiser_home.is_some() {
+                        continue;
+                    }
+                    assert!(
+                        t.position.x.is_finite()
+                            && t.position.y.is_finite()
+                            && t.position.z.is_finite()
+                            && t.velocity.x.is_finite()
+                            && t.velocity.y.is_finite()
+                            && t.velocity.z.is_finite()
+                    );
+                    if !t.alive || t.in_vehicle() {
+                        window_anchor[i] = t.position;
+                        window_secs[i] = 0.0;
+                        continue;
+                    }
+                    assert!(
+                        t.position.x.abs() <= 96.0
+                            && t.position.z.abs() <= 120.0
+                            && t.position.y >= BASE_FLOOR_Y - 1.0
+                            && t.position.y <= BASE_FLOOR_Y + CEIL_HANGAR + 1.0
+                    );
+                    if t.ai_state == crate::world::InfantryAiState::AdvanceToObjective {
+                        if (t.position.xz() - window_anchor[i].xz()).length() >= 1.5 {
+                            window_anchor[i] = t.position;
+                            window_secs[i] = 0.0;
+                        } else {
+                            let near_closed = sim.world.arch.blast_doors.iter().any(|d| {
+                                !d.is_passable()
+                                    && (d.center.xz() - t.position.xz()).length() <= 6.0
+                            });
+                            if !near_closed {
+                                window_secs[i] += dt;
+                                if window_secs[i] >= 5.0 {
+                                    pinned_events += 1;
+                                    window_anchor[i] = t.position;
+                                    window_secs[i] = 0.0;
+                                }
+                            }
+                        }
+                    } else {
+                        window_anchor[i] = t.position;
+                        window_secs[i] = 0.0;
+                    }
+                }
+            }
+
+            let touched_count = active_cp_touched[..cp_n].iter().filter(|&&v| v).count();
+            assert!(
+                max_simultaneous_targeted_cps >= 3,
+                "{layout:?} ({cp_n} CPs): AI must target >= 3 distinct CPs simultaneously, got {max_simultaneous_targeted_cps}"
+            );
+            assert!(
+                touched_count >= 2,
+                "{layout:?} ({cp_n} CPs): AI must actively contest/capture >= 2 distinct CPs, got {touched_count}"
+            );
+            assert_eq!(
+                pinned_events, 0,
+                "{layout:?} ({cp_n} CPs): detected {pinned_events} prolonged (>=5s) wall-pinning event(s)"
+            );
+        }
+    }
 }
