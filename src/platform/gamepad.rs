@@ -259,18 +259,22 @@ impl GamepadState {
 
 #[cfg(target_os = "macos")]
 mod macos_gc {
-    use core::ffi::CStr;
+    use core::ffi::c_char;
     use core::mem::transmute;
 
     use crate::platform::objc::{
-        AutoreleasePool, Class, Id, Sel, cls, msg_id, msg_id_usize, msg_u8, msg_usize,
-        objc_msgSend, sel,
+        AutoreleasePool, Class, Id, Sel, cls, msg_id, msg_id_usize, msg_u8, msg_usize, objc_msgSend,
     };
 
     use super::{GamepadSnapshot, InputState};
 
     #[link(name = "GameController", kind = "framework")]
     unsafe extern "C" {}
+
+    #[link(name = "objc")]
+    unsafe extern "C" {
+        fn sel_registerName(name: *const c_char) -> Sel;
+    }
 
     #[inline(never)]
     unsafe fn msg_f32(obj: Id, s: Sel) -> f32 {
@@ -289,36 +293,38 @@ mod macos_gc {
         unsafe { f(obj, sel_responds, target) != 0 }
     }
 
-    const SEL_NAMES: [&CStr; 28] = [
-        c"controllers",           // 0
-        c"count",                 // 1
-        c"objectAtIndex:",        // 2
-        c"extendedGamepad",       // 3
-        c"respondsToSelector:",   // 4
-        c"leftThumbstick",        // 5
-        c"rightThumbstick",       // 6
-        c"dpad",                  // 7
-        c"xAxis",                 // 8
-        c"yAxis",                 // 9
-        c"value",                 // 10
-        c"isPressed",             // 11
-        c"leftTrigger",           // 12
-        c"rightTrigger",          // 13
-        c"buttonA",               // 14
-        c"buttonB",               // 15
-        c"buttonX",               // 16
-        c"buttonY",               // 17
-        c"leftShoulder",          // 18
-        c"rightShoulder",         // 19
-        c"leftThumbstickButton",  // 20 (optional)
-        c"rightThumbstickButton", // 21 (optional)
-        c"up",                    // 22 (dpad)
-        c"down",                  // 23 (dpad)
-        c"left",                  // 24 (dpad)
-        c"right",                 // 25 (dpad)
-        c"buttonMenu",            // 26 (optional)
-        c"buttonOptions",         // 27 (optional)
-    ];
+    // Single contiguous NUL-separated selector blob (zero fat-pointer table overhead).
+    const SEL_BLOB: &[u8] = concat!(
+        "controllers\0",           // 0
+        "count\0",                 // 1
+        "objectAtIndex:\0",        // 2
+        "extendedGamepad\0",       // 3
+        "respondsToSelector:\0",   // 4
+        "leftThumbstick\0",        // 5
+        "rightThumbstick\0",       // 6
+        "dpad\0",                  // 7
+        "xAxis\0",                 // 8
+        "yAxis\0",                 // 9
+        "value\0",                 // 10
+        "isPressed\0",             // 11
+        "leftTrigger\0",           // 12
+        "rightTrigger\0",          // 13
+        "buttonA\0",               // 14
+        "buttonB\0",               // 15
+        "buttonX\0",               // 16
+        "buttonY\0",               // 17
+        "leftShoulder\0",          // 18
+        "rightShoulder\0",         // 19
+        "leftThumbstickButton\0",  // 20 (optional)
+        "rightThumbstickButton\0", // 21 (optional)
+        "up\0",                    // 22 (dpad)
+        "down\0",                  // 23 (dpad)
+        "left\0",                  // 24 (dpad)
+        "right\0",                 // 25 (dpad)
+        "buttonMenu\0",            // 26 (optional)
+        "buttonOptions\0",         // 27 (optional)
+    )
+    .as_bytes();
 
     /// Zero-allocation native macOS `GameController.framework` poller with cached ObjC selectors.
     pub struct GamepadPoller {
@@ -329,9 +335,18 @@ mod macos_gc {
     impl GamepadPoller {
         #[inline(never)]
         pub fn new() -> Self {
+            let mut s = [core::ptr::null_mut(); 28];
+            let mut off = 0usize;
+            for slot in &mut s {
+                *slot = unsafe { sel_registerName(SEL_BLOB.as_ptr().add(off) as *const c_char) };
+                while off < SEL_BLOB.len() && SEL_BLOB[off] != 0 {
+                    off += 1;
+                }
+                off += 1;
+            }
             Self {
                 cls_gc_controller: cls(c"GCController"),
-                s: core::array::from_fn(|i| sel(SEL_NAMES[i])),
+                s,
             }
         }
 

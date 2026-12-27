@@ -901,6 +901,11 @@ impl<'a> HudBuilder<'a> {
     }
 }
 
+#[inline(never)]
+fn gp_str<'a>(hud: &HudState, gp: &'a str, kb: &'a str) -> &'a str {
+    if hud.using_gamepad { gp } else { kb }
+}
+
 /// Populates `out` with all instanced 2D HUD quads for the current frame.
 pub fn build_hud_quads(
     hud: &HudState,
@@ -938,11 +943,11 @@ pub fn build_hud_quads(
             draw_status_cluster(&mut b, hud, accent);
             draw_kill_feed(&mut b, hud);
             if !hud.show_telemetry && !hud.cursor_locked {
-                b.set_str(if hud.using_gamepad {
-                    "XBOX PAD  [MENU] PAUSE"
-                } else {
-                    "[CLICK] LOCK  [F] FIRE  [ESC] PAUSE"
-                });
+                b.set_str(gp_str(
+                    hud,
+                    "XBOX PAD  [MENU] PAUSE",
+                    "[CLICK] LOCK  [F] FIRE  [ESC] PAUSE",
+                ));
                 b.text_box(
                     14.0,
                     14.0,
@@ -2663,17 +2668,19 @@ fn draw_radar_and_pad_cue(b: &mut HudBuilder<'_>, hud: &HudState, time: f32, acc
         TEXT_MUTED,
         tb_meta(BOX_RECT, ALIGN_RIGHT, 8),
     );
-    b.set_str(if hud.using_gamepad {
+    b.set_str(gp_str(
+        hud,
         if hud.map_expanded {
             "[VIEW] HIDE"
         } else {
             "[VIEW] MAP"
-        }
-    } else if hud.map_expanded {
-        "[M] HIDE"
-    } else {
-        "[M] MAP"
-    });
+        },
+        if hud.map_expanded {
+            "[M] HIDE"
+        } else {
+            "[M] MAP"
+        },
+    ));
     b.text_box(
         cx + 4.0,
         cy + 76.0,
@@ -2714,11 +2721,7 @@ fn draw_radar_and_pad_cue(b: &mut HudBuilder<'_>, hud: &HudState, time: f32, acc
             pad_y + 16.5,
             TEXT_WHITE,
             S10,
-            if hud.using_gamepad {
-                "~00M  [X] LAUNCH"
-            } else {
-                "~00M  [E] LAUNCH"
-            },
+            gp_str(hud, "~00M  [X] LAUNCH", "~00M  [E] LAUNCH"),
             dist,
         );
     }
@@ -3150,29 +3153,8 @@ fn draw_title_overlay(b: &mut HudBuilder<'_>, hud: &HudState) {
         op_rect(F_VW | F_BOT, 0.0, -131.5, 0.0, 1.5, CYAN_ACCENT, 97, 0.0),
         op_rect(0, -230.0, 66.0, 460.0, 2.25, CYAN_ACCENT, 0, 1.0),
     ];
-    const TITLE_ROWS: [(f32, u8, u32, &str); 3] = [
+    const TITLE_ROWS: [(f32, u8, u32, &str); 2] = [
         (20.0, S52, TEXT_WHITE, "ORBITAL FRONT"),
-        (
-            -46.0,
-            S12,
-            TEXT_MUTED,
-            "WASD MOVE/FLY   TRACKPAD/IJKL AIM   F/LMB FIRE   Z/ALT ADS   Q/RMB MSL   C ROLL   E BOARD   [/] SENS   T INV",
-        ),
-        (
-            -24.0,
-            S10,
-            TEXT_MUTED,
-            "VANGUARD COALITION VS IRON DOMINION  //  SEAMLESS SPACE-TO-GROUND COMBINED ARMS",
-        ),
-    ];
-    const GP_TITLE_ROWS: [(f32, u8, u32, &str); 3] = [
-        (20.0, S52, TEXT_WHITE, "ORBITAL FRONT"),
-        (
-            -46.0,
-            S12,
-            TEXT_MUTED,
-            "[A] DEPLOY  [DPAD] MODE/MAP  [X] SEED  [Y] BIOME  [RB] WEATHER",
-        ),
         (
             -24.0,
             S10,
@@ -3182,13 +3164,17 @@ fn draw_title_overlay(b: &mut HudBuilder<'_>, hud: &HudState) {
     ];
     let cx = b.vw * 0.5;
     b.run_ops(cx, 0.0, 0, &OPS);
-    b.draw_centered_rows(
-        0.0,
-        if hud.using_gamepad {
-            &GP_TITLE_ROWS
-        } else {
-            &TITLE_ROWS
-        },
+    b.draw_centered_rows(0.0, &TITLE_ROWS);
+    b.txt(
+        cx,
+        b.vh - 46.0,
+        TEXT_MUTED,
+        gp_str(
+            hud,
+            "[A] DEPLOY  [DPAD] MODE/MAP  [X] SEED  [Y] BIOME  [RB] WEATHER",
+            "WASD MOVE/FLY   TRACKPAD/IJKL AIM   F/LMB FIRE   Z/ALT ADS   Q/RMB MSL   C ROLL   E BOARD   [/] SENS   T INV",
+        ),
+        S12 | ALIGN_CENTER,
     );
     if hud.gamepad_connected {
         b.set_str("XBOX PAD");
@@ -3255,23 +3241,25 @@ fn draw_title_overlay(b: &mut HudBuilder<'_>, hud: &HudState) {
         cx,
         108.0,
         AMBER_ACCENT,
-        if hud.using_gamepad {
-            "[DPAD R/L] MODE/SIZE   [DPAD U/D] MAP/LAYOUT   [X] SEED   [Y] BIOME   [RB] WEATHER"
-        } else if hud.is_indoor_base {
-            "[D] MODE   [S] SIZE   [L] LAYOUT   [N] SEED   [B] BIOME   [M] TERRAIN"
-        } else {
-            "[D] MODE   [S] SIZE   [M] TERRAIN   [N] SEED   [B] BIOME   [W] WEATHER"
-        },
+        gp_str(
+            hud,
+            "[DPAD R/L] MODE/SIZE   [DPAD U/D] MAP/LAYOUT   [X] SEED   [Y] BIOME   [RB] WEATHER",
+            if hud.is_indoor_base {
+                "[D] MODE   [S] SIZE   [L] LAYOUT   [N] SEED   [B] BIOME   [M] TERRAIN"
+            } else {
+                "[D] MODE   [S] SIZE   [M] TERRAIN   [N] SEED   [B] BIOME   [W] WEATHER"
+            },
+        ),
         S12 | ALIGN_CENTER,
     );
 
     let cta_col = b.pulse_col(CYAN_ACCENT, false);
     let cta_y = b.vh - 106.0;
-    b.set_str(if hud.using_gamepad {
-        "[A] DEPLOY TO BATTLE"
-    } else {
-        "[ENTER / CLICK] DEPLOY TO BATTLE"
-    });
+    b.set_str(gp_str(
+        hud,
+        "[A] DEPLOY TO BATTLE",
+        "[ENTER / CLICK] DEPLOY TO BATTLE",
+    ));
     let cta_w = b.text_box(
         cx,
         cta_y,
@@ -3345,11 +3333,7 @@ fn draw_pause_overlay(b: &mut HudBuilder<'_>, hud: &HudState) {
     draw_menu_button(
         b,
         layout.resume_btn,
-        if hud.using_gamepad {
-            "[MENU / A / B] RESUME"
-        } else {
-            "[ESC / P] RESUME"
-        },
+        gp_str(hud, "[MENU / A / B] RESUME", "[ESC / P] RESUME"),
         0x143D_6BE6,
         0x1D58_96F2,
         CYAN_ACCENT,
@@ -3360,11 +3344,7 @@ fn draw_pause_overlay(b: &mut HudBuilder<'_>, hud: &HudState) {
     draw_menu_button(
         b,
         layout.restart_btn,
-        if hud.using_gamepad {
-            "[X] RESTART MATCH"
-        } else {
-            "[R] RESTART MATCH"
-        },
+        gp_str(hud, "[X] RESTART MATCH", "[R] RESTART MATCH"),
         0x2B21_0DE0,
         0x4433_12F0,
         AMBER_ACCENT,
@@ -3375,11 +3355,7 @@ fn draw_pause_overlay(b: &mut HudBuilder<'_>, hud: &HudState) {
     draw_menu_button(
         b,
         layout.main_menu_btn,
-        if hud.using_gamepad {
-            "[Y] MAIN MENU"
-        } else {
-            "[M] MAIN MENU"
-        },
+        gp_str(hud, "[Y] MAIN MENU", "[M] MAIN MENU"),
         0x0C1C_30E0,
         0x1735_57F0,
         GLASS_BORDER,
@@ -3392,11 +3368,11 @@ fn draw_pause_overlay(b: &mut HudBuilder<'_>, hud: &HudState) {
         cx,
         py + 244.0,
         TEXT_MUTED,
-        if hud.using_gamepad {
-            "LS MOVE  RS AIM  RT FIRE  LT ADS  RB SEC  LB ROLL  A JUMP  X BOARD"
-        } else {
-            "WASD MOVE/FLY  F/LMB FIRE  Z/ALT ADS  Q/RMB MSL  E BOARD  [/] SENS  T INV"
-        },
+        gp_str(
+            hud,
+            "LS MOVE  RS AIM  RT FIRE  LT ADS  RB SEC  LB ROLL  A JUMP  X BOARD",
+            "WASD MOVE/FLY  F/LMB FIRE  Z/ALT ADS  Q/RMB MSL  E BOARD  [/] SENS  T INV",
+        ),
         S10 | ALIGN_CENTER,
     );
 }
@@ -4044,11 +4020,7 @@ fn draw_endgame_overlay(b: &mut HudBuilder<'_>, hud: &HudState) {
     draw_menu_button(
         b,
         layout.rematch_btn,
-        if hud.using_gamepad {
-            "[A] REMATCH"
-        } else {
-            "[ENTER / R] REMATCH"
-        },
+        gp_str(hud, "[A] REMATCH", "[ENTER / R] REMATCH"),
         0x143D_6BE6,
         0x1E5A_96F4,
         AMBER_ACCENT,
@@ -4059,11 +4031,7 @@ fn draw_endgame_overlay(b: &mut HudBuilder<'_>, hud: &HudState) {
     draw_menu_button(
         b,
         layout.main_menu_btn,
-        if hud.using_gamepad {
-            "[B / Y] MAIN MENU"
-        } else {
-            "[M / ESC] MAIN MENU"
-        },
+        gp_str(hud, "[B / Y] MAIN MENU", "[M / ESC] MAIN MENU"),
         0x0C1C_30E4,
         0x1735_57F4,
         CYAN_ACCENT,

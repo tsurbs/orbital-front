@@ -1340,7 +1340,7 @@ impl InputState {
     }
 
     /// Applies a polled (or virtual test) Xbox controller snapshot and updates input-mode flags.
-    #[inline]
+    #[inline(never)]
     pub fn apply_gamepad_snapshot(&mut self, snap: &GamepadSnapshot) {
         let active = self.gamepad.update(snap);
         self.gamepad_connected = self.gamepad.connected;
