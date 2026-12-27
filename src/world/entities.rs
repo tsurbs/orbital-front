@@ -72,6 +72,57 @@ pub struct SubsystemState {
     pub smoke_timer: f32,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ExteriorTurretKind {
+    HeavyTurbolaser,
+    PointDefense,
+}
+
+impl ExteriorTurretKind {
+    #[inline]
+    pub const fn max_health(self) -> f32 {
+        match self {
+            Self::HeavyTurbolaser => 240.0,
+            Self::PointDefense => 180.0,
+        }
+    }
+
+    #[inline]
+    pub const fn range(self) -> f32 {
+        match self {
+            Self::HeavyTurbolaser => 980.0,
+            Self::PointDefense => 560.0,
+        }
+    }
+
+    #[inline]
+    pub const fn bolt_speed(self) -> f32 {
+        match self {
+            Self::HeavyTurbolaser => 440.0,
+            Self::PointDefense => 560.0,
+        }
+    }
+}
+
+pub const EXTERIOR_TURRET_COUNT: usize = 10;
+pub const EXTERIOR_TURRET_HIT_RADIUS: f32 = 5.5;
+
+#[derive(Debug, Clone, Copy)]
+pub struct ExteriorTurret {
+    pub kind: ExteriorTurretKind,
+    pub local_pos: Vec3,
+    pub local_normal: Vec3,
+    pub aim_dir: Vec3,
+    pub health: f32,
+    pub max_health: f32,
+    pub destroyed: bool,
+    pub cooldown: f32,
+    pub burst_left: u8,
+    pub muzzle_flash: f32,
+    pub hit_flash: f32,
+    pub smoke_timer: f32,
+}
+
 #[derive(Debug, Clone)]
 pub struct CapitalShip {
     pub id: usize,
@@ -86,6 +137,7 @@ pub struct CapitalShip {
     pub shield_regen_delay: f32,
     pub shield_flash: f32,
     pub subsystems: [SubsystemState; 4],
+    pub turrets: [ExteriorTurret; EXTERIOR_TURRET_COUNT],
     pub hangar_local_min: Vec3,
     pub hangar_local_max: Vec3,
     pub hangar_deck_local_y: f32,
@@ -140,6 +192,80 @@ impl CapitalShip {
             }
         });
 
+        const TURRET_CFG: [(ExteriorTurretKind, [f32; 3], [f32; 3]); EXTERIOR_TURRET_COUNT] = [
+            // 6 Heavy Turbolaser Flak Batteries
+            (
+                ExteriorTurretKind::HeavyTurbolaser,
+                [0.0, 20.0, -132.0],
+                [0.0, 1.0, 0.0],
+            ),
+            (
+                ExteriorTurretKind::HeavyTurbolaser,
+                [0.0, 42.2, 74.0],
+                [0.0, 1.0, 0.0],
+            ),
+            (
+                ExteriorTurretKind::HeavyTurbolaser,
+                [-74.0, 25.0, 134.0],
+                [-0.78, 0.62, 0.0],
+            ),
+            (
+                ExteriorTurretKind::HeavyTurbolaser,
+                [74.0, 25.0, 134.0],
+                [0.78, 0.62, 0.0],
+            ),
+            (
+                ExteriorTurretKind::HeavyTurbolaser,
+                [0.0, -21.5, -86.0],
+                [0.0, -1.0, 0.0],
+            ),
+            (
+                ExteriorTurretKind::HeavyTurbolaser,
+                [0.0, -28.0, 122.0],
+                [0.0, -1.0, 0.0],
+            ),
+            // 4 Rapid Point-Defense Twin-Laser Turrets
+            (
+                ExteriorTurretKind::PointDefense,
+                [-24.0, 33.1, 44.0],
+                [0.0, 1.0, 0.0],
+            ),
+            (
+                ExteriorTurretKind::PointDefense,
+                [25.0, 58.3, 128.0],
+                [0.0, 1.0, 0.0],
+            ),
+            (
+                ExteriorTurretKind::PointDefense,
+                [-34.0, 24.2, 184.0],
+                [-0.22, 0.72, 0.66],
+            ),
+            (
+                ExteriorTurretKind::PointDefense,
+                [46.0, 24.25, -2.0],
+                [0.55, 0.835, 0.0],
+            ),
+        ];
+        let turrets = core::array::from_fn(|i| {
+            let (kind, pos, norm) = TURRET_CFG[i];
+            let local_normal = Vec3::from_array(norm).normalize_or_zero();
+            let max_health = kind.max_health();
+            ExteriorTurret {
+                kind,
+                local_pos: Vec3::from_array(pos),
+                local_normal,
+                aim_dir: rotation.mul_vec3(local_normal).normalize_or_zero(),
+                health: max_health,
+                max_health,
+                destroyed: false,
+                cooldown: 0.65 + (i as f32) * 0.09,
+                burst_left: 0,
+                muzzle_flash: 0.0,
+                hit_flash: 0.0,
+                smoke_timer: 0.0,
+            }
+        });
+
         Self {
             id,
             name,
@@ -153,6 +279,7 @@ impl CapitalShip {
             shield_regen_delay: 0.0,
             shield_flash: 0.0,
             subsystems,
+            turrets,
             hangar_local_min: Vec3::new(-42.0, -20.0, -24.0),
             hangar_local_max: Vec3::new(42.0, 8.0, 68.0),
             hangar_deck_local_y: -15.5,
@@ -175,6 +302,28 @@ impl CapitalShip {
     #[inline]
     pub fn subsystem_world_pos(&self, idx: usize) -> Vec3 {
         self.local_to_world(self.subsystems[idx].local_offset)
+    }
+
+    #[inline]
+    pub fn turret_world_pos(&self, idx: usize) -> Vec3 {
+        self.local_to_world(self.turrets[idx].local_pos)
+    }
+
+    #[inline]
+    pub fn turret_world_normal(&self, idx: usize) -> Vec3 {
+        self.rotation
+            .mul_vec3(self.turrets[idx].local_normal)
+            .normalize_or_zero()
+    }
+
+    #[inline]
+    pub fn turrets_powered(&self) -> bool {
+        self.hull > 0.0 && self.turrets_alive()
+    }
+
+    #[inline]
+    pub fn living_turret_count(&self) -> usize {
+        self.turrets.iter().filter(|t| !t.destroyed).count()
     }
 
     /// Exact local-space center of each walkable Internal Subsystem Core (PRD 024).
@@ -680,6 +829,7 @@ pub enum LockTarget {
     Starfighter(u32),
     CruiserSubsystem(usize, usize),
     CruiserInternalSubsystem(usize, usize),
+    CruiserTurret(usize, usize),
     CruiserHull(usize),
     HoverTank(u32),
     Trooper(u32),

@@ -6,8 +6,8 @@ pub mod weapons;
 
 use crate::ai::AiController;
 use crate::math::{
-    Mat4, Mat4Ext, PI, Quat, QuatExt, TAU, Vec2, Vec3, Vec3Swizzles, clamp, deg_to_rad, lerp,
-    smoothstep, world_to_screen,
+    FRAC_PI_2, Mat4, Mat4Ext, PI, Quat, QuatExt, Rng, TAU, Vec2, Vec3, Vec3Swizzles, clamp,
+    deg_to_rad, lerp, smoothstep, world_to_screen,
 };
 use crate::platform::gamepad::{GamepadButton, ads_sensitivity_scale};
 use crate::terrain_math::{MAX_CORRIDORS, MAX_CPS, MapOverrides, MapSpec};
@@ -20,11 +20,15 @@ use crate::types::{
     SubsystemHud, TargetInfoHud, TelemetrySnapshot, WeaponVariant, menu_layout, respawn_layout,
 };
 use crate::world::{
-    BlastDoorState, BoardingKind, HoverTank, LockTarget, MAX_SECONDARY_AMMO, PLANET_CENTER,
-    PLANET_RADIUS, PilotKind, Projectile, ProjectileKind, Trooper, World, push_explosion,
+    BlastDoorState, BoardingKind, EXTERIOR_TURRET_COUNT, ExteriorTurretKind, HoverTank, LockTarget,
+    MAX_SECONDARY_AMMO, PLANET_CENTER, PLANET_RADIUS, PilotKind, Projectile, ProjectileKind,
+    Trooper, World, push_explosion,
 };
 
-use combat::{MatchState, step_conquest, step_projectiles_and_explosions, trooper_ground_pos};
+use combat::{
+    MatchState, step_conquest, step_cruiser_exterior_turrets, step_projectiles_and_explosions,
+    trooper_ground_pos,
+};
 pub use combat::{hit_confirm_pitch, spatialize_cue};
 use flight::{
     FlightControlParams, LockMode, TargetLockState, build_target_info,
@@ -169,6 +173,7 @@ pub struct Simulation {
     reentry_sound_cooldown: f32,
     match_end_sound_played: bool,
     suppress_lmb_until_release: bool,
+    turret_rng: Rng,
 }
 
 impl Simulation {
@@ -237,6 +242,7 @@ impl Simulation {
             reentry_sound_cooldown: 0.0,
             match_end_sound_played: false,
             suppress_lmb_until_release: false,
+            turret_rng: Rng::from_seed(seed ^ 0x5455_5252_4554_5331),
         }
     }
 
@@ -980,6 +986,16 @@ impl Simulation {
             &mut sounds,
         );
 
+        // Step Capital Cruiser 10-turret exterior auto-turret defense network (PRD 037)
+        step_cruiser_exterior_turrets(
+            dt,
+            &mut self.world,
+            &mut self.turret_rng,
+            ml_pos,
+            ml_right,
+            &mut sounds,
+        );
+
         // Sync procedural animation timers & facing for AI troopers, AI starfighters, and hover tanks
         self.sync_ai_animations(dt);
 
@@ -999,6 +1015,16 @@ impl Simulation {
         self.tick_parked_ship_respawns(dt);
 
         // Step projectiles, collisions, explosions, subsystem destruction, and Conquest capture/bleed
+        let prev_turrets_alive = [
+            self.world
+                .capital_ships
+                .first()
+                .is_some_and(|c| c.turrets_alive()),
+            self.world
+                .capital_ships
+                .get(1)
+                .is_some_and(|c| c.turrets_alive()),
+        ];
         {
             let (listener_pos, listener_right) = self.listener_frame();
             let mut match_state = MatchState {
@@ -1026,6 +1052,23 @@ impl Simulation {
                     &mut self.ticket_bleed_accum,
                     &mut match_state,
                 );
+            }
+        }
+        // Fire crisp CombatAlert when a Capital Cruiser's Turret Mainframe goes offline (PRD 037)
+        for (ci, was_alive) in prev_turrets_alive.into_iter().enumerate() {
+            if was_alive
+                && self
+                    .world
+                    .capital_ships
+                    .get(ci)
+                    .is_some_and(|c| !c.turrets_alive())
+            {
+                self.control_alert_text = if ci == 0 {
+                    "VCS RESOLUTE TURRETS OFFLINE"
+                } else {
+                    "IDS SOVEREIGN TURRETS OFFLINE"
+                };
+                self.control_alert_timer = 4.0;
             }
         }
         self.sync_class_mastery(prev_score, &mut sounds);
@@ -2603,6 +2646,17 @@ impl Simulation {
 
             // Distance-gated procedural interior corridors, cover, doorway beacons & subsystem cores
             emit_cruiser_interior_instances(
+                ship,
+                self.time,
+                &eye,
+                &mut snap.opaque,
+                &mut snap.additive,
+                &mut snap.lights,
+                &mut light_scores,
+            );
+
+            // Distance-gated 10-turret hull-mounted exterior auto-turret defense network (PRD 037)
+            emit_cruiser_turret_instances(
                 ship,
                 self.time,
                 &eye,
@@ -4538,6 +4592,213 @@ fn step_cruiser_marines(
 }
 
 /// Emits procedural Capital Cruiser interior corridors, cover barriers, doorway frame beacons,
+/// Emits distance-gated (`< 1800 m`) procedural 3D hull-mounted exterior auto-turrets for a
+/// Capital Cruiser (PRD 037): armored pedestal, rotating twin-barrel turret housing oriented
+/// along live `aim_dir`, glowing barrel tips, muzzle flash flares, offline droop, and charred wreckage.
+#[inline(never)]
+fn emit_cruiser_turret_instances(
+    ship: &crate::world::CapitalShip,
+    time: f32,
+    eye: &Vec3,
+    opaque: &mut Vec<RenderInstance>,
+    additive: &mut Vec<RenderInstance>,
+    lights: &mut Vec<PointLight>,
+    light_scores: &mut [f32; 32],
+) {
+    if ship.position.distance_squared(*eye) > 1800.0 * 1800.0 {
+        return;
+    }
+    const MAT_ARMOR: [f32; 4] = [0.68, 0.36, 0.0, 2.0];
+    const MAT_BARREL: [f32; 4] = [0.82, 0.28, 0.0, 2.0];
+    const MAT_CHARRED: [f32; 4] = [0.22, 0.85, 0.0, 0.0];
+    const CHARRED_COL: [f32; 4] = [0.14, 0.13, 0.14, 1.0];
+    const BARREL_COL: [f32; 4] = [0.24, 0.27, 0.32, 1.0];
+    const OFFLINE_COL: [f32; 4] = [0.20, 0.22, 0.26, 1.0];
+
+    let powered = ship.turrets_powered();
+    let fc = ship.faction.color();
+    let ped_tint = if ship.faction == Faction::Vanguard {
+        [0.24, 0.28, 0.34, 1.0]
+    } else {
+        [0.20, 0.21, 0.25, 1.0]
+    };
+    let hull_tint = if ship.faction == Faction::Vanguard {
+        [0.58, 0.66, 0.76, 1.0]
+    } else {
+        [0.48, 0.44, 0.48, 1.0]
+    };
+    let cyl_align = Quat::from_rotation_x(-FRAC_PI_2);
+
+    for ti in 0..EXTERIOR_TURRET_COUNT {
+        let t = &ship.turrets[ti];
+        let base_pos = ship.turret_world_pos(ti);
+        let normal = ship.turret_world_normal(ti);
+        let base_rot = Quat::from_rotation_arc(Vec3::Y, normal);
+        let is_heavy = t.kind == ExteriorTurretKind::HeavyTurbolaser;
+
+        let (ped_d, ped_h, piv_h, body_sz, bar_d, bar_len, bar_sep, tip_d, flash_r) = if is_heavy {
+            (
+                10.2f32,
+                3.2f32,
+                3.3f32,
+                [6.6f32, 3.6, 7.8],
+                1.28f32,
+                9.2f32,
+                1.75f32,
+                1.52f32,
+                3.2f32,
+            )
+        } else {
+            (6.8, 2.4, 2.35, [4.5, 2.5, 5.2], 0.82, 6.2, 1.02, 1.02, 2.0)
+        };
+
+        let ped_pos = base_pos + normal * (ped_h * 0.28);
+        let ped_col = if t.destroyed { CHARRED_COL } else { ped_tint };
+        let ped_mat = if t.destroyed { MAT_CHARRED } else { MAT_ARMOR };
+        push_inst(
+            opaque,
+            MeshId::Cylinder,
+            &ped_pos,
+            &base_rot,
+            &[ped_d, ped_h, ped_d],
+            &ped_col,
+            &ped_mat,
+            false,
+        );
+
+        if t.destroyed {
+            let stump_p = base_pos + normal * (piv_h * 0.65);
+            push_inst(
+                opaque,
+                MeshId::Cube,
+                &stump_p,
+                &base_rot,
+                &[body_sz[0] * 0.72, body_sz[1] * 0.55, body_sz[2] * 0.68],
+                &CHARRED_COL,
+                &MAT_CHARRED,
+                false,
+            );
+            if (time * 5.2 + ti as f32 * 1.3).sin() > 0.15 {
+                let ember = [1.0, 0.34, 0.10, 0.85];
+                let em = [0.0, 1.0, 2.6, 3.0];
+                let ep = base_pos + normal * (piv_h * 0.95);
+                let er = if is_heavy { 1.4 } else { 1.0 };
+                push_inst(
+                    additive,
+                    MeshId::ExplosionSphere,
+                    &ep,
+                    &base_rot,
+                    &[er, er, er],
+                    &ember,
+                    &em,
+                    false,
+                );
+            }
+            continue;
+        }
+
+        let aim = t.aim_dir.normalize_or_zero();
+        let aim_rot = Quat::looking_to(aim, normal);
+        let barrel_rot = aim_rot * cyl_align;
+        let right = aim_rot.right();
+        let pivot = base_pos + normal * piv_h;
+
+        let hf = clamp(t.hit_flash * 3.0, 0.0, 1.0);
+        let body_col = if !powered {
+            OFFLINE_COL
+        } else {
+            [
+                lerp(hull_tint[0], 1.0, hf),
+                lerp(hull_tint[1], 1.0, hf),
+                lerp(hull_tint[2], 1.0, hf),
+                1.0,
+            ]
+        };
+        let body_mat = [0.68, 0.34, hf * 2.5, 2.0];
+        push_inst(
+            opaque,
+            MeshId::Cube,
+            &pivot,
+            &aim_rot,
+            &body_sz,
+            &body_col,
+            &body_mat,
+            false,
+        );
+
+        let bar_fwd = body_sz[2] * 0.25 + bar_len * 0.5;
+        let tip_fwd = bar_fwd + bar_len * 0.48;
+        let tip_col = if powered {
+            [fc[0], fc[1], fc[2], 1.0]
+        } else {
+            OFFLINE_COL
+        };
+        let tip_mat = if powered {
+            let em = 1.65 + t.muzzle_flash * 8.0;
+            [0.35, 0.25, em, 3.0]
+        } else {
+            MAT_BARREL
+        };
+
+        for &side in &[-bar_sep, bar_sep] {
+            let b_center = pivot + right * side + aim * bar_fwd;
+            push_inst(
+                opaque,
+                MeshId::Cylinder,
+                &b_center,
+                &barrel_rot,
+                &[bar_d, bar_len, bar_d],
+                &BARREL_COL,
+                &MAT_BARREL,
+                false,
+            );
+            let tip_pos = pivot + right * side + aim * tip_fwd;
+            push_inst(
+                opaque,
+                MeshId::Cylinder,
+                &tip_pos,
+                &barrel_rot,
+                &[tip_d, 0.95, tip_d],
+                &tip_col,
+                &tip_mat,
+                false,
+            );
+        }
+
+        if powered && t.muzzle_flash > 0.0 {
+            let flash_p = pivot + aim * (tip_fwd + 1.1);
+            let f_scale = flash_r * clamp(t.muzzle_flash * 6.5, 0.45, 1.25);
+            let f_col = [
+                lerp(fc[0], 1.0, 0.55),
+                lerp(fc[1], 1.0, 0.55),
+                lerp(fc[2], 1.0, 0.55),
+                0.92,
+            ];
+            let f_mat = [0.0, 1.0, 4.2, 3.0];
+            push_inst(
+                additive,
+                MeshId::ExplosionSphere,
+                &flash_p,
+                &aim_rot,
+                &[f_scale, f_scale, f_scale],
+                &f_col,
+                &f_mat,
+                false,
+            );
+            push_light(
+                lights,
+                light_scores,
+                eye,
+                &flash_p,
+                if is_heavy { 52.0 } else { 34.0 },
+                &f_col,
+                if is_heavy { 3.6 } else { 2.2 },
+                1.2,
+            );
+        }
+    }
+}
+
 /// overhead lighting, and 4 distinct pulsing Internal Subsystem Cores when near the ship (`< 320m`).
 /// Uses zero new Metal shaders/pipelines and zero heap allocations!
 #[inline(never)]
@@ -16014,6 +16275,793 @@ mod tests {
             ] {
                 renderer.render_to_png(snap, &dir_path.join(name)).unwrap();
             }
+        }
+    }
+
+    #[test]
+    fn prd037_exterior_turrets_placement_specs_and_hangar_clearance() {
+        let mut sim = Simulation::new(42);
+        sim.game_phase = GamePhase::Playing;
+        assert_eq!(sim.world.capital_ships.len(), 2);
+
+        for ship in &sim.world.capital_ships {
+            assert_eq!(ship.turrets.len(), EXTERIOR_TURRET_COUNT);
+            assert!(ship.turrets_powered());
+            assert_eq!(ship.living_turret_count(), EXTERIOR_TURRET_COUNT);
+
+            let mut heavy_n = 0usize;
+            let mut pd_n = 0usize;
+            for (ti, t) in ship.turrets.iter().enumerate() {
+                assert!(t.local_pos.is_finite());
+                assert!(t.local_normal.is_finite());
+                assert!(
+                    (t.local_normal.length() - 1.0).abs() < 1e-4,
+                    "turret {ti} local_normal must be unit length"
+                );
+                assert!(
+                    (t.aim_dir.length() - 1.0).abs() < 1e-4,
+                    "turret {ti} aim_dir must be unit length"
+                );
+                assert!(!t.destroyed);
+                match t.kind {
+                    ExteriorTurretKind::HeavyTurbolaser => {
+                        heavy_n += 1;
+                        assert_eq!(t.max_health, 240.0);
+                        assert_eq!(t.kind.range(), 980.0);
+                        assert_eq!(t.kind.bolt_speed(), 440.0);
+                    }
+                    ExteriorTurretKind::PointDefense => {
+                        pd_n += 1;
+                        assert_eq!(t.max_health, 180.0);
+                        assert_eq!(t.kind.range(), 560.0);
+                        assert_eq!(t.kind.bolt_speed(), 560.0);
+                    }
+                }
+                // Strict zero-obstruction of the open Hangar Bay launch corridor
+                let lp = t.local_pos;
+                let blocks_hangar_corridor = lp.x >= -43.0
+                    && lp.x <= 43.0
+                    && lp.y >= -15.5
+                    && lp.y <= 8.0
+                    && lp.z >= -15.0
+                    && lp.z <= 59.0;
+                assert!(
+                    !blocks_hangar_corridor,
+                    "{} turret {ti} at {lp:?} obstructs open Hangar Bay launch corridor",
+                    ship.name
+                );
+                let wp = ship.turret_world_pos(ti);
+                assert!(
+                    !ship.is_in_hangar(wp),
+                    "{} turret {ti} must not sit inside hangar bay volume",
+                    ship.name
+                );
+            }
+            assert_eq!(heavy_n, 6, "{} must have 6 Heavy Turbolasers", ship.name);
+            assert_eq!(pd_n, 4, "{} must have 4 Point-Defense turrets", ship.name);
+        }
+
+        // Verify distance-gated 3D turret rendering (< 1800m emits instances, > 1800m culls)
+        let sov = sim.world.capital_ships[1].clone();
+        let near_eye = sov.local_to_world(Vec3::new(0.0, 120.0, -40.0));
+        let far_eye = sov.position + Vec3::new(0.0, 2200.0, 0.0);
+        let (mut opq, mut add, mut lts, mut sc) =
+            (Vec::new(), Vec::new(), Vec::new(), [0.0f32; 32]);
+        emit_cruiser_turret_instances(&sov, 1.0, &near_eye, &mut opq, &mut add, &mut lts, &mut sc);
+        // 10 turrets x (1 pedestal + 1 housing + 2 barrels + 2 barrel tips) = 60 opaque instances
+        assert_eq!(
+            opq.len(),
+            60,
+            "expected 60 opaque turret instances near ship"
+        );
+
+        opq.clear();
+        emit_cruiser_turret_instances(&sov, 1.0, &far_eye, &mut opq, &mut add, &mut lts, &mut sc);
+        assert!(opq.is_empty(), "turrets must cull beyond 1800m");
+    }
+
+    #[test]
+    fn prd037_hovering_starfighter_takes_heavy_damage_from_exterior_turrets() {
+        let mut sim = Simulation::new(701);
+        sim.game_phase = GamePhase::Playing;
+
+        // Isolate player Starfighter hovering 250m above IDS SOVEREIGN dorsal hull
+        for f in &mut sim.world.starfighters {
+            f.alive = false;
+            f.respawn_timer = 999.0;
+        }
+        for c in &mut sim.world.capital_ships {
+            c.broadside_cooldown = 999.0;
+            c.flak_cooldown = 999.0;
+        }
+        let ship_idx = 0usize;
+        let sov = sim.world.capital_ships[1].clone();
+        let hover_pos = sov.local_to_world(Vec3::new(0.0, 250.0, 10.0));
+        {
+            let s = &mut sim.world.starfighters[ship_idx];
+            s.alive = true;
+            s.faction = Faction::Vanguard;
+            s.pilot = PilotKind::Player;
+            s.position = hover_pos;
+            s.velocity = Vec3::ZERO;
+            s.speed = 0.0;
+            s.throttle = 0.0;
+            s.health = s.max_health;
+            s.shield = s.max_shield;
+            sim.world.player_mut().in_ship_id = Some(s.id);
+        }
+        sim.world.projectiles.clear();
+        for t in &mut sim.world.capital_ships[1].turrets {
+            t.cooldown = 0.05;
+        }
+
+        let start_vit =
+            sim.world.starfighters[ship_idx].health + sim.world.starfighters[ship_idx].shield;
+        let idle = InputState::default();
+        let mut total_turret_shots = 0usize;
+        let mut saw_flash = false;
+        let mut saw_turret_audio = false;
+
+        for _ in 0..240 {
+            // Keep fighter strictly hovering at 250m dorsal
+            if sim.world.starfighters[ship_idx].alive {
+                let s = &mut sim.world.starfighters[ship_idx];
+                s.position = hover_pos;
+                s.velocity = Vec3::ZERO;
+                s.speed = 0.0;
+                s.throttle = 0.0;
+            }
+            let prev_p = sim.world.projectiles.len();
+            let (cues, _) = sim.step(1.0 / 60.0, &idle);
+            if sim.world.projectiles.len() > prev_p {
+                total_turret_shots += sim.world.projectiles.len() - prev_p;
+            }
+            if sim.world.capital_ships[1]
+                .turrets
+                .iter()
+                .any(|t| t.muzzle_flash > 0.0)
+            {
+                saw_flash = true;
+            }
+            if cues
+                .iter()
+                .any(|c| matches!(c.event, SoundEvent::HeavyFire | SoundEvent::BlasterFire))
+            {
+                saw_turret_audio = true;
+            }
+        }
+
+        let end_vit = if sim.world.starfighters[ship_idx].alive {
+            sim.world.starfighters[ship_idx].health + sim.world.starfighters[ship_idx].shield
+        } else {
+            0.0
+        };
+        let damage_taken = start_vit - end_vit;
+        assert!(
+            total_turret_shots >= 8,
+            "expected sustained exterior turret salvos, got {total_turret_shots}"
+        );
+        assert!(
+            saw_flash,
+            "firing exterior turrets must trigger muzzle_flash"
+        );
+        assert!(
+            saw_turret_audio,
+            "firing exterior turrets must emit spatial audio"
+        );
+        assert!(
+            damage_taken >= 100.0,
+            "hovering 250m off IDS SOVEREIGN dorsal hull for 4s must deal heavy damage, got {damage_taken:.1}"
+        );
+
+        // Verify Hangar Bay safety: fighter tucked inside hangar is NEVER fired on by exterior turrets
+        let mut sim_h = Simulation::new(702);
+        sim_h.game_phase = GamePhase::Playing;
+        for f in &mut sim_h.world.starfighters {
+            f.alive = false;
+            f.respawn_timer = 999.0;
+        }
+        for c in &mut sim_h.world.capital_ships {
+            c.broadside_cooldown = 999.0;
+            c.flak_cooldown = 999.0;
+        }
+        let h_pos = sim_h.world.capital_ships[1].hangar_center_world();
+        {
+            let s = &mut sim_h.world.starfighters[0];
+            s.alive = true;
+            s.faction = Faction::Vanguard;
+            s.pilot = PilotKind::Player;
+            s.position = h_pos;
+            s.velocity = Vec3::ZERO;
+            s.speed = 0.0;
+            sim_h.world.player_mut().in_ship_id = Some(s.id);
+        }
+        for t in &mut sim_h.world.capital_ships[1].turrets {
+            t.cooldown = 0.0;
+        }
+        sim_h.world.projectiles.clear();
+        for _ in 0..90 {
+            sim_h.world.starfighters[0].position = h_pos;
+            sim_h.world.starfighters[0].velocity = Vec3::ZERO;
+            sim_h.step(1.0 / 60.0, &idle);
+        }
+        assert!(
+            sim_h.world.projectiles.is_empty(),
+            "exterior turrets must NEVER fire at fighters sheltered inside hangar bay"
+        );
+    }
+
+    #[test]
+    fn prd037_evasive_barrel_rolling_starfighter_dodges_turret_salvos() {
+        // 1. Analytical spread scaling: hovering << high-speed lateral / boosting / barrel-rolling
+        let hover_h = combat::turret_spread_rad(
+            ExteriorTurretKind::HeavyTurbolaser,
+            40.0,
+            0.05,
+            false,
+            false,
+        );
+        let boost_h = combat::turret_spread_rad(
+            ExteriorTurretKind::HeavyTurbolaser,
+            340.0,
+            0.60,
+            false,
+            true,
+        );
+        let roll_h =
+            combat::turret_spread_rad(ExteriorTurretKind::HeavyTurbolaser, 240.0, 0.45, true, true);
+        assert!(hover_h <= 0.016, "hover spread must be tight ({hover_h})");
+        assert!(
+            (0.055..=0.085).contains(&boost_h),
+            "boost evade spread must widen ({boost_h})"
+        );
+        assert!(
+            (0.075..=0.090).contains(&roll_h) && roll_h > hover_h * 4.5,
+            "barrel-roll spread must be >4.5x hover spread ({roll_h} vs {hover_h})"
+        );
+
+        // 2. Paired live simulation: hovering fighter vs fast evasive barrel-rolling fighter
+        let run_trial = |evasive: bool| -> f32 {
+            let mut sim = Simulation::new(709);
+            sim.game_phase = GamePhase::Playing;
+            for f in &mut sim.world.starfighters {
+                f.alive = false;
+                f.respawn_timer = 999.0;
+            }
+            for c in &mut sim.world.capital_ships {
+                c.broadside_cooldown = 999.0;
+                c.flak_cooldown = 999.0;
+            }
+            let sov = sim.world.capital_ships[1].clone();
+            {
+                let s = &mut sim.world.starfighters[0];
+                s.alive = true;
+                s.faction = Faction::Vanguard;
+                s.pilot = PilotKind::Player;
+                s.max_health = 2000.0;
+                s.health = 2000.0;
+                s.max_shield = 500.0;
+                s.shield = 500.0;
+                sim.world.player_mut().in_ship_id = Some(s.id);
+            }
+            for t in &mut sim.world.capital_ships[1].turrets {
+                t.cooldown = 0.05;
+            }
+            sim.world.projectiles.clear();
+
+            let idle = InputState::default();
+            let mut total_dmg = 0.0f32;
+            for step in 0..240 {
+                let t_sec = (step as f32) / 60.0;
+                let (pos, vel, spd) = if evasive {
+                    // High-speed evasive barrel-rolling corkscrew weave at ~260m dorsal
+                    let angle = t_sec * 1.35;
+                    let radius = 190.0;
+                    let lx = radius * angle.cos();
+                    let lz = 10.0 + radius * angle.sin();
+                    let ly = 215.0 + 38.0 * (t_sec * 4.8).sin();
+                    let vx = -radius * 1.35 * angle.sin();
+                    let vz = radius * 1.35 * angle.cos();
+                    let vy = 38.0 * 4.8 * (t_sec * 4.8).cos();
+                    (
+                        sov.local_to_world(Vec3::new(lx, ly, lz)),
+                        sov.rotation.mul_vec3(Vec3::new(vx, vy, vz)),
+                        310.0,
+                    )
+                } else {
+                    (
+                        sov.local_to_world(Vec3::new(0.0, 250.0, 10.0)),
+                        Vec3::ZERO,
+                        0.0,
+                    )
+                };
+                {
+                    let s = &mut sim.world.starfighters[0];
+                    s.position = pos;
+                    s.velocity = vel;
+                    s.speed = spd;
+                    s.boosting = evasive;
+                    s.dodge_roll_timer = if evasive { 0.45 } else { 0.0 };
+                    s.shield_regen_delay = 99.0;
+                }
+                let vit_before =
+                    sim.world.starfighters[0].health + sim.world.starfighters[0].shield;
+                sim.step(1.0 / 60.0, &idle);
+                let vit_after = sim.world.starfighters[0].health + sim.world.starfighters[0].shield;
+                total_dmg += (vit_before - vit_after).max(0.0);
+            }
+            total_dmg
+        };
+
+        let hover_dmg = run_trial(false);
+        let evade_dmg = run_trial(true);
+        assert!(
+            hover_dmg >= 120.0,
+            "hovering fighter must suffer heavy damage ({hover_dmg:.1})"
+        );
+        assert!(
+            evade_dmg < hover_dmg * 0.55,
+            "fast barrel-rolling fighter ({evade_dmg:.1}) must take much less damage than hovering fighter ({hover_dmg:.1})"
+        );
+    }
+
+    #[test]
+    fn prd037_manual_x_lock_auto_turret_destruction_and_scoring() {
+        let mut sim = Simulation::new(715);
+        sim.game_phase = GamePhase::Playing;
+        for f in &mut sim.world.starfighters {
+            f.alive = false;
+            f.respawn_timer = 999.0;
+        }
+        for c in &mut sim.world.capital_ships {
+            c.broadside_cooldown = 999.0;
+            c.flak_cooldown = 999.0;
+        }
+        // Position player fighter directly facing IDS SOVEREIGN Dorsal Fore Battery (turret 0)
+        let ti = 0usize;
+        let t_pos = sim.world.capital_ships[1].turret_world_pos(ti)
+            + sim.world.capital_ships[1].turret_world_normal(ti) * 1.6;
+        let ship_pos = t_pos + Vec3::new(0.0, 95.0, -140.0);
+        let aim_dir = (t_pos - ship_pos).normalize();
+        let yaw = (-aim_dir.x).atan2(-aim_dir.z);
+        let pitch = aim_dir.y.asin();
+        {
+            let s = &mut sim.world.starfighters[0];
+            s.alive = true;
+            s.faction = Faction::Vanguard;
+            s.pilot = PilotKind::Player;
+            s.position = ship_pos;
+            s.velocity = Vec3::ZERO;
+            s.speed = 0.0;
+            s.yaw = yaw;
+            s.pitch = pitch;
+            s.roll = 0.0;
+            s.rotation = Quat::from_euler_yxz(yaw, pitch, 0.0);
+            sim.world.player_mut().in_ship_id = Some(s.id);
+        }
+        // Keep cruiser turrets from firing during lock verification
+        for t in &mut sim.world.capital_ships[1].turrets {
+            t.cooldown = 99.0;
+        }
+
+        // 1. Press [X] -> acquires LockTarget::CruiserTurret(1, 0)
+        let mut press_x = InputState::default();
+        press_x.set_key(Key::X, true);
+        sim.step(1.0 / 60.0, &press_x);
+        assert_eq!(
+            sim.active_locked_target(),
+            Some(LockTarget::CruiserTurret(1, ti)),
+            "pressing [X] aimed at dorsal exterior turret must lock CruiserTurret(1, 0)"
+        );
+
+        // 2. Hold boresight to build full lock -> HUD telemetry shows AUTO-TURRET & missile homes!
+        let idle = InputState::default();
+        for _ in 0..60 {
+            let s = &mut sim.world.starfighters[0];
+            s.position = ship_pos;
+            s.velocity = Vec3::ZERO;
+            s.yaw = yaw;
+            s.pitch = pitch;
+            s.rotation = Quat::from_euler_yxz(yaw, pitch, 0.0);
+            sim.step(1.0 / 60.0, &idle);
+        }
+        assert!(sim.active_lock_progress() >= 1.0);
+        let snap = sim.build_snapshot(&TelemetrySnapshot::default(), 16.0 / 9.0);
+        let t_info = snap
+            .hud
+            .target_info
+            .expect("locked turret must populate target_info");
+        assert_eq!(t_info.name, "AUTO-TURRET");
+        assert_eq!(t_info.faction, Faction::Dominion);
+        assert!(t_info.is_subsystem);
+
+        // Fire locked missile [Q] -> homing_target must be CruiserTurret(1, 0)!
+        let mut fire_q = InputState::default();
+        fire_q.set_key(Key::Q, true);
+        sim.world.projectiles.clear();
+        sim.step(1.0 / 60.0, &fire_q);
+        let msl = sim
+            .world
+            .projectiles
+            .iter()
+            .find(|p| p.kind == ProjectileKind::Missile)
+            .expect("missile should spawn");
+        assert_eq!(msl.homing_target, Some(LockTarget::CruiserTurret(1, ti)));
+
+        // 3. Direct damage strips turret even while IDS SOVEREIGN shields are full (800.0)!
+        sim.world.capital_ships[1].shield = crate::world::CAPITAL_SHIELD_MAX;
+        sim.world.projectiles.clear();
+        let score_before = sim.player_score;
+        for _ in 0..8 {
+            if sim.world.capital_ships[1].turrets[ti].destroyed {
+                break;
+            }
+            sim.world.projectiles.push(Projectile {
+                position: t_pos - aim_dir * 4.0,
+                origin: ship_pos,
+                velocity: aim_dir * 640.0,
+                faction: Faction::Vanguard,
+                kind: ProjectileKind::FighterLaser,
+                owner_is_player: true,
+                damage: 34.0,
+                splash_radius: 0.0,
+                ttl: 1.0,
+                max_ttl: 1.0,
+                scale: Vec3::ONE,
+                color: [0.24, 0.90, 1.0, 1.0],
+                homing_target: None,
+            });
+            sim.step(1.0 / 60.0, &idle);
+        }
+        assert!(
+            sim.world.capital_ships[1].turrets[ti].destroyed,
+            "sustained player laser hits must destroy exterior turret directly"
+        );
+        assert_eq!(
+            sim.player_score - score_before,
+            75,
+            "destroying an exterior auto-turret must award +75 score"
+        );
+        assert!(
+            sim.score_popups
+                .iter()
+                .any(|p| p.text == "AUTO-TURRET DESTROYED" && p.points == 75),
+            "must emit +75 AUTO-TURRET DESTROYED popup"
+        );
+
+        // 4. Destroyed turret NEVER fires again even with a target hovering directly overhead!
+        for (i, t) in sim.world.capital_ships[1].turrets.iter_mut().enumerate() {
+            if i != ti {
+                t.destroyed = true;
+            }
+            t.cooldown = 0.0;
+        }
+        assert!(sim.world.capital_ships[1].turrets[ti].destroyed);
+        sim.world.projectiles.clear();
+        for _ in 0..90 {
+            sim.world.starfighters[0].position = t_pos + Vec3::new(0.0, 180.0, 0.0);
+            sim.world.starfighters[0].velocity = Vec3::ZERO;
+            sim.step(1.0 / 60.0, &idle);
+        }
+        assert!(
+            sim.world.projectiles.is_empty(),
+            "destroyed exterior turret must never fire again"
+        );
+    }
+
+    #[test]
+    fn prd037_turret_mainframe_sabotage_powers_down_and_engineer_repair_restores() {
+        let idle = InputState::default();
+
+        // Part A: Internal TURRET CORE sabotage on IDS SOVEREIGN powers down ALL 10 exterior turrets
+        let mut sim = Simulation::new(721);
+        sim.game_phase = GamePhase::Playing;
+        for f in &mut sim.world.starfighters {
+            f.alive = false;
+            f.respawn_timer = 999.0;
+        }
+        for t in sim.world.troopers.iter_mut().skip(1) {
+            t.alive = false;
+            t.respawn_timer = 999.0;
+        }
+        for c in &mut sim.world.capital_ships {
+            c.broadside_cooldown = 999.0;
+            c.flak_cooldown = 999.0;
+        }
+        // Drop IDS SOVEREIGN TURRET CORE (subsystems[3]) HP low, then destroy via internal boarding shot
+        sim.world.capital_ships[1].subsystems[3].health = 25.0;
+        let core_pos = sim.world.capital_ships[1].internal_subsystem_world_pos_idx(3);
+        let shooter_pos = sim.world.capital_ships[1].local_to_world(Vec3::new(16.0, -14.2, -55.0));
+        {
+            let p = sim.world.player_mut();
+            p.position = shooter_pos;
+            p.on_cruiser_hangar = Some(1);
+        }
+        let shot_dir = (core_pos - (shooter_pos + Vec3::new(0.0, 1.3, 0.0))).normalize();
+        sim.world.projectiles.clear();
+        sim.world.projectiles.push(Projectile {
+            position: core_pos - shot_dir * 3.0,
+            origin: shooter_pos,
+            velocity: shot_dir * 180.0,
+            faction: Faction::Vanguard,
+            kind: ProjectileKind::InfantryBlaster,
+            owner_is_player: true,
+            damage: 40.0,
+            splash_radius: 0.0,
+            ttl: 1.0,
+            max_ttl: 1.0,
+            scale: Vec3::splat(0.3),
+            color: [0.3, 0.9, 1.0, 1.0],
+            homing_target: None,
+        });
+        sim.step(1.0 / 60.0, &idle);
+
+        assert!(sim.world.capital_ships[1].subsystems[3].destroyed);
+        assert!(!sim.world.capital_ships[1].turrets_powered());
+        assert_eq!(sim.control_alert_text, "IDS SOVEREIGN TURRETS OFFLINE");
+        let snap = sim.build_snapshot(&TelemetrySnapshot::default(), 16.0 / 9.0);
+        assert!(
+            snap.hud
+                .combat_alerts
+                .iter()
+                .any(|a| a.text == "IDS SOVEREIGN TURRETS OFFLINE"),
+            "CombatAlert must display IDS SOVEREIGN TURRETS OFFLINE"
+        );
+
+        // Hover enemy Vanguard fighter 220m off IDS SOVEREIGN dorsal hull -> ZERO turret shots!
+        let hover_pos = sim.world.capital_ships[1].local_to_world(Vec3::new(0.0, 220.0, 10.0));
+        {
+            let s = &mut sim.world.starfighters[0];
+            s.alive = true;
+            s.faction = Faction::Vanguard;
+            s.pilot = PilotKind::Ai;
+            s.position = hover_pos;
+            s.velocity = Vec3::ZERO;
+            s.speed = 0.0;
+        }
+        for t in &mut sim.world.capital_ships[1].turrets {
+            t.cooldown = 0.0;
+        }
+        sim.world.projectiles.clear();
+        for _ in 0..120 {
+            sim.world.starfighters[0].position = hover_pos;
+            sim.world.starfighters[0].velocity = Vec3::ZERO;
+            sim.world.starfighters[0].fire_cooldown = 99.0;
+            sim.step(1.0 / 60.0, &idle);
+        }
+        assert!(
+            sim.world.projectiles.is_empty(),
+            "destroying TURRET CORE must power down ALL 10 exterior turrets (zero shots fired!)"
+        );
+
+        // Part B: Friendly Engineer repair on VCS RESOLUTE TURRET CORE revives surviving turrets!
+        let mut sim_r = Simulation::new(722);
+        sim_r.game_phase = GamePhase::Playing;
+        for f in &mut sim_r.world.starfighters {
+            f.alive = false;
+            f.respawn_timer = 999.0;
+        }
+        for t in sim_r.world.troopers.iter_mut().skip(1) {
+            t.alive = false;
+            t.respawn_timer = 999.0;
+        }
+        for c in &mut sim_r.world.capital_ships {
+            c.broadside_cooldown = 999.0;
+            c.flak_cooldown = 999.0;
+        }
+        // Knock out VCS RESOLUTE TURRET CORE + individually destroy 2 exterior turrets
+        sim_r.world.capital_ships[0].subsystems[3].destroyed = true;
+        sim_r.world.capital_ships[0].subsystems[3].health = 0.0;
+        sim_r.world.capital_ships[0].turrets[0].destroyed = true;
+        sim_r.world.capital_ships[0].turrets[1].destroyed = true;
+        assert!(!sim_r.world.capital_ships[0].turrets_powered());
+
+        // Position friendly Engineer next to VCS RESOLUTE TURRET CORE and trigger Repair Burst [Q]
+        sim_r.try_select_class(InfantryClass::Engineer, true);
+        let res_core_near =
+            sim_r.world.capital_ships[0].local_to_world(Vec3::new(19.0, -15.5, -55.0));
+        {
+            let p = sim_r.world.player_mut();
+            p.position = res_core_near;
+            p.on_cruiser_hangar = Some(0);
+            p.secondary_cooldown = 0.0;
+            p.ammo = MAX_SECONDARY_AMMO;
+        }
+        let mut repair_q = InputState::default();
+        repair_q.set_key(Key::Q, true);
+        sim_r.step(1.0 / 60.0, &repair_q);
+
+        assert!(
+            sim_r.world.capital_ships[0].turrets_powered(),
+            "Engineer repair on TURRET CORE must bring VCS RESOLUTE exterior turrets back online"
+        );
+        assert!(
+            sim_r.world.capital_ships[0].turrets[0].destroyed
+                && sim_r.world.capital_ships[0].turrets[1].destroyed,
+            "individually destroyed turrets stay wrecked while surviving turrets resume defense"
+        );
+
+        // Place hostile Dominion fighter 220m off VCS RESOLUTE dorsal hull -> surviving turrets fire!
+        let dom_hover = sim_r.world.capital_ships[0].local_to_world(Vec3::new(0.0, 220.0, 40.0));
+        let dom_fi = sim_r
+            .world
+            .starfighters
+            .iter()
+            .position(|f| f.faction == Faction::Dominion)
+            .expect("expected Dominion starfighter");
+        {
+            let f = &mut sim_r.world.starfighters[dom_fi];
+            f.alive = true;
+            f.pilot = PilotKind::Ai;
+            f.position = dom_hover;
+            f.velocity = Vec3::ZERO;
+            f.speed = 0.0;
+        }
+        for t in &mut sim_r.world.capital_ships[0].turrets {
+            t.cooldown = 0.05;
+        }
+        sim_r.world.projectiles.clear();
+        let mut resumed_shots = 0usize;
+        for _ in 0..90 {
+            let f = &mut sim_r.world.starfighters[dom_fi];
+            f.position = dom_hover;
+            f.velocity = Vec3::ZERO;
+            f.fire_cooldown = 99.0;
+            let prev = sim_r.world.projectiles.len();
+            sim_r.step(1.0 / 60.0, &idle);
+            if sim_r.world.projectiles.len() > prev {
+                resumed_shots += sim_r.world.projectiles.len() - prev;
+            }
+        }
+        assert!(
+            resumed_shots >= 2,
+            "surviving exterior turrets must immediately resume firing after TURRET CORE repair, got {resumed_shots}"
+        );
+    }
+
+    #[test]
+    fn prd037_visual_qa_gauntlet_and_turret_lock_capture() {
+        let out_dir = std::env::var("PRD037_CAPTURE_DIR").ok();
+        let tel = TelemetrySnapshot::default();
+        let idle = InputState::default();
+
+        let mut sim = Simulation::new(42);
+        sim.game_phase = GamePhase::Playing;
+        for f in &mut sim.world.starfighters {
+            f.alive = false;
+            f.respawn_timer = 999.0;
+        }
+        for c in &mut sim.world.capital_ships {
+            c.broadside_cooldown = 999.0;
+            c.flak_cooldown = 999.0;
+        }
+
+        // Stage Shot 1: Vanguard Starfighter banking over IDS SOVEREIGN amidst live exterior turbolaser salvos
+        let sov = sim.world.capital_ships[1].clone();
+        let ship_pos = sov.local_to_world(Vec3::new(92.0, 96.0, -34.0));
+        let target_turret_idx = 1usize; // Dorsal Mid-Aft Heavy Turbolaser
+        let target_turret_pos = sov.turret_world_pos(target_turret_idx)
+            + sov.turret_world_normal(target_turret_idx) * 1.8;
+        let aim = (target_turret_pos - ship_pos).normalize();
+        let yaw = (-aim.x).atan2(-aim.z);
+        let pitch = aim.y.asin();
+        let bank = -0.32;
+        {
+            let s = &mut sim.world.starfighters[0];
+            s.alive = true;
+            s.faction = Faction::Vanguard;
+            s.chassis_faction = Faction::Vanguard;
+            s.pilot = PilotKind::Player;
+            s.position = ship_pos;
+            s.velocity = aim * 210.0;
+            s.speed = 210.0;
+            s.throttle = 0.92;
+            s.boost = 0.72;
+            s.boosting = true;
+            s.yaw = yaw;
+            s.pitch = pitch;
+            s.roll = bank;
+            s.visual_bank = bank;
+            s.rotation = Quat::from_euler_yxz(yaw, pitch, bank);
+            s.locked_target = Some(LockTarget::CruiserTurret(1, target_turret_idx));
+            s.missile_lock = 1.0;
+            sim.world.player_mut().in_ship_id = Some(s.id);
+        }
+
+        // Point dorsal & starboard turrets toward the attacking Starfighter with live muzzle flashes + incoming salvos!
+        for ti in [0usize, 1, 3, 6, 7, 9] {
+            let tp = sim.world.capital_ships[1].turret_world_pos(ti);
+            let tn = sim.world.capital_ships[1].turret_world_normal(ti);
+            let dir = (ship_pos - tp).normalize();
+            let t = &mut sim.world.capital_ships[1].turrets[ti];
+            t.aim_dir = dir;
+            t.muzzle_flash = if ti == 1 || ti == 6 || ti == 9 {
+                0.16
+            } else {
+                0.0
+            };
+            // Spawn visible glowing crimson heavy turbolaser & point-defense flak bolts streaking past!
+            let is_heavy = t.kind == ExteriorTurretKind::HeavyTurbolaser;
+            let bolt_col = if is_heavy {
+                [1.0, 0.28, 0.16, 1.0]
+            } else {
+                [1.0, 0.45, 0.24, 1.0]
+            };
+            let bolt_scale = if is_heavy {
+                Vec3::new(3.2, 3.2, 9.0)
+            } else {
+                Vec3::new(1.15, 1.15, 3.2)
+            };
+            for frac in [0.28f32, 0.62] {
+                let bp = tp + tn * 2.5 + (ship_pos - tp) * frac + Vec3::new(6.0, 4.0, -5.0) * frac;
+                sim.world.projectiles.push(Projectile {
+                    position: bp,
+                    origin: tp,
+                    velocity: dir * t.kind.bolt_speed(),
+                    faction: Faction::Dominion,
+                    kind: if is_heavy {
+                        ProjectileKind::Turbolaser
+                    } else {
+                        ProjectileKind::FighterLaser
+                    },
+                    owner_is_player: false,
+                    damage: 28.0,
+                    splash_radius: 7.0,
+                    ttl: 2.0,
+                    max_ttl: 2.0,
+                    scale: bolt_scale,
+                    color: bolt_col,
+                    homing_target: None,
+                });
+            }
+        }
+        // Keep asteroids clear of camera sightline
+        for rock in &mut sim.world.asteroids {
+            if rock.position.distance(ship_pos) < 320.0 {
+                rock.position += Vec3::new(0.0, 450.0, 0.0);
+            }
+        }
+
+        // Sync camera spring smoothly behind fighter
+        sim.cam_rig.initialized = false;
+        let snap_lock = sim.build_snapshot(&tel, 16.0 / 9.0);
+        assert_eq!(
+            snap_lock.hud.target_info.map(|t| t.name),
+            Some("AUTO-TURRET")
+        );
+        assert!(snap_lock.hud.missile_lock >= 1.0);
+        let _ = idle;
+
+        if let Some(dir) = out_dir {
+            let dir_path = std::path::Path::new(&dir);
+            let _ = std::fs::create_dir_all(dir_path);
+            let meshes = crate::procgen::build_all_meshes(&sim.world.map);
+            let mut renderer = crate::render::Renderer::new(1920, 1080, true).unwrap();
+            renderer.upload_meshes(&meshes);
+            // 1. Locked Auto-Turret chase-cam shot showing HOSTILE // AUTO-TURRET + crimson lock diamond + salvos!
+            renderer
+                .render_to_png(&snap_lock, &dir_path.join("cruiser_turret_lock.png"))
+                .unwrap();
+
+            // 2. Dramatic gauntlet shot framing the banking Vanguard Starfighter + live dorsal turrets + flak salvos!
+            let eye = sov.local_to_world(Vec3::new(124.0, 108.0, -56.0));
+            let focus = sov.local_to_world(Vec3::new(30.0, 56.0, 32.0));
+            let cam_ov = CameraOverride {
+                eye,
+                target: focus,
+                up: Vec3::Y,
+                fov_deg: 62.0,
+                reentry_intensity: 0.0,
+                damage_flash: 0.0,
+                speed_factor: 0.55,
+            };
+            let snap_gauntlet = sim.build_snapshot_with_override(&tel, 16.0 / 9.0, Some(&cam_ov));
+            renderer
+                .render_to_png(
+                    &snap_gauntlet,
+                    &dir_path.join("cruiser_turrets_gauntlet.png"),
+                )
+                .unwrap();
         }
     }
 }
