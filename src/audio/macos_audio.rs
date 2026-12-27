@@ -1,8 +1,7 @@
 use std::ffi::c_void;
 use std::ptr;
-use std::sync::Arc;
-use std::sync::Mutex;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, TryLockError};
 
 use crate::audio::synth::{SAMPLE_RATE, SynthState};
 
@@ -81,6 +80,8 @@ unsafe extern "C" {
 pub struct AudioSharedState {
     pub synth: Mutex<SynthState>,
     pub running: AtomicBool,
+    /// Packed last rendered stereo frame (`low 32 = L bits, high 32 = R bits`) for click-free fallback.
+    last_frame: AtomicU64,
 }
 
 impl AudioSharedState {
@@ -88,6 +89,7 @@ impl AudioSharedState {
         Self {
             synth: Mutex::new(SynthState::new()),
             running: AtomicBool::new(true),
+            last_frame: AtomicU64::new(0),
         }
     }
 }
@@ -134,7 +136,6 @@ impl MacOsAudioOutput {
             )
         };
         if status != 0 || queue.is_null() {
-            // Reclaim raw Arc cleanly on failure
             unsafe {
                 drop(Arc::from_raw(user_data));
             }
@@ -178,6 +179,7 @@ impl MacOsAudioOutput {
         }
         self.shared.running.store(false, Ordering::Release);
         unsafe {
+            // Immediate stop drains queued buffers and joins any in-flight callback safely.
             AudioQueueStop(self.queue, 1);
             AudioQueueDispose(self.queue, 1);
             self.queue = ptr::null_mut();
@@ -195,8 +197,11 @@ impl Drop for MacOsAudioOutput {
     }
 }
 
+/// Renders one real-time buffer without ever blocking CoreAudio's real-time thread.
+/// If the synth mutex is momentarily contended, smoothly decays from the last stereo
+/// sample to silence (~3 ms) so there is neither thread stall nor audible click.
 fn fill_and_enqueue_buffer(shared: &AudioSharedState, aq: AudioQueueRef, buf: AudioQueueBufferRef) {
-    if buf.is_null() || aq.is_null() {
+    if buf.is_null() || aq.is_null() || !shared.running.load(Ordering::Acquire) {
         return;
     }
     unsafe {
@@ -208,13 +213,36 @@ fn fill_and_enqueue_buffer(shared: &AudioSharedState, aq: AudioQueueRef, buf: Au
             return;
         }
         let slice = core::slice::from_raw_parts_mut(data_ptr, sample_count);
-        let mut guard = shared
-            .synth
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        guard.render_block(slice);
-        drop(guard);
+        let guard_opt = match shared.synth.try_lock() {
+            Ok(g) => Some(g),
+            Err(TryLockError::Poisoned(p)) => Some(p.into_inner()),
+            Err(TryLockError::WouldBlock) => None,
+        };
+        if let Some(mut guard) = guard_opt {
+            guard.render_block(slice);
+            drop(guard);
+            if let Some(&[l, r]) = slice.as_chunks::<2>().0.last() {
+                let packed = u64::from(l.to_bits()) | (u64::from(r.to_bits()) << 32);
+                shared.last_frame.store(packed, Ordering::Relaxed);
+            }
+        } else {
+            let packed = shared.last_frame.load(Ordering::Relaxed);
+            let mut l = f32::from_bits(packed as u32);
+            let mut r = f32::from_bits((packed >> 32) as u32);
+            let (frames, _) = slice.as_chunks_mut::<2>();
+            for [dst_l, dst_r] in frames {
+                l *= 0.96;
+                r *= 0.96;
+                *dst_l = l;
+                *dst_r = r;
+            }
+            let out_packed = u64::from(l.to_bits()) | (u64::from(r.to_bits()) << 32);
+            shared.last_frame.store(out_packed, Ordering::Relaxed);
+        }
 
+        if !shared.running.load(Ordering::Acquire) {
+            return;
+        }
         (*buf).m_audio_data_byte_size = (sample_count * core::mem::size_of::<f32>()) as u32;
         AudioQueueEnqueueBuffer(aq, buf, 0, ptr::null());
     }
