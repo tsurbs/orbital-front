@@ -5,14 +5,13 @@ pub mod ships;
 pub mod structures;
 pub mod terrain;
 
+use crate::terrain_math::MapSpec;
 use crate::types::{MeshData, MeshId};
 
-pub use crate::terrain_math::{terrain_height, terrain_normal};
-
 /// Builds every procedural 3D mesh referenced by `MeshId` in `MeshId::ALL` order.
-pub fn build_all_meshes(terrain_seed: u64) -> Vec<(MeshId, MeshData)> {
+pub fn build_all_meshes(map: &MapSpec) -> Vec<(MeshId, MeshData)> {
     vec![
-        (MeshId::Terrain, terrain::build_terrain_mesh(terrain_seed)),
+        (MeshId::Terrain, terrain::build_terrain_mesh(map)),
         (MeshId::TrooperBody, characters::build_trooper_body()),
         (MeshId::TrooperHead, characters::build_trooper_head()),
         (MeshId::TrooperLimb, characters::build_trooper_limb()),
@@ -44,10 +43,17 @@ pub fn build_all_meshes(terrain_seed: u64) -> Vec<(MeshId, MeshData)> {
         (MeshId::Cone, props::build_unit_cone()),
         (MeshId::ShieldDome, props::build_shield_dome()),
         (MeshId::HoverTank, ships::build_hover_tank()),
-        (
-            MeshId::PlanetSphere,
-            props::build_planet_sphere(terrain_seed),
-        ),
+        (MeshId::PlanetSphere, props::build_planet_sphere(map)),
+    ]
+}
+
+/// Rebuilds only the seed/biome-dependent meshes (`Terrain` + `PlanetSphere`) for fast `< 5 ms`
+/// live GPU hot-swap on rematch or Title screen reroll.
+#[inline(never)]
+pub fn build_map_meshes(map: &MapSpec) -> [(MeshId, MeshData); 2] {
+    [
+        (MeshId::Terrain, terrain::build_terrain_mesh(map)),
+        (MeshId::PlanetSphere, props::build_planet_sphere(map)),
     ]
 }
 
@@ -74,7 +80,8 @@ mod tests {
 
     #[test]
     fn all_24_meshes_are_valid_finite_ccw_and_non_degenerate() {
-        let meshes = build_all_meshes(42);
+        let map = MapSpec::generate(42, crate::terrain_math::MapOverrides::default());
+        let meshes = build_all_meshes(&map);
         assert_eq!(meshes.len(), MeshId::COUNT);
 
         for (idx, (id, data)) in meshes.iter().enumerate() {
@@ -154,37 +161,47 @@ mod tests {
 
     #[test]
     fn terrain_mesh_matches_analytical_heightfield_and_outer_radius() {
-        let mesh = terrain::build_terrain_mesh(1337);
-        assert!(
-            mesh.indices.len() / 3 >= 60_000,
-            "expected high-detail terrain mesh, got {} tris",
-            mesh.indices.len() / 3
-        );
-        let mut max_r = 0.0f32;
-        for v in &mesh.vertices {
-            let x = v.position[0];
-            let y = v.position[1];
-            let z = v.position[2];
-            let expected = terrain_height(x, z);
-            assert!(
-                (y - expected).abs() < 1e-3,
-                "terrain vertex ({x},{z}) y={y} != analytical {expected}"
+        for arch in crate::terrain_math::MapArchetype::ALL {
+            let map = MapSpec::generate(
+                1337,
+                crate::terrain_math::MapOverrides {
+                    archetype: Some(arch),
+                    ..crate::terrain_math::MapOverrides::default()
+                },
             );
+            let mesh = terrain::build_terrain_mesh(&map);
             assert!(
-                (v.color[3] - 1.0).abs() < 1e-5,
-                "terrain vertices must not have emissive alpha < 1"
+                mesh.indices.len() / 3 >= 60_000,
+                "expected high-detail terrain mesh, got {} tris",
+                mesh.indices.len() / 3
             );
-            max_r = max_r.max((x * x + z * z).sqrt());
+            let mut max_r = 0.0f32;
+            for v in &mesh.vertices {
+                let x = v.position[0];
+                let y = v.position[1];
+                let z = v.position[2];
+                let expected = map.terrain_height(x, z);
+                assert!(
+                    (y - expected).abs() < 1e-3,
+                    "terrain vertex ({x},{z}) y={y} != analytical {expected}"
+                );
+                assert!(
+                    (v.color[3] - 1.0).abs() < 1e-5,
+                    "terrain vertices must not have emissive alpha < 1"
+                );
+                max_r = max_r.max((x * x + z * z).sqrt());
+            }
+            assert!(
+                (max_r - TERRAIN_OUTER_RADIUS).abs() < 1.0,
+                "terrain outer apron radius {max_r} != {TERRAIN_OUTER_RADIUS}"
+            );
         }
-        assert!(
-            (max_r - TERRAIN_OUTER_RADIUS).abs() < 1.0,
-            "terrain outer apron radius {max_r} != {TERRAIN_OUTER_RADIUS}"
-        );
     }
 
     #[test]
     fn key_battlefront_mesh_dimensions_origins_and_accents_match_contracts() {
-        let meshes = build_all_meshes(7);
+        let map = MapSpec::generate(7, crate::terrain_math::MapOverrides::default());
+        let meshes = build_all_meshes(&map);
         let get = |id: MeshId| &meshes[id.index()].1;
 
         // CommandPostBase: strictly y >= 0, radius ~7m, emissive emitter
@@ -308,7 +325,8 @@ mod tests {
 
     #[test]
     fn terrain_apron_stitches_seamlessly_to_inner_grid_perimeter() {
-        let mesh = terrain::build_terrain_mesh(42);
+        let map = MapSpec::generate(42, crate::terrain_math::MapOverrides::default());
+        let mesh = terrain::build_terrain_mesh(&map);
         let inner_tris = 160 * 160 * 2;
         let inner_idx_end = inner_tris * 3;
         let stride = 161usize;
@@ -340,8 +358,10 @@ mod tests {
 
     #[test]
     fn build_all_meshes_is_deterministic_and_reports_counts() {
-        let a = build_all_meshes(99);
-        let b = build_all_meshes(99);
+        let map_a = MapSpec::generate(99, crate::terrain_math::MapOverrides::default());
+        let map_b = MapSpec::generate(99, crate::terrain_math::MapOverrides::default());
+        let a = build_all_meshes(&map_a);
+        let b = build_all_meshes(&map_b);
         assert_eq!(a.len(), b.len());
         for ((id_a, ma), (id_b, mb)) in a.iter().zip(b.iter()) {
             assert_eq!(id_a, id_b);
