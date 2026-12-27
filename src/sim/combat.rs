@@ -1202,9 +1202,11 @@ pub fn step_conquest(
         .get(1)
         .is_some_and(|c| !c.bridge_alive());
 
+    let majority = ((world.command_posts.len() as i32) / 2 + 1).max(2);
     let side_bleed = |ours: i32, theirs: i32, enemy_bridge_down: bool, own_bridge_down: bool| {
-        if ours >= 3 && ours > theirs {
-            ((ours - theirs) as f32 / 3.0) * if enemy_bridge_down { 1.25 } else { 1.0 }
+        if ours >= majority && ours > theirs {
+            ((ours - theirs) as f32 / (majority as f32))
+                * if enemy_bridge_down { 1.25 } else { 1.0 }
         } else if enemy_bridge_down && !own_bridge_down {
             0.20
         } else {

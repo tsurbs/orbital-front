@@ -50,7 +50,7 @@ const F_VH: u8 = 0x20;
 const F_VW: u8 = 0x40;
 const F_BOT: u8 = 0x80;
 
-const CP_LABELS: [&str; 5] = ["A", "B", "C", "D", "E"];
+const CP_LABELS: [&str; 9] = ["A", "B", "C", "D", "E", "F", "G", "H", "I"];
 const CARDINALS: [&str; 8] = ["N", "NE", "E", "SE", "S", "SW", "W", "NW"];
 const ALT_BANDS: [(f32, f32, u32, &str); 5] = [
     (160.0, 0.14, 0x47E0_8FF5, "GND"),
@@ -1048,7 +1048,7 @@ fn draw_compass_tape(b: &mut HudBuilder<'_>, hud: &HudState, camera_eye: Vec3, a
 #[inline(never)]
 fn draw_top_conquest_bar(b: &mut HudBuilder<'_>, hud: &HudState, accent: u32) {
     const OPS: [Op; 2] = [
-        op_panel(-248.0, 36.0, 496.0, 40.0, GLASS_BG, 0, 0, BOX_PANEL),
+        op_panel(-268.0, 36.0, 536.0, 40.0, GLASS_BG, 0, 0, BOX_PANEL),
         op_panel(-216.0, 79.0, 432.0, 20.0, GLASS_DARK, 0, 82, BOX_CHIP),
     ];
     struct SideCfg {
@@ -1074,10 +1074,10 @@ fn draw_top_conquest_bar(b: &mut HudBuilder<'_>, hud: &HudState, accent: u32) {
             lcol: VANGUARD_LABEL,
             fcol: VANGUARD_BLUE,
             bcol: RED_ACCENT,
-            bar_dx: -236.0,
-            edge_dx: -236.0,
-            inner_dx: -78.0,
-            bleed_dx: -118.0,
+            bar_dx: -256.0,
+            edge_dx: -256.0,
+            inner_dx: -98.0,
+            bleed_dx: -138.0,
             cr_dx: -208.0,
             cr_lbl_dx: -208.0,
             al_edge: ALIGN_LEFT,
@@ -1090,10 +1090,10 @@ fn draw_top_conquest_bar(b: &mut HudBuilder<'_>, hud: &HudState, accent: u32) {
             lcol: DOMINION_LABEL,
             fcol: DOMINION_RED,
             bcol: AMBER_ACCENT,
-            bar_dx: 80.0,
-            edge_dx: 236.0,
-            inner_dx: 78.0,
-            bleed_dx: 118.0,
+            bar_dx: 100.0,
+            edge_dx: 256.0,
+            inner_dx: 98.0,
+            bleed_dx: 138.0,
             cr_dx: 8.0,
             cr_lbl_dx: 208.0,
             al_edge: ALIGN_RIGHT,
@@ -1196,15 +1196,34 @@ fn draw_top_conquest_bar(b: &mut HudBuilder<'_>, hud: &HudState, accent: u32) {
         );
     }
 
-    let cp_count = hud.command_posts.len().min(5);
-    let start_x = cx - ((cp_count.saturating_sub(1) as f32) * 26.0) * 0.5;
-    for (i, cp) in hud.command_posts.iter().take(5).enumerate() {
-        let dx = start_x + (i as f32) * 26.0;
-        b.diamond(dx, 56.0, 10.0, faction_col(cp.owner), 0.0, true);
+    let cp_count = hud.command_posts.len().min(9);
+    let step = if cp_count <= 5 {
+        26.0
+    } else {
+        (160.0 / ((cp_count - 1) as f32)).min(24.0)
+    };
+    let rad = if cp_count <= 5 {
+        10.0
+    } else if cp_count <= 7 {
+        8.6
+    } else {
+        7.6
+    };
+    let start_x = cx - ((cp_count.saturating_sub(1) as f32) * step) * 0.5;
+    for (i, cp) in hud.command_posts.iter().take(9).enumerate() {
+        let dx = start_x + (i as f32) * step;
+        b.diamond(dx, 56.0, rad, faction_col(cp.owner), 0.0, true);
         if cp.contested {
-            b.diamond(dx, 56.0, 13.0 + b.pulse * 2.25, AMBER_ACCENT, 0.80, false);
+            b.diamond(
+                dx,
+                56.0,
+                rad + 2.8 + b.pulse * 2.0,
+                AMBER_ACCENT,
+                0.80,
+                false,
+            );
         }
-        b.tc1(dx, 52.5, DARK_PILL, CP_LABELS[cp.id.min(4)]);
+        b.tc1(dx, 52.5, DARK_PILL, CP_LABELS[cp.id.min(8)]);
     }
 }
 
@@ -1294,7 +1313,7 @@ fn draw_altitude_ribbon(b: &mut HudBuilder<'_>, hud: &HudState, accent: u32) {
 fn draw_world_markers(b: &mut HudBuilder<'_>, hud: &HudState, camera_eye: Vec3) {
     let (vw, vh) = (b.vw, b.vh);
 
-    let mut cp_pts = [(0.0f32, 0.0f32); 5];
+    let mut cp_pts = [(0.0f32, 0.0f32); 9];
     let mut cp_n = 0usize;
     for cp in &hud.command_posts {
         let Some((px, py)) = cp
@@ -1303,7 +1322,7 @@ fn draw_world_markers(b: &mut HudBuilder<'_>, hud: &HudState, camera_eye: Vec3) 
         else {
             continue;
         };
-        if cp_n < 5 {
+        if cp_n < 9 {
             cp_pts[cp_n] = (px, py);
             cp_n += 1;
         }
@@ -1312,7 +1331,7 @@ fn draw_world_markers(b: &mut HudBuilder<'_>, hud: &HudState, camera_eye: Vec3) 
         if cp.contested {
             b.diamond(px, py, 12.0 + b.pulse * 2.75, AMBER_ACCENT, 0.80, false);
         }
-        b.tc1(px, py - 3.5, TEXT_WHITE, CP_LABELS[cp.id.min(4)]);
+        b.tc1(px, py - 3.5, TEXT_WHITE, CP_LABELS[cp.id.min(8)]);
         b.pill(px, py + 11.5, col, (cp.world_pos - camera_eye).length());
     }
 
@@ -2769,7 +2788,7 @@ fn draw_title_overlay(b: &mut HudBuilder<'_>, hud: &HudState) {
     b.run_ops(cx, 0.0, 0, &OPS);
     b.draw_centered_rows(0.0, &TITLE_ROWS);
 
-    // Live Sector Identity & Seeded Map Preview Banner
+    // Live Sector Identity & Seeded Map Preview Banner (shows layout topology & dynamic CP count!)
     b.buf.len = 0;
     b.buf.push_bytes(b"SECTOR ");
     b.buf.push_bytes(hud.sector_code.as_bytes());
@@ -2779,10 +2798,26 @@ fn draw_title_overlay(b: &mut HudBuilder<'_>, hud: &HudState) {
     b.buf.push_bytes(hud.biome_label.as_bytes());
     b.buf.push_bytes(b"  //  ");
     b.buf.push_bytes(hud.archetype_label.as_bytes());
+    if !hud.layout_label.is_empty() {
+        b.buf.push_bytes(b" // ");
+        b.buf.push_bytes(hud.layout_label.as_bytes());
+    }
     b.buf.push_bytes(b"  //  ");
-    b.buf.push_bytes(hud.weather_label.as_bytes());
-    b.buf.push_bytes(b"  //  ");
-    b.buf.push_bytes(hud.density_label.as_bytes());
+    fmt_fixed_bytes(
+        &mut b.buf,
+        hud.command_posts.len().max(hud.respawn_cp_count) as f32,
+        0,
+        0,
+        false,
+        false,
+    );
+    b.buf.push_bytes(b" CPS");
+    if !hud.is_indoor_base {
+        b.buf.push_bytes(b"  //  ");
+        b.buf.push_bytes(hud.weather_label.as_bytes());
+        b.buf.push_bytes(b"  //  ");
+        b.buf.push_bytes(hud.density_label.as_bytes());
+    }
     b.buf.push_bytes(b"  //  SEED ");
     fmt_fixed_bytes(
         &mut b.buf,
@@ -2792,13 +2827,17 @@ fn draw_title_overlay(b: &mut HudBuilder<'_>, hud: &HudState) {
         false,
         false,
     );
-    b.flush(cx, 78.0, CYAN_ACCENT, S13 | ALIGN_CENTER);
+    b.flush(cx, 78.0, CYAN_ACCENT, S12 | ALIGN_CENTER);
 
     b.txt(
         cx,
         108.0,
         AMBER_ACCENT,
-        "[N] NEW SEED   [B] BIOME   [M] TERRAIN   [W] WEATHER   [D] DENSITY",
+        if hud.is_indoor_base {
+            "[N] NEW SEED   [L] LAYOUT   [B] BIOME   [M] TERRAIN"
+        } else {
+            "[N] NEW SEED   [B] BIOME   [M] TERRAIN   [W] WEATHER   [D] DENSITY"
+        },
         S12 | ALIGN_CENTER,
     );
 
@@ -2953,7 +2992,8 @@ fn draw_respawn_overlay(b: &mut HudBuilder<'_>, hud: &HudState) {
             b.rbox(p0.x, p0.y, w, h, ca(col, a), 1.0, 1.0);
         }
     } else {
-        for &(a, b_pt) in &hud.respawn_corridors {
+        let cn = hud.respawn_corridor_count.min(hud.respawn_corridors.len());
+        for &(a, b_pt) in &hud.respawn_corridors[..cn] {
             if (b_pt - a).length_sq() > 1e-4 {
                 let pa = layout.map_point(a);
                 let pb = layout.map_point(b_pt);
@@ -2987,9 +3027,9 @@ fn draw_respawn_overlay(b: &mut HudBuilder<'_>, hud: &HudState) {
         }
     }
 
-    // 5 Command Post Nodes (A..E) at their true seeded normalized positions
-    for cp in hud.command_posts.iter().take(5) {
-        let idx = cp.id.min(4);
+    // Active Command Post Nodes (3..=9, labeled A..I) at their true seeded normalized positions
+    for cp in hud.command_posts.iter().take(9) {
+        let idx = cp.id.min(8);
         let p = layout.map_point(hud.respawn_cp_map_pos[idx]);
         let is_friendly = cp.owner == Faction::Vanguard;
         let is_sel = hud.selected_spawn_cp == idx;
@@ -3071,9 +3111,9 @@ fn draw_respawn_overlay(b: &mut HudBuilder<'_>, hud: &HudState) {
         mp.y + mp.h - 17.5,
         TEXT_MUTED,
         if hud.is_indoor_base {
-            "FLOORPLAN  BLUE:SPAWN  RED:FOE  CLICK NODE / A-D"
+            "FLOORPLAN  BLUE:SPAWN  RED:FOE  CLICK / A-I / ARROWS"
         } else {
-            "BLUE:SPAWN  RED:FOE  ^:PAD  CLICK NODE / A-D"
+            "BLUE:SPAWN  RED:FOE  ^:PAD  CLICK / A-I / ARROWS"
         },
     );
 
@@ -3117,13 +3157,13 @@ fn draw_respawn_overlay(b: &mut HudBuilder<'_>, hud: &HudState) {
             "HANGAR DECK // STARFIGHTER READY",
         );
     } else {
-        let cp_letter = CP_LABELS[hud.selected_spawn_cp.min(4)];
+        let cp_letter = CP_LABELS[hud.selected_spawn_cp.min(8)];
         b.fmt_txt(
             zi.x + 10.0,
             zi.y + 52.0,
             VANGUARD_LABEL,
             S10,
-            "CP ~s // CLICK MAP NODE OR A-D",
+            "CP ~s // CLICK MAP NODE OR A-I",
             &[],
             cp_letter,
         );
@@ -4006,13 +4046,23 @@ mod tests {
     fn respawn_tactical_map_overlay_renders_cleanly_for_ground_and_orbital_selection() {
         use crate::types::RespawnMapDot;
 
-        let cp_pos = [
+        let mut cp_pos = [Vec2::ZERO; crate::terrain_math::MAX_CPS];
+        cp_pos[..5].copy_from_slice(&[
             Vec2::new(0.50, 0.18),
             Vec2::new(0.22, 0.42),
             Vec2::new(0.50, 0.50),
             Vec2::new(0.78, 0.58),
             Vec2::new(0.50, 0.82),
-        ];
+        ]);
+        let mut corrs = [(Vec2::ZERO, Vec2::ZERO); crate::terrain_math::MAX_CORRIDORS];
+        corrs[..6].copy_from_slice(&[
+            (cp_pos[0], cp_pos[2]),
+            (cp_pos[2], cp_pos[4]),
+            (cp_pos[0], cp_pos[1]),
+            (cp_pos[1], cp_pos[2]),
+            (cp_pos[4], cp_pos[3]),
+            (cp_pos[3], cp_pos[2]),
+        ]);
         let mut hud = HudState {
             game_phase: GamePhase::Respawn,
             selected_spawn_cp: 2,
@@ -4020,14 +4070,9 @@ mod tests {
             orbital_spawn_available: true,
             respawn_timer: 1.6,
             respawn_cp_map_pos: cp_pos,
-            respawn_corridors: [
-                (cp_pos[0], cp_pos[2]),
-                (cp_pos[2], cp_pos[4]),
-                (cp_pos[0], cp_pos[1]),
-                (cp_pos[1], cp_pos[2]),
-                (cp_pos[4], cp_pos[3]),
-                (cp_pos[3], cp_pos[2]),
-            ],
+            respawn_cp_count: 5,
+            respawn_corridors: corrs,
+            respawn_corridor_count: 6,
             ..HudState::default()
         };
         let owners = [

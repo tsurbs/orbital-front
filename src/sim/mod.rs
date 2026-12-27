@@ -7,7 +7,7 @@ use crate::ai::AiController;
 use crate::math::{
     Mat4, PI, Quat, TAU, Vec2, Vec3, clamp, deg_to_rad, lerp, smoothstep, world_to_screen,
 };
-use crate::terrain_math::{MapOverrides, MapSpec};
+use crate::terrain_math::{MAX_CORRIDORS, MAX_CPS, MapOverrides, MapSpec};
 use crate::types::{
     ActiveCaptureHud, AlertSeverity, AltitudeRegime, AudioCue, CapitalShipHud, CaptureShot,
     CombatAlert, CommandPostHud, DamageIndicator, EngineAudioState, Faction, FloorplanRect,
@@ -515,6 +515,14 @@ impl Simulation {
                     ovr.building_density = Some(self.world.map.building_density.next());
                     self.rebuild_map(self.world.seed, ovr, GamePhase::Title);
                     return (sounds, self.build_engine_audio_state());
+                } else if input.just_pressed(Key::L)
+                    && self.world.map.archetype == crate::terrain_math::MapArchetype::IndoorBase
+                {
+                    let mut ovr = self.map_overrides;
+                    ovr.archetype = Some(crate::terrain_math::MapArchetype::IndoorBase);
+                    ovr.indoor_layout = Some(self.world.map.indoor_layout.next());
+                    self.rebuild_map(self.world.seed, ovr, GamePhase::Title);
+                    return (sounds, self.build_engine_audio_state());
                 } else if input.just_pressed(Key::Enter)
                     || input.primary_fire_pressed()
                     || input.just_pressed(Key::Space)
@@ -545,19 +553,39 @@ impl Simulation {
                     input.window_height as f32,
                 );
                 let cp_pos = self.compute_respawn_cp_map_pos();
+                let cp_count = self.world.command_posts.len().min(MAX_CPS);
                 let orbital_ok = self.orbital_spawn_available();
                 let mp = layout.to_logical(input.mouse_pos);
                 self.hovered_spawn_id = layout
-                    .hit_test_spawn(mp, &cp_pos, orbital_ok)
+                    .hit_test_spawn(mp, &cp_pos[..cp_count], orbital_ok)
                     .filter(|&id| self.is_valid_spawn_id(id));
 
-                if input.just_pressed(Key::Tab)
-                    || input.just_pressed(Key::Right)
-                    || input.just_pressed(Key::D)
-                {
-                    self.cycle_spawn_cp(1);
-                } else if input.just_pressed(Key::Left) || input.just_pressed(Key::A) {
-                    self.cycle_spawn_cp(-1);
+                // Direct A..I Command Post hotkeys (when friendly) + Left/Right/Tab cycling
+                const CP_KEYS: [Key; MAX_CPS] = [
+                    Key::A,
+                    Key::B,
+                    Key::C,
+                    Key::D,
+                    Key::E,
+                    Key::F,
+                    Key::G,
+                    Key::H,
+                    Key::I,
+                ];
+                let mut picked_hotkey = false;
+                for (ci, &k) in CP_KEYS.iter().take(cp_count).enumerate() {
+                    if input.just_pressed(k) && self.is_valid_spawn_id(ci) {
+                        self.selected_spawn_cp = ci;
+                        picked_hotkey = true;
+                        break;
+                    }
+                }
+                if !picked_hotkey {
+                    if input.just_pressed(Key::Tab) || input.just_pressed(Key::Right) {
+                        self.cycle_spawn_cp(1);
+                    } else if input.just_pressed(Key::Left) {
+                        self.cycle_spawn_cp(-1);
+                    }
                 }
 
                 let mut trigger_deploy = timer <= 0.0
@@ -1630,14 +1658,14 @@ impl Simulation {
         }
     }
 
-    /// Deterministic world-to-map half-extent derived from the 5 Command Posts (`>= 420.0 m`).
+    /// Deterministic world-to-map half-extent derived from all active Command Posts (`>= 420.0 m`).
     #[inline(never)]
     pub fn respawn_map_extent(&self) -> f32 {
         if self.world.arch.is_indoor_base {
             return 134.0;
         }
         let mut max_abs = 0.0f32;
-        for cp in &self.world.map.command_posts {
+        for cp in self.world.map.cps() {
             max_abs = max_abs.max(cp.x.abs()).max(cp.z.abs());
         }
         (max_abs * 1.30).max(420.0)
@@ -1652,13 +1680,13 @@ impl Simulation {
         )
     }
 
-    /// Projects all 5 Command Posts into normalized `[0..1] x [0..1]` tactical map coordinates
+    /// Projects all active Command Posts (`3..=9`) into normalized `[0..1] x [0..1]` map coords
     /// (North `-Z` = up `y = 0`, East `+X` = right `x = 1`, matching the HUD compass).
     #[inline(never)]
-    pub fn compute_respawn_cp_map_pos(&self) -> [Vec2; 5] {
+    pub fn compute_respawn_cp_map_pos(&self) -> [Vec2; MAX_CPS] {
         let ext = self.respawn_map_extent();
-        let mut out = [Vec2::new(0.5, 0.5); 5];
-        for (slot, cp) in out.iter_mut().zip(self.world.map.command_posts.iter()) {
+        let mut out = [Vec2::new(0.5, 0.5); MAX_CPS];
+        for (slot, cp) in out.iter_mut().zip(self.world.map.cps().iter()) {
             *slot = Self::project_world_to_map(cp.x, cp.z, ext);
         }
         out
@@ -1686,17 +1714,16 @@ impl Simulation {
 
     #[inline(never)]
     fn closest_friendly_cp_to_center(&self) -> usize {
-        let center = self
-            .world
-            .command_posts
-            .get(2)
-            .map_or(Vec3::ZERO, |c| c.position);
+        let hero = self.world.map.hero_focus_xz;
+        let center = Vec3::new(hero.x, 0.0, hero.y);
         let mut best: Option<(usize, f32)> = None;
         for (i, cp) in self.world.command_posts.iter().enumerate() {
             if cp.owner != Faction::Vanguard {
                 continue;
             }
-            let d = cp.position.distance_sq(center);
+            let dx = cp.position.x - center.x;
+            let dz = cp.position.z - center.z;
+            let d = dx * dx + dz * dz;
             if best.is_none_or(|(_, bd)| d < bd) {
                 best = Some((i, d));
             }
@@ -1718,15 +1745,15 @@ impl Simulation {
     }
 
     fn cycle_spawn_cp(&mut self, dir: i32) {
-        let mut owned = [0usize; 6];
+        let mut owned = [0usize; MAX_CPS + 1];
         let mut count = 0usize;
         for (i, cp) in self.world.command_posts.iter().enumerate() {
-            if cp.owner == Faction::Vanguard && count < 5 {
+            if cp.owner == Faction::Vanguard && count < MAX_CPS {
                 owned[count] = i;
                 count += 1;
             }
         }
-        if self.orbital_spawn_available() && count < 6 {
+        if self.orbital_spawn_available() && count < owned.len() {
             owned[count] = ORBITAL_SPAWN_ID;
             count += 1;
         }
@@ -2607,17 +2634,27 @@ impl Simulation {
     #[inline(never)]
     fn compute_instant_camera(&self) -> CameraOverride {
         if self.game_phase == GamePhase::Title {
-            let cp2 = self.world.command_posts[2].position;
+            let hero = self.world.map.hero_focus_xz;
             if self.world.arch.is_indoor_base {
-                // Orbit smoothly inside the soaring Central Reactor Atrium so the player
-                // immediately sees the procedural indoor base architecture & live firefight!
+                // Orbit smoothly inside the generated layout's largest non-hangar hero chamber
+                // (never blindly `(0, 0)` since RingComplex has a solid void at the center!).
+                let floor_y = self
+                    .world
+                    .arch
+                    .ground_floor_y(hero.x, hero.y)
+                    .unwrap_or(crate::world::floorplan::BASE_FLOOR_Y);
+                let target = Vec3::new(hero.x, floor_y + 2.4, hero.y);
                 let a = self.time * 0.24 - 0.6;
-                let ex = cp2.x + a.cos() * 10.4;
-                let ez = cp2.z + a.sin() * 10.4;
-                let ey = cp2.y + 6.4 + (self.time * 0.45).sin() * 1.1;
+                let desired = Vec3::new(
+                    hero.x + a.cos() * 8.4,
+                    floor_y + 5.4 + (self.time * 0.45).sin() * 0.8,
+                    hero.y + a.sin() * 8.4,
+                );
+                let frac = self.world.raycast_camera_fraction(target, desired);
+                let eye = target.lerp(desired, frac);
                 return CameraOverride {
-                    eye: Vec3::new(ex, ey, ez),
-                    target: Vec3::new(cp2.x, cp2.y + 2.4, cp2.z),
+                    eye,
+                    target,
                     up: Vec3::UP,
                     fov_deg: 72.0,
                     reentry_intensity: 0.0,
@@ -2625,14 +2662,15 @@ impl Simulation {
                     damage_flash: 0.0,
                 };
             }
+            let focus_y = self.world.map.terrain_height(hero.x, hero.y);
             let a = self.time * 0.14 - 2.25 + self.world.map.axis_yaw;
-            let ex = cp2.x + a.cos() * 340.0;
-            let ez = cp2.z + a.sin() * 340.0;
+            let ex = hero.x + a.cos() * 340.0;
+            let ez = hero.y + a.sin() * 340.0;
             let ground_clear = self.world.map.terrain_height(ex, ez) + 54.0;
-            let ey = (cp2.y + 82.0 + (self.time * 0.3).sin() * 14.0).max(ground_clear);
+            let ey = (focus_y + 82.0 + (self.time * 0.3).sin() * 14.0).max(ground_clear);
             return CameraOverride {
                 eye: Vec3::new(ex, ey, ez),
-                target: Vec3::new(cp2.x, cp2.y + 28.0, cp2.z),
+                target: Vec3::new(hero.x, focus_y + 28.0, hero.y),
                 up: Vec3::UP,
                 fov_deg: 68.0,
                 reentry_intensity: 0.0,
@@ -2932,6 +2970,11 @@ impl Simulation {
         hud.sector_num = self.world.map.sector_num;
         hud.biome_label = self.world.map.biome.label();
         hud.archetype_label = self.world.map.archetype.label();
+        hud.layout_label = if self.world.arch.is_indoor_base {
+            self.world.map.indoor_layout.label()
+        } else {
+            ""
+        };
         hud.weather_label = self.world.weather.kind.label();
         hud.density_label = self.world.map.building_density.label();
 
@@ -2941,6 +2984,8 @@ impl Simulation {
         hud.is_indoor_base = self.world.arch.is_indoor_base;
         hud.hovered_spawn_id = None;
         hud.orbital_spawn_available = false;
+        hud.respawn_cp_count = self.world.command_posts.len().min(MAX_CPS);
+        hud.respawn_corridor_count = self.world.map.corridor_count.min(MAX_CORRIDORS);
         if self.game_phase == GamePhase::Respawn {
             let ext = self.respawn_map_extent();
             hud.respawn_cp_map_pos = self.compute_respawn_cp_map_pos();
@@ -2960,7 +3005,7 @@ impl Simulation {
             for (slot, corr) in hud
                 .respawn_corridors
                 .iter_mut()
-                .zip(self.world.map.corridors.iter())
+                .zip(self.world.map.corridors().iter())
             {
                 *slot = (
                     Self::project_world_to_map(corr.a.x, corr.a.y, ext),
@@ -3037,8 +3082,9 @@ impl Simulation {
             .capital_ships
             .get(1)
             .is_some_and(|c| !c.bridge_alive());
-        let van_maj = van_posts >= 3 && van_posts > dom_posts;
-        let dom_maj = dom_posts >= 3 && dom_posts > van_posts;
+        let majority = (self.world.command_posts.len() / 2 + 1).max(2);
+        let van_maj = van_posts >= majority && van_posts > dom_posts;
+        let dom_maj = dom_posts >= majority && dom_posts > van_posts;
         hud.dominion_ticket_bleed = van_maj || (!dom_maj && dom_bridge_down && !van_bridge_down);
         hud.vanguard_ticket_bleed = dom_maj || (!van_maj && van_bridge_down && !dom_bridge_down);
 
@@ -5266,13 +5312,10 @@ pub(crate) fn offscreen_angle(
 }
 
 const fn cp_short_label(cp_id: usize) -> &'static str {
-    match cp_id {
-        0 => "CP A",
-        1 => "CP B",
-        2 => "CP C",
-        3 => "CP D",
-        _ => "CP E",
-    }
+    const LABELS: [&str; 9] = [
+        "CP A", "CP B", "CP C", "CP D", "CP E", "CP F", "CP G", "CP H", "CP I",
+    ];
+    LABELS[if cp_id < 9 { cp_id } else { 8 }]
 }
 
 fn trooper_target_name(faction: Faction, class: InfantryClass) -> &'static str {
@@ -5666,7 +5709,11 @@ mod tests {
     #[test]
     fn world_initializes_full_space_to_ground_battlefield() {
         let sim = Simulation::new(42);
-        assert_eq!(sim.world.command_posts.len(), 5);
+        assert!(
+            (3..=9).contains(&sim.world.command_posts.len()),
+            "dynamic CP count must lie in 3..=9, got {}",
+            sim.world.command_posts.len()
+        );
         assert_eq!(sim.world.landing_pads.len(), 6);
         assert_eq!(sim.world.capital_ships.len(), 2);
         assert!(sim.world.clouds.len() >= 70, "expected ~75 cloud puffs");
@@ -5773,9 +5820,24 @@ mod tests {
         let mut sim = Simulation::new(11);
         sim.game_phase = GamePhase::Playing;
 
-        // Place player + 3 Vanguard troopers on Central Citadel (initially Neutral) and clear enemies
-        let citadel = sim.world.command_posts[2].position;
-        let dom_home = sim.world.command_posts[4].position;
+        // Place player + 3 Vanguard troopers on a Neutral CP (holding majority - 1 already) and clear enemies
+        let cp_n = sim.world.command_posts.len();
+        let majority = cp_n / 2 + 1;
+        let target_cp = sim.world.map.center_cp_idx();
+        for (i, cp) in sim.world.command_posts.iter_mut().enumerate() {
+            if i == target_cp {
+                cp.owner = Faction::Neutral;
+                cp.capture_progress = 0.0;
+            } else if i < majority - 1 || (i == majority - 1 && target_cp < majority - 1) {
+                cp.owner = Faction::Vanguard;
+                cp.capture_progress = 1.0;
+            } else {
+                cp.owner = Faction::Dominion;
+                cp.capture_progress = -1.0;
+            }
+        }
+        let citadel = sim.world.command_posts[target_cp].position;
+        let dom_home = sim.world.command_posts[cp_n - 1].position;
         for t in &mut sim.world.troopers {
             if t.faction == Faction::Dominion {
                 t.position = dom_home;
@@ -5802,14 +5864,14 @@ mod tests {
             }
         }
         assert_eq!(
-            sim.world.command_posts[2].owner,
+            sim.world.command_posts[target_cp].owner,
             Faction::Vanguard,
-            "Central Citadel should flip to Vanguard"
+            "target CP should flip to Vanguard"
         );
         assert!(captured_event, "CaptureComplete sound should trigger");
         assert!(
             sim.dominion_tickets < start_dom_tickets,
-            "holding 3+ Command Posts must bleed enemy tickets"
+            "holding majority Command Posts must bleed enemy tickets"
         );
     }
 
@@ -5949,7 +6011,10 @@ mod tests {
                 "{}: expected dynamic lights",
                 shot.name
             );
-            assert_eq!(shot.snapshot.hud.command_posts.len(), 5);
+            assert_eq!(
+                shot.snapshot.hud.command_posts.len(),
+                sim.world.command_posts.len()
+            );
             assert_eq!(shot.snapshot.hud.vanguard_cruiser.subsystems.len(), 4);
             assert_eq!(shot.snapshot.hud.dominion_cruiser.subsystems.len(), 4);
         }
@@ -6568,7 +6633,12 @@ mod tests {
         let cap2 = h2
             .active_capture
             .expect("Shot 2 must showcase active capture of Central CP");
-        assert_eq!(cap2.name, sim.world.command_posts[2].spec.name);
+        assert_eq!(
+            cap2.name,
+            sim.world.command_posts[sim.world.map.center_cp_idx()]
+                .spec
+                .name
+        );
         assert!((cap2.progress - 0.64).abs() < 0.05);
         assert!(cap2.contested);
         assert!(cap2.friendly_count >= 1 && cap2.enemy_count >= 1);
@@ -7499,10 +7569,10 @@ mod tests {
         for t in sim.world.troopers.iter_mut().skip(1) {
             t.alive = false;
         }
-        // Vanguard holds CP0, CP1, and CP2 -> death should default spawn cursor to CP2 (frontline!)
+        // Vanguard holds home & focal CP -> death should default spawn cursor to focal frontline CP!
+        let center_id = sim.world.map.center_cp_idx();
         sim.world.command_posts[0].owner = Faction::Vanguard;
-        sim.world.command_posts[1].owner = Faction::Vanguard;
-        sim.world.command_posts[2].owner = Faction::Vanguard;
+        sim.world.command_posts[center_id].owner = Faction::Vanguard;
         sim.selected_spawn_cp = 0;
 
         sim.world.player_mut().alive = false;
@@ -7511,8 +7581,8 @@ mod tests {
         sim.step(1.0 / 60.0, &idle);
         assert_eq!(sim.game_phase, GamePhase::Respawn);
         assert_eq!(
-            sim.selected_spawn_cp, 2,
-            "Respawn cursor should default to friendly CP closest to center (CP2)"
+            sim.selected_spawn_cp, center_id,
+            "Respawn cursor should default to friendly CP closest to center ({center_id})"
         );
 
         // Deploy via Enter -> grants 1.5s spawn_invuln_timer
@@ -8345,10 +8415,12 @@ mod tests {
                     }
                     prev_hp[i] = cur;
                 }
-                if sim.world.command_posts[2].capture_progress.abs() > 0.05
-                    || sim.world.command_posts[2].contested
-                    || sim.world.command_posts[2].owner != Faction::Neutral
-                {
+                if sim.world.command_posts.iter().any(|cp| {
+                    cp.contested
+                        || cp.owner != cp.spec.initial_faction
+                        || (cp.spec.initial_faction == Faction::Neutral
+                            && cp.capture_progress.abs() > 0.05)
+                }) {
                     cp_activity = true;
                 }
             }
@@ -9928,7 +10000,8 @@ mod tests {
                 };
                 let mut sim = Simulation::new_with_overrides(700 + ai as u64 * 17, ovr);
                 let cp_pos = sim.compute_respawn_cp_map_pos();
-                for (i, p) in cp_pos.iter().enumerate() {
+                let cp_n = sim.world.command_posts.len();
+                for (i, p) in cp_pos[..cp_n].iter().enumerate() {
                     assert!(
                         (0.10..=0.90).contains(&p.x) && (0.10..=0.90).contains(&p.y),
                         "archetype {arch:?} sym {sym:?} CP{i} projected out of [0.10..0.90]: {p:?}"
@@ -9950,15 +10023,17 @@ mod tests {
                 sim.game_phase = GamePhase::Respawn;
                 let snap_resp = sim.build_snapshot(&tel, 16.0 / 9.0);
                 assert_eq!(snap_resp.hud.respawn_cp_map_pos, cp_pos);
+                assert_eq!(snap_resp.hud.respawn_cp_count, cp_n);
                 assert!(snap_resp.hud.orbital_spawn_available);
-                assert!(
-                    snap_resp
-                        .hud
-                        .respawn_corridors
-                        .iter()
-                        .all(|(a, b)| (*b - *a).length_sq() > 1e-4),
-                    "all 6 corridors must project as non-degenerate segments"
-                );
+                if arch != MapArchetype::IndoorBase {
+                    assert!(snap_resp.hud.respawn_corridor_count >= cp_n - 1);
+                    assert!(
+                        snap_resp.hud.respawn_corridors[..snap_resp.hud.respawn_corridor_count]
+                            .iter()
+                            .all(|(a, b)| (*b - *a).length_sq() > 1e-4),
+                        "all active outdoor corridors must project as non-degenerate segments"
+                    );
+                }
                 if arch == MapArchetype::IndoorBase {
                     assert!(snap_resp.hud.is_indoor_base);
                     assert!(
@@ -12184,7 +12259,11 @@ mod tests {
         );
 
         // 2. Exterior roof & outer wall of the indoor base are solid against flying Starfighters!
-        let roof_probe = Vec3::new(0.0, 24.0 + 13.5 + 1.5, 0.0);
+        let roof_probe = Vec3::new(
+            bay.mouth_center.x,
+            bay.max.y + 1.5,
+            (bay.min.z + bay.max.z) * 0.5,
+        );
         assert!(
             crate::physics::world_colliders::arch_sphere_deepest_contact(
                 &sim.world, roof_probe, 3.8, true,
@@ -12300,7 +12379,11 @@ mod tests {
                         }
                     }
                     for cp in &sim.world.command_posts {
-                        if cp.contested || (cp.spec.id == 2 && cp.capture_progress.abs() > 0.05) {
+                        if cp.contested
+                            || cp.owner != cp.spec.initial_faction
+                            || (cp.spec.initial_faction == Faction::Neutral
+                                && cp.capture_progress.abs() > 0.05)
+                        {
                             cp_contested_or_moved = true;
                         }
                     }
