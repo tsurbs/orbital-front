@@ -1216,10 +1216,12 @@ pub fn locked_target_pos_vel(world: &World, target: Option<LockTarget>) -> Optio
                 .map(|_| (c.internal_subsystem_world_pos_idx(si), Vec3::ZERO))
         }),
         LockTarget::CruiserTurret(ci, ti) => world.capital_ships.get(ci).and_then(|c| {
-            c.turrets
-                .get(ti)
-                .filter(|t| !t.destroyed)
-                .map(|_| (c.turret_world_pos(ti) + c.turret_world_normal(ti) * 1.6, Vec3::ZERO))
+            c.turrets.get(ti).filter(|t| !t.destroyed).map(|_| {
+                (
+                    c.turret_world_pos(ti) + c.turret_world_normal(ti) * 1.6,
+                    Vec3::ZERO,
+                )
+            })
         }),
         LockTarget::CruiserHull(ci) => world
             .capital_ships
