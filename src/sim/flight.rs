@@ -38,7 +38,7 @@ pub fn try_board_starfighter(
     sounds: &mut Vec<AudioCue>,
 ) -> bool {
     let player = world.player();
-    if !player.alive || player.in_ship_id.is_some() {
+    if !player.alive || player.in_vehicle() {
         return false;
     }
     let p_fac = player.faction;
@@ -672,7 +672,7 @@ fn scan_hostile_target(
 
     if !is_ship {
         for t in &world.troopers {
-            if t.alive && !t.is_player && t.in_ship_id.is_none() && t.faction != fac {
+            if t.alive && !t.is_player && !t.in_vehicle() && t.faction != fac {
                 consider(
                     t.position + Vec3::new(0.0, 1.14, 0.0),
                     2.0,

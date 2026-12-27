@@ -1759,30 +1759,78 @@ fn draw_infantry_reticle_and_arcs(
     let gap = lerp(8.0, 2.75, ads) + saturate(hud.fire_bloom) * 13.0 + hud.weapon_heat * 6.0;
     let is_hostile = aim_faction == Some(Faction::Dominion);
     let is_ally = aim_faction == Some(Faction::Vanguard);
-    let (len, thick) = (
-        lerp(9.0, 6.5, ads),
-        lerp(2.0, 1.5, ads) + if is_hostile { 0.4 } else { 0.0 },
-    );
 
-    for k in 0..2u8 {
-        let s = if k == 0 { -1.0 } else { 1.0 };
-        b.line(cx + s * gap, cy, cx + s * (gap + len), cy, thick, ret_col);
-        b.line(cx, cy + s * gap, cx, cy + s * (gap + len), thick, ret_col);
-    }
-    let dot_col = if is_hostile {
-        HOSTILE_RED
-    } else if is_ally {
-        ALLY_TEAL
+    if hud.in_tank {
+        let spread = saturate(hud.fire_bloom) * 8.0;
+        let gx = 10.0 + spread;
+        let bx = 26.0 + spread;
+        let thick = if is_hostile { 2.4 } else { 2.0 };
+        for k in 0..2u8 {
+            let s = if k == 0 { -1.0 } else { 1.0 };
+            b.line(cx + s * gx, cy, cx + s * bx, cy, thick, ret_col);
+            b.line(cx + s * bx, cy - 10.0, cx + s * bx, cy + 10.0, 2.0, ret_col);
+            b.line(
+                cx + s * bx,
+                cy - 10.0,
+                cx + s * (bx - 6.0),
+                cy - 10.0,
+                1.75,
+                ret_col,
+            );
+            b.line(
+                cx + s * bx,
+                cy + 10.0,
+                cx + s * (bx - 6.0),
+                cy + 10.0,
+                1.75,
+                ret_col,
+            );
+            b.line(
+                cx,
+                cy + s * (9.0 + spread * 0.5),
+                cx,
+                cy + s * (15.5 + spread * 0.5),
+                1.5,
+                ret_col,
+            );
+        }
+        let dot_col = if is_hostile {
+            HOSTILE_RED
+        } else if is_ally {
+            ALLY_TEAL
+        } else {
+            TEXT_WHITE
+        };
+        b.circle(cx, cy, 2.25, dot_col, 0.0);
+        if is_ally {
+            b.diamond(cx, cy, 9.0, ALLY_TEAL, 0.76, false);
+        }
     } else {
-        TEXT_WHITE
-    };
-    b.circle(cx, cy, lerp(2.0, 1.5, ads), dot_col, 0.0);
-    if is_ally {
-        b.diamond(cx, cy, 8.5, ALLY_TEAL, 0.76, false);
-    }
+        let (len, thick) = (
+            lerp(9.0, 6.5, ads),
+            lerp(2.0, 1.5, ads) + if is_hostile { 0.4 } else { 0.0 },
+        );
 
-    if hud.player_class == InfantryClass::Marksman && ads > 0.25 {
-        b.run_ops(cx, cy, ca(accent, (ads * 166.0) as u8), &MARKSMAN_OPS);
+        for k in 0..2u8 {
+            let s = if k == 0 { -1.0 } else { 1.0 };
+            b.line(cx + s * gap, cy, cx + s * (gap + len), cy, thick, ret_col);
+            b.line(cx, cy + s * gap, cx, cy + s * (gap + len), thick, ret_col);
+        }
+        let dot_col = if is_hostile {
+            HOSTILE_RED
+        } else if is_ally {
+            ALLY_TEAL
+        } else {
+            TEXT_WHITE
+        };
+        b.circle(cx, cy, lerp(2.0, 1.5, ads), dot_col, 0.0);
+        if is_ally {
+            b.diamond(cx, cy, 8.5, ALLY_TEAL, 0.76, false);
+        }
+
+        if hud.player_class == InfantryClass::Marksman && ads > 0.25 {
+            b.run_ops(cx, cy, ca(accent, (ads * 166.0) as u8), &MARKSMAN_OPS);
+        }
     }
 
     let hp_frac = saturate(hud.player_health / hud.player_max_health.max(1.0));
@@ -1800,6 +1848,22 @@ fn draw_infantry_reticle_and_arcs(
     b.low_hp_badge(cx - 74.0, cy - 8.5, hud.player_health, hp_frac);
 
     let heat = saturate(hud.weapon_heat);
+    if hud.in_tank {
+        let cannon_ready = hud.secondary_cooldown <= 0.05;
+        let cannon_frac = saturate(1.0 - hud.secondary_cooldown / 1.15);
+        b.flank_arc(
+            68.0,
+            0.945,
+            true,
+            cannon_frac,
+            if cannon_ready {
+                GREEN_ACCENT
+            } else {
+                AMBER_ACCENT
+            },
+            235,
+        );
+    }
     b.flank_arc(
         60.0,
         0.91,
@@ -2195,6 +2259,7 @@ fn draw_radar_and_pad_cue(b: &mut HudBuilder<'_>, hud: &HudState, time: f32, acc
     b.pill(cx, cy + 76.0, TEXT_MUTED, range);
 
     if !hud.in_ship
+        && !hud.in_tank
         && let Some(dist) = hud.nearest_pad_dist
     {
         let pad_y = b.vh - 48.0;
@@ -2276,6 +2341,8 @@ fn draw_status_cluster(b: &mut HudBuilder<'_>, hud: &HudState, accent: u32) {
         accent,
         if hud.in_ship {
             "STARFIGHTER"
+        } else if hud.in_tank {
+            "HOVER TANK"
         } else {
             hud.player_class.name()
         },
@@ -2341,6 +2408,8 @@ fn draw_status_cluster(b: &mut HudBuilder<'_>, hud: &HudState, accent: u32) {
             hud.ammo.max(0) as f32,
             "MSL ~00",
         )
+    } else if hud.in_tank {
+        ("BST", b.boost_col(hud), hud.boost, -1.0, "~00%")
     } else {
         ("STM", GREEN_ACCENT, hud.stamina, -1.0, "~00%")
     };
@@ -2348,40 +2417,81 @@ fn draw_status_cluster(b: &mut HudBuilder<'_>, hud: &HudState, accent: u32) {
 
     let ord_y = py + 99.0;
     let ready = hud.secondary_cooldown <= 0.05;
-    let ord_col = if ready { accent } else { TEXT_MUTED };
-    b.fmt_txt(
-        px + 15.0,
-        ord_y + 3.5,
-        ord_col,
-        S10,
-        if hud.in_ship { "[Q/RMB] ~s" } else { "[Q] ~s" },
-        &[],
-        if hud.secondary_name.is_empty() {
-            "ORDNANCE"
+    if hud.in_tank {
+        let ord_col = if ready { GREEN_ACCENT } else { AMBER_ACCENT };
+        b.t1(
+            px + 15.0,
+            ord_y + 3.5,
+            ord_col,
+            if ready {
+                "[F/LMB] CANNON RDY"
+            } else {
+                "[F/LMB] CANNON"
+            },
+        );
+        if ready {
+            b.txt(
+                px + 271.0,
+                ord_y + 3.5,
+                TEXT_MUTED,
+                "HEAVY",
+                S10 | ALIGN_RIGHT,
+            );
         } else {
-            hud.secondary_name
-        },
-    );
-    b.num1(
-        px + 271.0,
-        ord_y + 3.5,
-        if ready { GREEN_ACCENT } else { AMBER_ACCENT },
-        S10 | ALIGN_RIGHT,
-        if ready { "RDY" } else { "~00S" },
-        hud.secondary_cooldown.ceil(),
-    );
-    b.bar(
-        px + 15.0,
-        ord_y + 13.5,
-        256.0,
-        3.0,
-        saturate(1.0 - hud.secondary_cooldown * 0.125),
-        ord_col,
-        0,
-    );
+            b.num1(
+                px + 271.0,
+                ord_y + 3.5,
+                AMBER_ACCENT,
+                S10 | ALIGN_RIGHT,
+                "~01S",
+                hud.secondary_cooldown,
+            );
+        }
+        b.bar(
+            px + 15.0,
+            ord_y + 13.5,
+            256.0,
+            3.0,
+            saturate(1.0 - hud.secondary_cooldown / 1.15),
+            ord_col,
+            0,
+        );
+    } else {
+        let ord_col = if ready { accent } else { TEXT_MUTED };
+        b.fmt_txt(
+            px + 15.0,
+            ord_y + 3.5,
+            ord_col,
+            S10,
+            if hud.in_ship { "[Q/RMB] ~s" } else { "[Q] ~s" },
+            &[],
+            if hud.secondary_name.is_empty() {
+                "ORDNANCE"
+            } else {
+                hud.secondary_name
+            },
+        );
+        b.num1(
+            px + 271.0,
+            ord_y + 3.5,
+            if ready { GREEN_ACCENT } else { AMBER_ACCENT },
+            S10 | ALIGN_RIGHT,
+            if ready { "RDY" } else { "~00S" },
+            hud.secondary_cooldown.ceil(),
+        );
+        b.bar(
+            px + 15.0,
+            ord_y + 13.5,
+            256.0,
+            3.0,
+            saturate(1.0 - hud.secondary_cooldown * 0.125),
+            ord_col,
+            0,
+        );
+    }
 
     let foot_y = py + 125.0;
-    if !hud.in_ship && hud.can_switch_class {
+    if !hud.in_ship && !hud.in_tank && hud.can_switch_class {
         const SHORT: [&str; 4] = ["[1]TRP", "[2]HVY", "[3]MRK", "[4]ENG"];
         for (i, cls) in InfantryClass::ALL.iter().enumerate() {
             b.tc1(
@@ -2402,6 +2512,8 @@ fn draw_status_cluster(b: &mut HudBuilder<'_>, hud: &HudState, accent: u32) {
             TEXT_MUTED,
             if hud.in_ship {
                 "[F] FIRE  [Q] MSL  [T] INV"
+            } else if hud.in_tank {
+                "[F] CANNON  [Q] COAX  [E] EXIT"
             } else {
                 "[F] FIRE  [Z] ADS  [C] ROLL"
             },
@@ -3333,5 +3445,72 @@ mod tests {
         build_hud_quads(&hud, Vec3::ZERO, 1280.0, 720.0, 0.25, &mut q_ship);
         let arc_ship = find_hp_arc(&q_ship, 69.5).expect("crimson starfighter hull HP arc");
         assert!(arc_ship.color[0] > 0.95 && arc_ship.color[1] < 0.30);
+    }
+
+    #[test]
+    fn hover_tank_hud_emits_armor_reticle_cannon_arc_and_status_card() {
+        let mut hud = HudState {
+            game_phase: GamePhase::Playing,
+            in_ship: false,
+            in_tank: true,
+            player_health: 360.0,
+            player_max_health: 480.0,
+            player_shield: 140.0,
+            player_max_shield: 180.0,
+            weapon_heat: 0.44,
+            boost: 0.72,
+            is_boosting: true,
+            secondary_cooldown: 0.45,
+            secondary_name: "CANNON",
+            target_info: Some(TargetInfoHud {
+                name: "DOMINION HOVER TANK",
+                faction: Faction::Dominion,
+                health_frac: 0.62,
+                shield_frac: 0.20,
+                distance_m: 64.0,
+                closing_speed: 8.0,
+                is_subsystem: false,
+            }),
+            ..HudState::default()
+        };
+        let mut q_reloading = Vec::new();
+        build_hud_quads(&hud, Vec3::ZERO, 1280.0, 720.0, 1.5, &mut q_reloading);
+        assert!(q_reloading.len() > 140 && q_reloading.len() < 1800);
+        for q in &q_reloading {
+            assert!(q.rect.iter().all(|v| v.is_finite()));
+            assert!(q.color.iter().all(|v| v.is_finite()));
+            assert!(q.params.iter().all(|v| v.is_finite()));
+        }
+
+        // Armor bracket crosshair snaps HOSTILE RED when aiming at Dominion tank
+        let hostile_reticle_lines = q_reloading
+            .iter()
+            .filter(|q| {
+                q.params[0] == HUD_MODE_LINE
+                    && (q.rect[0] - 640.0).abs() < 42.0
+                    && (q.rect[1] - 360.0).abs() < 24.0
+                    && q.color[0] > 0.95
+                    && q.color[1] < 0.30
+            })
+            .count();
+        assert!(
+            hostile_reticle_lines >= 8,
+            "expected >= 8 hostile-red armor bracket lines, got {hostile_reticle_lines}"
+        );
+
+        // Right-reticle outer Cannon reload arc at r = 68.0
+        let has_cannon_arc = q_reloading.iter().any(|q| {
+            q.params[0] == HUD_MODE_CIRCLE
+                && (q.rect[2] - 136.0).abs() < 1.0
+                && q.params[2] > 0.01
+                && q.params[3] < 2.5
+        });
+        assert!(has_cannon_arc, "expected right-reticle Cannon reload arc");
+
+        // Ready state also emits cleanly without NaN or overflow
+        hud.secondary_cooldown = 0.0;
+        let mut q_ready = Vec::new();
+        build_hud_quads(&hud, Vec3::ZERO, 1280.0, 720.0, 1.5, &mut q_ready);
+        assert!(q_ready.len() > 140 && q_ready.len() < 1800);
     }
 }

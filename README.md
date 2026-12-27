@@ -78,7 +78,19 @@ cargo run --release
 | `Space` | Jump (hold airborne for glowing Jet-Hop) |
 | `C` | 360° Combat dodge roll |
 | Two-Finger Scroll | 3P camera zoom (or cycle class near friendly Command Post / hangar) |
-| `E` | Board parked friendly/neutral ship (`<=22 m`), hijack empty enemy ship (ground pad or enemy cruiser hangar), take command of nearby allied AI ship, or transfer into an allied fighter from an empty friendly pad/hangar |
+| `E` | Board parked friendly/neutral Starfighter (`<=22 m`) or Hover Tank (`<=14 m`), hijack empty enemy Starfighter/Hover Tank, take command of nearby allied AI Starfighter/Hover Tank, or transfer from an empty friendly pad/hangar |
+
+### Hover Tank (Ground Armor)
+
+| Input | Action |
+|---|---|
+| `W` `A` `S` `D` | Smooth terrain-hugging repulsor hover glide & lateral strafe |
+| `Shift` | Repulsor boost (`42 m/s`) |
+| `Trackpad` / `Mouse` / `I` `J` `K` `L` / `Arrow Keys` | Independent plasma turret yaw & elevation aim |
+| `F` or `Left-Click` | Heavy Plasma Cannon (`95 dmg`, `7.5 m` splash, `1.5x` anti-armor vs tanks) |
+| `Q` / `G` or `Right-Click` | Twin rapid anti-infantry coaxial blasters |
+| `V` | Toggle 3rd-Person over-turret chase / 1st-Person gunner sight |
+| `E` | Disembark anytime (parks tank preserving faction & hull chassis) |
 
 ### Starfighter (Ground ↔ Cloud Deck ↔ Low Orbit)
 
@@ -125,6 +137,7 @@ Design specifications live in [`agent_prds/`](agent_prds/):
 - `011-seeded-procedural-maps.md` — Deterministic `MapSpec`, 5 terrain archetypes, 5 space-to-ground biomes, live GPU mesh hot-swap
 - `012-combat-balance-spawning-and-map-pacing.md` — Tightened theater pacing, corridor cover, safe spawns, 4-class weapon overhaul, headshots, cruiser subsystem impacts & LOS-aware AI
 - `013-allied-boarding-and-enemy-ship-hijack.md` — 3-tier allied ship boarding/transfer & empty enemy starfighter hijacking with preserved hull chassis
+- `016-drivable-hover-tanks.md` — Boardable & drivable Hover Tanks with repulsor hover-drive, independent turret, dual weapons, hijacking & combined-arms capture
 
 ## License
 

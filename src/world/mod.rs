@@ -298,7 +298,7 @@ impl World {
             }
         }
 
-        // 5. 2 Patrol Hover Tanks (1 Vanguard, 1 Dominion) anchored to seeded corridor tank lanes
+        // 5. 4 Hover Tanks (1 patrolling AI + 1 parked Home-Base tank per faction)
         for (idx, (fac, phase)) in [(Faction::Vanguard, 0.0f32), (Faction::Dominion, PI)]
             .into_iter()
             .enumerate()
@@ -306,12 +306,79 @@ impl World {
             let start = self.map.tank_lanes[idx][0];
             let pos = Vec3::new(
                 start.x,
-                self.map.terrain_height(start.x, start.y) + 1.35,
+                self.map.terrain_height(start.x, start.y) + 1.45,
                 start.y,
             );
             let id = self.alloc_id();
-            self.hover_tanks.push(HoverTank::new(id, fac, pos, phase));
+            self.hover_tanks
+                .push(HoverTank::new_ai(id, fac, pos, phase));
         }
+        for (fac, home_cp) in [(Faction::Vanguard, 0usize), (Faction::Dominion, 4usize)] {
+            let (pos, yaw) = self.parked_tank_spawn(home_cp);
+            let id = self.alloc_id();
+            self.hover_tanks
+                .push(HoverTank::new_parked(id, fac, pos, yaw, Some(home_cp)));
+        }
+    }
+
+    /// Computes an unobstructed corridor-shoulder parking spot (`ground_support_y + 1.45 m`)
+    /// near `cp_idx` clear of structures, landing pads, and CP plinths.
+    #[inline(never)]
+    pub fn parked_tank_spawn(&self, cp_idx: usize) -> (Vec3, f32) {
+        const SHOULDER_OFFSETS: [(f32, f32); 8] = [
+            (34.0, 16.0),
+            (46.0, 16.0),
+            (34.0, -16.0),
+            (46.0, -16.0),
+            (58.0, 14.0),
+            (58.0, -14.0),
+            (26.0, 22.0),
+            (26.0, -22.0),
+        ];
+        let cp = &self.command_posts[cp_idx.min(self.command_posts.len() - 1)];
+        let cp2 = self.command_posts.get(2).map_or(Vec3::ZERO, |c| c.position);
+        let fwd = Vec3::new(cp2.x - cp.position.x, 0.0, cp2.z - cp.position.z).normalize_or_zero();
+        let right = Vec3::new(-fwd.z, 0.0, fwd.x);
+        let yaw = (-fwd.x).atan2(-fwd.z);
+
+        for &(df, dr) in &SHOULDER_OFFSETS {
+            let x = clamp(cp.position.x + fwd.x * df + right.x * dr, -1080.0, 1080.0);
+            let z = clamp(cp.position.z + fwd.z * df + right.z * dr, -1080.0, 1080.0);
+            if self.map.terrain_normal(x, z).y < 0.84 {
+                continue;
+            }
+            let clear_pads = self.landing_pads.iter().all(|pad| {
+                let dx = x - pad.position.x;
+                let dz = z - pad.position.z;
+                dx * dx + dz * dz >= (pad.spec.radius + 7.5).powi(2)
+            });
+            if !clear_pads {
+                continue;
+            }
+            let gy = self.ground_support_y(x, z);
+            let ground_pos = Vec3::new(x, gy, z);
+            if !self.overlaps_any_structure(ground_pos, 4.4, 3.6) {
+                return (Vec3::new(x, gy + 1.45, z), yaw);
+            }
+        }
+
+        let fx = clamp(
+            cp.position.x + fwd.x * 34.0 + right.x * 16.0,
+            -1080.0,
+            1080.0,
+        );
+        let fz = clamp(
+            cp.position.z + fwd.z * 34.0 + right.z * 16.0,
+            -1080.0,
+            1080.0,
+        );
+        let mut resolved = self.resolve_structure_collision(
+            Vec3::new(fx, self.ground_support_y(fx, fz), fz),
+            4.4,
+            3.6,
+        );
+        resolved.y = self.ground_support_y(resolved.x, resolved.z) + 1.45;
+        (resolved, yaw)
     }
 
     pub fn spawn_point_for_cp(&self, cp_idx: usize, offset: Vec3) -> Vec3 {
@@ -443,7 +510,7 @@ impl World {
                 let mut min_enemy_d = 400.0f32;
                 for t in &self.troopers {
                     if t.alive
-                        && t.in_ship_id.is_none()
+                        && !t.in_vehicle()
                         && t.faction != faction
                         && t.faction != Faction::Neutral
                     {
@@ -694,12 +761,66 @@ impl World {
         self.projectiles.push(proj);
     }
 
+    /// Finds the highest-priority boardable Hover Tank for a player on foot:
+    /// 1. Any empty (`Parked`) Hover Tank within 14 m (friendly/neutral board or enemy hijack).
+    /// 2. Any allied AI-piloted Hover Tank within 18 m.
+    ///
+    /// Strictly NEVER matches an occupied (`Ai`) enemy Hover Tank.
+    #[inline(never)]
+    pub fn find_tank_boarding_candidate(
+        &self,
+        pos: Vec3,
+        faction: Faction,
+    ) -> Option<TankBoardingCandidate> {
+        let mut best_parked: Option<(usize, f32, BoardingKind)> = None;
+        let mut best_allied: Option<(usize, f32)> = None;
+        for (idx, tank) in self.hover_tanks.iter().enumerate() {
+            if !tank.alive || tank.pilot == PilotKind::Player {
+                continue;
+            }
+            let d = tank.position.distance(pos);
+            match tank.pilot {
+                PilotKind::Parked if d <= 14.0 && best_parked.is_none_or(|(_, bd, _)| d < bd) => {
+                    let kind = if tank.faction == faction || tank.faction == Faction::Neutral {
+                        BoardingKind::BoardParked
+                    } else {
+                        BoardingKind::HijackEnemy
+                    };
+                    best_parked = Some((idx, d, kind));
+                }
+                PilotKind::Ai
+                    if tank.faction == faction
+                        && d <= 18.0
+                        && best_allied.is_none_or(|(_, bd)| d < bd) =>
+                {
+                    best_allied = Some((idx, d));
+                }
+                _ => {}
+            }
+        }
+        if let Some((tank_idx, _, kind)) = best_parked {
+            return Some(TankBoardingCandidate { tank_idx, kind });
+        }
+        best_allied.map(|(tank_idx, _)| TankBoardingCandidate {
+            tank_idx,
+            kind: BoardingKind::CommandAlliedAi,
+        })
+    }
+
     pub fn fighter_by_id(&self, id: u32) -> Option<&Starfighter> {
         self.starfighters.iter().find(|s| s.id == id)
     }
 
     pub fn fighter_by_id_mut(&mut self, id: u32) -> Option<&mut Starfighter> {
         self.starfighters.iter_mut().find(|s| s.id == id)
+    }
+
+    pub fn tank_by_id(&self, id: u32) -> Option<&HoverTank> {
+        self.hover_tanks.iter().find(|t| t.id == id)
+    }
+
+    pub fn tank_by_id_mut(&mut self, id: u32) -> Option<&mut HoverTank> {
+        self.hover_tanks.iter_mut().find(|t| t.id == id)
     }
 
     pub fn player(&self) -> &Trooper {

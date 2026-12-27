@@ -409,14 +409,21 @@ pub fn step_projectiles_and_explosions(dt: f32, world: &mut World, state: &mut M
 
         // 4. Check Hover Tanks
         for tank in &mut world.hover_tanks {
-            if !tank.alive || tank.faction == proj.faction {
+            if !tank.alive
+                || tank.faction == proj.faction
+                || (proj.owner_is_player && tank.pilot == PilotKind::Player)
+            {
                 continue;
             }
             let center = tank.position + Vec3::new(0.0, 1.4, 0.0);
             if segment_sphere_hit(prev_pos, next_pos, center, 5.2) {
+                let is_player_tank = tank.pilot == PilotKind::Player;
                 let victim_fac = tank.faction;
                 let tank_dmg = proj.effective_damage(center) * proj.armor_multiplier_tank();
                 let (shield_hit, killed) = tank.take_damage(tank_dmg);
+                if is_player_tank {
+                    state.on_player_damaged(0.42, -proj.velocity, shield_hit);
+                }
                 if proj.owner_is_player {
                     state.on_player_hit(shield_hit, 0.25);
                 }
@@ -428,6 +435,11 @@ pub fn step_projectiles_and_explosions(dt: f32, world: &mut World, state: &mut M
                         state.on_player_kill(0.45, "ARMOR DESTROYED", 175, proj.faction);
                         state.push_feed_parts(
                             &["PLAYER DESTROYED ", victim_fac.name(), " HOVER TANK"],
+                            proj.faction,
+                        );
+                    } else if is_player_tank {
+                        state.push_feed_parts(
+                            &[proj.faction.name(), " DESTROYED PLAYER HOVER TANK"],
                             proj.faction,
                         );
                     }
@@ -447,7 +459,7 @@ pub fn step_projectiles_and_explosions(dt: f32, world: &mut World, state: &mut M
             let mut splash_center: Option<Vec3> = None;
             let hit_r = if proj.splash_radius > 0.0 { 1.6 } else { 1.15 };
             for t in &mut world.troopers {
-                if !t.alive || t.in_ship_id.is_some() || t.faction == proj.faction {
+                if !t.alive || t.in_vehicle() || t.faction == proj.faction {
                     continue;
                 }
                 let head = t.position + Vec3::new(0.0, 1.62, 0.0);
@@ -693,7 +705,7 @@ fn apply_splash_damage(
     state: &mut MatchState<'_>,
 ) {
     for t in &mut world.troopers {
-        if !t.alive || t.in_ship_id.is_some() || t.faction == attacker_faction {
+        if !t.alive || t.in_vehicle() || t.faction == attacker_faction {
             continue;
         }
         let d = (t.position + Vec3::new(0.0, 1.0, 0.0)).distance(center);
@@ -723,15 +735,54 @@ fn apply_splash_damage(
         }
     }
 
+    const ORANGE: [f32; 4] = [1.0, 0.52, 0.14, 1.0];
     for tank in &mut world.hover_tanks {
-        if !tank.alive || tank.faction == attacker_faction {
+        if !tank.alive
+            || tank.faction == attacker_faction
+            || (by_player && tank.pilot == PilotKind::Player)
+        {
             continue;
         }
         let d = tank.position.distance(center);
         if d <= radius + 4.0 {
+            let is_player_tank = tank.pilot == PilotKind::Player;
+            let tank_pos = tank.position;
+            let victim_fac = tank.faction;
             let falloff = 1.0 - (d / (radius + 4.0)) * 0.6;
-            tank.take_damage(max_damage * falloff * tank_mul);
+            let (shield_hit, killed) = tank.take_damage(max_damage * falloff * tank_mul);
+            if is_player_tank {
+                state.on_player_damaged(0.36, center - tank_pos, shield_hit);
+            }
+            if by_player {
+                *state.hit_marker = 0.25;
+                if killed {
+                    push_exp(&mut world.explosions, &tank_pos, 14.0, &ORANGE, 0.9);
+                    state.push_spatial_sound(SoundEvent::Explosion, tank_pos, 50.0, 320.0);
+                    state.penalize_faction(victim_fac, 3);
+                    state.on_player_kill(0.45, "ARMOR DESTROYED", 175, attacker_faction);
+                    state.push_feed_parts(
+                        &["PLAYER DESTROYED ", victim_fac.name(), " HOVER TANK"],
+                        attacker_faction,
+                    );
+                }
+            }
         }
+    }
+}
+
+/// Resolves ground capture position for a living trooper (on foot OR driving a Hover Tank).
+#[inline]
+pub(crate) fn trooper_ground_pos(world: &World, t: &crate::world::Trooper) -> Option<Vec3> {
+    if !t.alive || t.in_ship_id.is_some() {
+        return None;
+    }
+    if let Some(tid) = t.in_tank_id {
+        world
+            .tank_by_id(tid)
+            .filter(|k| k.alive)
+            .map(|k| k.position)
+    } else {
+        Some(t.position)
     }
 }
 
@@ -744,18 +795,19 @@ pub fn step_conquest(
 ) {
     let capture_radius = 28.0;
 
-    for cp in &mut world.command_posts {
+    for cp_idx in 0..world.command_posts.len() {
+        let cp_pos = world.command_posts[cp_idx].position;
         let mut van_count = 0i32;
         let mut dom_count = 0i32;
         let mut player_inside = false;
 
         for t in &world.troopers {
-            if !t.alive || t.in_ship_id.is_some() {
+            let Some(pos) = trooper_ground_pos(world, t) else {
                 continue;
-            }
-            let dx = t.position.x - cp.position.x;
-            let dz = t.position.z - cp.position.z;
-            let dy = (t.position.y - cp.position.y).abs();
+            };
+            let dx = pos.x - cp_pos.x;
+            let dz = pos.z - cp_pos.z;
+            let dy = (pos.y - cp_pos.y).abs();
             if dx * dx + dz * dz <= capture_radius * capture_radius && dy < 14.0 {
                 match t.faction {
                     Faction::Vanguard => {
@@ -769,6 +821,8 @@ pub fn step_conquest(
                 }
             }
         }
+
+        let cp = &mut world.command_posts[cp_idx];
 
         cp.contested = van_count > 0 && dom_count > 0;
         let net = van_count - dom_count;
