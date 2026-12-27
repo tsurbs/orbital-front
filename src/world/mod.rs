@@ -1,12 +1,13 @@
 pub mod architecture;
 pub mod entities;
 pub mod floorplan;
+pub mod foliage;
 pub mod weather;
 
 use crate::math::{Aabb, PI, Quat, Rng, TAU, Vec2, Vec3, clamp};
 use crate::physics::{self, TerrainCollider};
 use crate::terrain_math::{AsteroidPattern, MapOverrides, MapSpec};
-use crate::types::{Faction, InfantryClass, MeshId};
+use crate::types::{Faction, InfantryClass, MeshId, RenderInstance};
 
 pub use crate::types::FloorplanRect;
 pub use architecture::{
@@ -14,6 +15,7 @@ pub use architecture::{
     HangarBaySpec, NavGraph, NavNode,
 };
 pub use entities::*;
+pub use foliage::{NaturalObstacle, NaturalObstacleKind};
 pub use weather::WeatherState;
 
 /// Giant curved planet backdrop centered beneath the sculpted terrain apron.
@@ -30,6 +32,8 @@ pub struct World {
     pub arch: ArchitectureWorld,
     pub weather: WeatherState,
     pub structures: Vec<StructureProp>,
+    pub natural_obstacles: Vec<NaturalObstacle>,
+    pub natural_visuals: Vec<RenderInstance>,
     pub clouds: Vec<CloudBank>,
     pub asteroids: Vec<AsteroidProp>,
     pub capital_ships: Vec<CapitalShip>,
@@ -97,6 +101,8 @@ impl World {
         } else {
             build_fortifications(&map, &command_posts, &arch, &mut rng_props)
         };
+        let (natural_obstacles, natural_visuals) =
+            foliage::generate_natural_obstacles(&map, &arch, &structures);
         let clouds = build_cloud_deck(&map, &mut rng_props);
         let capital_ships = vec![
             CapitalShip::new(
@@ -125,6 +131,8 @@ impl World {
             arch,
             weather,
             structures,
+            natural_obstacles,
+            natural_visuals,
             clouds,
             asteroids,
             capital_ships,
@@ -533,6 +541,11 @@ impl World {
                 return true;
             }
         }
+        for obs in &self.natural_obstacles {
+            if physics::natural_obstacle_capsule_contact(obs, pos, height, pad).is_some() {
+                return true;
+            }
+        }
         self.arch.overlaps_solid(pos, pad, height)
     }
 
@@ -730,6 +743,14 @@ impl World {
                     return false;
                 }
             }
+            for obs in &self.natural_obstacles {
+                if let Some((t, _)) =
+                    physics::raycast_natural_obstacle(obs, a, dir, dist - 0.05, 0.0, false)
+                    && t < dist - 0.05
+                {
+                    return false;
+                }
+            }
         }
 
         if a.y > 2800.0 && b.y > 2800.0 {
@@ -782,6 +803,15 @@ impl World {
                 continue;
             }
             if let Some((t, n)) = physics::structure_obb(prop).ray_intersect(a, dir, best_t)
+                && t <= best_t
+            {
+                best_t = t;
+                best_n = n;
+                hit = true;
+            }
+        }
+        for obs in &self.natural_obstacles {
+            if let Some((t, n)) = physics::raycast_natural_obstacle(obs, a, dir, best_t, 0.0, false)
                 && t <= best_t
             {
                 best_t = t;

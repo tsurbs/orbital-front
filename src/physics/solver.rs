@@ -5,8 +5,10 @@ use crate::math::{Quat, TAU, Vec2, Vec3, clamp};
 use crate::physics::primitives::{Contact, ray_sphere, sphere_sphere_contact};
 use crate::physics::world_colliders::{
     arch_capsule_deepest_contact, arch_sphere_deepest_contact, cruiser_capsule_contact,
-    cruiser_sphere_contact, hover_tank_obb, landing_pad_support_y, raycast_cruiser_hull,
-    raycast_cruiser_interior, starfighter_obbs, structure_obb,
+    cruiser_sphere_contact, hover_tank_obb, landing_pad_support_y,
+    natural_obstacle_capsule_contact, natural_obstacle_sphere_contact,
+    probe_natural_obstacle_padded, raycast_cruiser_hull, raycast_cruiser_interior,
+    raycast_natural_obstacle, starfighter_obbs, structure_obb,
 };
 use crate::world::World;
 
@@ -103,6 +105,12 @@ fn find_infantry_contact(
                 continue;
             }
             if let Some(c) = structure_obb(prop).capsule_contact(base, height, radius) {
+                take(c);
+            }
+        }
+        // Outdoor procedural trees (solid trunks) & multi-rock formations
+        for obs in &world.natural_obstacles {
+            if let Some(c) = natural_obstacle_capsule_contact(obs, base, height, radius) {
                 take(c);
             }
         }
@@ -395,6 +403,12 @@ fn find_tank_contact(
                 take(ct, None);
             }
         }
+        // Outdoor procedural trees (thick trunks) & rock formations
+        for obs in &world.natural_obstacles {
+            if let Some(ct) = natural_obstacle_sphere_contact(obs, probe, r, false) {
+                take(ct, None);
+            }
+        }
         // Parked / low-hovering Starfighters
         for ship in &world.starfighters {
             if !ship.alive || probe.distance_sq(ship.position) > (9.5 + r).powi(2) {
@@ -661,6 +675,12 @@ fn find_starfighter_contact(
                 take(ct, None);
             }
         }
+        // Outdoor procedural rock formations & tall trees (including overhead canopy!)
+        for obs in &world.natural_obstacles {
+            if let Some(ct) = natural_obstacle_sphere_contact(obs, pos, radius, true) {
+                take(ct, None);
+            }
+        }
         for tank in &world.hover_tanks {
             if !tank.alive || pos.distance_sq(tank.position) > (8.5 + radius).powi(2) {
                 continue;
@@ -739,6 +759,16 @@ fn swept_starfighter_guard(
             }
             if let Some((t, n)) =
                 structure_obb(prop).swept_sphere(origin, dir, best_t, radius * 0.65)
+                && t < best_t
+            {
+                best_t = t;
+                best_n = n;
+                hit = true;
+            }
+        }
+        for obs in &world.natural_obstacles {
+            if let Some((t, n)) =
+                raycast_natural_obstacle(obs, origin, dir, best_t, radius * 0.65, true)
                 && t < best_t
             {
                 best_t = t;
@@ -1032,6 +1062,14 @@ pub fn raycast_camera_fraction(world: &World, pivot: Vec3, desired_eye: Vec3) ->
                 hit = true;
             }
         }
+        for obs in &world.natural_obstacles {
+            if let Some((t, _)) = raycast_natural_obstacle(obs, pivot, dir, best_t, 0.0, false)
+                && t < best_t
+            {
+                best_t = t;
+                hit = true;
+            }
+        }
     }
 
     // 2. Orbital regime: Capital Cruiser carved interior (when inside) OR composite hull + Asteroids
@@ -1087,6 +1125,13 @@ pub fn resolve_static_capsule(world: &World, pos: Vec3, radius: f32, height: f32
                 continue;
             }
             if let Some(c) = structure_obb(prop).capsule_contact(out, height, radius)
+                && best.is_none_or(|b| c.depth > b.depth)
+            {
+                best = Some(c);
+            }
+        }
+        for obs in &world.natural_obstacles {
+            if let Some(c) = natural_obstacle_capsule_contact(obs, out, height, radius)
                 && best.is_none_or(|b| c.depth > b.depth)
             {
                 best = Some(c);
@@ -1230,6 +1275,27 @@ pub fn probe_ground_obstacle(
             structure_obb(prop).ray_intersect_padded(origin, dir, best_t, inflate_r, pad_y)
         {
             record_hit(dir, t, wn, &mut best_t, &mut best_n, &mut hit);
+        }
+    }
+
+    // 2b. Procedural Outdoor Natural Obstacles (Tree Trunks & Rock Formations)
+    if origin.y < 1400.0 {
+        for obs in &world.natural_obstacles {
+            let br = obs.bound_radius + inflate_r;
+            if obs.bound_center.x + br < rx_min
+                || obs.bound_center.x - br > rx_max
+                || obs.bound_center.z + br < rz_min
+                || obs.bound_center.z - br > rz_max
+                || origin.y - pad_y > obs.bound_center.y + obs.bound_radius
+                || origin.y + pad_y < obs.bound_center.y - obs.bound_radius
+            {
+                continue;
+            }
+            if let Some((t, wn)) =
+                probe_natural_obstacle_padded(obs, origin, dir, best_t, inflate_r, pad_y)
+            {
+                record_hit(dir, t, wn, &mut best_t, &mut best_n, &mut hit);
+            }
         }
     }
 

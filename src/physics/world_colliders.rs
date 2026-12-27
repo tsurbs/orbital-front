@@ -1,12 +1,16 @@
 //! Unified exact solid colliders for structures, architecture, Hover Tanks, Starfighters,
 //! Capital Cruisers (with hollow open hangar bay), and orbital asteroids.
 
-use crate::math::{Quat, Vec3};
+use crate::math::{Quat, Vec3, clamp};
 use crate::physics::primitives::{
-    Contact, Obb, local_segment_box_contact, local_sphere_box_contact,
+    Contact, Obb, local_segment_box_contact, local_sphere_box_contact, ray_sphere,
+    sphere_sphere_contact,
 };
 use crate::types::{Faction, MeshId};
-use crate::world::{ArchBoxKind, CapitalShip, HoverTank, Starfighter, StructureProp, World};
+use crate::world::{
+    ArchBoxKind, CapitalShip, HoverTank, NaturalObstacle, NaturalObstacleKind, Starfighter,
+    StructureProp, World,
+};
 
 /// Static composite local-space solid OBB boxes for `MeshId::CapitalCruiserHull` (`420m x 170m x 90m`),
 /// leaving the mid-hull Port/Starboard landing hangar (`x in -43..+43, y in -15.5..+8.0, z in -15..+59`)
@@ -512,4 +516,395 @@ pub fn arch_sphere_deepest_contact(
         }
     }
     best
+}
+
+/// Exact upright infantry capsule contact against a vertical tree trunk cylinder (`cx, cz, y0..y1, r`).
+#[inline]
+fn trunk_capsule_contact(
+    obs: &NaturalObstacle,
+    base: Vec3,
+    height: f32,
+    radius: f32,
+) -> Option<Contact> {
+    let y0 = obs.position.y - 1.2;
+    let y1 = obs.position.y + obs.trunk_height;
+    if base.y >= y1 || base.y + height <= y0 {
+        return None;
+    }
+    let dx = base.x - obs.position.x;
+    let dz = base.z - obs.position.z;
+    let sum_r = obs.trunk_radius + radius;
+    let d2 = dx * dx + dz * dz;
+    if d2 >= sum_r * sum_r {
+        return None;
+    }
+    if d2 > 1e-8 {
+        let d = d2.sqrt();
+        let h_pen = sum_r - d;
+        if base.y >= y1 - 0.55 {
+            let top_pen = y1 - base.y;
+            if top_pen > 0.0 && top_pen < h_pen {
+                return Some(Contact {
+                    normal: Vec3::Y,
+                    depth: top_pen,
+                });
+            }
+        }
+        Some(Contact {
+            normal: Vec3::new(dx / d, 0.0, dz / d),
+            depth: h_pen,
+        })
+    } else {
+        Some(Contact {
+            normal: Vec3::X,
+            depth: sum_r,
+        })
+    }
+}
+
+/// Exact sphere contact against a vertical tree trunk cylinder (`cx, cz, y0..y1, r`).
+#[inline]
+fn trunk_sphere_contact(obs: &NaturalObstacle, center: Vec3, radius: f32) -> Option<Contact> {
+    let y0 = obs.position.y - 1.2;
+    let y1 = obs.position.y + obs.trunk_height;
+    let r_t = obs.trunk_radius;
+    if center.y - radius > y1 || center.y + radius < y0 {
+        return None;
+    }
+    let dx = center.x - obs.position.x;
+    let dz = center.z - obs.position.z;
+    let d_xz2 = dx * dx + dz * dz;
+    if d_xz2 <= r_t * r_t {
+        if center.y > y1 {
+            let dy = center.y - y1;
+            return (dy < radius).then_some(Contact {
+                normal: Vec3::Y,
+                depth: radius - dy,
+            });
+        }
+        if center.y < y0 {
+            let dy = y0 - center.y;
+            return (dy < radius).then_some(Contact {
+                normal: Vec3::new(0.0, -1.0, 0.0),
+                depth: radius - dy,
+            });
+        }
+        let d_xz = d_xz2.sqrt();
+        let pen_rad = r_t - d_xz + radius;
+        let pen_top = y1 - center.y + radius;
+        if pen_top < pen_rad {
+            Some(Contact {
+                normal: Vec3::Y,
+                depth: pen_top,
+            })
+        } else {
+            let n = if d_xz > 1e-5 {
+                Vec3::new(dx / d_xz, 0.0, dz / d_xz)
+            } else {
+                Vec3::X
+            };
+            Some(Contact {
+                normal: n,
+                depth: pen_rad,
+            })
+        }
+    } else {
+        let d_xz = d_xz2.sqrt();
+        let inv = r_t / d_xz;
+        let q = Vec3::new(
+            obs.position.x + dx * inv,
+            clamp(center.y, y0, y1),
+            obs.position.z + dz * inv,
+        );
+        let diff = center - q;
+        let dist2 = diff.length_sq();
+        if dist2 >= radius * radius {
+            return None;
+        }
+        let dist = dist2.sqrt();
+        let n = if dist > 1e-6 {
+            diff / dist
+        } else {
+            Vec3::new(dx / d_xz, 0.0, dz / d_xz)
+        };
+        Some(Contact {
+            normal: n,
+            depth: radius - dist,
+        })
+    }
+}
+
+/// Exact ray intersection against an inflated vertical capped cylinder (`y_min..y_max`, `r`).
+#[allow(clippy::too_many_arguments)]
+#[inline(never)]
+fn ray_vertical_cylinder(
+    cx: f32,
+    cz: f32,
+    y_min: f32,
+    y_max: f32,
+    r: f32,
+    origin: Vec3,
+    dir: Vec3,
+    max_t: f32,
+) -> Option<(f32, Vec3)> {
+    let ox = origin.x - cx;
+    let oz = origin.z - cz;
+    let dx = dir.x;
+    let dz = dir.z;
+    let a = dx * dx + dz * dz;
+    let b = ox * dx + oz * dz;
+    let c = ox * ox + oz * oz - r * r;
+
+    if c <= 0.0 {
+        if origin.y >= y_min && origin.y <= y_max {
+            let n = Vec3::new(ox, 0.0, oz).normalize_or_zero();
+            return Some((0.0, if n.length_sq() > 0.5 { n } else { -dir }));
+        }
+        if dir.y.abs() > 1e-6 {
+            let (cap_y, cap_n) = if origin.y > y_max && dir.y < 0.0 {
+                (y_max, Vec3::Y)
+            } else if origin.y < y_min && dir.y > 0.0 {
+                (y_min, Vec3::new(0.0, -1.0, 0.0))
+            } else {
+                return None;
+            };
+            let t = (cap_y - origin.y) / dir.y;
+            if t >= 0.0 && t <= max_t {
+                let hx = ox + dx * t;
+                let hz = oz + dz * t;
+                if hx * hx + hz * hz <= r * r {
+                    return Some((t, cap_n));
+                }
+            }
+        }
+        return None;
+    }
+
+    let mut best_t = max_t;
+    let mut best_n = Vec3::Y;
+    let mut hit = false;
+
+    if a > 1e-8 && b < 0.0 {
+        let disc = b * b - a * c;
+        if disc >= 0.0 {
+            let t = (-b - disc.sqrt()) / a;
+            if t >= 0.0 && t <= best_t {
+                let hy = origin.y + dir.y * t;
+                if hy >= y_min && hy <= y_max {
+                    let hx = ox + dx * t;
+                    let hz = oz + dz * t;
+                    best_t = t;
+                    best_n = Vec3::new(hx, 0.0, hz).normalize_or_zero();
+                    hit = true;
+                }
+            }
+        } else {
+            return None;
+        }
+    }
+
+    if !hit && dir.y.abs() > 1e-6 {
+        for &(cap_y, cap_n) in &[(y_max, Vec3::Y), (y_min, Vec3::new(0.0, -1.0, 0.0))] {
+            let t = (cap_y - origin.y) / dir.y;
+            if t >= 0.0 && t < best_t {
+                let hx = ox + dx * t;
+                let hz = oz + dz * t;
+                if hx * hx + hz * hz <= r * r {
+                    best_t = t;
+                    best_n = cap_n;
+                    hit = true;
+                }
+            }
+        }
+    }
+
+    hit.then_some((best_t, best_n))
+}
+
+/// Evaluates upright infantry capsule contact against a `NaturalObstacle`
+/// (solid trunk cylinder for `Tree` with soft overhead canopy; exact sub-rock OBBs for `RockFormation`).
+#[inline(never)]
+pub fn natural_obstacle_capsule_contact(
+    obs: &NaturalObstacle,
+    base: Vec3,
+    height: f32,
+    radius: f32,
+) -> Option<Contact> {
+    let mid = Vec3::new(base.x, base.y + height * 0.5, base.z);
+    let max_r = obs.bound_radius + radius + height * 0.5;
+    if mid.distance_sq(obs.bound_center) > max_r * max_r {
+        return None;
+    }
+    match obs.kind {
+        NaturalObstacleKind::Tree => trunk_capsule_contact(obs, base, height, radius),
+        NaturalObstacleKind::RockFormation => {
+            let mut best: Option<Contact> = None;
+            for obb in obs.rock_colliders() {
+                if let Some(c) = obb.capsule_contact(base, height, radius)
+                    && best.is_none_or(|cur| c.depth > cur.depth)
+                {
+                    best = Some(c);
+                }
+            }
+            best
+        }
+    }
+}
+
+/// Evaluates sphere contact against a `NaturalObstacle` (Hover Tanks use `include_canopy = false`;
+/// Starfighters use `include_canopy = true` so overhead tree canopies block low-flying fighters!).
+#[inline(never)]
+pub fn natural_obstacle_sphere_contact(
+    obs: &NaturalObstacle,
+    center: Vec3,
+    radius: f32,
+    include_canopy: bool,
+) -> Option<Contact> {
+    let max_r = obs.bound_radius + radius;
+    if center.distance_sq(obs.bound_center) > max_r * max_r {
+        return None;
+    }
+    match obs.kind {
+        NaturalObstacleKind::Tree => {
+            let mut best = trunk_sphere_contact(obs, center, radius);
+            if include_canopy
+                && obs.canopy_radius > 0.1
+                && let Some(c) =
+                    sphere_sphere_contact(center, radius, obs.canopy_center, obs.canopy_radius)
+                && best.is_none_or(|cur| c.depth > cur.depth)
+            {
+                best = Some(c);
+            }
+            best
+        }
+        NaturalObstacleKind::RockFormation => {
+            let mut best: Option<Contact> = None;
+            for obb in obs.rock_colliders() {
+                if let Some(c) = obb.sphere_contact(center, radius)
+                    && best.is_none_or(|cur| c.depth > cur.depth)
+                {
+                    best = Some(c);
+                }
+            }
+            best
+        }
+    }
+}
+
+/// Exact raycast (or swept-sphere when `inflate > 0`) against a `NaturalObstacle`.
+#[inline(never)]
+pub fn raycast_natural_obstacle(
+    obs: &NaturalObstacle,
+    origin: Vec3,
+    dir: Vec3,
+    max_t: f32,
+    inflate: f32,
+    include_canopy: bool,
+) -> Option<(f32, Vec3)> {
+    // Fast coarse bounding-sphere broadphase along ray
+    let oc = obs.bound_center - origin;
+    let proj = clamp(oc.dot(dir), 0.0, max_t);
+    let closest = origin + dir * proj;
+    let coarse_r = obs.bound_radius + inflate + 0.5;
+    if closest.distance_sq(obs.bound_center) > coarse_r * coarse_r {
+        return None;
+    }
+
+    match obs.kind {
+        NaturalObstacleKind::Tree => {
+            let mut best_t = max_t;
+            let mut best_n = Vec3::Y;
+            let mut hit = false;
+            if let Some((t, n)) = ray_vertical_cylinder(
+                obs.position.x,
+                obs.position.z,
+                obs.position.y - 1.2 - inflate,
+                obs.position.y + obs.trunk_height + inflate,
+                obs.trunk_radius + inflate,
+                origin,
+                dir,
+                best_t,
+            ) {
+                best_t = t;
+                best_n = n;
+                hit = true;
+            }
+            if include_canopy
+                && obs.canopy_radius > 0.1
+                && let Some((t, n)) = ray_sphere(
+                    origin,
+                    dir,
+                    best_t,
+                    obs.canopy_center,
+                    obs.canopy_radius + inflate,
+                )
+                && t < best_t
+            {
+                best_t = t;
+                best_n = n;
+                hit = true;
+            }
+            hit.then_some((best_t, best_n))
+        }
+        NaturalObstacleKind::RockFormation => {
+            let mut best_t = max_t;
+            let mut best_n = Vec3::Y;
+            let mut hit = false;
+            for obb in obs.rock_colliders() {
+                let res = if inflate > 0.0 {
+                    obb.swept_sphere(origin, dir, best_t, inflate)
+                } else {
+                    obb.ray_intersect(origin, dir, best_t)
+                };
+                if let Some((t, n)) = res
+                    && t <= best_t
+                {
+                    best_t = t;
+                    best_n = n;
+                    hit = true;
+                }
+            }
+            hit.then_some((best_t, best_n))
+        }
+    }
+}
+
+/// Padded horizontal ray probe against a `NaturalObstacle` for AI infantry & Hover Tank feelers.
+#[inline(never)]
+pub fn probe_natural_obstacle_padded(
+    obs: &NaturalObstacle,
+    origin: Vec3,
+    dir: Vec3,
+    max_t: f32,
+    inflate_r: f32,
+    pad_y: f32,
+) -> Option<(f32, Vec3)> {
+    match obs.kind {
+        NaturalObstacleKind::Tree => ray_vertical_cylinder(
+            obs.position.x,
+            obs.position.z,
+            obs.position.y - 1.2 - pad_y,
+            obs.position.y + obs.trunk_height + pad_y,
+            obs.trunk_radius + inflate_r,
+            origin,
+            dir,
+            max_t,
+        ),
+        NaturalObstacleKind::RockFormation => {
+            let mut best_t = max_t;
+            let mut best_n = Vec3::Y;
+            let mut hit = false;
+            for obb in obs.rock_colliders() {
+                if let Some((t, n)) =
+                    obb.ray_intersect_padded(origin, dir, best_t, inflate_r, pad_y)
+                    && t < best_t
+                {
+                    best_t = t;
+                    best_n = n;
+                    hit = true;
+                }
+            }
+            hit.then_some((best_t, best_n))
+        }
+    }
 }

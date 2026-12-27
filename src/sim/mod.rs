@@ -2058,8 +2058,9 @@ impl Simulation {
             );
         }
 
-        // 5b. Procedural Walk-In Architecture, Animated Blast Doors, Mag-Con Hangar Shields & Lights
+        // 5b. Procedural Walk-In Architecture, Natural Outdoor Obstacles, Blast Doors & Lights
         snap.opaque.extend_from_slice(&self.world.arch.visuals);
+        snap.opaque.extend_from_slice(&self.world.natural_visuals);
         emit_blast_door_and_hangar_visuals(
             &self.world.arch,
             self.time,

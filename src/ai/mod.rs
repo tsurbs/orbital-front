@@ -1285,6 +1285,14 @@ impl AiController {
                             ground_floor = ground_floor.max(prop.aabb.max.y + 55.0);
                         }
                     }
+                    for obs in &world.natural_obstacles {
+                        let dx = obs.position.x - ahead.x;
+                        let dz = obs.position.z - ahead.z;
+                        if dx * dx + dz * dz < 65.0 * 65.0 {
+                            let top_y = obs.bound_center.y + obs.bound_radius;
+                            ground_floor = ground_floor.max(top_y + 38.0);
+                        }
+                    }
                 }
                 if pos.y < ground_floor + 40.0 || pos.y + cur_fwd.y * 110.0 < ground_floor {
                     target_point.y = target_point.y.max(ground_floor + 115.0);
