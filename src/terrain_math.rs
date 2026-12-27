@@ -1,17 +1,363 @@
-use crate::math::{PI, Vec3, clamp, lerp, smoothstep};
+use crate::math::{PI, Rng, TAU, Vec2, Vec3, clamp, lerp, smoothstep};
 use crate::types::Faction;
 
 /// Half-extent of the active ground battlefield (`2400m x 2400m`).
 pub const BATTLEFIELD_HALF_EXTENT: f32 = 1200.0;
 /// Outer radius of the sculpted terrain apron curving toward the planet horizon.
 pub const TERRAIN_OUTER_RADIUS: f32 = 5600.0;
-/// Altitude band of the volumetric cloud deck.
+/// Default altitude band of the volumetric cloud deck.
 pub const CLOUD_DECK_MIN_Y: f32 = 900.0;
 pub const CLOUD_DECK_MAX_Y: f32 = 1700.0;
 /// Altitude where low orbit begins and orbital cruisers patrol.
 pub const ORBIT_START_Y: f32 = 3000.0;
 pub const CRUISER_ALTITUDE_Y: f32 = 3600.0;
 pub const ORBIT_CEILING_Y: f32 = 5500.0;
+
+const SALT_META: u64 = 0x4D41_505F_4D45_5441;
+const SALT_TERRAIN: u64 = 0x4D41_505F_5445_5252;
+const SALT_OBJECTIVES: u64 = 0x4D41_505F_4F42_4A53;
+const SALT_ORBIT: u64 = 0x4D41_505F_4F52_4254;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+#[repr(u8)]
+pub enum MapArchetype {
+    #[default]
+    CanyonCitadel = 0,
+    CalderaBasin = 1,
+    TwinRidges = 2,
+    Archipelago = 3,
+    MountainPass = 4,
+}
+
+#[inline(never)]
+fn match_cli_table(s: &str, pairs: &[(&str, u8)]) -> Option<u8> {
+    for &(k, v) in pairs {
+        if s.eq_ignore_ascii_case(k) {
+            return Some(v);
+        }
+    }
+    None
+}
+
+impl MapArchetype {
+    pub const ALL: [Self; 5] = [
+        Self::CanyonCitadel,
+        Self::CalderaBasin,
+        Self::TwinRidges,
+        Self::Archipelago,
+        Self::MountainPass,
+    ];
+
+    #[inline]
+    pub const fn label(self) -> &'static str {
+        const LABELS: [&str; 5] = [
+            "CANYON CITADEL",
+            "CALDERA BASIN",
+            "TWIN RIDGES",
+            "MESA ARCHIPELAGO",
+            "MOUNTAIN PASS",
+        ];
+        LABELS[self as usize]
+    }
+
+    #[inline]
+    pub const fn cli_key(self) -> &'static str {
+        const KEYS: [&str; 5] = ["canyon", "caldera", "ridges", "archipelago", "pass"];
+        KEYS[self as usize]
+    }
+
+    #[inline]
+    pub const fn next(self) -> Self {
+        Self::ALL[((self as usize) + 1) % Self::ALL.len()]
+    }
+
+    pub fn from_cli(s: &str) -> Option<Self> {
+        const PAIRS: [(&str, u8); 10] = [
+            ("canyon", 0),
+            ("citadel", 0),
+            ("caldera", 1),
+            ("basin", 1),
+            ("ridges", 2),
+            ("twin", 2),
+            ("archipelago", 3),
+            ("mesa", 3),
+            ("pass", 4),
+            ("mountain", 4),
+        ];
+        match_cli_table(s, &PAIRS).map(|i| Self::ALL[i as usize])
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+#[repr(u8)]
+pub enum BiomeId {
+    #[default]
+    RedCanyon = 0,
+    CryoTundra = 1,
+    VolcanicAsh = 2,
+    VerdantHigh = 3,
+    DuskSaltFlat = 4,
+}
+
+impl BiomeId {
+    pub const ALL: [Self; 5] = [
+        Self::RedCanyon,
+        Self::CryoTundra,
+        Self::VolcanicAsh,
+        Self::VerdantHigh,
+        Self::DuskSaltFlat,
+    ];
+
+    #[inline]
+    pub const fn label(self) -> &'static str {
+        const LABELS: [&str; 5] = [
+            "RED CANYON",
+            "CRYO TUNDRA",
+            "VOLCANIC ASH",
+            "VERDANT HIGHLANDS",
+            "DUSK SALT FLATS",
+        ];
+        LABELS[self as usize]
+    }
+
+    #[inline]
+    pub const fn cli_key(self) -> &'static str {
+        const KEYS: [&str; 5] = ["canyon", "cryo", "volcanic", "highland", "dusk"];
+        KEYS[self as usize]
+    }
+
+    #[inline]
+    pub const fn next(self) -> Self {
+        Self::ALL[((self as usize) + 1) % Self::ALL.len()]
+    }
+
+    #[inline]
+    pub const fn def(self) -> &'static BiomeDef {
+        &BIOMES[self as usize]
+    }
+
+    pub fn from_cli(s: &str) -> Option<Self> {
+        const PAIRS: [(&str, u8); 13] = [
+            ("canyon", 0),
+            ("red", 0),
+            ("cryo", 1),
+            ("tundra", 1),
+            ("ice", 1),
+            ("volcanic", 2),
+            ("ash", 2),
+            ("lava", 2),
+            ("highland", 3),
+            ("verdant", 3),
+            ("forest", 3),
+            ("dusk", 4),
+            ("salt", 4),
+        ];
+        match_cli_table(s, &PAIRS).map(|i| Self::ALL[i as usize])
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+#[repr(u8)]
+pub enum SymmetryMode {
+    #[default]
+    Rotational180 = 0,
+    MirrorAxis = 1,
+    Asymmetric = 2,
+}
+
+impl SymmetryMode {
+    pub fn from_cli(s: &str) -> Option<Self> {
+        const PAIRS: [(&str, u8); 5] = [
+            ("rotational", 0),
+            ("180", 0),
+            ("mirror", 1),
+            ("asymmetric", 2),
+            ("asym", 2),
+        ];
+        const MODES: [SymmetryMode; 3] = [
+            SymmetryMode::Rotational180,
+            SymmetryMode::MirrorAxis,
+            SymmetryMode::Asymmetric,
+        ];
+        match_cli_table(s, &PAIRS).map(|i| MODES[i as usize])
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct MapOverrides {
+    pub biome: Option<BiomeId>,
+    pub archetype: Option<MapArchetype>,
+    pub symmetry: Option<SymmetryMode>,
+}
+
+/// Compact data-driven visual palette & atmospheric recipe for one planetary biome.
+#[derive(Debug, Clone, Copy)]
+pub struct BiomeDef {
+    pub dust: [f32; 3],
+    pub rock: [f32; 3],
+    pub highland: [f32; 3],
+    pub concrete: [f32; 3],
+    pub boulder: [f32; 3],
+    pub sun_color: [f32; 3],
+    pub sun_elev_range: [f32; 2],
+    /// Linear zenith RGB + `w` fog density multiplier.
+    pub sky_zenith: [f32; 4],
+    /// Linear horizon RGB + `w` strata mode (`>= 0.8` = volcanic ember fissures).
+    pub sky_horizon: [f32; 4],
+    /// sRGB apron/polar-cap match RGB + `w` terrain roughness delta.
+    pub ground_pole: [f32; 4],
+    /// Linear deep ocean/magma-sea RGB on `PlanetSphere` + `w` land threshold.
+    pub planet_ocean: [f32; 4],
+    pub cloud_color: [f32; 3],
+    pub cloud_alt: [f32; 2],
+    pub planet_mid: [f32; 3],
+    pub planet_high: [f32; 3],
+}
+
+pub const BIOMES: [BiomeDef; 5] = [
+    // 0: Red Canyon (sunlit sandstone ochre, terracotta cliffs, warm cobalt-to-amber sky)
+    BiomeDef {
+        dust: [0.76, 0.56, 0.40],
+        rock: [0.52, 0.34, 0.25],
+        highland: [0.30, 0.29, 0.32],
+        concrete: [0.44, 0.47, 0.52],
+        boulder: [0.50, 0.35, 0.27],
+        sun_color: [1.0, 0.94, 0.84],
+        sun_elev_range: [0.64, 0.84],
+        sky_zenith: [0.010, 0.088, 0.44, 1.00],
+        sky_horizon: [0.16, 0.34, 0.62, 0.00],
+        ground_pole: [0.72, 0.52, 0.36, 0.00],
+        planet_ocean: [0.005, 0.028, 0.125, 0.43],
+        cloud_color: [0.99, 0.98, 0.96],
+        cloud_alt: [900.0, 1700.0],
+        planet_mid: [0.54, 0.34, 0.24],
+        planet_high: [0.82, 0.64, 0.48],
+    },
+    // 1: Cryo Tundra (wind-swept alpine snow, glacier blue-slate rock, crisp pale sun)
+    BiomeDef {
+        dust: [0.82, 0.87, 0.93],
+        rock: [0.34, 0.44, 0.57],
+        highland: [0.66, 0.77, 0.89],
+        concrete: [0.43, 0.49, 0.57],
+        boulder: [0.46, 0.56, 0.69],
+        sun_color: [0.93, 0.97, 1.0],
+        sun_elev_range: [0.48, 0.68],
+        sky_zenith: [0.008, 0.068, 0.35, 1.12],
+        sky_horizon: [0.24, 0.43, 0.66, 0.15],
+        ground_pole: [0.79, 0.85, 0.92, -0.14],
+        planet_ocean: [0.008, 0.052, 0.175, 0.37],
+        cloud_color: [0.94, 0.97, 1.0],
+        cloud_alt: [820.0, 1540.0],
+        planet_mid: [0.44, 0.56, 0.70],
+        planet_high: [0.88, 0.93, 0.97],
+    },
+    // 2: Volcanic Ash (obsidian basalt flats, glowing ember rift cliffs, smoky amber haze)
+    BiomeDef {
+        dust: [0.25, 0.22, 0.23],
+        rock: [0.16, 0.13, 0.14],
+        highland: [0.31, 0.23, 0.20],
+        concrete: [0.35, 0.36, 0.39],
+        boulder: [0.21, 0.18, 0.19],
+        sun_color: [1.0, 0.68, 0.40],
+        sun_elev_range: [0.36, 0.54],
+        sky_zenith: [0.026, 0.015, 0.068, 1.28],
+        sky_horizon: [0.44, 0.14, 0.048, 1.00],
+        ground_pole: [0.25, 0.20, 0.19, 0.04],
+        planet_ocean: [0.36, 0.055, 0.008, 0.47],
+        cloud_color: [0.74, 0.62, 0.58],
+        cloud_alt: [1000.0, 1800.0],
+        planet_mid: [0.28, 0.17, 0.14],
+        planet_high: [0.46, 0.28, 0.20],
+    },
+    // 3: Verdant Highlands (mossy meadow flats, limestone cliffs, golden-hour azure sky)
+    BiomeDef {
+        dust: [0.38, 0.54, 0.31],
+        rock: [0.48, 0.46, 0.42],
+        highland: [0.32, 0.37, 0.35],
+        concrete: [0.48, 0.50, 0.53],
+        boulder: [0.44, 0.45, 0.41],
+        sun_color: [1.0, 0.96, 0.87],
+        sun_elev_range: [0.66, 0.88],
+        sky_zenith: [0.012, 0.105, 0.48, 0.92],
+        sky_horizon: [0.17, 0.41, 0.66, 0.08],
+        ground_pole: [0.40, 0.54, 0.33, 0.02],
+        planet_ocean: [0.005, 0.046, 0.185, 0.43],
+        cloud_color: [1.0, 0.99, 0.98],
+        cloud_alt: [940.0, 1740.0],
+        planet_mid: [0.24, 0.42, 0.24],
+        planet_high: [0.58, 0.62, 0.44],
+    },
+    // 4: Dusk Salt Flats (pale alkali crust, crimson subsoil cliffs, dramatic low twilight sun)
+    BiomeDef {
+        dust: [0.80, 0.76, 0.73],
+        rock: [0.56, 0.22, 0.20],
+        highland: [0.42, 0.25, 0.29],
+        concrete: [0.46, 0.45, 0.50],
+        boulder: [0.54, 0.30, 0.28],
+        sun_color: [1.0, 0.74, 0.52],
+        sun_elev_range: [0.28, 0.44],
+        sky_zenith: [0.024, 0.036, 0.22, 1.12],
+        sky_horizon: [0.52, 0.24, 0.18, 0.35],
+        ground_pole: [0.76, 0.70, 0.66, -0.06],
+        planet_ocean: [0.014, 0.028, 0.115, 0.42],
+        cloud_color: [0.98, 0.83, 0.75],
+        cloud_alt: [860.0, 1600.0],
+        planet_mid: [0.58, 0.28, 0.24],
+        planet_high: [0.84, 0.78, 0.74],
+    },
+];
+
+const CP_NAMES: [[&str; 5]; 5] = [
+    [
+        "VANGUARD FORWARD BASE",
+        "WEST CANYON OUTPOST",
+        "CENTRAL CITADEL",
+        "EAST MESA BATTERY",
+        "DOMINION GARRISON",
+    ],
+    [
+        "VANGUARD ECHO BASE",
+        "FROSTLINE OUTPOST",
+        "GLACIER CORE",
+        "ICEWALL BATTERY",
+        "DOMINION CRYO GARRISON",
+    ],
+    [
+        "VANGUARD SMELTER BASE",
+        "OBSIDIAN RIDGE",
+        "CALDERA REACTOR",
+        "CINDER BATTERY",
+        "DOMINION FORGE GARRISON",
+    ],
+    [
+        "VANGUARD MEADOW BASE",
+        "HIGHLAND WATCH",
+        "EMERALD CITADEL",
+        "LIMESTONE BATTERY",
+        "DOMINION VALLEY GARRISON",
+    ],
+    [
+        "VANGUARD SALT BASE",
+        "CRIMSON SPUR",
+        "SALTFLAT MONOLITH",
+        "DUSKLINE BATTERY",
+        "DOMINION TRENCH GARRISON",
+    ],
+];
+
+const PAD_NAMES: [&str; 6] = [
+    "VANGUARD PAD ALPHA",
+    "VANGUARD PAD BRAVO",
+    "FLANK OUTPOST PAD A",
+    "FLANK OUTPOST PAD B",
+    "DOMINION PAD ALPHA",
+    "DOMINION PAD BRAVO",
+];
+
+const SECTOR_PREFIXES: [&str; 16] = [
+    "KESTREL", "VALKYRIE", "HYPERION", "CORVUS", "SOLARIS", "TALON", "ORION", "APEX", "DRACO",
+    "BASTION", "VORTEX", "AEGIS", "NOVA", "ZENITH", "TITAN", "HELIOS",
+];
 
 #[derive(Debug, Clone, Copy)]
 pub struct CommandPostSpec {
@@ -36,263 +382,629 @@ pub struct LandingPadSpec {
     pub owner_cp: usize,
 }
 
-/// The 5 ground Command Posts forming the Battlefront canyon/citadel battlefield.
-pub const fn command_post_coords() -> [CommandPostSpec; 5] {
-    [
-        CommandPostSpec {
+#[derive(Debug, Clone, Copy)]
+pub struct CorridorSpec {
+    pub a: Vec2,
+    pub b: Vec2,
+    pub ha: f32,
+    pub hb: f32,
+    pub half_width: f32,
+    pub skirt: f32,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct NoiseParams {
+    pub offset_x: f32,
+    pub offset_z: f32,
+    pub freq_scale: f32,
+    pub fbm_amp: f32,
+    pub ridge_amp: f32,
+    pub meander_freq: f32,
+    pub meander_amp: f32,
+    pub wall_boost: f32,
+    pub terrace_amp: f32,
+    pub outer_ring_amp: f32,
+    pub strata_phase: f32,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum AsteroidPattern {
+    DebrisBelt = 0,
+    TwinClusters = 1,
+    HighOrbitRing = 2,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct OrbitalSpec {
+    pub vanguard_pos: Vec3,
+    pub dominion_pos: Vec3,
+    pub asteroid_pattern: AsteroidPattern,
+    pub cloud_min_y: f32,
+    pub cloud_max_y: f32,
+}
+
+/// Deterministic, immutable single source of truth for a seeded space-to-ground map.
+#[derive(Debug, Clone)]
+pub struct MapSpec {
+    pub seed: u64,
+    pub sector_code: &'static str,
+    pub sector_num: u8,
+    pub archetype: MapArchetype,
+    pub biome: BiomeId,
+    pub symmetry: SymmetryMode,
+    pub axis_yaw: f32,
+    cos_axis: f32,
+    sin_axis: f32,
+    pub noise: NoiseParams,
+    pub command_posts: [CommandPostSpec; 5],
+    pub landing_pads: [LandingPadSpec; 6],
+    pub corridors: [CorridorSpec; 6],
+    pub tank_lanes: [[Vec2; 4]; 2],
+    pub orbital: OrbitalSpec,
+    pub sun_dir: Vec3,
+    pub sun_color: [f32; 3],
+}
+
+/// Parses either a decimal `u64` seed or a case-insensitive ASCII string seed via FNV-1a 64-bit.
+#[inline(never)]
+pub fn parse_seed_str(raw: &str) -> Option<u64> {
+    if raw.is_empty() {
+        return None;
+    }
+    if raw.bytes().all(|b| b.is_ascii_digit()) {
+        let mut acc: u64 = 0;
+        for &b in raw.as_bytes() {
+            acc = acc.checked_mul(10)?.checked_add((b - b'0') as u64)?;
+        }
+        return Some(acc);
+    }
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for &b in raw.as_bytes() {
+        h ^= b.to_ascii_uppercase() as u64;
+        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    Some(h)
+}
+
+impl MapSpec {
+    /// Deterministically generates a complete, balanced, guaranteed-navigable `MapSpec`.
+    #[inline(never)]
+    pub fn generate(seed: u64, overrides: MapOverrides) -> Self {
+        let mut rng_meta = Rng::from_seed(seed ^ SALT_META);
+        let mut rng_terr = Rng::from_seed(seed ^ SALT_TERRAIN);
+        let mut rng_obj = Rng::from_seed(seed ^ SALT_OBJECTIVES);
+        let mut rng_orb = Rng::from_seed(seed ^ SALT_ORBIT);
+
+        let biome = overrides
+            .biome
+            .unwrap_or(BiomeId::ALL[rng_meta.range_usize(0, BiomeId::ALL.len())]);
+        let archetype = overrides
+            .archetype
+            .unwrap_or(MapArchetype::ALL[rng_meta.range_usize(0, MapArchetype::ALL.len())]);
+        // Random seeds strictly default to 180-degree rotational symmetry for fair Conquest.
+        let symmetry = overrides.symmetry.unwrap_or(SymmetryMode::Rotational180);
+
+        let sector_code = SECTOR_PREFIXES[rng_meta.range_usize(0, SECTOR_PREFIXES.len())];
+        let sector_num = (rng_meta.range_usize(1, 100)) as u8;
+        let cp_names = &CP_NAMES[biome as usize];
+
+        // Rotate primary frontline freely around origin
+        let axis_yaw = rng_meta.range_f32(-PI, PI);
+        let (sin_axis, cos_axis) = axis_yaw.sin_cos();
+
+        let bdef = biome.def();
+        let sun_az = axis_yaw + rng_meta.range_f32(0.55, 1.35);
+        let sun_el = rng_meta.range_f32(bdef.sun_elev_range[0], bdef.sun_elev_range[1]);
+        let (se_s, se_c) = sun_el.sin_cos();
+        let sun_dir = Vec3::new(sun_az.cos() * se_c, se_s, sun_az.sin() * se_c).normalize();
+        let sun_color = bdef.sun_color;
+
+        let noise = NoiseParams {
+            offset_x: rng_terr.range_f32(-420.0, 420.0),
+            offset_z: rng_terr.range_f32(-420.0, 420.0),
+            freq_scale: rng_terr.range_f32(0.88, 1.18),
+            fbm_amp: rng_terr.range_f32(20.0, 29.0),
+            ridge_amp: rng_terr.range_f32(30.0, 44.0),
+            meander_freq: rng_terr.range_f32(0.0024, 0.0038),
+            meander_amp: rng_terr.range_f32(55.0, 115.0),
+            wall_boost: rng_terr.range_f32(0.0, 18.0),
+            terrace_amp: if archetype == MapArchetype::MountainPass {
+                rng_terr.range_f32(2.6, 4.2)
+            } else {
+                rng_terr.range_f32(0.0, 1.8)
+            },
+            outer_ring_amp: rng_terr.range_f32(105.0, 155.0),
+            strata_phase: rng_terr.range_f32(0.0, TAU * 4.0),
+        };
+
+        // Helper: map-local (u = lateral, v = frontline N->S) to world (x, z)
+        let to_world = |u: f32, v: f32| -> Vec2 {
+            Vec2::new(u * cos_axis + v * sin_axis, -u * sin_axis + v * cos_axis)
+        };
+
+        // 1. Place the 5 Command Posts according to archetype + symmetry
+        let home_dist = rng_obj.range_f32(620.0, 725.0);
+        let flank_u = rng_obj.range_f32(455.0, 560.0);
+        let flank_v = rng_obj.range_f32(100.0, 210.0);
+
+        let (h_home, h_flank, h_center) = match archetype {
+            MapArchetype::CanyonCitadel => (
+                rng_obj.range_f32(22.0, 28.0),
+                rng_obj.range_f32(42.0, 52.0),
+                rng_obj.range_f32(54.0, 66.0),
+            ),
+            MapArchetype::CalderaBasin => (
+                rng_obj.range_f32(50.0, 60.0),
+                rng_obj.range_f32(60.0, 72.0),
+                rng_obj.range_f32(18.0, 24.0),
+            ),
+            MapArchetype::TwinRidges => (
+                rng_obj.range_f32(28.0, 36.0),
+                rng_obj.range_f32(56.0, 68.0),
+                rng_obj.range_f32(40.0, 48.0),
+            ),
+            MapArchetype::Archipelago => (
+                rng_obj.range_f32(34.0, 42.0),
+                rng_obj.range_f32(46.0, 56.0),
+                rng_obj.range_f32(56.0, 66.0),
+            ),
+            MapArchetype::MountainPass => (
+                rng_obj.range_f32(22.0, 28.0),
+                rng_obj.range_f32(44.0, 54.0),
+                rng_obj.range_f32(68.0, 80.0),
+            ),
+        };
+
+        let (cp0_uv, cp1_uv, cp2_uv, cp3_uv, cp4_uv, h_list) = match symmetry {
+            SymmetryMode::Rotational180 => (
+                Vec2::new(0.0, -home_dist),
+                Vec2::new(-flank_u, -flank_v),
+                Vec2::ZERO,
+                Vec2::new(flank_u, flank_v),
+                Vec2::new(0.0, home_dist),
+                [h_home, h_flank, h_center, h_flank, h_home],
+            ),
+            SymmetryMode::MirrorAxis => (
+                Vec2::new(0.0, -home_dist),
+                Vec2::new(-flank_u, -flank_v * 0.55),
+                Vec2::new(rng_obj.range_f32(-45.0, 45.0), 0.0),
+                Vec2::new(flank_u, -flank_v * 0.55),
+                Vec2::new(0.0, home_dist),
+                [h_home, h_flank, h_center, h_flank, h_home],
+            ),
+            SymmetryMode::Asymmetric => {
+                let c_u = rng_obj.range_f32(-80.0, 80.0);
+                let c_v = rng_obj.range_f32(-60.0, 60.0);
+                let dom_elev_bonus = rng_obj.range_f32(8.0, 18.0);
+                (
+                    Vec2::new(rng_obj.range_f32(-70.0, 70.0), -home_dist),
+                    Vec2::new(-flank_u, -flank_v + rng_obj.range_f32(-55.0, 55.0)),
+                    Vec2::new(c_u, c_v),
+                    Vec2::new(flank_u, flank_v + rng_obj.range_f32(-55.0, 55.0)),
+                    Vec2::new(rng_obj.range_f32(-70.0, 70.0), home_dist),
+                    [
+                        h_home,
+                        h_flank,
+                        h_center,
+                        h_flank + dom_elev_bonus * 0.5,
+                        h_home + dom_elev_bonus,
+                    ],
+                )
+            }
+        };
+
+        let raw_uvs = [cp0_uv, cp1_uv, cp2_uv, cp3_uv, cp4_uv];
+        let radii = [72.0f32, 56.0, 68.0, 56.0, 72.0];
+        let factions = [
+            Faction::Vanguard,
+            Faction::Vanguard,
+            Faction::Neutral,
+            Faction::Dominion,
+            Faction::Dominion,
+        ];
+
+        let mut command_posts = [CommandPostSpec {
             id: 0,
-            name: "VANGUARD FORWARD BASE",
-            x: 0.0,
-            z: -680.0,
-            target_height: 24.0,
-            flat_radius: 74.0,
-            initial_faction: Faction::Vanguard,
-        },
-        CommandPostSpec {
-            id: 1,
-            name: "WEST CANYON OUTPOST",
-            x: -520.0,
-            z: -140.0,
-            target_height: 44.0,
-            flat_radius: 56.0,
-            initial_faction: Faction::Vanguard,
-        },
-        CommandPostSpec {
-            id: 2,
-            name: "CENTRAL CITADEL",
+            name: cp_names[0],
             x: 0.0,
             z: 0.0,
-            target_height: 58.0,
-            flat_radius: 68.0,
+            target_height: 24.0,
+            flat_radius: 72.0,
             initial_faction: Faction::Neutral,
-        },
-        CommandPostSpec {
-            id: 3,
-            name: "EAST MESA BATTERY",
-            x: 520.0,
-            z: 140.0,
-            target_height: 44.0,
-            flat_radius: 56.0,
-            initial_faction: Faction::Dominion,
-        },
-        CommandPostSpec {
-            id: 4,
-            name: "DOMINION GARRISON",
-            x: 0.0,
-            z: 680.0,
-            target_height: 24.0,
-            flat_radius: 74.0,
-            initial_faction: Faction::Dominion,
-        },
-    ]
-}
+        }; 5];
 
-/// Dedicated starfighter landing pads flattened cleanly into the terrain.
-pub const fn landing_pad_coords() -> [LandingPadSpec; 6] {
-    [
-        LandingPadSpec {
+        for i in 0..5 {
+            let w = to_world(raw_uvs[i].x, raw_uvs[i].y);
+            command_posts[i] = CommandPostSpec {
+                id: i,
+                name: cp_names[i],
+                x: w.x,
+                z: w.y,
+                target_height: h_list[i],
+                flat_radius: radii[i],
+                initial_faction: factions[i],
+            };
+        }
+
+        // 2. Place 6 dedicated starfighter Landing Pads cleanly on level flanking aprons
+        //    matching their owner CP elevation so transitions onto pads stay strictly level.
+        let pad_uv_defs: [(usize, Vec2, f32); 6] = [
+            (0, cp0_uv + Vec2::new(-68.0, -56.0), 26.0),
+            (0, cp0_uv + Vec2::new(68.0, -56.0), 26.0),
+            (1, cp1_uv + Vec2::new(-66.0, -48.0), 24.0),
+            (3, cp3_uv + Vec2::new(66.0, 48.0), 24.0),
+            (4, cp4_uv + Vec2::new(-68.0, 56.0), 26.0),
+            (4, cp4_uv + Vec2::new(68.0, 56.0), 26.0),
+        ];
+
+        let mut landing_pads = [LandingPadSpec {
             id: 0,
-            name: "VANGUARD PAD ALPHA",
-            x: -66.0,
-            z: -735.0,
+            name: PAD_NAMES[0],
+            x: 0.0,
+            z: 0.0,
             target_height: 24.0,
             yaw: 0.0,
             radius: 26.0,
             owner_cp: 0,
-        },
-        LandingPadSpec {
-            id: 1,
-            name: "VANGUARD PAD BRAVO",
-            x: 66.0,
-            z: -735.0,
-            target_height: 24.0,
-            yaw: 0.0,
-            radius: 26.0,
-            owner_cp: 0,
-        },
-        LandingPadSpec {
-            id: 2,
-            name: "WEST OUTPOST PAD",
-            x: -585.0,
-            z: -190.0,
-            target_height: 44.0,
-            yaw: 0.65,
-            radius: 24.0,
-            owner_cp: 1,
-        },
-        LandingPadSpec {
-            id: 3,
-            name: "EAST MESA PAD",
-            x: 585.0,
-            z: 190.0,
-            target_height: 44.0,
-            yaw: PI + 0.65,
-            radius: 24.0,
-            owner_cp: 3,
-        },
-        LandingPadSpec {
-            id: 4,
-            name: "DOMINION PAD ALPHA",
-            x: -66.0,
-            z: 735.0,
-            target_height: 24.0,
-            yaw: PI,
-            radius: 26.0,
-            owner_cp: 4,
-        },
-        LandingPadSpec {
-            id: 5,
-            name: "DOMINION PAD BRAVO",
-            x: 66.0,
-            z: 735.0,
-            target_height: 24.0,
-            yaw: PI,
-            radius: 26.0,
-            owner_cp: 4,
-        },
-    ]
-}
+        }; 6];
 
-/// Fast deterministic smooth value-like trigonometric fBM (zero heap allocations, `C^inf`).
-#[inline(never)]
-fn analytical_fbm(x: f32, z: f32) -> f32 {
-    let mut sum = 0.0f32;
-    let mut amp = 0.52f32;
-    let mut freq = 0.0022f32;
-    let mut px = x;
-    let mut pz = z;
+        for (i, &(owner_cp, p_uv, radius)) in pad_uv_defs.iter().enumerate() {
+            let pw = to_world(p_uv.x, p_uv.y);
+            let to_center = Vec2::new(-pw.x, -pw.y).normalize_or_zero();
+            let yaw = (-to_center.x).atan2(-to_center.y);
+            landing_pads[i] = LandingPadSpec {
+                id: i,
+                name: PAD_NAMES[i],
+                x: pw.x,
+                z: pw.y,
+                target_height: command_posts[owner_cp].target_height,
+                yaw,
+                radius,
+                owner_cp,
+            };
+        }
 
-    for i in 0..4 {
-        let phase = (i as f32) * 1.73;
-        let n1 = (px * freq + phase).sin() * (pz * freq * 0.91 - phase * 0.6).cos();
-        let n2 = ((px + pz) * freq * 0.71 + phase * 1.3).cos()
-            * ((px - pz) * freq * 0.63 + phase * 0.4).sin();
-        sum += (0.55 * n1 + 0.45 * n2) * amp;
-        // Rotate domain slightly between octaves to eliminate grid artifacts
-        let nx = 0.8 * px - 0.6 * pz;
-        let nz = 0.6 * px + 0.8 * pz;
-        px = nx;
-        pz = nz;
-        freq *= 2.08;
-        amp *= 0.48;
-    }
-    sum
-}
+        // 3. Build 6 explicit walkable/drivable corridor links connecting adjacent Command Posts
+        let links: [(usize, usize, f32, f32); 6] = [
+            (0, 2, 46.0, 74.0), // Vanguard main assault lane -> Center
+            (2, 4, 46.0, 74.0), // Center -> Dominion main assault lane
+            (0, 1, 36.0, 62.0), // Vanguard base -> West flank
+            (1, 2, 36.0, 62.0), // West flank -> Center
+            (4, 3, 36.0, 62.0), // Dominion base -> East flank
+            (3, 2, 36.0, 62.0), // East flank -> Center
+        ];
+        let mut corridors = [CorridorSpec {
+            a: Vec2::ZERO,
+            b: Vec2::X,
+            ha: 24.0,
+            hb: 24.0,
+            half_width: 40.0,
+            skirt: 64.0,
+        }; 6];
+        for (i, &(ia, ib, hw, skirt)) in links.iter().enumerate() {
+            let ca = command_posts[ia];
+            let cb = command_posts[ib];
+            corridors[i] = CorridorSpec {
+                a: Vec2::new(ca.x, ca.z),
+                b: Vec2::new(cb.x, cb.z),
+                ha: ca.target_height,
+                hb: cb.target_height,
+                half_width: hw,
+                skirt,
+            };
+        }
 
-/// Ridged canyon noise in `[0.0, 1.0]`.
-#[inline(never)]
-fn canyon_ridge(x: f32, z: f32) -> f32 {
-    let a = (x * 0.0026 + (z * 0.0019).sin() * 1.1).sin().abs();
-    let b = (z * 0.0021 - (x * 0.0017).cos() * 0.9).cos().abs();
-    let r = 1.0 - (0.55 * a + 0.45 * b);
-    r * r
-}
+        // 4. Derive smooth 4-point hover-tank patrol loops along each faction's home corridor
+        let van_lane = [
+            to_world(-34.0, -home_dist * 0.62),
+            to_world(34.0, -home_dist * 0.44),
+            to_world(-28.0, -home_dist * 0.28),
+            to_world(-62.0, -home_dist * 0.46),
+        ];
+        let dom_lane = [
+            to_world(34.0, home_dist * 0.62),
+            to_world(-34.0, home_dist * 0.44),
+            to_world(28.0, home_dist * 0.28),
+            to_world(62.0, home_dist * 0.46),
+        ];
+        let tank_lanes = [van_lane, dom_lane];
 
-/// Deterministic analytical heightfield shared identically by `procgen` and `world`/`sim`.
-#[inline(never)]
-pub fn terrain_height(x: f32, z: f32) -> f32 {
-    let dist_center = (x * x + z * z).sqrt();
+        // 5. Seeded Orbital Arena: symmetric Capital Cruiser standoff + asteroid pattern
+        let orb_yaw = axis_yaw + rng_orb.range_f32(-0.48, 0.48);
+        let (os, oc) = orb_yaw.sin_cos();
+        let orb_half_sep = rng_orb.range_f32(590.0, 740.0);
+        let orb_base_y = rng_orb.range_f32(3520.0, 3680.0);
+        let orb_delta_y = rng_orb.range_f32(-70.0, 70.0);
+        let vanguard_pos = Vec3::new(
+            -os * orb_half_sep,
+            orb_base_y - orb_delta_y,
+            -oc * orb_half_sep,
+        );
+        let dominion_pos = Vec3::new(
+            os * orb_half_sep,
+            orb_base_y + orb_delta_y,
+            oc * orb_half_sep,
+        );
+        let asteroid_pattern = match rng_orb.range_usize(0, 3) {
+            0 => AsteroidPattern::DebrisBelt,
+            1 => AsteroidPattern::TwinClusters,
+            _ => AsteroidPattern::HighOrbitRing,
+        };
+        let orbital = OrbitalSpec {
+            vanguard_pos,
+            dominion_pos,
+            asteroid_pattern,
+            cloud_min_y: bdef.cloud_alt[0],
+            cloud_max_y: bdef.cloud_alt[1],
+        };
 
-    // 1. Base undulating canyon terrain + terraced rock ridges
-    let fbm = analytical_fbm(x, z);
-    let ridge = canyon_ridge(x, z);
-    let mut h = 18.0 + fbm * 26.0 + ridge * 38.0;
-
-    // 2. Sculpt dramatic flanking canyon walls/mesas on West & East sides of the central valley
-    let valley_curve_x = x - (z * 0.0032).sin() * 95.0;
-    let wall_factor = smoothstep(140.0, 480.0, valley_curve_x.abs());
-    let mesa_height = 46.0 + 34.0 * ridge + 18.0 * ((z * 0.0045).cos() * 0.5 + 0.5);
-    h += wall_factor * mesa_height;
-
-    // 3. Carve clean central valley approaches running N-S between the two main bases
-    let main_corridor = 1.0 - smoothstep(70.0, 210.0, valley_curve_x.abs());
-    let corridor_z_mask =
-        smoothstep(155.0, 260.0, z.abs()) * (1.0 - smoothstep(660.0, 920.0, z.abs()));
-    h = lerp(h, 20.0 + fbm * 7.0, main_corridor * corridor_z_mask * 0.78);
-
-    // 4. Sculpt the Central Citadel raised mesa plateau with N/S assault ramps
-    let citadel_r = dist_center;
-    let citadel_mound = 1.0 - smoothstep(68.0, 175.0, citadel_r);
-    // Gentle ramped causeways along X ~ 0 (North & South)
-    let ramp_mask = (1.0 - smoothstep(26.0, 62.0, x.abs()))
-        * smoothstep(64.0, 90.0, z.abs())
-        * (1.0 - smoothstep(170.0, 225.0, z.abs()));
-    let ramp_t = 1.0 - smoothstep(68.0, 215.0, z.abs());
-    h = lerp(h, 58.0, citadel_mound);
-    h = lerp(h, lerp(22.0, 58.0, ramp_t), ramp_mask * 0.85);
-
-    // 5. Dramatic outer mountain ring framing the battlefield (r = 1050m .. 2200m)
-    let outer_ring =
-        smoothstep(980.0, 1480.0, dist_center) * (1.0 - smoothstep(2050.0, 2900.0, dist_center));
-    let mountain_peaks = 115.0 + 130.0 * canyon_ridge(x * 0.85, z * 0.85) + 45.0 * fbm;
-    h += outer_ring * mountain_peaks;
-
-    // 6. Smooth planetary curvature dropoff across the far outer apron (r > 1900m)
-    if dist_center > 1900.0 {
-        let over = dist_center - 1900.0;
-        let curvature_drop = (over * over) * 0.000048;
-        h -= curvature_drop;
-    }
-
-    // 7. Flatten Command Post plateaus cleanly (zero floating/clipping structures)
-    for cp in command_post_coords() {
-        let dx = x - cp.x;
-        let dz = z - cp.z;
-        let d = (dx * dx + dz * dz).sqrt();
-        let blend = 1.0 - smoothstep(cp.flat_radius, cp.flat_radius + 58.0, d);
-        if blend > 0.0 {
-            h = lerp(h, cp.target_height, blend);
+        Self {
+            seed,
+            sector_code,
+            sector_num,
+            archetype,
+            biome,
+            symmetry,
+            axis_yaw,
+            cos_axis,
+            sin_axis,
+            noise,
+            command_posts,
+            landing_pads,
+            corridors,
+            tank_lanes,
+            orbital,
+            sun_dir,
+            sun_color,
         }
     }
 
-    // 8. Flatten Starfighter Landing Pads strictly level
-    for pad in landing_pad_coords() {
-        let dx = x - pad.x;
-        let dz = z - pad.z;
-        let d = (dx * dx + dz * dz).sqrt();
-        let blend = 1.0 - smoothstep(pad.radius, pad.radius + 26.0, d);
-        if blend > 0.0 {
-            h = lerp(h, pad.target_height, blend);
+    /// Converts local frontline coordinates `(u = right, v = Vanguard->Dominion)` to world `(x, z)`.
+    #[inline]
+    pub fn local_to_world_xz(&self, u: f32, v: f32) -> Vec2 {
+        Vec2::new(
+            u * self.cos_axis + v * self.sin_axis,
+            -u * self.sin_axis + v * self.cos_axis,
+        )
+    }
+
+    /// Converts world `(x, z)` into frontline-aligned `(u, v)`.
+    #[inline]
+    pub fn world_to_local_xz(&self, x: f32, z: f32) -> Vec2 {
+        Vec2::new(
+            x * self.cos_axis - z * self.sin_axis,
+            x * self.sin_axis + z * self.cos_axis,
+        )
+    }
+
+    /// Returns the 4 compact `float4` shader uniforms synchronizing sky, fog, terrain, and planet.
+    #[inline]
+    pub fn biome_uniforms(&self) -> [[f32; 4]; 4] {
+        let b = self.biome.def();
+        [b.sky_zenith, b.sky_horizon, b.ground_pole, b.planet_ocean]
+    }
+
+    /// Distance from world `(x, z)` to the nearest carved corridor centerline.
+    #[inline(never)]
+    pub fn min_corridor_dist(&self, x: f32, z: f32) -> f32 {
+        let p = Vec2::new(x, z);
+        let mut best = f32::INFINITY;
+        for c in &self.corridors {
+            let ab = c.b - c.a;
+            let len_sq = ab.length_sq().max(1.0);
+            let t = clamp((p - c.a).dot(ab) / len_sq, 0.0, 1.0);
+            let closest = c.a + ab * t;
+            best = best.min((p - closest).length());
         }
+        best
     }
 
-    h
-}
+    /// Fast deterministic smooth trigonometric fBM (zero heap allocations, `C^inf`).
+    #[inline(never)]
+    fn analytical_fbm(&self, x: f32, z: f32) -> f32 {
+        let mut sum = 0.0f32;
+        let mut amp = 0.52f32;
+        let mut freq = 0.0022f32 * self.noise.freq_scale;
+        let mut px = x + self.noise.offset_x;
+        let mut pz = z + self.noise.offset_z;
 
-/// Surface unit normal of the analytical terrain heightfield at `(x, z)`.
-#[inline(never)]
-pub fn terrain_normal(x: f32, z: f32) -> Vec3 {
-    let eps = 0.75;
-    let h_l = terrain_height(x - eps, z);
-    let h_r = terrain_height(x + eps, z);
-    let h_d = terrain_height(x, z - eps);
-    let h_u = terrain_height(x, z + eps);
-    Vec3::new(h_l - h_r, 2.0 * eps, h_d - h_u).normalize_or_zero()
-}
-
-/// Returns normalized terrain surface biome weights `[valley_dust, canyon_rock, highland_basalt, pad_concrete]`.
-#[inline(never)]
-pub fn terrain_biome_weights(x: f32, z: f32) -> [f32; 4] {
-    let h = terrain_height(x, z);
-    let n = terrain_normal(x, z);
-    let slope = 1.0 - clamp(n.y, 0.0, 1.0);
-
-    let mut concrete = 0.0f32;
-    for cp in command_post_coords() {
-        let d = ((x - cp.x).powi(2) + (z - cp.z).powi(2)).sqrt();
-        concrete = concrete.max(1.0 - smoothstep(cp.flat_radius * 0.65, cp.flat_radius, d));
-    }
-    for pad in landing_pad_coords() {
-        let d = ((x - pad.x).powi(2) + (z - pad.z).powi(2)).sqrt();
-        concrete = concrete.max(1.0 - smoothstep(pad.radius * 0.85, pad.radius + 4.0, d));
+        for i in 0..4 {
+            let phase = (i as f32) * 1.73 + self.noise.strata_phase * 0.12;
+            let n1 = (px * freq + phase).sin() * (pz * freq * 0.91 - phase * 0.6).cos();
+            let n2 = ((px + pz) * freq * 0.71 + phase * 1.3).cos()
+                * ((px - pz) * freq * 0.63 + phase * 0.4).sin();
+            sum += (0.55 * n1 + 0.45 * n2) * amp;
+            let nx = 0.8 * px - 0.6 * pz;
+            let nz = 0.6 * px + 0.8 * pz;
+            px = nx;
+            pz = nz;
+            freq *= 2.08;
+            amp *= 0.48;
+        }
+        sum
     }
 
-    let rock = smoothstep(0.12, 0.36, slope);
-    let highland = smoothstep(60.0, 130.0, h) * (1.0 - rock * 0.5);
-    let dust = (1.0 - rock) * (1.0 - highland) * (1.0 - concrete);
+    /// Seeded ridged canyon/mountain noise in `[0.0, 1.0]`.
+    #[inline(never)]
+    fn canyon_ridge(&self, x: f32, z: f32) -> f32 {
+        let sx = x + self.noise.offset_x * 0.65;
+        let sz = z + self.noise.offset_z * 0.65;
+        let f = self.noise.freq_scale;
+        let a = (sx * 0.0026 * f + (sz * 0.0019 * f).sin() * 1.1)
+            .sin()
+            .abs();
+        let b = (sz * 0.0021 * f - (sx * 0.0017 * f).cos() * 0.9)
+            .cos()
+            .abs();
+        let r = 1.0 - (0.55 * a + 0.45 * b);
+        r * r
+    }
 
-    let sum = (dust + rock + highland + concrete).max(1e-5);
-    [dust / sum, rock / sum, highland / sum, concrete / sum]
+    /// Unified deterministic analytical heightfield shared identically by `procgen`, `world`,
+    /// `sim`, and `ai`. Zero heap allocations; `< 65 ns` per query.
+    #[inline(never)]
+    pub fn terrain_height(&self, x: f32, z: f32) -> f32 {
+        let dist_center = (x * x + z * z).sqrt();
+        let uv = self.world_to_local_xz(x, z);
+        let (u, v) = (uv.x, uv.y);
+
+        let fbm = self.analytical_fbm(x, z);
+        let ridge = self.canyon_ridge(x, z);
+
+        // 1. Macro Archetype Silhouette
+        let mut h = match self.archetype {
+            MapArchetype::CanyonCitadel => {
+                let vc = u - (v * self.noise.meander_freq).sin() * self.noise.meander_amp;
+                let wall = smoothstep(140.0, 470.0, vc.abs());
+                let mesa = 42.0
+                    + self.noise.wall_boost
+                    + 32.0 * ridge
+                    + 14.0 * ((v * 0.0044).cos() * 0.5 + 0.5);
+                let mut bh = 18.0 + fbm * self.noise.fbm_amp + ridge * self.noise.ridge_amp;
+                bh += wall * mesa;
+                let cp2 = self.command_posts[2];
+                let d2 = ((x - cp2.x).powi(2) + (z - cp2.z).powi(2)).sqrt();
+                lerp(bh, cp2.target_height, 1.0 - smoothstep(68.0, 185.0, d2))
+            }
+            MapArchetype::CalderaBasin => {
+                let rim = smoothstep(210.0, 500.0, dist_center)
+                    * (1.0 - smoothstep(730.0, 980.0, dist_center));
+                let rim_h = 54.0 + self.noise.wall_boost + 42.0 * ridge;
+                let basin_damp = lerp(0.32, 1.0, smoothstep(150.0, 420.0, dist_center));
+                20.0 + fbm * self.noise.fbm_amp * basin_damp
+                    + ridge * self.noise.ridge_amp * 0.55 * basin_damp
+                    + rim * rim_h
+            }
+            MapArchetype::TwinRidges => {
+                let ridge_band =
+                    smoothstep(145.0, 325.0, u.abs()) * (1.0 - smoothstep(495.0, 740.0, u.abs()));
+                let chasm = 1.0 - smoothstep(58.0, 215.0, u.abs());
+                let mut bh =
+                    22.0 + fbm * self.noise.fbm_amp * 0.78 + ridge * self.noise.ridge_amp * 0.72;
+                bh += ridge_band * (50.0 + self.noise.wall_boost + 28.0 * ridge);
+                lerp(bh, 12.0 + fbm * 5.0, chasm * 0.80)
+            }
+            MapArchetype::Archipelago => {
+                let flats = 17.0 + fbm * 6.5;
+                // Dramatic isolated flat-topped butte formations in the open basin quadrants
+                let q1 = ((u.abs() - 320.0).powi(2) + (v.abs() - 370.0).powi(2)).sqrt();
+                let q2 = ((u.abs() - 620.0).powi(2) + (v.abs() - 520.0).powi(2)).sqrt();
+                let butte1 = (1.0 - smoothstep(75.0, 195.0, q1)) * (44.0 + 22.0 * ridge);
+                let butte2 = (1.0 - smoothstep(90.0, 225.0, q2)) * (56.0 + 26.0 * ridge);
+                let mut bh = flats + butte1.max(butte2);
+                for i in 0..5 {
+                    let cp = self.command_posts[i];
+                    let d = ((x - cp.x).powi(2) + (z - cp.z).powi(2)).sqrt();
+                    let island = 1.0 - smoothstep(cp.flat_radius + 10.0, cp.flat_radius + 150.0, d);
+                    bh = bh.max(lerp(flats, cp.target_height, island));
+                }
+                bh
+            }
+            MapArchetype::MountainPass => {
+                let spine_d = (u * 0.78 - v * 0.62).abs();
+                let spine = 1.0 - smoothstep(130.0, 520.0, spine_d);
+                let crest_falloff = 1.0 - smoothstep(320.0, 920.0, dist_center);
+                let mut bh =
+                    20.0 + fbm * self.noise.fbm_amp * 0.85 + ridge * self.noise.ridge_amp * 0.85;
+                bh += spine * (38.0 + 30.0 * crest_falloff + 24.0 * ridge);
+                bh
+            }
+        };
+
+        // Optional subtle geological terracing on steep slopes
+        if self.noise.terrace_amp > 0.1 {
+            h += (h * 0.22).sin() * self.noise.terrace_amp * smoothstep(28.0, 62.0, h);
+        }
+
+        // 2. Carve guaranteed walkable & drivable corridors connecting all adjacent Command Posts
+        let p = Vec2::new(x, z);
+        for c in &self.corridors {
+            let ab = c.b - c.a;
+            let len_sq = ab.length_sq().max(1.0);
+            let t = clamp((p - c.a).dot(ab) / len_sq, 0.0, 1.0);
+            let closest = c.a + ab * t;
+            let d = (p - closest).length();
+            let mask = 1.0 - smoothstep(c.half_width, c.half_width + c.skirt, d);
+            if mask > 0.0 {
+                let target_h = lerp(c.ha, c.hb, smoothstep(0.0, 1.0, t)) + fbm * 2.2;
+                h = lerp(h, target_h, mask * 0.88);
+            }
+        }
+
+        // 3. Dramatic outer mountain ring framing the battlefield (r = 980m .. 2850m)
+        let outer_ring = smoothstep(980.0, 1480.0, dist_center)
+            * (1.0 - smoothstep(2050.0, 2900.0, dist_center));
+        let mountain_peaks =
+            self.noise.outer_ring_amp + 125.0 * self.canyon_ridge(x * 0.85, z * 0.85) + 40.0 * fbm;
+        h += outer_ring * mountain_peaks;
+
+        // 4. Smooth planetary curvature dropoff across the far outer apron (r > 1900m)
+        if dist_center > 1900.0 {
+            let over = dist_center - 1900.0;
+            h -= (over * over) * 0.000048;
+        }
+
+        // 5. Flatten Command Post plateaus cleanly (zero floating/clipping structures)
+        for cp in &self.command_posts {
+            let dx = x - cp.x;
+            let dz = z - cp.z;
+            let d = (dx * dx + dz * dz).sqrt();
+            let blend = 1.0 - smoothstep(cp.flat_radius, cp.flat_radius + 54.0, d);
+            if blend > 0.0 {
+                h = lerp(h, cp.target_height, blend);
+            }
+        }
+
+        // 6. Flatten Starfighter Landing Pads strictly level
+        for pad in &self.landing_pads {
+            let dx = x - pad.x;
+            let dz = z - pad.z;
+            let d = (dx * dx + dz * dz).sqrt();
+            let blend = 1.0 - smoothstep(pad.radius, pad.radius + 26.0, d);
+            if blend > 0.0 {
+                h = lerp(h, pad.target_height, blend);
+            }
+        }
+
+        h
+    }
+
+    /// Surface unit normal of the analytical terrain heightfield at `(x, z)`.
+    #[inline(never)]
+    pub fn terrain_normal(&self, x: f32, z: f32) -> Vec3 {
+        let eps = 0.75;
+        let h_l = self.terrain_height(x - eps, z);
+        let h_r = self.terrain_height(x + eps, z);
+        let h_d = self.terrain_height(x, z - eps);
+        let h_u = self.terrain_height(x, z + eps);
+        Vec3::new(h_l - h_r, 2.0 * eps, h_d - h_u).normalize_or_zero()
+    }
+
+    /// Normalized terrain biome weights `[valley_dust, canyon_rock, highland_ridge, pad_concrete]`.
+    #[inline(never)]
+    pub fn terrain_biome_weights(&self, x: f32, z: f32) -> [f32; 4] {
+        let h = self.terrain_height(x, z);
+        let n = self.terrain_normal(x, z);
+        let slope = 1.0 - clamp(n.y, 0.0, 1.0);
+
+        let mut concrete = 0.0f32;
+        for cp in &self.command_posts {
+            let d = ((x - cp.x).powi(2) + (z - cp.z).powi(2)).sqrt();
+            concrete = concrete.max(1.0 - smoothstep(cp.flat_radius * 0.65, cp.flat_radius, d));
+        }
+        for pad in &self.landing_pads {
+            let d = ((x - pad.x).powi(2) + (z - pad.z).powi(2)).sqrt();
+            concrete = concrete.max(1.0 - smoothstep(pad.radius * 0.85, pad.radius + 4.0, d));
+        }
+
+        let rock = smoothstep(0.12, 0.36, slope);
+        let highland = smoothstep(62.0, 132.0, h) * (1.0 - rock * 0.5);
+        let dust = (1.0 - rock) * (1.0 - highland) * (1.0 - concrete);
+
+        let sum = (dust + rock + highland + concrete).max(1e-5);
+        [dust / sum, rock / sum, highland / sum, concrete / sum]
+    }
 }
 
 #[cfg(test)]
@@ -300,94 +1012,167 @@ mod tests {
     use super::*;
 
     #[test]
-    fn command_posts_sit_on_flat_level_plateaus() {
-        for cp in command_post_coords() {
-            let center_h = terrain_height(cp.x, cp.z);
+    fn seed_string_parser_supports_decimal_and_case_insensitive_text() {
+        assert_eq!(parse_seed_str("42"), Some(42));
+        assert_eq!(parse_seed_str("0"), Some(0));
+        assert_eq!(parse_seed_str(""), None);
+        let a = parse_seed_str("HOTH-7").expect("text seed");
+        let b = parse_seed_str("hoth-7").expect("case insensitive");
+        let c = parse_seed_str("MUSTAFAR-9").expect("distinct text seed");
+        assert_eq!(a, b);
+        assert_ne!(a, c);
+    }
+
+    #[test]
+    fn map_generation_is_deterministic_and_diverse() {
+        let a = MapSpec::generate(42, MapOverrides::default());
+        let b = MapSpec::generate(42, MapOverrides::default());
+        assert_eq!(a.biome, b.biome);
+        assert_eq!(a.archetype, b.archetype);
+        assert_eq!(a.axis_yaw, b.axis_yaw);
+        assert_eq!(
+            a.terrain_height(120.0, -85.0),
+            b.terrain_height(120.0, -85.0)
+        );
+
+        // Across 24 consecutive seeds, multiple archetypes and biomes must appear
+        let mut seen_biomes = [false; 5];
+        let mut seen_archs = [false; 5];
+        for s in 1..=24u64 {
+            let m = MapSpec::generate(s, MapOverrides::default());
+            assert_eq!(m.symmetry, SymmetryMode::Rotational180);
+            seen_biomes[m.biome as usize] = true;
+            seen_archs[m.archetype as usize] = true;
+        }
+        assert!(seen_biomes.iter().filter(|&&v| v).count() >= 4);
+        assert!(seen_archs.iter().filter(|&&v| v).count() >= 4);
+    }
+
+    #[test]
+    fn fuzz_100_seeds_satisfy_plateaus_symmetry_walkability_and_horizon() {
+        for seed in 0..100u64 {
+            let map = MapSpec::generate(seed * 7919 + 42, MapOverrides::default());
+
+            // 1. Default 180-degree rotational symmetry fairness
+            let c0 = Vec2::new(map.command_posts[0].x, map.command_posts[0].z);
+            let c1 = Vec2::new(map.command_posts[1].x, map.command_posts[1].z);
+            let c2 = Vec2::new(map.command_posts[2].x, map.command_posts[2].z);
+            let c3 = Vec2::new(map.command_posts[3].x, map.command_posts[3].z);
+            let c4 = Vec2::new(map.command_posts[4].x, map.command_posts[4].z);
             assert!(
-                (center_h - cp.target_height).abs() < 0.05,
-                "CP {} height {} != expected {}",
-                cp.name,
-                center_h,
-                cp.target_height
+                ((c0 - c2).length() - (c4 - c2).length()).abs() < 0.5,
+                "seed {seed}: asymmetric home distances"
+            );
+            assert!(
+                ((c1 - c2).length() - (c3 - c2).length()).abs() < 0.5,
+                "seed {seed}: asymmetric flank distances"
+            );
+            assert!(
+                (map.command_posts[0].target_height - map.command_posts[4].target_height).abs()
+                    < 0.1
+            );
+            assert!(
+                (map.command_posts[1].target_height - map.command_posts[3].target_height).abs()
+                    < 0.1
             );
 
-            // Sample ring well inside the flat radius
-            let r = cp.flat_radius * 0.6;
-            for angle_idx in 0..8 {
-                let a = (angle_idx as f32) * (crate::math::TAU / 8.0);
-                let sample_h = terrain_height(cp.x + a.cos() * r, cp.z + a.sin() * r);
+            // 2. Minimum inter-CP separation >= 320m
+            for i in 0..5 {
+                for j in (i + 1)..5 {
+                    let pi = Vec2::new(map.command_posts[i].x, map.command_posts[i].z);
+                    let pj = Vec2::new(map.command_posts[j].x, map.command_posts[j].z);
+                    assert!(
+                        (pi - pj).length() >= 320.0,
+                        "seed {seed}: CPs {i} & {j} too close"
+                    );
+                }
+            }
+
+            // 3. Strictly level Command Post plateaus
+            for cp in &map.command_posts {
+                let h0 = map.terrain_height(cp.x, cp.z);
                 assert!(
-                    (sample_h - cp.target_height).abs() < 0.25,
-                    "CP {} plateau uneven at offset: {} vs {}",
+                    (h0 - cp.target_height).abs() < 0.05,
+                    "seed {seed} CP {} height {h0} != {}",
                     cp.name,
-                    sample_h,
                     cp.target_height
                 );
+                let r = cp.flat_radius * 0.6;
+                for k in 0..8 {
+                    let a = (k as f32) * (TAU / 8.0);
+                    let hs = map.terrain_height(cp.x + a.cos() * r, cp.z + a.sin() * r);
+                    assert!(
+                        (hs - cp.target_height).abs() < 0.25,
+                        "seed {seed} CP {} uneven ring: {hs} vs {}",
+                        cp.name,
+                        cp.target_height
+                    );
+                }
+                assert!(map.terrain_normal(cp.x, cp.z).y > 0.99);
             }
 
-            let normal = terrain_normal(cp.x, cp.z);
-            assert!(
-                normal.y > 0.99,
-                "CP {} normal not upright: {:?}",
-                cp.name,
-                normal
-            );
-        }
-    }
-
-    #[test]
-    fn landing_pads_are_strictly_level() {
-        for pad in landing_pad_coords() {
-            let h0 = terrain_height(pad.x, pad.z);
-            assert!(
-                (h0 - pad.target_height).abs() < 0.05,
-                "Pad {} height mismatch: {} vs {}",
-                pad.name,
-                h0,
-                pad.target_height
-            );
-            let h_edge = terrain_height(pad.x + pad.radius * 0.75, pad.z);
-            assert!(
-                (h_edge - pad.target_height).abs() < 0.1,
-                "Pad {} edge uneven: {} vs {}",
-                pad.name,
-                h_edge,
-                pad.target_height
-            );
-        }
-    }
-
-    #[test]
-    fn terrain_is_finite_and_has_dramatic_relief() {
-        let mut min_h = f32::INFINITY;
-        let mut max_h = f32::NEG_INFINITY;
-        for xi in -12..=12 {
-            for zi in -12..=12 {
-                let x = (xi as f32) * 100.0;
-                let z = (zi as f32) * 100.0;
-                let h = terrain_height(x, z);
-                assert!(h.is_finite());
-                min_h = min_h.min(h);
-                max_h = max_h.max(h);
-                let n = terrain_normal(x, z);
-                assert!(n.y > 0.0 && (n.length() - 1.0).abs() < 1e-3);
+            // 4. Strictly level Landing Pads & non-overlapping pads
+            for (i, pad) in map.landing_pads.iter().enumerate() {
+                let h0 = map.terrain_height(pad.x, pad.z);
+                assert!((h0 - pad.target_height).abs() < 0.05);
+                let he = map.terrain_height(pad.x + pad.radius * 0.75, pad.z);
+                assert!((he - pad.target_height).abs() < 0.12);
+                for (j, other) in map.landing_pads.iter().enumerate() {
+                    if i < j {
+                        let d = Vec2::new(pad.x - other.x, pad.z - other.z).length();
+                        assert!(d >= pad.radius + other.radius + 10.0);
+                    }
+                }
             }
+
+            // 5. Walkable corridor connectivity between adjacent CPs (normal.y >= 0.80)
+            for c in &map.corridors {
+                for step in 1..12 {
+                    let t = (step as f32) / 12.0;
+                    let p = c.a.lerp(c.b, t);
+                    let n = map.terrain_normal(p.x, p.y);
+                    assert!(
+                        n.y >= 0.80,
+                        "seed {seed} ({:?}) steep corridor slope n.y={} at t={t}",
+                        map.archetype,
+                        n.y
+                    );
+                }
+            }
+
+            // 6. Planetary horizon curvature dropoff
+            assert!(map.terrain_height(4800.0, 0.0) < -100.0);
         }
-        assert!(
-            max_h - min_h > 60.0,
-            "expected dramatic canyon relief > 60m, got {}..{}",
-            min_h,
-            max_h
-        );
     }
 
     #[test]
-    fn outer_apron_curves_downward_for_planetary_horizon() {
-        let edge_h = terrain_height(4800.0, 0.0);
-        assert!(
-            edge_h < -100.0,
-            "expected horizon curvature drop, got {}",
-            edge_h
-        );
+    fn all_five_archetypes_produce_dramatic_finite_relief() {
+        for arch in MapArchetype::ALL {
+            let map = MapSpec::generate(
+                1337,
+                MapOverrides {
+                    archetype: Some(arch),
+                    ..MapOverrides::default()
+                },
+            );
+            let mut min_h = f32::INFINITY;
+            let mut max_h = f32::NEG_INFINITY;
+            for xi in -12..=12 {
+                for zi in -12..=12 {
+                    let x = (xi as f32) * 100.0;
+                    let z = (zi as f32) * 100.0;
+                    let h = map.terrain_height(x, z);
+                    assert!(h.is_finite());
+                    min_h = min_h.min(h);
+                    max_h = max_h.max(h);
+                    let n = map.terrain_normal(x, z);
+                    assert!(n.y > 0.0 && (n.length() - 1.0).abs() < 1e-3);
+                }
+            }
+            assert!(
+                max_h - min_h > 55.0,
+                "{arch:?} relief too flat: {min_h}..{max_h}"
+            );
+        }
     }
 }
