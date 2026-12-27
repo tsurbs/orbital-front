@@ -184,22 +184,24 @@ const fn tb_meta(style: u8, align: u8, scale8: u8) -> u8 {
     style | (align << 2) | ((scale8 - 8) << 4)
 }
 
+const STR_BUF_CAP: usize = 128;
+
 /// Zero-allocation fixed ASCII scratch buffer (no `Drop` glue, no unwind tables).
 struct StrBuf {
-    data: [u8; 96],
+    data: [u8; STR_BUF_CAP],
     len: usize,
 }
 
 impl StrBuf {
     const fn new() -> Self {
         Self {
-            data: [0; 96],
+            data: [0; STR_BUF_CAP],
             len: 0,
         }
     }
 
     fn push(&mut self, b: u8) {
-        if self.len < 96 {
+        if self.len < STR_BUF_CAP {
             self.data[self.len] = b;
             self.len += 1;
         }
@@ -213,7 +215,7 @@ impl StrBuf {
 
     #[inline]
     fn as_bytes(&self) -> &[u8] {
-        &self.data[..self.len.min(96)]
+        &self.data[..self.len.min(STR_BUF_CAP)]
     }
 }
 
@@ -2754,6 +2756,8 @@ fn draw_title_overlay(b: &mut HudBuilder<'_>, hud: &HudState) {
     b.buf.push_bytes(hud.archetype_label.as_bytes());
     b.buf.push_bytes(b"  //  ");
     b.buf.push_bytes(hud.weather_label.as_bytes());
+    b.buf.push_bytes(b"  //  ");
+    b.buf.push_bytes(hud.density_label.as_bytes());
     b.buf.push_bytes(b"  //  SEED ");
     fmt_fixed_bytes(
         &mut b.buf,
@@ -2769,7 +2773,7 @@ fn draw_title_overlay(b: &mut HudBuilder<'_>, hud: &HudState) {
         cx,
         108.0,
         AMBER_ACCENT,
-        "[N] NEW SEED   [B] BIOME   [M] TERRAIN   [W] WEATHER",
+        "[N] NEW SEED   [B] BIOME   [M] TERRAIN   [W] WEATHER   [D] DENSITY",
         S12 | ALIGN_CENTER,
     );
 
