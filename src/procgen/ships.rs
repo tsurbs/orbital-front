@@ -967,76 +967,21 @@ pub fn build_hover_tank() -> MeshData {
         palette::glow_neutral(0.30),
     );
 
-    // Side turret cheek sponsons / rocket pod blisters
-    b.add_box(
-        Vec3::new(1.56, 2.45, 0.35),
-        Vec3::new(0.62, 0.64, 1.85),
-        palette::GUNMETAL,
-    );
-
     b.mirror_range_x(sv, si);
 
-    // 3. Sleek beveled dorsal plasma battle turret (`y = 2.0 .. 3.05`) + long heavy cannon barrel
-    let turret_rings = [
-        xy_bevel_rect_ring(0.0, 2.45, -1.65, 0.95, 0.42, 0.28, 0.16),
-        xy_bevel_rect_ring(0.0, 2.52, -0.35, 1.38, 0.52, 0.36, 0.18),
-        xy_bevel_rect_ring(0.0, 2.52, 1.65, 1.42, 0.52, 0.36, 0.18),
-        xy_bevel_rect_ring(0.0, 2.46, 2.55, 1.15, 0.44, 0.30, 0.16),
-    ];
-    b.add_loft_rings(&turret_rings, true, true, palette::ARMOR_PRIMARY);
-
-    // Turret commander optic cupola
+    // 3. Armored dorsal turret ring socket (`y = 1.88 .. 2.12`) for the articulated battle turret
     b.add_prism_y(
-        Vec2::new(0.0, 0.85),
-        2.95,
-        3.35,
-        0.58,
-        0.48,
-        8,
+        Vec2::new(0.0, 0.25),
+        1.88,
+        2.12,
+        1.56,
+        1.48,
+        10,
         0.0,
         false,
         true,
         false,
-        palette::TITANIUM,
-    );
-
-    // Heavy armored plasma cannon mantlet & long barrel extending forward to z = -5.6
-    b.add_box(
-        Vec3::new(0.0, 2.48, -1.95),
-        Vec3::new(0.95, 0.66, 0.95),
-        palette::CHARCOAL,
-    );
-    b.add_cylinder_between(
-        Vec3::new(0.0, 2.48, -5.55),
-        Vec3::new(0.0, 2.48, -1.80),
-        0.22,
-        0.30,
-        10,
-        true,
-        false,
-        true,
         palette::GUNMETAL,
-    );
-    // Glowing plasma rail accelerator strips flanking cannon barrel (`alpha = 0.35`)
-    let sv = b.vertex_count();
-    let si = b.index_count();
-    b.add_box(
-        Vec3::new(0.28, 2.48, -3.95),
-        Vec3::new(0.11, 0.14, 2.85),
-        palette::glow_neutral(0.35),
-    );
-    b.mirror_range_x(sv, si);
-    // Flared muzzle brake
-    b.add_cylinder_between(
-        Vec3::new(0.0, 2.48, -5.80),
-        Vec3::new(0.0, 2.48, -5.30),
-        0.30,
-        0.24,
-        10,
-        true,
-        true,
-        false,
-        palette::CHARCOAL,
     );
 
     b.build()

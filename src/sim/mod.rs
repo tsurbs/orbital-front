@@ -1,6 +1,7 @@
 pub mod capture;
 pub mod combat;
 pub mod flight;
+pub mod tank;
 
 use crate::ai::AiController;
 use crate::math::{
@@ -15,17 +16,18 @@ use crate::types::{
     SubsystemHud, TargetInfoHud, TelemetrySnapshot,
 };
 use crate::world::{
-    BoardingKind, MAX_SECONDARY_AMMO, PLANET_CENTER, PLANET_RADIUS, PilotKind, Projectile,
-    ProjectileKind, Trooper, World, push_explosion,
+    BoardingKind, HoverTank, MAX_SECONDARY_AMMO, PLANET_CENTER, PLANET_RADIUS, PilotKind,
+    Projectile, ProjectileKind, Trooper, World, push_explosion,
 };
 
 pub use combat::spatialize_cue;
-use combat::{MatchState, step_conquest, step_projectiles_and_explosions};
+use combat::{MatchState, step_conquest, step_projectiles_and_explosions, trooper_ground_pos};
 use flight::{
     AimAssistQuery, FlightControlParams, build_target_info, compute_locked_target_info,
     compute_target_screen_pips, damp, damp_vec3, evaluate_aim_assist, locked_target_pos,
     step_player_starfighter, try_board_starfighter, vehicle_target_name,
 };
+use tank::{handle_destroyed_player_tank, step_player_hover_tank, try_board_hover_tank};
 
 pub const INITIAL_TICKETS: i32 = 150;
 pub const DAMAGE_INDICATOR_DURATION: f32 = 1.4;
@@ -56,7 +58,7 @@ struct CameraRig {
     chase_bank: f32,
     landing_dip: f32,
     recoil_pitch: f32,
-    was_in_ship: bool,
+    cam_mode: u8,
     was_first_person: bool,
     last_anchor_pos: Vec3,
     last_anchor_yaw: f32,
@@ -74,7 +76,7 @@ impl Default for CameraRig {
             chase_bank: 0.0,
             landing_dip: 0.0,
             recoil_pitch: 0.0,
-            was_in_ship: false,
+            cam_mode: 0,
             was_first_person: false,
             last_anchor_pos: Vec3::ZERO,
             last_anchor_yaw: 0.0,
@@ -230,24 +232,42 @@ impl Simulation {
 
     #[inline(never)]
     fn apply_resume_fire_guard(&mut self, min_cd: f32) {
-        let p = self.world.player_mut();
-        p.fire_cooldown = p.fire_cooldown.max(min_cd);
-        if let Some(ship_id) = p.in_ship_id
-            && let Some(ship) = self.world.fighter_by_id_mut(ship_id)
+        let (ship_id, tank_id) = {
+            let p = self.world.player_mut();
+            p.fire_cooldown = p.fire_cooldown.max(min_cd);
+            (p.in_ship_id, p.in_tank_id)
+        };
+        if let Some(id) = ship_id
+            && let Some(ship) = self.world.fighter_by_id_mut(id)
         {
             ship.fire_cooldown = ship.fire_cooldown.max(min_cd);
+        }
+        if let Some(id) = tank_id
+            && let Some(tank) = self.world.tank_by_id_mut(id)
+        {
+            tank.fire_cooldown = tank.fire_cooldown.max(min_cd);
+            tank.coax_cooldown = tank.coax_cooldown.max(min_cd);
         }
     }
 
     /// Computes the active audio listener frame `(position, right_axis)` from the piloted
-    /// starfighter or infantry player heading.
+    /// starfighter, hover tank, or infantry player heading.
     pub fn listener_frame(&self) -> (Vec3, Vec3) {
-        if let Some(ship_id) = self.world.player().in_ship_id
+        let p = self.world.player();
+        if let Some(ship_id) = p.in_ship_id
             && let Some(ship) = self.world.fighter_by_id(ship_id)
         {
             return (ship.position, ship.rotation.right().normalize_or_zero());
         }
-        let p = self.world.player();
+        if let Some(tank_id) = p.in_tank_id
+            && let Some(tank) = self.world.tank_by_id(tank_id)
+        {
+            let (s, c) = tank.turret_yaw.sin_cos();
+            return (
+                tank.position + Vec3::new(0.0, 2.4, 0.0),
+                Vec3::new(c, 0.0, -s),
+            );
+        }
         (p.eye_pos(), p.right_horizontal())
     }
 
@@ -361,7 +381,7 @@ impl Simulation {
         // Handle class selection keys 1..4
         if let Some(new_class) = read_class_hotkey(input) {
             self.selected_class = new_class;
-            if self.world.player().alive && self.world.player().in_ship_id.is_none() {
+            if self.world.player().alive && !self.world.player().in_vehicle() {
                 self.world.player_mut().apply_class(new_class);
             }
         }
@@ -455,6 +475,28 @@ impl Simulation {
                         &mut self.reentry_sound_cooldown,
                         &mut self.fire_bloom,
                     );
+                } else if let Some(tank_id) = self.world.player().in_tank_id {
+                    self.ads_factor = lerp(self.ads_factor, 0.0, clamp(dt * 12.0, 0.0, 1.0));
+                    self.stamina = (self.stamina + 0.34 * dt).min(1.0);
+                    self.interact_prompt = None;
+                    let ctrl = FlightControlParams {
+                        mouse_delta: self.smooth_mouse_delta,
+                        kb_axis,
+                        look_sensitivity: self.look_sensitivity,
+                        invert_pitch: false,
+                        has_precise_scroll: input.has_precise_scroll,
+                        engineer_pilot: self.selected_class == InfantryClass::Engineer,
+                    };
+                    step_player_hover_tank(
+                        dt,
+                        &mut self.world,
+                        tank_id,
+                        input,
+                        ctrl,
+                        &mut sounds,
+                        &mut self.fire_bloom,
+                        &mut self.cam_rig.recoil_pitch,
+                    );
                 } else if self.world.player().alive {
                     self.step_player_infantry(dt, input, kb_axis, &mut sounds);
                 }
@@ -539,6 +581,14 @@ impl Simulation {
             }
         }
 
+        // If enemy fire destroyed the player's Hover Tank this tick, enter Respawn immediately
+        if self.game_phase == GamePhase::Playing && handle_destroyed_player_tank(&mut self.world) {
+            self.vanguard_tickets = (self.vanguard_tickets - 1).max(0);
+            self.game_phase = GamePhase::Respawn;
+            self.interact_prompt = None;
+            self.selected_spawn_cp = self.closest_friendly_cp_to_center();
+        }
+
         // Check Victory / Defeat transitions
         if matches!(self.game_phase, GamePhase::Playing | GamePhase::Respawn) {
             if self.dominion_tickets <= 0 {
@@ -570,24 +620,63 @@ impl Simulation {
         kb_axis: Vec2,
         sounds: &mut Vec<AudioCue>,
     ) {
-        // Check 3-tier seamless starfighter boarding (parked, empty enemy hijack, allied AI, pad/hangar transfer)
-        let boardable = {
+        // Check seamless boarding for both Starfighters & Hover Tanks (pick whichever is closer!)
+        let (ship_cand, tank_cand, pick_tank) = {
             let p = self.world.player();
-            self.world
-                .find_boarding_candidate(p.position, p.aim_dir(), p.faction)
+            let sc = self
+                .world
+                .find_boarding_candidate(p.position, p.aim_dir(), p.faction);
+            let tc = self
+                .world
+                .find_tank_boarding_candidate(p.position, p.faction);
+            let use_tank = match (tc, sc) {
+                (Some(t), Some(s)) => {
+                    let td = self.world.hover_tanks[t.tank_idx]
+                        .position
+                        .distance(p.position);
+                    let sd = if s.kind == BoardingKind::TransferAlliedAi {
+                        f32::MAX
+                    } else {
+                        self.world.starfighters[s.ship_idx]
+                            .position
+                            .distance(p.position)
+                    };
+                    td < sd
+                }
+                (Some(_), None) => true,
+                _ => false,
+            };
+            (sc, tc, use_tank)
         };
-        self.interact_prompt = boardable.map(|c| c.kind.prompt().to_string());
-        if let Some(cand) = boardable
-            && input.just_pressed(Key::E)
-            && try_board_starfighter(&mut self.world, cand, sounds)
-        {
-            if cand.kind == BoardingKind::HijackEnemy {
-                let p_fac = self.world.player().faction;
-                let chassis_fac = self.world.starfighters[cand.ship_idx].chassis_faction;
-                self.record_ship_hijack(p_fac, chassis_fac);
+        self.interact_prompt = if pick_tank {
+            tank_cand.map(|c| c.kind.tank_prompt().to_string())
+        } else {
+            ship_cand.map(|c| c.kind.prompt().to_string())
+        };
+        if input.just_pressed(Key::E) {
+            if pick_tank
+                && let Some(cand) = tank_cand
+                && try_board_hover_tank(&mut self.world, cand, sounds)
+            {
+                if cand.kind == BoardingKind::HijackEnemy {
+                    let p_fac = self.world.player().faction;
+                    let chassis_fac = self.world.hover_tanks[cand.tank_idx].chassis_faction;
+                    self.record_vehicle_hijack(p_fac, chassis_fac, true);
+                }
+                self.interact_prompt = None;
+                return;
+            } else if !pick_tank
+                && let Some(cand) = ship_cand
+                && try_board_starfighter(&mut self.world, cand, sounds)
+            {
+                if cand.kind == BoardingKind::HijackEnemy {
+                    let p_fac = self.world.player().faction;
+                    let chassis_fac = self.world.starfighters[cand.ship_idx].chassis_faction;
+                    self.record_vehicle_hijack(p_fac, chassis_fac, false);
+                }
+                self.interact_prompt = None;
+                return;
             }
-            self.interact_prompt = None;
-            return;
         }
 
         // Two-finger trackpad scroll on foot: cycle class at friendly CP/hangar, else smooth 3P zoom
@@ -1007,9 +1096,18 @@ impl Simulation {
     }
 
     #[inline(never)]
-    fn record_ship_hijack(&mut self, player_faction: Faction, chassis_faction: Faction) {
+    fn record_vehicle_hijack(
+        &mut self,
+        player_faction: Faction,
+        chassis_faction: Faction,
+        is_tank: bool,
+    ) {
         self.score_popups.push(ScorePopup {
-            text: "SHIP HIJACKED",
+            text: if is_tank {
+                "TANK HIJACKED"
+            } else {
+                "SHIP HIJACKED"
+            },
             points: 75,
             age_sec: 0.0,
             faction: player_faction,
@@ -1020,7 +1118,11 @@ impl Simulation {
         let mut text = String::with_capacity(42);
         text.push_str("PLAYER HIJACKED ");
         text.push_str(chassis_faction.name());
-        text.push_str(" STARFIGHTER");
+        text.push_str(if is_tank {
+            " HOVER TANK"
+        } else {
+            " STARFIGHTER"
+        });
         self.kill_feed.push(KillFeedEntry {
             text,
             faction: player_faction,
@@ -1062,7 +1164,7 @@ impl Simulation {
 
     fn sync_ai_animations(&mut self, dt: f32) {
         for t in self.world.troopers.iter_mut().skip(1) {
-            if !t.alive || t.in_ship_id.is_some() {
+            if !t.alive || t.in_vehicle() {
                 t.recoil_timer = 0.0;
                 t.muzzle_flash_timer = 0.0;
                 t.jet_active = false;
@@ -1089,8 +1191,22 @@ impl Simulation {
             s.last_fire_cd = s.fire_cooldown;
         }
         for tank in &mut self.world.hover_tanks {
-            if !tank.alive {
+            if !tank.alive || tank.pilot == PilotKind::Player {
                 continue;
+            }
+            if tank.pilot == PilotKind::Parked {
+                tank.hit_flash = (tank.hit_flash - dt).max(0.0);
+                tank.recoil_timer = (tank.recoil_timer - dt).max(0.0);
+                tank.muzzle_flash_timer = (tank.muzzle_flash_timer - dt).max(0.0);
+                tank.weapon_heat = (tank.weapon_heat - 0.35 * dt).max(0.0);
+                if tank.weapon_heat <= 0.14 {
+                    tank.overheated = false;
+                }
+                if tank.shield_regen_delay > 0.0 {
+                    tank.shield_regen_delay -= dt;
+                } else if tank.shield < tank.max_shield {
+                    tank.shield = (tank.shield + 10.0 * dt).min(tank.max_shield);
+                }
             }
             let yaw_rate = wrap_angle_rad(tank.yaw - tank.prev_yaw) / dt;
             let target_bank = clamp(-yaw_rate * 0.22, -0.14, 0.14);
@@ -1138,6 +1254,48 @@ impl Simulation {
                 } else {
                     // Former AI starfighter destroyed after disembarking -> return to AI orbital pool
                     self.world.starfighters[idx].pilot = PilotKind::Ai;
+                }
+            }
+        }
+
+        // Respawn destroyed parked Hover Tanks (home-base parked vs disembarked former-AI)
+        for idx in 0..self.world.hover_tanks.len() {
+            if self.world.hover_tanks[idx].pilot != PilotKind::Parked
+                || self.world.hover_tanks[idx].alive
+            {
+                continue;
+            }
+            self.world.hover_tanks[idx].respawn_timer -= dt;
+            if self.world.hover_tanks[idx].respawn_timer <= 0.0 {
+                let home_cp = self.world.hover_tanks[idx].home_cp;
+                if let Some(cp_idx) = home_cp {
+                    let (pos, yaw) = self.world.parked_tank_spawn(cp_idx);
+                    let t = &mut self.world.hover_tanks[idx];
+                    t.alive = true;
+                    t.pilot = PilotKind::Parked;
+                    t.faction = t.chassis_faction;
+                    t.health = t.max_health;
+                    t.shield = t.max_shield;
+                    t.position = pos;
+                    t.velocity = Vec3::ZERO;
+                    t.yaw = yaw;
+                    t.prev_yaw = yaw;
+                    t.turret_yaw = yaw;
+                    t.turret_pitch = 0.0;
+                    t.visual_bank = 0.0;
+                    t.slope_pitch = 0.0;
+                    t.slope_roll = 0.0;
+                    t.weapon_heat = 0.0;
+                    t.overheated = false;
+                    t.boost = 1.0;
+                    t.boosting = false;
+                    t.fire_cooldown = 0.0;
+                    t.coax_cooldown = 0.0;
+                } else {
+                    // Former-AI tank destroyed after disembarking -> return cleanly to AI patrol lane
+                    let t = &mut self.world.hover_tanks[idx];
+                    t.pilot = PilotKind::Ai;
+                    t.faction = t.chassis_faction;
                 }
             }
         }
@@ -1210,6 +1368,7 @@ impl Simulation {
         let p = self.world.player_mut();
         p.alive = true;
         p.in_ship_id = None;
+        p.in_tank_id = None;
         p.on_cruiser_hangar = None;
         p.position = spawn;
         p.velocity = Vec3::ZERO;
@@ -1251,6 +1410,20 @@ impl Simulation {
                 boosting: ship.boosting,
                 altitude: ship.position.y,
                 reentry_intensity: ship.reentry_intensity,
+                muted,
+            };
+        }
+        if let Some(tank_id) = self.world.player().in_tank_id
+            && let Some(tank) = self.world.tank_by_id(tank_id)
+        {
+            let spd = tank.velocity.xz().length();
+            return EngineAudioState {
+                in_ship: true,
+                throttle: clamp(spd / 42.0, 0.14, 0.55),
+                speed: spd * 1.4,
+                boosting: tank.boosting,
+                altitude: tank.position.y,
+                reentry_intensity: 0.0,
                 muted,
             };
         }
@@ -1309,7 +1482,6 @@ impl Simulation {
         const MAT_CLOUD: [f32; 4] = [0.0, 0.95, 0.12, 5.0];
         const MAT_CRUISER: [f32; 4] = [0.65, 0.36, 0.0, 4.0];
         const MAT_ROCK: [f32; 4] = [0.08, 0.88, 0.0, 0.0];
-        const MAT_TANK: [f32; 4] = [0.54, 0.38, 0.0, 2.0];
         const MAT_SHIP: [f32; 4] = [0.60, 0.30, 0.0, 2.0];
         const PAD_TINTS: [[f32; 4]; 3] = [
             [0.76, 0.84, 0.94, 1.0],
@@ -1320,11 +1492,6 @@ impl Simulation {
             [0.88, 0.92, 0.98, 1.0],
             [0.64, 0.58, 0.62, 1.0],
             [0.80, 0.80, 0.82, 1.0],
-        ];
-        const TANK_TINTS: [[f32; 4]; 3] = [
-            [0.70, 0.84, 0.98, 1.0],
-            [0.58, 0.44, 0.46, 1.0],
-            [0.76, 0.76, 0.76, 1.0],
         ];
         const SHIP_TINTS: [[f32; 4]; 3] = [
             [0.84, 0.92, 1.0, 1.0],
@@ -1552,25 +1719,22 @@ impl Simulation {
             );
         }
 
-        // 9. Hover Tanks (with repulsor float bob, subtle pitch ripple & turn bank roll)
+        // 9. Hover Tanks (chassis_faction tint + articulated turret yaw/pitch + recoil + muzzle flash + repulsor glow)
         for tank in &self.world.hover_tanks {
             if !tank.alive {
                 continue;
             }
-            let bob = (self.time * 2.6 + tank.id as f32).sin() * 0.14;
-            let ripple = (self.time * 1.9 + tank.id as f32).sin() * 0.025;
-            let col = apply_hit_flash(TANK_TINTS[tank.faction as usize], tank.hit_flash);
-            let tpos = tank.position + Vec3::new(0.0, bob, 0.0);
-            let trot = Quat::from_euler_yxz(tank.yaw, ripple, clamp(tank.visual_bank, -0.14, 0.14));
-            push_inst(
+            if tank.pilot == PilotKind::Player && self.first_person && cam_override.is_none() {
+                continue;
+            }
+            emit_hover_tank_instances(
+                tank,
+                self.time,
+                &eye,
                 &mut snap.opaque,
-                MeshId::HoverTank,
-                &tpos,
-                &trot,
-                &ONE3,
-                &col,
-                &MAT_TANK,
-                true,
+                &mut snap.additive,
+                &mut snap.lights,
+                &mut light_scores,
             );
         }
 
@@ -1684,7 +1848,7 @@ impl Simulation {
 
         // 11. Articulated Infantry Troopers (full procedural rig + muzzle flashes + jetpack plumes)
         for t in &self.world.troopers {
-            if !t.alive || t.in_ship_id.is_some() {
+            if !t.alive || t.in_vehicle() {
                 continue;
             }
             if t.is_player && self.first_person && cam_override.is_none() {
@@ -1765,13 +1929,28 @@ impl Simulation {
         snap
     }
 
+    fn player_camera_mode(&self) -> u8 {
+        let p = self.world.player();
+        if p.in_ship_id.is_some() {
+            1
+        } else if p.in_tank_id.is_some() {
+            2
+        } else {
+            0
+        }
+    }
+
     fn player_camera_anchor(&self) -> (Vec3, f32, f32) {
-        if let Some(ship_id) = self.world.player().in_ship_id
+        let p = self.world.player();
+        if let Some(ship_id) = p.in_ship_id
             && let Some(ship) = self.world.fighter_by_id(ship_id)
         {
             (ship.position, ship.yaw, ship.pitch)
+        } else if let Some(tank_id) = p.in_tank_id
+            && let Some(tank) = self.world.tank_by_id(tank_id)
+        {
+            (tank.position, tank.turret_yaw, tank.turret_pitch)
         } else {
-            let p = self.world.player();
             (p.position, p.yaw, p.pitch)
         }
     }
@@ -1786,9 +1965,9 @@ impl Simulation {
             return;
         }
 
-        let in_ship = self.world.player().in_ship_id.is_some();
+        let cam_mode = self.player_camera_mode();
         let mode_changed = !self.cam_rig.initialized
-            || self.cam_rig.was_in_ship != in_ship
+            || self.cam_rig.cam_mode != cam_mode
             || self.cam_rig.was_first_person != self.first_person;
 
         let (anchor_pos, anchor_yaw, anchor_pitch) = self.player_camera_anchor();
@@ -1810,12 +1989,26 @@ impl Simulation {
             self.cam_rig.target = want.target;
             self.cam_rig.up = want.up;
             self.cam_rig.fov_deg = want.fov_deg;
-        } else if in_ship {
+        } else if cam_mode == 1 {
             let eye_rate = if self.first_person { 40.0 } else { 14.0 };
             self.cam_rig.eye = damp_vec3(self.cam_rig.eye, want.eye, eye_rate, dt);
             self.cam_rig.target = damp_vec3(self.cam_rig.target, want.target, 20.0, dt);
             self.cam_rig.up = damp_vec3(self.cam_rig.up, want.up, 10.0, dt).normalize_or_zero();
             self.cam_rig.fov_deg = damp(self.cam_rig.fov_deg, want.fov_deg, 8.0, dt);
+        } else if cam_mode == 2 {
+            let eye_rate = if self.first_person { 42.0 } else { 16.0 };
+            self.cam_rig.eye = damp_vec3(self.cam_rig.eye, want.eye, eye_rate, dt);
+            let min_y = self
+                .world
+                .map
+                .terrain_height(self.cam_rig.eye.x, self.cam_rig.eye.z)
+                + 1.2;
+            if self.cam_rig.eye.y < min_y {
+                self.cam_rig.eye.y = min_y;
+            }
+            self.cam_rig.target = want.target;
+            self.cam_rig.up = Vec3::UP;
+            self.cam_rig.fov_deg = damp(self.cam_rig.fov_deg, want.fov_deg, 9.0, dt);
         } else {
             let (xz_r, y_r) = if self.first_person {
                 (45.0, 36.0)
@@ -1841,7 +2034,7 @@ impl Simulation {
         }
 
         self.cam_rig.initialized = true;
-        self.cam_rig.was_in_ship = in_ship;
+        self.cam_rig.cam_mode = cam_mode;
         self.cam_rig.was_first_person = self.first_person;
         self.cam_rig.last_anchor_pos = anchor_pos;
         self.cam_rig.last_anchor_yaw = anchor_yaw;
@@ -1903,6 +2096,43 @@ impl Simulation {
             };
         }
 
+        // Driving a Hover Tank (3P over-turret chase camera or V -> 1P gunner sight)
+        if let Some(tank_id) = self.world.player().in_tank_id
+            && let Some(tank) = self.world.tank_by_id(tank_id)
+        {
+            let aim_pitch = clamp(tank.turret_pitch + self.cam_rig.recoil_pitch, -0.24, 0.50);
+            let trot = Quat::from_euler_yxz(tank.turret_yaw, aim_pitch, 0.0);
+            let aim = trot.forward();
+            let right = trot.right();
+            let spd = tank.velocity.xz().length();
+            let speed_factor = clamp((spd - 16.0) / 26.0, 0.0, 1.0);
+            let recoil_back = clamp(tank.recoil_timer / 0.24, 0.0, 1.0) * 0.65;
+            let (eye, target, fov_deg) = if self.first_person {
+                let e =
+                    tank.position + Vec3::new(0.0, 2.85, 0.0) + aim * (2.2 - recoil_back * 0.35);
+                (e, e + aim * 160.0, 58.0 + speed_factor * 4.0)
+            } else {
+                let mut e = tank.position + Vec3::new(0.0, 4.45, 0.0)
+                    - aim * (10.8 + speed_factor * 1.8 + recoil_back)
+                    + right * 0.55;
+                e.y = e.y.max(self.world.map.terrain_height(e.x, e.z) + 1.35);
+                (
+                    e,
+                    tank.position + Vec3::new(0.0, 2.55, 0.0) + aim * 140.0,
+                    66.0 + speed_factor * 6.5 + if tank.boosting { 3.5 } else { 0.0 },
+                )
+            };
+            return CameraOverride {
+                eye,
+                target,
+                up: Vec3::UP,
+                fov_deg,
+                reentry_intensity: 0.0,
+                speed_factor: speed_factor * 0.45,
+                damage_flash: self.damage_flash,
+            };
+        }
+
         // On foot (infantry 1st/3rd person)
         let p = self.world.player();
         let aim_pitch = clamp(p.pitch + self.cam_rig.recoil_pitch, -1.32, 1.32);
@@ -1959,9 +2189,8 @@ impl Simulation {
         if self.game_phase == GamePhase::Title || !self.cam_rig.initialized {
             return inst;
         }
-        let in_ship = self.world.player().in_ship_id.is_some();
-        if self.cam_rig.was_in_ship != in_ship || self.cam_rig.was_first_person != self.first_person
-        {
+        let cam_mode = self.player_camera_mode();
+        if self.cam_rig.cam_mode != cam_mode || self.cam_rig.was_first_person != self.first_person {
             return inst;
         }
         let (anchor_pos, anchor_yaw, anchor_pitch) = self.player_camera_anchor();
@@ -2454,7 +2683,7 @@ impl Simulation {
                 );
             }
             for t in &self.world.troopers {
-                if t.alive && !t.is_player && t.in_ship_id.is_none() {
+                if t.alive && !t.is_player && !t.in_vehicle() {
                     push_radar_blip(
                         &mut hud.radar_blips,
                         &radar_ctx,
@@ -2465,7 +2694,7 @@ impl Simulation {
                 }
             }
             for tank in &self.world.hover_tanks {
-                if tank.alive {
+                if tank.alive && tank.pilot != PilotKind::Player {
                     push_radar_blip(
                         &mut hud.radar_blips,
                         &radar_ctx,
@@ -2688,6 +2917,267 @@ fn push_light(
             scores[worst] = score;
             dst[worst] = light;
         }
+    }
+}
+
+/// Emits a Hover Tank's hull (`chassis_faction` tint), independent rotating/pitching plasma
+/// turret, recoiling heavy cannon barrel, twin coaxial pods, muzzle flash flare & repulsor glow.
+#[inline(never)]
+fn emit_hover_tank_instances(
+    tank: &HoverTank,
+    time: f32,
+    eye: &Vec3,
+    opaque: &mut Vec<RenderInstance>,
+    additive: &mut Vec<RenderInstance>,
+    lights: &mut Vec<PointLight>,
+    light_scores: &mut [f32; 32],
+) {
+    const ONE3: [f32; 3] = [1.0, 1.0, 1.0];
+    const MAT_TANK: [f32; 4] = [0.54, 0.38, 0.0, 2.0];
+    const MAT_METAL: [f32; 4] = [0.64, 0.34, 0.0, 2.0];
+    const TANK_TINTS: [[f32; 4]; 3] = [
+        [0.70, 0.84, 0.98, 1.0],
+        [0.58, 0.44, 0.46, 1.0],
+        [0.76, 0.76, 0.76, 1.0],
+    ];
+    const DARK_METAL: [f32; 4] = [0.24, 0.26, 0.30, 1.0];
+    const GUN_METAL: [f32; 4] = [0.38, 0.41, 0.46, 1.0];
+
+    let bob = (time * 2.6 + tank.id as f32).sin() * 0.14;
+    let ripple = (time * 1.9 + tank.id as f32).sin() * 0.022;
+    let hull_col = apply_hit_flash(TANK_TINTS[tank.chassis_faction as usize], tank.hit_flash);
+    let accent_col = apply_hit_flash(
+        [
+            hull_col[0] * 0.82,
+            hull_col[1] * 0.82,
+            hull_col[2] * 0.85,
+            1.0,
+        ],
+        tank.hit_flash,
+    );
+    let tpos = tank.position + Vec3::new(0.0, bob, 0.0);
+    let hull_rot = Quat::from_euler_yxz(
+        tank.yaw,
+        clamp(tank.slope_pitch + ripple, -0.36, 0.36),
+        clamp(tank.slope_roll + tank.visual_bank, -0.34, 0.34),
+    );
+
+    // 1. Sloped Armored Repulsor Hull (`chassis_faction` tint)
+    push_inst(
+        opaque,
+        MeshId::HoverTank,
+        &tpos,
+        &hull_rot,
+        &ONE3,
+        &hull_col,
+        &MAT_TANK,
+        true,
+    );
+
+    // 2. Articulated Turret Housing (tracks `turret_yaw` independently on hull's turret ring)
+    let turret_base = tpos + hull_rot.mul_vec3(Vec3::new(0.0, 2.48, 0.22));
+    let rel_tyaw = wrap_angle_rad(tank.turret_yaw - tank.yaw);
+    let turret_rot = hull_rot * Quat::from_rotation_y(rel_tyaw);
+    let cannon_rot = Quat::from_euler_yxz(tank.turret_yaw, tank.turret_pitch, 0.0);
+    let cyl_to_neg_z = Quat::from_rotation_x(-PI * 0.5);
+    let recoil_frac = clamp(tank.recoil_timer / 0.24, 0.0, 1.0);
+    let recoil_kick = recoil_frac * 0.68;
+
+    // Main turret body + rear bustle + commander cupola + twin coax cheek pods
+    let turret_center = turret_base + turret_rot.mul_vec3(Vec3::new(0.0, 0.0, 0.12));
+    push_inst(
+        opaque,
+        MeshId::Cube,
+        &turret_center,
+        &turret_rot,
+        &[2.55, 0.82, 3.35],
+        &hull_col,
+        &MAT_TANK,
+        true,
+    );
+    let bustle_pos = turret_base + turret_rot.mul_vec3(Vec3::new(0.0, 0.14, 1.48));
+    push_inst(
+        opaque,
+        MeshId::Cube,
+        &bustle_pos,
+        &turret_rot,
+        &[2.10, 0.62, 1.15],
+        &accent_col,
+        &MAT_TANK,
+        true,
+    );
+    let cupola_pos = turret_base + turret_rot.mul_vec3(Vec3::new(0.0, 0.58, 0.52));
+    push_inst(
+        opaque,
+        MeshId::Cylinder,
+        &cupola_pos,
+        &turret_rot,
+        &[1.06, 0.36, 1.06],
+        &GUN_METAL,
+        &MAT_METAL,
+        true,
+    );
+    for &side in &[-1.54f32, 1.54] {
+        let pod_pos = turret_base + turret_rot.mul_vec3(Vec3::new(side, -0.02, -0.15));
+        push_inst(
+            opaque,
+            MeshId::Cube,
+            &pod_pos,
+            &turret_rot,
+            &[0.54, 0.56, 1.78],
+            &GUN_METAL,
+            &MAT_METAL,
+            true,
+        );
+        let coax_pos = turret_base + cannon_rot.mul_vec3(Vec3::new(side, 0.0, -1.65));
+        let coax_rot = cannon_rot * cyl_to_neg_z;
+        push_inst(
+            opaque,
+            MeshId::Cylinder,
+            &coax_pos,
+            &coax_rot,
+            &[0.18, 1.25, 0.18],
+            &DARK_METAL,
+            &MAT_METAL,
+            true,
+        );
+    }
+
+    // 3. Gyro-Stabilized Pitching Heavy Plasma Cannon + Recoil + Muzzle Brake
+    let mantlet_pos = turret_base + cannon_rot.mul_vec3(Vec3::new(0.0, 0.02, -1.72));
+    push_inst(
+        opaque,
+        MeshId::Cube,
+        &mantlet_pos,
+        &cannon_rot,
+        &[0.98, 0.66, 0.96],
+        &DARK_METAL,
+        &MAT_METAL,
+        true,
+    );
+    let barrel_rot = cannon_rot * cyl_to_neg_z;
+    let barrel_pos = turret_base + cannon_rot.mul_vec3(Vec3::new(0.0, 0.02, -3.72 + recoil_kick));
+    push_inst(
+        opaque,
+        MeshId::Cylinder,
+        &barrel_pos,
+        &barrel_rot,
+        &[0.48, 3.85, 0.48],
+        &GUN_METAL,
+        &MAT_METAL,
+        true,
+    );
+    let brake_pos = turret_base + cannon_rot.mul_vec3(Vec3::new(0.0, 0.02, -5.62 + recoil_kick));
+    push_inst(
+        opaque,
+        MeshId::Cylinder,
+        &brake_pos,
+        &barrel_rot,
+        &[0.64, 0.55, 0.64],
+        &DARK_METAL,
+        &MAT_METAL,
+        true,
+    );
+
+    // 4. Active Faction Repulsor Hover Glow, Boost Thrusters & Glowing Plasma Cannon Rails
+    let glow_col = if tank.faction == Faction::Vanguard {
+        [0.24, 0.88, 1.0, 0.86]
+    } else {
+        [1.0, 0.32, 0.18, 0.86]
+    };
+    let active_mul = if tank.pilot == PilotKind::Parked {
+        0.45
+    } else if tank.boosting {
+        1.55
+    } else {
+        1.0
+    };
+    let rep_mat = [0.0, 1.0, 2.4 * active_mul, 3.0];
+    let rail_pos = turret_base + cannon_rot.mul_vec3(Vec3::new(0.0, 0.02, -3.75 + recoil_kick));
+    push_inst(
+        additive,
+        MeshId::Cube,
+        &rail_pos,
+        &cannon_rot,
+        &[0.62, 0.12, 2.65],
+        &glow_col,
+        &rep_mat,
+        false,
+    );
+    for &side in &[-2.65f32, 2.65] {
+        let cushion = tpos + hull_rot.mul_vec3(Vec3::new(side, 0.24, 0.10));
+        push_inst(
+            additive,
+            MeshId::Cube,
+            &cushion,
+            &hull_rot,
+            &[0.72, 0.14, 5.4],
+            &glow_col,
+            &rep_mat,
+            false,
+        );
+    }
+    if tank.pilot != PilotKind::Parked {
+        let spd_f = clamp(tank.velocity.xz().length() / 28.0, 0.15, 1.5);
+        let plume = (0.28 + 0.34 * spd_f)
+            * if tank.boosting { 1.65 } else { 1.0 }
+            * (1.0 + 0.10 * (time * 34.0 + tank.id as f32).sin());
+        let tmat = [0.0, 1.0, if tank.boosting { 4.2 } else { 2.3 }, 3.0];
+        for &side in &[-0.92f32, 0.92] {
+            let epos = tpos + hull_rot.mul_vec3(Vec3::new(side, 1.38, 4.95 + plume * 2.2));
+            push_inst(
+                additive,
+                MeshId::BlasterBolt,
+                &epos,
+                &hull_rot,
+                &[0.44, 0.34, plume],
+                &glow_col,
+                &tmat,
+                false,
+            );
+        }
+    }
+
+    // 5. Heavy Plasma Cannon Muzzle Flash Flare + Dynamic Light
+    if tank.muzzle_flash_timer > 0.0 {
+        let ff = clamp(tank.muzzle_flash_timer / 0.095, 0.0, 1.0);
+        let fs = 0.72 + 0.55 * ff;
+        let muzzle_pos =
+            turret_base + cannon_rot.mul_vec3(Vec3::new(0.0, 0.02, -6.15 + recoil_kick));
+        let fmat = [0.0, 1.0, 5.2 * ff, 3.0];
+        push_inst(
+            additive,
+            MeshId::ExplosionSphere,
+            &muzzle_pos,
+            &cannon_rot,
+            &[0.88 * fs, 0.88 * fs, 1.65 * fs],
+            &glow_col,
+            &fmat,
+            false,
+        );
+        push_light(
+            lights,
+            light_scores,
+            eye,
+            &muzzle_pos,
+            34.0,
+            &glow_col,
+            7.5 * ff,
+            0.6,
+        );
+    }
+    if tank.pilot == PilotKind::Player {
+        let under = tpos + Vec3::new(0.0, -0.4, 0.0);
+        push_light(
+            lights,
+            light_scores,
+            eye,
+            &under,
+            16.0,
+            &glow_col,
+            if tank.boosting { 2.4 } else { 1.2 },
+            1.0,
+        );
     }
 }
 
@@ -3156,21 +3646,22 @@ const fn trooper_target_name(faction: Faction, class: InfantryClass) -> &'static
 }
 
 fn compute_active_capture(world: &World, player: &Trooper) -> Option<ActiveCaptureHud> {
+    let p_pos = trooper_ground_pos(world, player)?;
     let r_sq = CAPTURE_ZONE_RADIUS * CAPTURE_ZONE_RADIUS;
     for cp in &world.command_posts {
-        let dx = player.position.x - cp.position.x;
-        let dz = player.position.z - cp.position.z;
-        let dy = (player.position.y - cp.position.y).abs();
+        let dx = p_pos.x - cp.position.x;
+        let dz = p_pos.z - cp.position.z;
+        let dy = (p_pos.y - cp.position.y).abs();
         if dx * dx + dz * dz <= r_sq && dy < 14.0 {
             let mut friendly = 0u8;
             let mut enemy = 0u8;
             for t in &world.troopers {
-                if !t.alive || t.in_ship_id.is_some() {
+                let Some(pos) = trooper_ground_pos(world, t) else {
                     continue;
-                }
-                let tx = t.position.x - cp.position.x;
-                let tz = t.position.z - cp.position.z;
-                let ty = (t.position.y - cp.position.y).abs();
+                };
+                let tx = pos.x - cp.position.x;
+                let tz = pos.z - cp.position.z;
+                let ty = (pos.y - cp.position.y).abs();
                 if tx * tx + tz * tz <= r_sq && ty < 14.0 {
                     if t.faction == player.faction {
                         friendly = friendly.saturating_add(1);
@@ -3270,7 +3761,7 @@ fn compute_infantry_target_info(
     };
 
     for t in &world.troopers {
-        if t.alive && !t.is_player && t.in_ship_id.is_none() && t.faction != Faction::Neutral {
+        if t.alive && !t.is_player && !t.in_vehicle() && t.faction != Faction::Neutral {
             consider(
                 t.position + Vec3::new(0.0, 1.1, 0.0),
                 &t.velocity,
@@ -3283,7 +3774,7 @@ fn compute_infantry_target_info(
         }
     }
     for tank in &world.hover_tanks {
-        if tank.alive && tank.faction != Faction::Neutral {
+        if tank.alive && tank.faction != Faction::Neutral && Some(tank.id) != player.in_tank_id {
             consider(
                 tank.position + Vec3::new(0.0, 1.5, 0.0),
                 &tank.velocity,
@@ -3397,7 +3888,7 @@ fn populate_iff_markers(
     };
 
     for t in &world.troopers {
-        if !t.alive || t.is_player || t.in_ship_id.is_some() || t.faction == Faction::Neutral {
+        if !t.alive || t.is_player || t.in_vehicle() || t.faction == Faction::Neutral {
             continue;
         }
         let (close_d, max_d) = if t.faction != player.faction {
@@ -3418,7 +3909,7 @@ fn populate_iff_markers(
         );
     }
     for tank in &world.hover_tanks {
-        if !tank.alive || tank.faction == Faction::Neutral {
+        if !tank.alive || tank.faction == Faction::Neutral || Some(tank.id) == player.in_tank_id {
             continue;
         }
         let (close_d, max_d) = if tank.faction != player.faction {

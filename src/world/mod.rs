@@ -780,20 +780,20 @@ impl World {
             }
             let d = tank.position.distance(pos);
             match tank.pilot {
-                PilotKind::Parked if d <= 14.0 => {
-                    if best_parked.is_none_or(|(_, bd, _)| d < bd) {
-                        let kind = if tank.faction == faction || tank.faction == Faction::Neutral {
-                            BoardingKind::BoardParked
-                        } else {
-                            BoardingKind::HijackEnemy
-                        };
-                        best_parked = Some((idx, d, kind));
-                    }
+                PilotKind::Parked if d <= 14.0 && best_parked.is_none_or(|(_, bd, _)| d < bd) => {
+                    let kind = if tank.faction == faction || tank.faction == Faction::Neutral {
+                        BoardingKind::BoardParked
+                    } else {
+                        BoardingKind::HijackEnemy
+                    };
+                    best_parked = Some((idx, d, kind));
                 }
-                PilotKind::Ai if tank.faction == faction && d <= 18.0 => {
-                    if best_allied.is_none_or(|(_, bd)| d < bd) {
-                        best_allied = Some((idx, d));
-                    }
+                PilotKind::Ai
+                    if tank.faction == faction
+                        && d <= 18.0
+                        && best_allied.is_none_or(|(_, bd)| d < bd) =>
+                {
+                    best_allied = Some((idx, d));
                 }
                 _ => {}
             }

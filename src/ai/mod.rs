@@ -63,7 +63,7 @@ impl AiController {
             .troopers
             .iter()
             .enumerate()
-            .filter(|(_, t)| t.alive && t.in_ship_id.is_none())
+            .filter(|(_, t)| t.alive && !t.in_vehicle())
             .map(|(i, t)| (i, t.faction, t.position, t.is_player))
             .collect();
 
@@ -401,7 +401,7 @@ impl AiController {
         let enemy_troopers: Vec<(Faction, Vec3)> = world
             .troopers
             .iter()
-            .filter(|t| t.alive && t.in_ship_id.is_none())
+            .filter(|t| t.alive && !t.in_vehicle())
             .map(|t| (t.faction, t.position))
             .collect();
         let tank_positions: Vec<(usize, Faction, Vec3, bool)> = world
@@ -419,10 +419,12 @@ impl AiController {
                 let tank = &mut world.hover_tanks[idx];
                 if !tank.alive {
                     tank.respawn_timer -= dt;
-                    (false, tank.faction, 0.0, Vec3::ZERO, 0.0)
+                    (false, tank.chassis_faction, 0.0, Vec3::ZERO, 0.0)
                 } else {
                     tank.fire_cooldown = (tank.fire_cooldown - dt).max(0.0);
                     tank.hit_flash = (tank.hit_flash - dt).max(0.0);
+                    tank.recoil_timer = (tank.recoil_timer - dt).max(0.0);
+                    tank.muzzle_flash_timer = (tank.muzzle_flash_timer - dt).max(0.0);
                     tank.patrol_phase += dt * 0.24;
                     if tank.shield_regen_delay > 0.0 {
                         tank.shield_regen_delay -= dt;
@@ -443,11 +445,26 @@ impl AiController {
                     let lane_idx = usize::from(faction != Faction::Vanguard);
                     let start = world.map.tank_lanes[lane_idx][0];
                     let gy = world.map.terrain_height(start.x, start.y);
+                    let init_yaw = if faction == Faction::Vanguard {
+                        PI
+                    } else {
+                        0.0
+                    };
                     let tank = &mut world.hover_tanks[idx];
                     tank.alive = true;
+                    tank.faction = tank.chassis_faction;
                     tank.health = tank.max_health;
                     tank.shield = tank.max_shield;
-                    tank.position = Vec3::new(start.x, gy + 1.35, start.y);
+                    tank.position = Vec3::new(start.x, gy + 1.45, start.y);
+                    tank.velocity = Vec3::ZERO;
+                    tank.yaw = init_yaw;
+                    tank.prev_yaw = init_yaw;
+                    tank.turret_yaw = init_yaw;
+                    tank.turret_pitch = 0.0;
+                    tank.weapon_heat = 0.0;
+                    tank.overheated = false;
+                    tank.boost = 1.0;
+                    tank.boosting = false;
                 }
                 continue;
             }
@@ -469,6 +486,7 @@ impl AiController {
             let vel = move_dir * 16.5;
             let mut next_pos = pos + vel * dt;
             next_pos.y = world.map.terrain_height(next_pos.x, next_pos.z) + 1.45;
+            let (sp, sr) = crate::sim::tank::compute_slope_tilt(world, next_pos, new_yaw);
 
             // Find best visible target (prioritize opposing hover tank, then enemy troopers)
             let tank_eye = next_pos + Vec3::new(0.0, 2.35, 0.0);
@@ -502,13 +520,17 @@ impl AiController {
             tank.yaw = new_yaw;
             tank.position = next_pos;
             tank.velocity = vel;
+            tank.slope_pitch = lerp(tank.slope_pitch, sp, clamp(dt * 6.0, 0.0, 1.0));
+            tank.slope_roll = lerp(tank.slope_roll, sr, clamp(dt * 6.0, 0.0, 1.0));
 
             if let Some((target_pos, dist)) = best_target {
-                let to_t = (target_pos - (next_pos + Vec3::new(0.0, 2.2, 0.0))).normalize_or_zero();
+                let to_t =
+                    (target_pos - (next_pos + Vec3::new(0.0, 2.35, 0.0))).normalize_or_zero();
                 tank.turret_yaw = (-to_t.x).atan2(-to_t.z);
+                tank.turret_pitch = clamp(to_t.y.asin(), -0.22, 0.48);
 
                 if tank.fire_cooldown <= 0.0 {
-                    let muzzle = next_pos + Vec3::new(0.0, 2.35, 0.0) + to_t * 5.2;
+                    let muzzle = next_pos + Vec3::new(0.0, 2.52, 0.0) + to_t * 5.8;
                     let spread = Vec3::new(
                         self.rng.range_f32(-0.02, 0.02),
                         self.rng.range_f32(-0.012, 0.012),
@@ -535,7 +557,13 @@ impl AiController {
                         None,
                     );
                     tank.fire_cooldown = self.rng.range_f32(1.4, 2.1);
+                    tank.recoil_timer = 0.22;
+                    tank.muzzle_flash_timer = 0.085;
                 }
+            } else {
+                tank.turret_yaw = tank.turret_yaw
+                    + wrap_angle(new_yaw - tank.turret_yaw) * clamp(dt * 3.0, 0.0, 1.0);
+                tank.turret_pitch = lerp(tank.turret_pitch, 0.0, clamp(dt * 4.0, 0.0, 1.0));
             }
         }
 
