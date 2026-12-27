@@ -1,5 +1,6 @@
 pub mod capture;
 pub mod combat;
+pub mod cruiser_ops;
 pub mod flight;
 pub mod tank;
 pub mod weapons;
@@ -30,6 +31,7 @@ use combat::{
     trooper_ground_pos,
 };
 pub use combat::{hit_confirm_pitch, spatialize_cue};
+use cruiser_ops::step_capital_ship_dynamics;
 use flight::{
     FlightControlParams, LockMode, TargetLockState, build_target_info,
     compute_locked_target_info_for, compute_target_screen_pips_for, damp, damp_vec3,
@@ -1014,18 +1016,10 @@ impl Simulation {
         // Respawn destroyed parked pad starfighters after cooldown
         self.tick_parked_ship_respawns(dt);
 
-        // Step projectiles, collisions, explosions, subsystem destruction, and Conquest capture/bleed
-        let prev_turrets_alive = [
-            self.world
-                .capital_ships
-                .first()
-                .is_some_and(|c| c.turrets_alive()),
-            self.world
-                .capital_ships
-                .get(1)
-                .is_some_and(|c| c.turrets_alive()),
-        ];
-        {
+        // Step projectiles, collisions, explosions, subsystem destruction, cruiser dynamics,
+        // and Conquest capture/bleed.
+        let apply_match_shock = matches!(self.game_phase, GamePhase::Playing | GamePhase::Respawn);
+        let cruiser_alert = {
             let (listener_pos, listener_right) = self.listener_frame();
             let mut match_state = MatchState {
                 vanguard_tickets: &mut self.vanguard_tickets,
@@ -1045,7 +1039,15 @@ impl Simulation {
                 sounds: &mut sounds,
             };
             step_projectiles_and_explosions(dt, &mut self.world, &mut match_state);
-            if self.game_phase == GamePhase::Playing || self.game_phase == GamePhase::Respawn {
+            let c_alert = step_capital_ship_dynamics(
+                dt,
+                self.time,
+                apply_match_shock,
+                &mut self.world,
+                &mut self.turret_rng,
+                &mut match_state,
+            );
+            if apply_match_shock {
                 step_conquest(
                     dt,
                     &mut self.world,
@@ -1053,26 +1055,14 @@ impl Simulation {
                     &mut match_state,
                 );
             }
-        }
-        // Fire crisp CombatAlert when a Capital Cruiser's Turret Mainframe goes offline (PRD 037)
-        for (ci, was_alive) in prev_turrets_alive.into_iter().enumerate() {
-            if was_alive
-                && self
-                    .world
-                    .capital_ships
-                    .get(ci)
-                    .is_some_and(|c| !c.turrets_alive())
-            {
-                self.control_alert_text = if ci == 0 {
-                    "VCS RESOLUTE TURRETS OFFLINE"
-                } else {
-                    "IDS SOVEREIGN TURRETS OFFLINE"
-                };
-                self.control_alert_timer = 4.0;
-            }
-        }
+            c_alert
+        };
         self.sync_class_mastery(prev_score, &mut sounds);
         self.check_bonus_unlocks(&mut sounds);
+        if let Some(ca) = cruiser_alert {
+            self.control_alert_text = ca.text;
+            self.control_alert_timer = ca.duration;
+        }
 
         // If enemy fire destroyed the player's Hover Tank this tick, enter Respawn immediately
         if self.game_phase == GamePhase::Playing && handle_destroyed_player_tank(&mut self.world) {
@@ -1729,10 +1719,9 @@ impl Simulation {
                                         (cruiser.shield + 120.0).min(cruiser.max_shield);
                                 }
                                 repaired_core = Some(cpos);
-                            } else if sub.destroyed {
+                            } else if sub.destroyed && !cruiser.destroyed_notified {
                                 sub.destroyed = false;
                                 sub.health = sub.max_health * 0.35;
-                                cruiser.destroyed_notified = false;
                                 cruiser.hull = (cruiser.hull + 200.0).min(cruiser.max_hull);
                                 repaired_core = Some(cpos);
                             }
@@ -2657,6 +2646,17 @@ impl Simulation {
 
             // Distance-gated 10-turret hull-mounted exterior auto-turret defense network (PRD 037)
             emit_cruiser_turret_instances(
+                ship,
+                self.time,
+                &eye,
+                &mut snap.opaque,
+                &mut snap.additive,
+                &mut snap.lights,
+                &mut light_scores,
+            );
+
+            // Dynamic aft engine ion plumes & damaged shutter caps when Engines destroyed (PRD 041)
+            emit_cruiser_engine_plumes(
                 ship,
                 self.time,
                 &eye,
@@ -4799,6 +4799,94 @@ fn emit_cruiser_turret_instances(
     }
 }
 
+/// Emits distance-gated dynamic aft engine plumes (live glowing cones) or dark charred
+/// dimming caps + sputtering ember sparks when `Engines` are destroyed (PRD 041).
+#[inline(never)]
+fn emit_cruiser_engine_plumes(
+    ship: &crate::world::CapitalShip,
+    time: f32,
+    eye: &Vec3,
+    opaque: &mut Vec<RenderInstance>,
+    additive: &mut Vec<RenderInstance>,
+    lights: &mut Vec<PointLight>,
+    light_scores: &mut [f32; 32],
+) {
+    if ship.position.distance_squared(*eye) > 2400.0 * 2400.0 {
+        return;
+    }
+    const BELLS: [([f32; 3], f32); 5] = [
+        ([0.0, 0.0, 207.5], 13.5),
+        ([-30.0, 0.0, 207.0], 12.2),
+        ([30.0, 0.0, 207.0], 12.2),
+        ([-53.0, 6.0, 203.8], 9.2),
+        ([53.0, 6.0, 203.8], 9.2),
+    ];
+    const MAT_SHUTTER: [f32; 4] = [0.18, 0.88, 0.0, 0.0];
+    const SHUTTER_COL: [f32; 4] = [0.06, 0.06, 0.07, 1.0];
+
+    let cyl_rot = ship.rotation * Quat::from_rotation_x(-FRAC_PI_2);
+    let plume_int = cruiser_ops::engine_plume_intensity(ship, time);
+    let fc = ship.faction.color();
+
+    for (bi, &(lp, rad)) in BELLS.iter().enumerate() {
+        let wp = ship.local_to_world(Vec3::from_array(lp));
+        if plume_int > 0.01 {
+            let flick = plume_int * (0.92 + 0.10 * (time * 18.0 + bi as f32 * 1.7).sin());
+            let cone_len = rad * 2.1 * flick;
+            let cone_p = ship.local_to_world(Vec3::new(lp[0], lp[1], lp[2] + cone_len * 0.42));
+            let col = [
+                lerp(fc[0], 0.92, 0.42),
+                lerp(fc[1], 0.96, 0.42),
+                lerp(fc[2], 1.0, 0.42),
+                0.38,
+            ];
+            let mat = [0.0, 1.0, 2.6 * flick, 3.0];
+            push_inst(
+                additive,
+                MeshId::Cylinder,
+                &cone_p,
+                &cyl_rot,
+                &[rad * 1.05, cone_len, rad * 1.05],
+                &col,
+                &mat,
+                false,
+            );
+            if bi == 0 {
+                push_light(lights, light_scores, eye, &cone_p, 175.0, &col, 3.8, 0.85);
+            }
+        } else {
+            // Dim/extinguish baked stern engine bells with dark charred shutter caps + weak flicker
+            let d = rad * 2.05;
+            push_inst(
+                opaque,
+                MeshId::Cylinder,
+                &wp,
+                &cyl_rot,
+                &[d, 4.2, d],
+                &SHUTTER_COL,
+                &MAT_SHUTTER,
+                false,
+            );
+            if (time * 9.5 + bi as f32 * 2.3).sin() > 0.62 {
+                let ember = [1.0, 0.34, 0.10, 0.55];
+                let em = [0.0, 1.0, 1.8, 3.0];
+                let er = rad * 0.45;
+                let ep = ship.local_to_world(Vec3::new(lp[0], lp[1], lp[2] + 3.0));
+                push_inst(
+                    additive,
+                    MeshId::ExplosionSphere,
+                    &ep,
+                    &ship.rotation,
+                    &[er, er, er],
+                    &ember,
+                    &em,
+                    false,
+                );
+            }
+        }
+    }
+}
+
 /// overhead lighting, and 4 distinct pulsing Internal Subsystem Cores when near the ship (`< 320m`).
 /// Uses zero new Metal shaders/pipelines and zero heap allocations!
 #[inline(never)]
@@ -4825,6 +4913,7 @@ fn emit_cruiser_interior_instances(
 
     let fc = ship.faction.color();
     let rot = ship.rotation;
+    let (alert_col, alert_mul, red_alert) = cruiser_ops::interior_light_state(ship, time);
 
     // 1. Interior floor plates, ceiling slabs, and corridor/chamber walls (skipping hangar bulkheads 0..6)
     for &(mn, mx) in &crate::physics::CRUISER_INTERIOR_WALLS[6..] {
@@ -4845,9 +4934,13 @@ fn emit_cruiser_interior_instances(
         push_inst(opaque, MeshId::Cube, &wpos, &rot, &size, &col, &mat, false);
     }
 
-    // 2. Waist-high tactical cover barriers + glowing faction trim strip
-    let trim_mat = [0.0, 1.0, 1.8, 3.0];
-    let trim_col = [fc[0], fc[1], fc[2], 0.85];
+    // 2. Waist-high tactical cover barriers + glowing faction (or red alert) trim strip
+    let trim_mat = [0.0, 1.0, if red_alert { 2.4 * alert_mul } else { 1.8 }, 3.0];
+    let trim_col = if red_alert {
+        [alert_col[0], alert_col[1], alert_col[2], 0.90]
+    } else {
+        [fc[0], fc[1], fc[2], 0.85]
+    };
     for &(mn, mx) in &crate::physics::CRUISER_INTERIOR_COVER {
         let center = Vec3::new(
             (mn[0] + mx[0]) * 0.5,
@@ -4914,13 +5007,10 @@ fn emit_cruiser_interior_instances(
         ([22.0, -7.7, -55.0], [1.4, 0.18, 12.0]),
         ([0.0, -7.7, 82.0], [1.4, 0.18, 14.0]),
     ];
-    let strip_col = [
-        lerp(fc[0], 1.0, 0.45),
-        lerp(fc[1], 1.0, 0.45),
-        lerp(fc[2], 1.0, 0.45),
-        0.9,
-    ];
-    let strip_mat = [0.0, 1.0, 2.1, 3.0];
+    let strip_col = alert_col;
+    let strip_mat = [0.0, 1.0, if red_alert { 3.2 * alert_mul } else { 2.1 }, 3.0];
+    let light_radius = if red_alert { 46.0 } else { 34.0 };
+    let light_intensity = if red_alert { 4.2 * alert_mul } else { 2.6 };
     for &(lp, ls) in &STRIP_LOCALS {
         let wp = ship.local_to_world(Vec3::from_array(lp));
         push_inst(
@@ -4933,7 +5023,16 @@ fn emit_cruiser_interior_instances(
             &strip_mat,
             false,
         );
-        push_light(lights, light_scores, eye, &wp, 34.0, &strip_col, 2.6, 0.7);
+        push_light(
+            lights,
+            light_scores,
+            eye,
+            &wp,
+            light_radius,
+            &strip_col,
+            light_intensity,
+            0.7,
+        );
     }
 
     // 5. Four Distinct Pulsing Internal Subsystem Cores (charred + red emergency blink when destroyed)
@@ -7207,7 +7306,7 @@ mod tests {
             faction: Faction::Vanguard,
             kind: ProjectileKind::Missile,
             owner_is_player: true,
-            damage: 600.0,
+            damage: 680.0,
             splash_radius: 5.0,
             ttl: 1.0,
             max_ttl: 1.0,
@@ -8915,11 +9014,13 @@ mod tests {
         let mut sim = Simulation::new(502);
         sim.game_phase = GamePhase::Playing;
 
-        // 1. Buffed Cruiser Subsystem HP contract
+        // 1. Asymmetric Flagship Subsystem HP contract (PRD 041)
+        let van = &sim.world.capital_ships[0];
+        assert_eq!(van.subsystems[0].max_health, 840.0); // ShieldGenerator (Shield Bastion)
         let dom = &sim.world.capital_ships[1];
         assert_eq!(dom.subsystems[0].max_health, 700.0); // ShieldGenerator
-        assert_eq!(dom.subsystems[1].max_health, 760.0); // Bridge
-        assert_eq!(dom.subsystems[2].max_health, 720.0); // Engines
+        assert_eq!(dom.subsystems[1].max_health, 900.0); // Bridge (fortified Dreadnought)
+        assert_eq!(dom.subsystems[2].max_health, 860.0); // Engines (fortified Dreadnought)
         assert_eq!(dom.subsystems[3].max_health, 650.0); // Turrets
 
         // 2. Concussion Missile 1.35x bonus damage vs Cruiser Subsystems (180 * 1.35 = 243 dmg)
@@ -9053,6 +9154,7 @@ mod tests {
             .position(|f| f.faction == Faction::Dominion && f.pilot == PilotKind::Ai)
             .unwrap();
         for s in [&mut sim_e_alive, &mut sim_e_dead] {
+            s.world.capital_ships[1].scramble_cooldown = 999.0;
             s.world.starfighters[dom_ai_idx].alive = false;
             s.world.starfighters[dom_ai_idx].respawn_timer = 8.0;
         }
@@ -12407,7 +12509,7 @@ mod tests {
 
         let ship = sim.world.capital_ships[1].clone();
         assert!(
-            (sim.world.capital_ships[1].shield - crate::world::CAPITAL_SHIELD_MAX).abs() < 1.0,
+            (sim.world.capital_ships[1].shield - sim.world.capital_ships[1].max_shield).abs() < 1.0,
             "enemy cruiser starts at 100% external shield"
         );
 
@@ -13519,7 +13621,7 @@ mod tests {
 
         for &(layout, cp_n, seed) in &[
             (IndoorLayoutKind::RingComplex, 7usize, 42u64),
-            (IndoorLayoutKind::TwinAtriums, 6usize, 77u64),
+            (IndoorLayoutKind::TwinAtriums, 6usize, 42u64),
         ] {
             let mut sim = Simulation::new_with_overrides(
                 seed,
@@ -16337,8 +16439,21 @@ mod tests {
                     ship.name
                 );
             }
-            assert_eq!(heavy_n, 6, "{} must have 6 Heavy Turbolasers", ship.name);
-            assert_eq!(pd_n, 4, "{} must have 4 Point-Defense turrets", ship.name);
+            let (exp_heavy, exp_pd) = if ship.faction == Faction::Vanguard {
+                (4, 6)
+            } else {
+                (7, 3)
+            };
+            assert_eq!(
+                heavy_n, exp_heavy,
+                "{} must have {exp_heavy} Heavy Turbolasers",
+                ship.name
+            );
+            assert_eq!(
+                pd_n, exp_pd,
+                "{} must have {exp_pd} Point-Defense turrets",
+                ship.name
+            );
         }
 
         // Verify distance-gated 3D turret rendering (< 1800m emits instances, > 1800m culls)
@@ -16688,8 +16803,8 @@ mod tests {
             .expect("missile should spawn");
         assert_eq!(msl.homing_target, Some(LockTarget::CruiserTurret(1, ti)));
 
-        // 3. Direct damage strips turret even while IDS SOVEREIGN shields are full (800.0)!
-        sim.world.capital_ships[1].shield = crate::world::CAPITAL_SHIELD_MAX;
+        // 3. Direct damage strips turret even while IDS SOVEREIGN shields are full!
+        sim.world.capital_ships[1].shield = sim.world.capital_ships[1].max_shield;
         sim.world.projectiles.clear();
         let score_before = sim.player_score;
         for _ in 0..8 {
@@ -17061,6 +17176,684 @@ mod tests {
                     &snap_gauntlet,
                     &dir_path.join("cruiser_turrets_gauntlet.png"),
                 )
+                .unwrap();
+        }
+    }
+
+    #[test]
+    fn prd041_asymmetric_flagship_profiles_and_shield_regen() {
+        let mut sim = Simulation::new(42);
+        sim.game_phase = GamePhase::Playing;
+        for c in &mut sim.world.capital_ships {
+            c.broadside_cooldown = 999.0;
+            c.flak_cooldown = 999.0;
+            c.scramble_cooldown = 999.0;
+        }
+        let res = &sim.world.capital_ships[0];
+        let sov = &sim.world.capital_ships[1];
+
+        // VCS RESOLUTE: Vanguard Shield Bastion
+        assert_eq!(res.name, "VCS RESOLUTE");
+        assert_eq!(res.max_shield, 1100.0);
+        assert_eq!(res.shield_regen_rate, 52.0);
+        assert_eq!(res.max_hull, 1850.0);
+        assert_eq!(res.subsystems[0].max_health, 840.0);
+        assert_eq!(
+            res.turrets
+                .iter()
+                .filter(|t| t.kind == ExteriorTurretKind::PointDefense)
+                .count(),
+            6
+        );
+        assert_eq!(
+            res.turrets
+                .iter()
+                .filter(|t| t.kind == ExteriorTurretKind::HeavyTurbolaser)
+                .count(),
+            4
+        );
+
+        // IDS SOVEREIGN: Dominion Broadside Dreadnought
+        assert_eq!(sov.name, "IDS SOVEREIGN");
+        assert_eq!(sov.max_shield, 650.0);
+        assert_eq!(sov.shield_regen_rate, 28.0);
+        assert_eq!(sov.max_hull, 2450.0);
+        assert_eq!(sov.subsystems[1].max_health, 900.0);
+        assert_eq!(sov.subsystems[2].max_health, 860.0);
+        assert_eq!(
+            sov.turrets
+                .iter()
+                .filter(|t| t.kind == ExteriorTurretKind::HeavyTurbolaser)
+                .count(),
+            7
+        );
+        assert_eq!(
+            sov.turrets
+                .iter()
+                .filter(|t| t.kind == ExteriorTurretKind::PointDefense)
+                .count(),
+            3
+        );
+
+        // Verify live asymmetric shield regeneration rates (52/s vs 28/s)
+        for c in &mut sim.world.capital_ships {
+            c.shield = 100.0;
+            c.shield_regen_delay = 0.0;
+        }
+        let idle = InputState::default();
+        for _ in 0..60 {
+            sim.step(1.0 / 60.0, &idle);
+        }
+        let res_gain = sim.world.capital_ships[0].shield - 100.0;
+        let sov_gain = sim.world.capital_ships[1].shield - 100.0;
+        assert!(
+            (res_gain - 52.0).abs() < 1.5,
+            "VCS RESOLUTE must regen ~52 SHD/s, got {res_gain:.2}"
+        );
+        assert!(
+            (sov_gain - 28.0).abs() < 1.5,
+            "IDS SOVEREIGN must regen ~28 SHD/s, got {sov_gain:.2}"
+        );
+    }
+
+    #[test]
+    fn prd041_broadside_duels_hit_shields_hull_and_halt_on_cripple() {
+        let mut sim = Simulation::new(42);
+        sim.game_phase = GamePhase::Playing;
+        for f in &mut sim.world.starfighters {
+            f.alive = false;
+            f.respawn_timer = 999.0;
+        }
+        sim.world.projectiles.clear();
+        // Position player in orbit so attenuated spatial heavy-turbolaser rumble fires
+        let mid = (sim.world.capital_ships[0].position + sim.world.capital_ships[1].position) * 0.5;
+        sim.world.player_mut().position = mid;
+        sim.world.capital_ships[0].broadside_cooldown = 0.0;
+        sim.world.capital_ships[1].broadside_cooldown = 0.0;
+        sim.world.capital_ships[0].shield = sim.world.capital_ships[0].max_shield;
+        sim.world.capital_ships[1].shield = sim.world.capital_ships[1].max_shield;
+
+        let idle = InputState::default();
+        let (cues, _) = sim.step(1.0 / 60.0, &idle);
+        let van_bolts = sim
+            .world
+            .projectiles
+            .iter()
+            .filter(|p| p.kind == ProjectileKind::Turbolaser && p.faction == Faction::Vanguard)
+            .count();
+        let dom_bolts = sim
+            .world
+            .projectiles
+            .iter()
+            .filter(|p| p.kind == ProjectileKind::Turbolaser && p.faction == Faction::Dominion)
+            .count();
+        assert_eq!(
+            van_bolts, 2,
+            "VCS RESOLUTE fires 2 heavy broadside turbolasers"
+        );
+        assert_eq!(
+            dom_bolts, 3,
+            "IDS SOVEREIGN fires 3 heavy broadside turbolasers"
+        );
+        assert!(
+            (sim.world.capital_ships[0].broadside_cooldown - 4.8).abs() < 0.05,
+            "Vanguard broadside cooldown must be 4.8s"
+        );
+        assert!(
+            (sim.world.capital_ships[1].broadside_cooldown - 3.8).abs() < 0.05,
+            "Dominion broadside cooldown must be 3.8s"
+        );
+        assert!(
+            cues.iter().any(|c| c.event == SoundEvent::HeavyFire),
+            "orbital broadside duel must emit spatial HeavyFire rumble"
+        );
+
+        // Verify bolts travel across space and impact shields (ripple flash + damage)
+        let van_start_sh = sim.world.capital_ships[0].shield;
+        let dom_start_sh = sim.world.capital_ships[1].shield;
+        sim.world.capital_ships[0].shield_regen_delay = 10.0;
+        sim.world.capital_ships[1].shield_regen_delay = 10.0;
+        for _ in 0..180 {
+            sim.step(1.0 / 60.0, &idle);
+        }
+        assert!(
+            sim.world.capital_ships[0].shield < van_start_sh
+                || sim.world.capital_ships[1].shield < dom_start_sh,
+            "cross-space broadside bolts must hit opposing shields"
+        );
+
+        // Drop Vanguard ShieldGen & verify Dominion broadsides chip real hull HP
+        sim.world.capital_ships[0].subsystems[0].destroyed = true;
+        sim.world.capital_ships[0].shield = 0.0;
+        sim.world.capital_ships[0].broadside_cooldown = 999.0;
+        sim.world.capital_ships[1].broadside_cooldown = 0.0;
+        let hull_before = sim.world.capital_ships[0].hull;
+        for _ in 0..240 {
+            sim.step(1.0 / 60.0, &idle);
+        }
+        assert!(
+            sim.world.capital_ships[0].hull < hull_before,
+            "broadsides must chip real hull HP once ShieldGenerator is down"
+        );
+
+        // Crippling either cruiser halts broadsides permanently
+        sim.world.capital_ships[1].hull = 0.0;
+        sim.world.projectiles.clear();
+        sim.world.capital_ships[0].broadside_cooldown = 0.0;
+        sim.world.capital_ships[1].broadside_cooldown = 0.0;
+        sim.step(1.0 / 60.0, &idle);
+        assert!(
+            sim.world.projectiles.is_empty(),
+            "broadside duels must halt permanently when a cruiser is crippled"
+        );
+    }
+
+    #[test]
+    fn prd041_engines_tilt_dim_plumes_and_tilted_interior_stays_airtight() {
+        let mut sim = Simulation::new(42);
+        sim.game_phase = GamePhase::Playing;
+        for c in &mut sim.world.capital_ships {
+            c.broadside_cooldown = 999.0;
+            c.flak_cooldown = 999.0;
+            c.scramble_cooldown = 999.0;
+        }
+        for t in sim.world.troopers.iter_mut().skip(1) {
+            t.alive = false;
+            t.respawn_timer = 999.0;
+        }
+        // Alive engines show glowing plumes & 0 list angle
+        assert!(cruiser_ops::engine_plume_intensity(&sim.world.capital_ships[1], 1.0) > 0.5);
+        assert_eq!(sim.world.capital_ships[1].list_angle, 0.0);
+
+        // Destroy Engines subsystem -> surge alert, dimmed plumes, smooth ~0.105 rad list tilt
+        sim.world.capital_ships[1].subsystems[2].destroyed = true;
+        let idle = InputState::default();
+        for _ in 0..240 {
+            sim.step(1.0 / 60.0, &idle);
+        }
+        let sov = sim.world.capital_ships[1].clone();
+        assert!(
+            (sov.list_angle - cruiser_ops::DAMAGED_LIST_ANGLE_RAD).abs() < 0.005,
+            "destroyed Engines must roll cruiser smoothly to ~0.105 rad, got {}",
+            sov.list_angle
+        );
+        assert_eq!(cruiser_ops::engine_plume_intensity(&sov, 1.0), 0.0);
+
+        // Confirm shutter caps replace blazing plumes when Engines are destroyed
+        let rear_eye = sov.local_to_world(Vec3::new(0.0, 20.0, 320.0));
+        let (mut opq, mut add, mut lts, mut sc) =
+            (Vec::new(), Vec::new(), Vec::new(), [0.0f32; 32]);
+        emit_cruiser_engine_plumes(&sov, 1.0, &rear_eye, &mut opq, &mut add, &mut lts, &mut sc);
+        assert_eq!(opq.len(), 5, "5 dark engine shutter caps must dim bells");
+
+        // Walk player across the tilted damaged cruiser deck (hangar -> Fore vault -> Aft bay)
+        let mut p_pos = sov.local_to_world(Vec3::new(0.0, sov.hangar_deck_local_y, 12.0));
+        let mut p_vel = Vec3::ZERO;
+        let forward_dir = sov.rotation.mul_vec3(Vec3::NEG_Z);
+        let fwd_flat = Vec3::new(forward_dir.x, 0.0, forward_dir.z).normalize_or_zero();
+        // Walk forward from z=12 through doorway (z=-22) down Fore corridor to Command Vault (z=-92)
+        for _ in 0..480 {
+            let mv = crate::physics::move_and_slide_infantry(
+                &sim.world,
+                p_pos,
+                Vec3::new(fwd_flat.x * 16.0, p_vel.y - 24.0 / 60.0, fwd_flat.z * 16.0),
+                1.0 / 60.0,
+                0.62,
+                1.85,
+                true,
+                1150.0,
+            );
+            p_pos = mv.position;
+            p_vel = mv.velocity;
+            let loc = sov.world_to_local(p_pos);
+            assert!(
+                mv.grounded,
+                "walker must remain grounded on tilted deck at {loc:?}"
+            );
+            assert!(
+                (loc.y - sov.hangar_deck_local_y).abs() < 0.35,
+                "tilted deck height drifted at {loc:?}"
+            );
+        }
+        let end_loc = sov.world_to_local(p_pos);
+        assert!(
+            end_loc.z < -70.0,
+            "walker must traverse tilted Fore doorway cleanly into Command Vault (z={})",
+            end_loc.z
+        );
+        // Lateral check: deck plane Y at x=+22 (Shield/Turret side chamber) matches exact tilted plane
+        let side_pt = sov.local_to_world(Vec3::new(22.0, -12.0, -55.0));
+        let expected_y = sov
+            .local_to_world(Vec3::new(22.0, sov.hangar_deck_local_y, -55.0))
+            .y;
+        let actual_y = sov
+            .interior_deck_world_y(side_pt)
+            .expect("interior_deck_world_y must support side chamber");
+        assert!(
+            (actual_y - expected_y).abs() < 0.08,
+            "tilted side chamber deck Y mismatch: {actual_y} vs {expected_y}"
+        );
+        let ceil_y = sov
+            .interior_ceiling_world_y(side_pt)
+            .expect("interior_ceiling_world_y must exist");
+        let exp_ceil = sov.local_to_world(Vec3::new(22.0, -7.5, -55.0)).y;
+        assert!(
+            (ceil_y - exp_ceil).abs() < 0.08,
+            "tilted ceiling Y mismatch: {ceil_y} vs {exp_ceil}"
+        );
+    }
+
+    #[test]
+    fn prd041_bridge_destroyed_spread_red_alert_and_shield_collapse() {
+        let mut sim = Simulation::new(42);
+        sim.game_phase = GamePhase::Playing;
+        for c in &mut sim.world.capital_ships {
+            c.broadside_cooldown = 999.0;
+            c.flak_cooldown = 999.0;
+            c.scramble_cooldown = 999.0;
+        }
+        let idle = InputState::default();
+
+        // Intact Bridge baseline
+        assert_eq!(cruiser_ops::fcs_spread_multiplier(true), 1.0);
+        let sp_intact = cruiser_ops::broadside_target_spread(true);
+        let (_, _, red_before) =
+            cruiser_ops::interior_light_state(&sim.world.capital_ships[1], 1.0);
+        assert!(!red_before);
+
+        // Destroy Bridge -> +40% FCS spread, flickering red emergency lighting, uppercase ASCII alert
+        sim.world.capital_ships[1].subsystems[1].destroyed = true;
+        sim.step(1.0 / 60.0, &idle);
+        assert_eq!(
+            sim.control_alert_text,
+            "IDS SOVEREIGN BRIDGE DESTROYED // FCS DEGRADED"
+        );
+        assert!(
+            sim.control_alert_text
+                .bytes()
+                .all(|b| (32..=95).contains(&b))
+        );
+        assert!((cruiser_ops::fcs_spread_multiplier(false) - 1.40).abs() < 1e-5);
+        let sp_degraded = cruiser_ops::broadside_target_spread(false);
+        assert!(
+            ((sp_degraded.x / sp_intact.x) - 1.40).abs() < 1e-4,
+            "Bridge destruction must add +40% broadside spread"
+        );
+        let (col_a, int_a, red_a) =
+            cruiser_ops::interior_light_state(&sim.world.capital_ships[1], 0.25);
+        let (_, int_b, red_b) = cruiser_ops::interior_light_state(&sim.world.capital_ships[1], 0.8);
+        assert!(red_a && red_b, "Bridge down must activate red alert mode");
+        assert!(
+            col_a[0] > 0.9 && col_a[1] < 0.2 && col_a[2] < 0.2,
+            "red alert color must be vivid red, got {col_a:?}"
+        );
+        assert!(
+            (int_a - int_b).abs() > 0.05,
+            "red alert lighting must flicker/pulse over time"
+        );
+
+        // Confirm interior renderer emits red point lights when Bridge is destroyed
+        let sov = &sim.world.capital_ships[1];
+        let eye = sov.local_to_world(Vec3::new(0.0, -13.0, -55.0));
+        let (mut opq, mut add, mut lts, mut sc) =
+            (Vec::new(), Vec::new(), Vec::new(), [0.0f32; 32]);
+        emit_cruiser_interior_instances(sov, 0.25, &eye, &mut opq, &mut add, &mut lts, &mut sc);
+        assert!(
+            lts.iter()
+                .any(|l| l.color_intensity[0] > 0.9 && l.color_intensity[1] < 0.2),
+            "damaged Bridge interior must emit emergency red PointLights"
+        );
+
+        // ShieldGenerator destruction triggers immediate surge collapse flash & zeroed shield
+        sim.world.capital_ships[1].subsystems[0].destroyed = true;
+        sim.world.capital_ships[1].shield = 500.0;
+        sim.step(1.0 / 60.0, &idle);
+        assert_eq!(sim.world.capital_ships[1].shield, 0.0);
+        assert!(sim.world.capital_ships[1].shield_flash > 0.5);
+        assert_eq!(sim.control_alert_text, "IDS SOVEREIGN SHIELDS COLLAPSED");
+    }
+
+    #[test]
+    fn prd041_hangar_scramble_launches_two_interceptors_out_open_bay() {
+        let idle = InputState::default();
+
+        // 1. Starfighter approaching < 520m triggers 2 AI interceptors flying straight out +X bay
+        let mut sim = Simulation::new(42);
+        sim.game_phase = GamePhase::Playing;
+        for c in &mut sim.world.capital_ships {
+            c.broadside_cooldown = 999.0;
+            c.flak_cooldown = 999.0;
+            c.scramble_cooldown = 999.0;
+        }
+        sim.world.capital_ships[1].scramble_cooldown = 0.0;
+        let sov = sim.world.capital_ships[1].clone();
+        let dom_before = sim
+            .world
+            .starfighters
+            .iter()
+            .filter(|f| f.alive && f.pilot == PilotKind::Ai && f.faction == Faction::Dominion)
+            .count();
+        {
+            let p_ship = &mut sim.world.starfighters[0];
+            p_ship.alive = true;
+            p_ship.faction = Faction::Vanguard;
+            p_ship.pilot = PilotKind::Player;
+            p_ship.position = sov.position + Vec3::new(0.0, 40.0, -350.0);
+            sim.world.player_mut().in_ship_id = Some(p_ship.id);
+        }
+        let prev_len = sim.world.starfighters.len();
+        sim.step(1.0 / 60.0, &idle);
+        let dom_after = sim
+            .world
+            .starfighters
+            .iter()
+            .filter(|f| f.alive && f.pilot == PilotKind::Ai && f.faction == Faction::Dominion)
+            .count();
+        assert_eq!(
+            dom_after,
+            dom_before + 2,
+            "approaching < 520m must scramble exactly 2 defending AI interceptors"
+        );
+        assert!(
+            sim.world.capital_ships[1].scramble_cooldown > 27.0,
+            "scramble must trigger 28s cooldown"
+        );
+        assert_eq!(sim.control_alert_text, "ENEMY INTERCEPTORS SCRAMBLED");
+
+        let exit_dir = sov.rotation.right().normalize_or_zero();
+        for f in &sim.world.starfighters[prev_len..] {
+            assert_eq!(f.faction, Faction::Dominion);
+            let vdir = f.velocity.normalize_or_zero();
+            assert!(
+                vdir.dot(exit_dir) > 0.99,
+                "scrambled interceptor must fly straight out +X hangar mouth"
+            );
+            let loc = sov.world_to_local(f.position);
+            assert!(
+                loc.x > 25.0 && loc.z > -15.0 && loc.z < 59.0,
+                "scrambled interceptor must spawn unobstructed in +X bay mouth ({loc:?})"
+            );
+        }
+
+        // 2. Enemy trooper boarding interior also triggers scramble wave
+        let mut sim_b = Simulation::new(43);
+        sim_b.game_phase = GamePhase::Playing;
+        for c in &mut sim_b.world.capital_ships {
+            c.broadside_cooldown = 999.0;
+            c.flak_cooldown = 999.0;
+            c.scramble_cooldown = 0.0;
+        }
+        let dom_b_before = sim_b
+            .world
+            .starfighters
+            .iter()
+            .filter(|f| f.alive && f.pilot == PilotKind::Ai && f.faction == Faction::Dominion)
+            .count();
+        let sov_b = sim_b.world.capital_ships[1].clone();
+        {
+            let p = sim_b.world.player_mut();
+            p.in_ship_id = None;
+            p.on_cruiser_hangar = Some(1);
+            p.position = sov_b.hangar_center_world();
+        }
+        sim_b.step(1.0 / 60.0, &idle);
+        let dom_b_after = sim_b
+            .world
+            .starfighters
+            .iter()
+            .filter(|f| f.alive && f.pilot == PilotKind::Ai && f.faction == Faction::Dominion)
+            .count();
+        assert_eq!(
+            dom_b_after,
+            dom_b_before + 2,
+            "boarding enemy cruiser must scramble 2 defending AI interceptors"
+        );
+        assert_eq!(sim_b.control_alert_text, "ENEMY INTERCEPTORS SCRAMBLED");
+    }
+
+    #[test]
+    fn prd041_cripple_triggers_45_ticket_shock_once_breakup_and_halts_ops() {
+        let mut sim = Simulation::new(42);
+        sim.game_phase = GamePhase::Playing;
+        sim.dominion_tickets = 120;
+        sim.player_score = 0;
+        for c in &mut sim.world.capital_ships {
+            c.broadside_cooldown = 999.0;
+            c.flak_cooldown = 999.0;
+            c.scramble_cooldown = 999.0;
+        }
+        sim.world.capital_ships[1].player_contributed = true;
+        sim.world.capital_ships[1].hull = 0.0;
+        sim.world.explosions.clear();
+
+        let idle = InputState::default();
+        sim.step(1.0 / 60.0, &idle);
+        assert_eq!(
+            sim.dominion_tickets, 75,
+            "crippling IDS SOVEREIGN must deduct exactly 45 Dominion tickets (120 -> 75)"
+        );
+        assert!(sim.world.capital_ships[1].destroyed_notified);
+        assert!(sim.world.capital_ships[1].hull_breakup_timer > 5.0);
+        assert_eq!(
+            sim.control_alert_text,
+            "IDS SOVEREIGN CRIPPLED // -45 TICKETS"
+        );
+        assert!(
+            sim.player_score >= 500,
+            "contributing player must receive +500 score on cruiser cripple"
+        );
+        assert!(
+            !sim.world.capital_ships[1].turrets_powered(),
+            "crippled cruiser turrets must stay offline"
+        );
+
+        // Verify breakup chain explosions fire and ticket shock NEVER double-triggers
+        let exp_init = sim.world.explosions.len();
+        sim.world.capital_ships[1].broadside_cooldown = 0.0;
+        sim.world.capital_ships[1].scramble_cooldown = 0.0;
+        for f in &mut sim.world.starfighters {
+            f.alive = false;
+            f.respawn_timer = 999.0;
+        }
+        for t in sim.world.troopers.iter_mut().skip(1) {
+            t.alive = false;
+            t.respawn_timer = 999.0;
+        }
+        sim.world.projectiles.clear();
+        for _ in 0..90 {
+            sim.step(1.0 / 60.0, &idle);
+        }
+        assert_eq!(
+            sim.dominion_tickets, 75,
+            "ticket shock must fire exactly once"
+        );
+        assert!(
+            sim.world.explosions.len() > exp_init,
+            "multi-stage breakup chain explosions must spawn along crippled hull"
+        );
+        assert!(
+            sim.world.projectiles.is_empty(),
+            "crippled cruiser must not fire broadsides or turret salvos"
+        );
+        assert!(
+            sim.world
+                .starfighters
+                .iter()
+                .all(|f| !f.alive || f.faction != Faction::Dominion),
+            "crippled cruiser must not scramble interceptors"
+        );
+
+        // Verify clamping >= 0 tips match cleanly to Victory when < 45 tickets remain
+        let mut sim_v = Simulation::new(44);
+        sim_v.game_phase = GamePhase::Playing;
+        sim_v.dominion_tickets = 30;
+        sim_v.world.capital_ships[1].hull = 0.0;
+        sim_v.step(1.0 / 60.0, &idle);
+        assert_eq!(sim_v.dominion_tickets, 0);
+        assert_eq!(sim_v.game_phase, GamePhase::Victory);
+    }
+
+    #[test]
+    fn prd041_visual_qa_broadside_duel_and_red_alert_capture() {
+        let out_dir = std::env::var("PRD041_CAPTURE_DIR").ok();
+        let tel = TelemetrySnapshot::default();
+
+        // 1. Orbital Broadside Duel between VCS RESOLUTE and IDS SOVEREIGN
+        let mut sim = Simulation::new(42);
+        sim.game_phase = GamePhase::Playing;
+        for c in &mut sim.world.capital_ships {
+            c.broadside_cooldown = 999.0;
+            c.flak_cooldown = 999.0;
+            c.scramble_cooldown = 999.0;
+        }
+        let res = sim.world.capital_ships[0].clone();
+        let sov = sim.world.capital_ships[1].clone();
+        let orb_mid = (res.position + sov.position) * 0.5;
+        let axis = (sov.position - res.position).normalize_or_zero();
+        let lat = axis.cross(Vec3::Y).normalize_or_zero();
+        let eye = orb_mid - lat * 980.0 + Vec3::Y * 220.0;
+        let target = orb_mid;
+
+        // Clear asteroids intersecting camera line of sight
+        let view = target - eye;
+        let vlen2 = view.length_squared().max(1.0);
+        for rock in &mut sim.world.asteroids {
+            let t = clamp((rock.position - eye).dot(view) / vlen2, 0.0, 1.0);
+            let cl = eye + view * t;
+            if rock.position.distance(cl) < 260.0 {
+                rock.position += Vec3::Y * 520.0;
+            }
+        }
+        // Damage IDS SOVEREIGN slightly so shield flash + heavy salvos pop vividly
+        sim.world.capital_ships[0].shield_flash = 0.25;
+        sim.world.capital_ships[1].shield_flash = 0.35;
+        sim.world.capital_ships[1].list_angle = cruiser_ops::DAMAGED_LIST_ANGLE_RAD;
+        sim.world.capital_ships[1].rotation = (sim.world.capital_ships[1].base_rotation
+            * Quat::from_rotation_z(cruiser_ops::DAMAGED_LIST_ANGLE_RAD))
+        .normalize();
+
+        // Spawn vivid cyan (Vanguard) & crimson (Dominion) broadside turbolaser salvos mid-flight
+        sim.world.projectiles.clear();
+        for k in 0..10 {
+            let frac = 0.14 + (k as f32) * 0.08;
+            let is_van = k % 2 == 0;
+            let y_off = ((k % 4) as f32 - 1.5) * 26.0 + if is_van { 22.0 } else { -12.0 };
+            let l_off = ((k % 3) as f32 - 1.0) * 58.0;
+            let pos = res.position.lerp(sov.position, frac) + Vec3::Y * y_off + lat * l_off;
+            let dir = if is_van { axis } else { -axis };
+            let col = if is_van {
+                [0.22, 0.88, 1.0, 1.0]
+            } else {
+                [1.0, 0.24, 0.16, 1.0]
+            };
+            sim.world.projectiles.push(Projectile {
+                position: pos,
+                origin: if is_van { res.position } else { sov.position },
+                velocity: dir * 520.0,
+                faction: if is_van {
+                    Faction::Vanguard
+                } else {
+                    Faction::Dominion
+                },
+                kind: ProjectileKind::Turbolaser,
+                owner_is_player: false,
+                damage: 22.0,
+                splash_radius: 12.0,
+                ttl: 2.0,
+                max_ttl: 2.0,
+                scale: Vec3::new(9.0, 9.0, 26.0),
+                color: col,
+                homing_target: None,
+            });
+        }
+        // Impact flare bursts on opposing outer shields
+        sim.world.explosions.push(crate::world::Explosion {
+            position: sov.local_to_world(Vec3::new(-48.0, 18.0, -70.0)),
+            age: 0.25,
+            duration: 1.4,
+            max_radius: 56.0,
+            color: [0.22, 0.88, 1.0, 1.0],
+            light_intensity: 24.0,
+        });
+        sim.world.explosions.push(crate::world::Explosion {
+            position: res.local_to_world(Vec3::new(50.0, 14.0, -60.0)),
+            age: 0.22,
+            duration: 1.4,
+            max_radius: 52.0,
+            color: [1.0, 0.34, 0.14, 1.0],
+            light_intensity: 22.0,
+        });
+        sim.control_alert_text = "IDS SOVEREIGN ENGINES DESTROYED";
+        sim.control_alert_timer = 3.5;
+        sim.world.player_mut().position = eye;
+        let cam_duel = CameraOverride {
+            eye,
+            target,
+            up: Vec3::Y,
+            fov_deg: 58.0,
+            reentry_intensity: 0.0,
+            speed_factor: 0.0,
+            damage_flash: 0.0,
+        };
+        let snap_duel = sim.build_snapshot_with_override(&tel, 16.0 / 9.0, Some(&cam_duel));
+        assert!(
+            snap_duel
+                .hud
+                .combat_alerts
+                .iter()
+                .any(|a| !a.text.is_empty())
+        );
+
+        // 2. Damaged Cruiser Interior Red Alert (Bridge destroyed + 6 deg hull list)
+        let mut sim_int = Simulation::new(42);
+        sim_int.game_phase = GamePhase::Playing;
+        sim_int.time = 0.25; // bright red emergency pulse phase
+        sim_int.world.capital_ships[1].subsystems[1].destroyed = true;
+        sim_int.world.capital_ships[1].subsystems[2].destroyed = true;
+        sim_int.world.capital_ships[1].list_angle = cruiser_ops::DAMAGED_LIST_ANGLE_RAD;
+        sim_int.world.capital_ships[1].rotation = (sim_int.world.capital_ships[1].base_rotation
+            * Quat::from_rotation_z(cruiser_ops::DAMAGED_LIST_ANGLE_RAD))
+        .normalize();
+        sim_int.control_alert_text = "IDS SOVEREIGN BRIDGE DESTROYED // FCS DEGRADED";
+        sim_int.control_alert_timer = 4.2;
+        let sov_int = sim_int.world.capital_ships[1].clone();
+        let int_eye = sov_int.local_to_world(Vec3::new(-4.5, -12.6, -78.0));
+        let int_tgt = sov_int.local_to_world(Vec3::new(0.0, -12.0, -100.0));
+        {
+            let p = sim_int.world.player_mut();
+            p.in_ship_id = None;
+            p.on_cruiser_hangar = Some(1);
+            p.position = sov_int.local_to_world(Vec3::new(0.0, sov_int.hangar_deck_local_y, -84.0));
+        }
+        let cam_int = CameraOverride {
+            eye: int_eye,
+            target: int_tgt,
+            up: sov_int.rotation.mul_vec3(Vec3::Y),
+            fov_deg: 68.0,
+            reentry_intensity: 0.0,
+            speed_factor: 0.0,
+            damage_flash: 0.0,
+        };
+        let snap_int = sim_int.build_snapshot_with_override(&tel, 16.0 / 9.0, Some(&cam_int));
+        assert!(
+            snap_int
+                .lights
+                .iter()
+                .any(|l| l.color_intensity[0] > 0.9 && l.color_intensity[1] < 0.2),
+            "Bridge red alert snapshot must include red PointLights"
+        );
+
+        if let Some(dir) = out_dir {
+            let dir_path = std::path::Path::new(&dir);
+            let _ = std::fs::create_dir_all(dir_path);
+            let meshes = crate::procgen::build_all_meshes(&sim.world.map);
+            let mut renderer = crate::render::Renderer::new(1920, 1080, true).unwrap();
+            renderer.upload_meshes(&meshes);
+            renderer
+                .render_to_png(&snap_duel, &dir_path.join("cruiser_broadside_duel.png"))
+                .unwrap();
+            renderer
+                .render_to_png(&snap_int, &dir_path.join("cruiser_bridge_red_alert.png"))
                 .unwrap();
         }
     }
