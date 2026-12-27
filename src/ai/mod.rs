@@ -73,12 +73,21 @@ impl AiController {
         outcome: &mut AiStepOutcome,
     ) {
         // Snapshot alive ground combatant positions, factions & cloak state for target queries
-        let trooper_targets: Vec<(usize, Faction, Vec3, bool, bool)> = world
+        let trooper_targets: Vec<(usize, Faction, Vec3, bool, bool, bool)> = world
             .troopers
             .iter()
             .enumerate()
             .filter(|(_, t)| t.alive && !t.in_vehicle())
-            .map(|(i, t)| (i, t.faction, t.position, t.is_player, t.is_cloaked()))
+            .map(|(i, t)| {
+                (
+                    i,
+                    t.faction,
+                    t.position,
+                    t.is_player,
+                    t.is_cloaked(),
+                    t.last_loud_fire_timer > 0.0,
+                )
+            })
             .collect();
 
         let tank_targets: Vec<(Faction, Vec3)> = world
@@ -291,14 +300,27 @@ impl AiController {
                     best_occluded = Some((aim, d));
                 }
             };
-            for &(other_idx, other_faction, other_pos, _, other_cloaked) in &trooper_targets {
+            for &(other_idx, other_faction, other_pos, _, other_cloaked, other_loud) in
+                &trooper_targets
+            {
                 if other_idx != idx && other_faction != faction && other_faction != Faction::Neutral
                 {
                     let d = pos.distance(other_pos);
                     if other_cloaked && d > crate::world::CLOAK_DETECT_DIST {
                         continue;
                     }
-                    consider_target(other_pos + Vec3::new(0.0, 1.25, 0.0), d, engage_range);
+                    // Loud unsuppressed fire alerts distant AI; suppressed fire stays stealthy behind AI's back!
+                    let to_other = Vec3::new(other_pos.x - pos.x, 0.0, other_pos.z - pos.z)
+                        .normalize_or_zero();
+                    let in_front = to_other.dot(cur_fwd) >= 0.15;
+                    let max_r = if other_loud {
+                        engage_range * 1.35
+                    } else if !in_front && d > 28.0 {
+                        continue;
+                    } else {
+                        engage_range
+                    };
+                    consider_target(other_pos + Vec3::new(0.0, 1.25, 0.0), d, max_r);
                 }
             }
             for &(tank_faction, tank_pos) in &tank_targets {
@@ -639,7 +661,7 @@ impl AiController {
                 )
             };
 
-            // Fire class-aligned blaster bursts ONLY when LOS from muzzle to target is unobstructed!
+            // Fire class-aligned primary A/B weapons ONLY when LOS from muzzle to target is unobstructed!
             if has_los
                 && can_fire
                 && yaw_diff.abs() < 0.28
@@ -649,6 +671,8 @@ impl AiController {
                 if !world.has_line_of_sight(muzzle, enemy_aim) {
                     continue;
                 }
+                let w_var = world.troopers[idx].weapon_variant;
+                let spec = crate::sim::weapons::weapon_spec(class, w_var);
                 let base_dir = (enemy_aim - muzzle).normalize_or_zero();
                 let spread = match class {
                     InfantryClass::Marksman => 0.015,
@@ -664,21 +688,54 @@ impl AiController {
                     self.rng.range_f32(-spread, spread),
                 );
                 let fire_dir = (base_dir + jitter).normalize_or_zero();
-                let (kind, bolt_speed, damage, cooldown, scale, bolt_color) =
-                    infantry_bolt_profile(class, faction);
-                let is_eng = class == InfantryClass::Engineer;
-                let ttl = if is_eng {
+                let is_scatter = spec.behavior == crate::sim::weapons::FireBehavior::ScatterPellet;
+                let is_mortar = spec.behavior == crate::sim::weapons::FireBehavior::ArcMortar;
+                let bolt_speed = spec.speed * 0.92;
+                let damage = spec.damage * 0.72;
+                let cooldown = (spec.cooldown * 1.25).max(0.105);
+                let splash = spec.splash_radius;
+                let bounces =
+                    crate::sim::weapons::effective_bounces(spec, crate::types::AwardTier::Mk1);
+                let ttl = if is_mortar {
+                    spec.ttl
+                } else if is_scatter {
                     0.95
                 } else {
                     (enemy_dist / bolt_speed + 0.6).min(2.2)
                 };
-                let max_ttl = if is_eng { ttl } else { 2.2 };
+                let max_ttl = if is_scatter || is_mortar { ttl } else { 2.2 };
+                let bolt_color = crate::sim::weapons::bolt_color(
+                    spec,
+                    faction,
+                    crate::types::AwardTier::Mk1,
+                    false,
+                );
+                let kind = ProjectileKind::WeaponShot {
+                    weapon_id: spec.id,
+                    tier: 0,
+                    bounces_left: bounces,
+                    pierce_left: 0,
+                    flags: 0,
+                    last_hit_id: u8::MAX,
+                };
                 let up_aim = right_h.cross(fire_dir).normalize_or_zero();
-                let pellets = if is_eng { 5 } else { 1 };
+                let pellets = if is_scatter {
+                    crate::sim::weapons::SCATTER_PELLET_COUNT
+                } else {
+                    1
+                };
                 for i in 0..pellets {
-                    let (ox, oy) = scatter_offset(i);
-                    let d = (fire_dir + right_h * ox + up_aim * oy).normalize_or_zero();
-                    let vel = d * bolt_speed;
+                    let d = if is_scatter {
+                        let (ox, oy) = crate::sim::weapons::scatter_pellet_offset(i);
+                        (fire_dir + right_h * ox + up_aim * oy).normalize_or_zero()
+                    } else {
+                        fire_dir
+                    };
+                    let vel = if is_mortar {
+                        d * bolt_speed + Vec3::UP * 6.0
+                    } else {
+                        d * bolt_speed
+                    };
                     push_ai_proj(
                         &mut spawned_projectiles,
                         &muzzle,
@@ -686,10 +743,10 @@ impl AiController {
                         faction,
                         kind,
                         damage,
-                        0.0,
+                        splash,
                         ttl,
                         max_ttl,
-                        &scale.to_array(),
+                        &spec.scale,
                         &bolt_color,
                         None,
                     );
@@ -698,6 +755,9 @@ impl AiController {
                 let t = &mut world.troopers[idx];
                 t.spawn_invuln_timer = 0.0;
                 t.cloak_timer = 0.0;
+                if !spec.suppressed {
+                    t.last_loud_fire_timer = 2.5;
+                }
                 t.fire_cooldown = cooldown;
                 if t.burst_remaining <= 1 {
                     let (b_lo, b_hi, p_lo, p_hi) = match class {
@@ -1996,17 +2056,6 @@ fn steer_around_obstacles(
     best_dir
 }
 
-#[inline]
-fn scatter_offset(i: usize) -> (f32, f32) {
-    match i {
-        1 => (-0.032, 0.0),
-        2 => (0.032, 0.0),
-        3 => (0.0, 0.032),
-        4 => (0.0, -0.032),
-        _ => (0.0, 0.0),
-    }
-}
-
 #[allow(clippy::too_many_arguments)]
 #[inline(never)]
 fn push_ai_proj(
@@ -2038,69 +2087,4 @@ fn push_ai_proj(
         color: *color,
         homing_target,
     });
-}
-
-fn infantry_bolt_profile(
-    class: InfantryClass,
-    faction: Faction,
-) -> (ProjectileKind, f32, f32, f32, Vec3, [f32; 4]) {
-    let color = if faction == Faction::Vanguard {
-        [0.22, 0.84, 1.0, 1.0]
-    } else {
-        [1.0, 0.24, 0.22, 1.0]
-    };
-    match class {
-        InfantryClass::Heavy => (
-            ProjectileKind::HeavyBolt,
-            220.0,
-            14.0,
-            0.115,
-            Vec3::new(0.78, 0.78, 1.35),
-            color,
-        ),
-        InfantryClass::Marksman => (
-            ProjectileKind::SniperBolt,
-            440.0,
-            52.0,
-            0.62,
-            Vec3::new(0.62, 0.62, 2.5),
-            if faction == Faction::Vanguard {
-                [0.45, 0.96, 1.0, 1.0]
-            } else {
-                [1.0, 0.45, 0.22, 1.0]
-            },
-        ),
-        InfantryClass::Engineer => (
-            ProjectileKind::ScatterPellet,
-            205.0,
-            10.0,
-            0.45,
-            Vec3::new(0.60, 0.60, 1.05),
-            color,
-        ),
-        InfantryClass::Jet => (
-            ProjectileKind::InfantryBlaster,
-            275.0,
-            21.0,
-            0.125,
-            Vec3::new(0.66, 0.66, 1.42),
-            color,
-        ),
-        InfantryClass::Infiltrator => (
-            ProjectileKind::SuppressedBolt,
-            265.0,
-            17.0,
-            0.092,
-            Vec3::new(0.50, 0.50, 1.18),
-            color,
-        ),
-        InfantryClass::Trooper => (
-            ProjectileKind::InfantryBlaster,
-            240.0,
-            19.0,
-            0.18,
-            Vec3::new(0.65, 0.65, 1.40),
-            color,
-        ),
-    }
 }
