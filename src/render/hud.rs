@@ -1863,6 +1863,24 @@ fn draw_infantry_reticle_and_arcs(
             },
             235,
         );
+    } else if hud.cloak_frac > 0.01 {
+        let cloak_col = 0x6EE0_FFF5;
+        b.flank_arc(68.0, 0.945, true, hud.cloak_frac, cloak_col, 235);
+        b.box_ui(
+            cx - 46.0,
+            cy + 27.0,
+            92.0,
+            15.0,
+            GLASS_DARK,
+            cloak_col,
+            BOX_CHIP,
+        );
+        b.tc1(cx, cy + 29.0, cloak_col, "CLOAK");
+        b.bar(cx - 41.0, cy + 37.5, 82.0, 3.0, hud.cloak_frac, cloak_col, 0);
+    } else if hud.player_class == InfantryClass::Jet || hud.jet_fuel < 0.99 {
+        let jf = saturate(hud.jet_fuel);
+        let jcol = if jf > 0.25 { CYAN_ACCENT } else { AMBER_ACCENT };
+        b.flank_arc(68.0, 0.945, true, jf, jcol, 225);
     }
     b.flank_arc(
         60.0,
@@ -2290,6 +2308,17 @@ fn draw_radar_and_pad_cue(b: &mut HudBuilder<'_>, hud: &HudState, time: f32, acc
 }
 
 #[inline(never)]
+fn class_unlocked(hud: &HudState, cls: InfantryClass) -> bool {
+    match cls {
+        InfantryClass::Jet => hud.unlocked_jet || hud.player_score >= cls.unlock_threshold(),
+        InfantryClass::Infiltrator => {
+            hud.unlocked_infiltrator || hud.player_score >= cls.unlock_threshold()
+        }
+        _ => true,
+    }
+}
+
+#[inline(never)]
 fn draw_stat_row(
     b: &mut HudBuilder<'_>,
     dy: f32,
@@ -2334,6 +2363,36 @@ fn draw_status_cluster(b: &mut HudBuilder<'_>, hud: &HudState, accent: u32) {
         op_rect(0, 10.0, 99.0, 266.0, 19.0, GLASS_DARK, 194, 2.5),
     ];
     let (px, py) = (b.vw - 302.0, b.vh - 164.0);
+    // Compact Score / Next Bonus Class Unlock readout directly above the status cluster
+    let sy = py - 22.0;
+    let jet_ok = class_unlocked(hud, InfantryClass::Jet);
+    let inf_ok = class_unlocked(hud, InfantryClass::Infiltrator);
+    let (s_col, s_frac, s_pat) = if !jet_ok {
+        (
+            CYAN_ACCENT,
+            hud.player_score as f32 / 400.0,
+            "PTS ~00 // JET 400",
+        )
+    } else if !inf_ok {
+        (
+            AMBER_ACCENT,
+            hud.player_score as f32 / 750.0,
+            "PTS ~00 // INF 750",
+        )
+    } else {
+        (0xFFD2_4DFA, 1.0, "PTS ~00 // ELITE READY")
+    };
+    b.box_ui(px, sy, 286.0, 18.0, GLASS_DARK, ca(s_col, 180), BOX_CHIP);
+    b.num1(
+        px + 10.0,
+        sy + 3.5,
+        s_col,
+        S10,
+        s_pat,
+        hud.player_score as f32,
+    );
+    b.bar(px + 178.0, sy + 6.5, 98.0, 5.0, s_frac, s_col, 0);
+
     b.run_ops(px, py, accent, &OPS);
     b.txt(
         px + 12.0,
@@ -2410,6 +2469,18 @@ fn draw_status_cluster(b: &mut HudBuilder<'_>, hud: &HudState, accent: u32) {
         )
     } else if hud.in_tank {
         ("BST", b.boost_col(hud), hud.boost, -1.0, "~00%")
+    } else if hud.player_class == InfantryClass::Jet || hud.jet_fuel < 0.99 {
+        (
+            "JET",
+            if hud.jet_fuel > 0.25 {
+                CYAN_ACCENT
+            } else {
+                AMBER_ACCENT
+            },
+            hud.jet_fuel,
+            -1.0,
+            "~00%",
+        )
     } else {
         ("STM", GREEN_ACCENT, hud.stamina, -1.0, "~00%")
     };
@@ -2417,7 +2488,27 @@ fn draw_status_cluster(b: &mut HudBuilder<'_>, hud: &HudState, accent: u32) {
 
     let ord_y = py + 99.0;
     let ready = hud.secondary_cooldown <= 0.05;
-    if hud.in_tank {
+    if !hud.in_ship && !hud.in_tank && hud.cloak_frac > 0.01 {
+        let cloak_col = 0x6EE0_FFF5;
+        b.t1(px + 15.0, ord_y + 3.5, cloak_col, "OPTICAL CAMO ACTIVE");
+        b.num1(
+            px + 271.0,
+            ord_y + 3.5,
+            cloak_col,
+            S10 | ALIGN_RIGHT,
+            "~00%",
+            saturate(hud.cloak_frac) * 100.0,
+        );
+        b.bar(
+            px + 15.0,
+            ord_y + 13.5,
+            256.0,
+            3.0,
+            hud.cloak_frac,
+            cloak_col,
+            0,
+        );
+    } else if hud.in_tank {
         let ord_col = if ready { GREEN_ACCENT } else { AMBER_ACCENT };
         b.t1(
             px + 15.0,
@@ -2492,17 +2583,23 @@ fn draw_status_cluster(b: &mut HudBuilder<'_>, hud: &HudState, accent: u32) {
 
     let foot_y = py + 125.0;
     if !hud.in_ship && !hud.in_tank && hud.can_switch_class {
-        const SHORT: [&str; 4] = ["[1]TRP", "[2]HVY", "[3]MRK", "[4]ENG"];
+        const SHORT_PACKED: &str = "[1]TRP[2]HVY[3]MRK[4]ENG[5]JET[6]INF";
         for (i, cls) in InfantryClass::ALL.iter().enumerate() {
+            let unlocked = class_unlocked(hud, *cls);
+            let col = if *cls == hud.player_class {
+                CYAN_ACCENT
+            } else if !unlocked {
+                ca(TEXT_MUTED, 92)
+            } else if cls.unlock_threshold() > 0 {
+                AMBER_ACCENT
+            } else {
+                TEXT_MUTED
+            };
             b.tc1(
-                px + 45.0 + (i as f32) * 65.5,
+                px + 28.0 + (i as f32) * 46.0,
                 foot_y,
-                if *cls == hud.player_class {
-                    CYAN_ACCENT
-                } else {
-                    TEXT_MUTED
-                },
-                SHORT[i],
+                col,
+                &SHORT_PACKED[i * 6..i * 6 + 6],
             );
         }
     } else {
@@ -2514,6 +2611,8 @@ fn draw_status_cluster(b: &mut HudBuilder<'_>, hud: &HudState, accent: u32) {
                 "[F] FIRE  [Q] MSL  [T] INV"
             } else if hud.in_tank {
                 "[F] CANNON  [Q] COAX  [E] EXIT"
+            } else if hud.player_class == InfantryClass::Jet {
+                "[F] FIRE  [Z] ADS  [C] DASH"
             } else {
                 "[F] FIRE  [Z] ADS  [C] ROLL"
             },
@@ -2975,17 +3074,39 @@ fn draw_respawn_overlay(b: &mut HudBuilder<'_>, hud: &HudState) {
         zi.x + 2.0,
         zi.y + zi.h + 10.0,
         TEXT_MUTED,
-        "INFANTRY CLASS [1-4]",
+        "INFANTRY CLASS [1-6]",
+    );
+    b.num1(
+        zi.x + zi.w - 2.0,
+        zi.y + zi.h + 10.0,
+        CYAN_ACCENT,
+        S10 | ALIGN_RIGHT,
+        "PTS ~00",
+        hud.player_score as f32,
     );
 
+    const ELITE_GOLD: u32 = 0xFFD2_4DFA;
     for (i, (&cls, &card)) in InfantryClass::ALL
         .iter()
         .zip(layout.class_cards.iter())
         .enumerate()
     {
-        let active = cls == hud.player_class;
-        let (bg, bd, style, tc) = if active {
-            (0x163A_66E6, CYAN_ACCENT, BOX_PANEL, TEXT_WHITE)
+        let thresh = cls.unlock_threshold();
+        let is_bonus = thresh > 0;
+        let unlocked = class_unlocked(hud, cls);
+        let active = cls == hud.player_class && unlocked;
+        let accent_bd = if is_bonus { ELITE_GOLD } else { CYAN_ACCENT };
+        let (bg, bd, style, tc) = if !unlocked {
+            (
+                GLASS_DARK,
+                ca(GLASS_BORDER, 92),
+                BOX_CHIP,
+                ca(TEXT_MUTED, 145),
+            )
+        } else if active {
+            (0x163A_66E6, accent_bd, BOX_PANEL, TEXT_WHITE)
+        } else if is_bonus {
+            (0x1222_38E0, ca(ELITE_GOLD, 195), BOX_CHIP, TEXT_WHITE)
         } else {
             (GLASS_DARK, GLASS_BORDER, BOX_CHIP, TEXT_MUTED)
         };
@@ -2996,57 +3117,87 @@ fn draw_respawn_overlay(b: &mut HudBuilder<'_>, hud: &HudState) {
                 card.y + 4.0,
                 3.0,
                 card.h - 8.0,
-                CYAN_ACCENT,
+                accent_bd,
                 1.0,
             );
         }
-        let role = match cls {
-            InfantryClass::Trooper => "ASSAULT",
-            InfantryClass::Heavy => "ANTI-ARMOR",
-            InfantryClass::Marksman => "LONG RANGE",
-            InfantryClass::Engineer => "REPAIR / CQB",
-        };
+        const ROLES: &str = "ASSAULTANTI-ARMORLONG RANGEREPAIR / CQBAERIALSTEALTH";
+        const ROLE_SPAN: [(u8, u8); 6] = [(0, 7), (7, 17), (17, 27), (27, 39), (39, 45), (45, 52)];
+        let (ra, rb) = ROLE_SPAN[cls as usize];
+        let role = &ROLES[ra as usize..rb as usize];
         b.fmt_txt(
-            card.x + 11.0,
-            card.y + 10.0,
+            card.x + 8.0,
+            card.y + 8.0,
             tc,
-            S12,
+            S10,
             "[~00] ~s",
             &[(i + 1) as f32],
             cls.name(),
         );
-        b.txt(
-            card.x + card.w - 10.0,
-            card.y + 10.0,
-            if active { CYAN_ACCENT } else { TEXT_MUTED },
+        b.t1(
+            card.x + 8.0,
+            card.y + 21.0,
+            if !unlocked {
+                ca(TEXT_MUTED, 130)
+            } else if active {
+                CYAN_ACCENT
+            } else {
+                TEXT_MUTED
+            },
             role,
-            S10 | ALIGN_RIGHT,
         );
-        b.fmt_txt(
-            card.x + 11.0,
-            card.y + 27.0,
-            GREEN_ACCENT,
-            S10,
-            "HP ~00  SHD ~00",
-            &[cls.max_health(), cls.max_shield()],
-            "",
-        );
-        b.txt(
-            card.x + card.w - 10.0,
-            card.y + 27.0,
-            if active { VANGUARD_LABEL } else { TEXT_MUTED },
-            cls.secondary_name(),
-            S10 | ALIGN_RIGHT,
-        );
-        // Compact durability gauge (green HP + cyan SHD out of 215 max Heavy EHP)
-        let bar_x = card.x + 11.0;
-        let bar_y = card.y + 43.0;
-        let bar_w = card.w - 22.0;
-        let hp_w = bar_w * saturate(cls.max_health() / 215.0);
-        let sh_w = bar_w * saturate(cls.max_shield() / 215.0);
-        b.rect(bar_x, bar_y, bar_w, 4.0, TRACK_BG, 1.5);
-        b.rect(bar_x, bar_y, hp_w, 4.0, GREEN_ACCENT, 1.5);
-        b.rect(bar_x + hp_w + 1.0, bar_y, sh_w, 4.0, CYAN_ACCENT, 1.5);
+        let bar_x = card.x + 8.0;
+        let bar_y = card.y + 62.0;
+        let bar_w = card.w - 16.0;
+        if !unlocked {
+            b.num1(
+                bar_x,
+                card.y + 39.0,
+                AMBER_ACCENT,
+                S10,
+                "LOCKED ~00 PTS",
+                thresh as f32,
+            );
+            b.bar(
+                bar_x,
+                bar_y,
+                bar_w,
+                4.0,
+                hud.player_score as f32 / (thresh.max(1) as f32),
+                AMBER_ACCENT,
+                0,
+            );
+        } else {
+            if is_bonus {
+                b.txt(
+                    card.x + card.w - 8.0,
+                    card.y + 21.0,
+                    ELITE_GOLD,
+                    "ELITE",
+                    S10 | ALIGN_RIGHT,
+                );
+            }
+            b.fmt_txt(
+                bar_x,
+                card.y + 34.0,
+                GREEN_ACCENT,
+                S10,
+                "HP ~00  SHD ~00",
+                &[cls.max_health(), cls.max_shield()],
+                "",
+            );
+            b.t1(
+                bar_x,
+                card.y + 47.0,
+                if active { VANGUARD_LABEL } else { TEXT_MUTED },
+                cls.secondary_name(),
+            );
+            let hp_w = bar_w * saturate(cls.max_health() / 215.0);
+            let sh_w = bar_w * saturate(cls.max_shield() / 215.0);
+            b.rect(bar_x, bar_y, bar_w, 4.0, TRACK_BG, 1.5);
+            b.rect(bar_x, bar_y, hp_w, 4.0, GREEN_ACCENT, 1.5);
+            b.rect(bar_x + hp_w + 1.0, bar_y, sh_w, 4.0, CYAN_ACCENT, 1.5);
+        }
     }
 
     // Bottom Deploy CTA Button
