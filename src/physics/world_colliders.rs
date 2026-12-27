@@ -40,6 +40,76 @@ const HANGAR_INFANTRY_CONTAINMENT: [([f32; 3], [f32; 3]); 2] = [
     ([42.0, -15.5, -22.0], [48.0, 8.0, 66.0]),
 ];
 
+/// Airtight walkable interior walls, split hangar bulkheads, floor slabs, and ceiling slabs
+/// shared verbatim between cruiser interior physics (`cruiser_capsule_contact`,
+/// `raycast_cruiser_interior`) and procedural interior rendering (PRD 024).
+pub const CRUISER_INTERIOR_WALLS: [([f32; 3], [f32; 3]); 34] = [
+    // Forward hangar bulkhead (`z = -23.5..-22.0`) split around 10m x 7m doorway (`x in -5..+5, y in -15.5..-8.5`)
+    ([-52.0, -15.5, -23.5], [-5.0, 8.0, -22.0]),
+    ([5.0, -15.5, -23.5], [52.0, 8.0, -22.0]),
+    ([-5.0, -8.5, -23.5], [5.0, 8.0, -22.0]),
+    // Aft hangar bulkhead (`z = +66.0..+67.5`) split around 10m x 7m doorway (`x in -5..+5, y in -15.5..-8.5`)
+    ([-62.0, -15.5, 66.0], [-5.0, 8.0, 67.5]),
+    ([5.0, -15.5, 66.0], [62.0, 8.0, 67.5]),
+    ([-5.0, -8.5, 66.0], [5.0, 8.0, 67.5]),
+    // Fore Wing floor & ceiling slabs (`y = -15.5` deck, `y = -7.5` ceiling -> 8.0m clear height)
+    ([-34.0, -24.0, -114.0], [34.0, -15.5, -22.0]),
+    ([-34.0, -7.5, -114.0], [34.0, 22.0, -22.0]),
+    // Main Fore Corridor walls (`x = ±10`, `z = -80..-22`) with 10m x 7m side arches at `z = -60..-50`
+    ([-11.5, -15.5, -50.0], [-10.0, -7.5, -22.0]),
+    ([-11.5, -15.5, -80.0], [-10.0, -7.5, -60.0]),
+    ([-11.5, -8.5, -60.0], [-10.0, -7.5, -50.0]),
+    ([10.0, -15.5, -50.0], [11.5, -7.5, -22.0]),
+    ([10.0, -15.5, -80.0], [11.5, -7.5, -60.0]),
+    ([10.0, -8.5, -60.0], [11.5, -7.5, -50.0]),
+    // Port Fore Shield Generator Chamber (`x in -32..-10, z in -72..-38`)
+    ([-34.0, -15.5, -74.0], [-32.0, -7.5, -36.5]),
+    ([-34.0, -15.5, -38.0], [-10.0, -7.5, -36.5]),
+    ([-34.0, -15.5, -73.5], [-10.0, -7.5, -72.0]),
+    // Starboard Fore Turret Mainframe Chamber (`x in +10..+32, z in -72..-38`)
+    ([32.0, -15.5, -74.0], [34.0, -7.5, -36.5]),
+    ([10.0, -15.5, -38.0], [34.0, -7.5, -36.5]),
+    ([10.0, -15.5, -73.5], [34.0, -7.5, -72.0]),
+    // Forward Command Vault (`x in -18..+18, z in -112..-80`, Bridge Core)
+    ([-20.0, -15.5, -114.0], [20.0, -7.5, -112.0]),
+    ([-20.0, -15.5, -114.0], [-18.0, -7.5, -78.5]),
+    ([18.0, -15.5, -114.0], [20.0, -7.5, -78.5]),
+    ([-20.0, -15.5, -80.0], [-10.0, -7.5, -78.5]),
+    ([10.0, -15.5, -80.0], [20.0, -7.5, -78.5]),
+    // Aft Reactor Wing floor & ceiling slabs (`z = +66..+132`)
+    ([-26.0, -24.0, 66.0], [26.0, -15.5, 134.0]),
+    ([-26.0, -7.5, 66.0], [26.0, 26.0, 134.0]),
+    // Aft Armored Corridor walls (`x = ±10`, `z = +66..+86`)
+    ([-11.5, -15.5, 66.0], [-10.0, -7.5, 86.0]),
+    ([10.0, -15.5, 66.0], [11.5, -7.5, 86.0]),
+    // Stern Engine Reactor Bay (`x in -24..+24, z in +86..+132`)
+    ([-26.0, -15.5, 84.5], [-10.0, -7.5, 86.0]),
+    ([10.0, -15.5, 84.5], [26.0, -7.5, 86.0]),
+    ([-26.0, -15.5, 84.5], [-24.0, -7.5, 134.0]),
+    ([24.0, -15.5, 84.5], [26.0, -7.5, 134.0]),
+    ([-26.0, -15.5, 132.0], [26.0, -7.5, 134.0]),
+];
+
+/// Waist-high interior tactical cover barriers (`height = 1.25m`, `y in -15.5..-14.25`).
+pub const CRUISER_INTERIOR_COVER: [([f32; 3], [f32; 3]); 8] = [
+    ([-6.5, -15.5, -35.0], [-2.5, -14.25, -33.2]),
+    ([2.5, -15.5, -51.0], [6.5, -14.25, -49.2]),
+    ([-6.5, -15.5, -67.0], [-2.5, -14.25, -65.2]),
+    ([-11.0, -15.5, -91.0], [-7.0, -14.25, -89.2]),
+    ([7.0, -15.5, -91.0], [11.0, -14.25, -89.2]),
+    ([2.5, -15.5, 75.0], [6.5, -14.25, 76.8]),
+    ([-13.0, -15.5, 97.0], [-9.0, -14.25, 98.8]),
+    ([9.0, -15.5, 97.0], [13.0, -14.25, 98.8]),
+];
+
+/// Solid core housing colliders around the 4 internal subsystem cores (`[Shield, Bridge, Engines, Turrets]`).
+pub const CRUISER_CORE_COLLIDERS: [([f32; 3], [f32; 3]); 4] = [
+    ([-25.5, -15.5, -57.5], [-20.5, -7.5, -52.5]),
+    ([-3.2, -15.5, -103.2], [3.2, -7.5, -96.8]),
+    ([-4.2, -15.5, 108.5], [4.2, -7.5, 115.5]),
+    ([20.5, -15.5, -57.5], [25.5, -7.5, -52.5]),
+];
+
 /// Exact oriented OBB for a static `StructureProp` matching its procedural mesh.
 #[inline]
 pub fn structure_obb(prop: &StructureProp) -> Obb {
@@ -130,7 +200,9 @@ pub fn starfighter_obbs(ship: &Starfighter) -> [Obb; 2] {
     }
 }
 
-/// Evaluates `CapitalShip` composite hull OBBs against an upright capsule (for infantry in hangar).
+/// Evaluates `CapitalShip` carved interior + hangar OBBs against an upright infantry capsule.
+/// Splits the forward (`z = -22`) and aft (`z = +66`) bulkheads around the open `10m x 7m`
+/// doorways and enforces airtight containment along all Fore/Aft corridors, chambers, cover & cores.
 #[inline(never)]
 pub fn cruiser_capsule_contact(
     ship: &CapitalShip,
@@ -148,23 +220,25 @@ pub fn cruiser_capsule_contact(
     let b = inv.mul_vec3(base + Vec3::new(0.0, (height - r).max(r), 0.0) - ship.position);
 
     let mut best: Option<Contact> = None;
-    for &(mn, mx) in &CRUISER_SOLID_BOXES {
-        if let Some(c) =
-            local_segment_box_contact(a, b, r, Vec3::from_array(mn), Vec3::from_array(mx))
-            && best.is_none_or(|b| c.depth > b.depth)
-        {
-            best = Some(c);
-        }
-    }
-    if include_hangar_containment {
-        for &(mn, mx) in &HANGAR_INFANTRY_CONTAINMENT {
+    let mut test_slice = |boxes: &[([f32; 3], [f32; 3])]| {
+        for &(mn, mx) in boxes {
             if let Some(c) =
                 local_segment_box_contact(a, b, r, Vec3::from_array(mn), Vec3::from_array(mx))
-                && best.is_none_or(|b| c.depth > b.depth)
+                && best.is_none_or(|cur| c.depth > cur.depth)
             {
                 best = Some(c);
             }
         }
+    };
+    // Hangar roof, hangar floor, and 4 corner hangar arch buttresses
+    test_slice(&CRUISER_SOLID_BOXES[2..4]);
+    test_slice(&CRUISER_SOLID_BOXES[7..11]);
+    // Carved interior walls/floors/ceilings, cover barriers, and core housings
+    test_slice(&CRUISER_INTERIOR_WALLS);
+    test_slice(&CRUISER_INTERIOR_COVER);
+    test_slice(&CRUISER_CORE_COLLIDERS);
+    if include_hangar_containment {
+        test_slice(&HANGAR_INFANTRY_CONTAINMENT);
     }
     best.map(|c| Contact {
         normal: ship.rotation.mul_vec3(c.normal).normalize_or_zero(),
@@ -235,6 +309,59 @@ pub fn raycast_cruiser_hull(
             best_n = ship.rotation.mul_vec3(ln).normalize_or_zero();
             hit = true;
         }
+    }
+    hit.then_some((best_t, best_n))
+}
+
+/// Raycast (or Minkowski swept-sphere when `inflate > 0`) against a `CapitalShip`'s carved
+/// walkable interior corridors, bulkheads, cover barriers, and optional core housings.
+#[inline(never)]
+pub fn raycast_cruiser_interior(
+    ship: &CapitalShip,
+    origin: Vec3,
+    dir: Vec3,
+    max_t: f32,
+    inflate: f32,
+    include_cores: bool,
+) -> Option<(f32, Vec3)> {
+    let inv = ship.rotation.conjugate();
+    let lo = inv.mul_vec3(origin - ship.position);
+    let ld = inv.mul_vec3(dir);
+    let pad = Vec3::splat(inflate);
+
+    crate::world::architecture::ray_aabb_with_normal(
+        Vec3::new(-90.0, -32.0, -216.0) - pad,
+        Vec3::new(90.0, 68.0, 214.0) + pad,
+        lo,
+        ld,
+        max_t,
+    )?;
+
+    let mut best_t = max_t;
+    let mut best_n = Vec3::Y;
+    let mut hit = false;
+    let mut test_slice = |boxes: &[([f32; 3], [f32; 3])]| {
+        for &(mn, mx) in boxes {
+            if let Some((t, ln)) = crate::world::architecture::ray_aabb_with_normal(
+                Vec3::from_array(mn) - pad,
+                Vec3::from_array(mx) + pad,
+                lo,
+                ld,
+                best_t,
+            ) && t < best_t
+            {
+                best_t = t;
+                best_n = ship.rotation.mul_vec3(ln).normalize_or_zero();
+                hit = true;
+            }
+        }
+    };
+    test_slice(&CRUISER_SOLID_BOXES[2..4]);
+    test_slice(&CRUISER_SOLID_BOXES[7..11]);
+    test_slice(&CRUISER_INTERIOR_WALLS);
+    test_slice(&CRUISER_INTERIOR_COVER);
+    if include_cores {
+        test_slice(&CRUISER_CORE_COLLIDERS);
     }
     hit.then_some((best_t, best_n))
 }

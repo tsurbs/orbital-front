@@ -1029,18 +1029,27 @@ fn third_person_camera_stays_above_hills_and_outside_walls_and_cruiser_hulls() {
         clamped_eye.y
     );
 
-    // 2. Camera raycast inside Capital Cruiser hangar pointing through solid aft bulkhead pulls inside!
+    // 2. Camera raycast inside Capital Cruiser hangar pointing through solid aft bulkhead (x = 18m)
+    //    pulls cleanly inside, while center doorway (x = 0m) opens smoothly into Aft Reactor Corridor!
     let cruiser = sim.world.capital_ships[0].clone();
-    let hpivot = cruiser.local_to_world(Vec3::new(0.0, cruiser.hangar_deck_local_y + 1.62, 63.0));
+    let hpivot = cruiser.local_to_world(Vec3::new(18.0, cruiser.hangar_deck_local_y + 1.62, 63.0));
     let through_aft =
-        cruiser.local_to_world(Vec3::new(0.0, cruiser.hangar_deck_local_y + 2.2, 72.0));
+        cruiser.local_to_world(Vec3::new(18.0, cruiser.hangar_deck_local_y + 2.2, 72.0));
     let hfrac = raycast_camera_fraction(&sim.world, hpivot, through_aft);
     let heye = hpivot.lerp(through_aft, hfrac);
     let hloc = cruiser.world_to_local(heye);
     assert!(
         hfrac < 0.7 && hloc.z < 66.0,
-        "hangar 3P camera must pull inside aft bulkhead (frac={hfrac}, local_z={})",
+        "hangar 3P camera must pull inside solid aft bulkhead (frac={hfrac}, local_z={})",
         hloc.z
+    );
+    let dpivot = cruiser.local_to_world(Vec3::new(0.0, cruiser.hangar_deck_local_y + 1.62, 63.0));
+    let through_door =
+        cruiser.local_to_world(Vec3::new(0.0, cruiser.hangar_deck_local_y + 2.2, 72.0));
+    let dfrac = raycast_camera_fraction(&sim.world, dpivot, through_door);
+    assert!(
+        dfrac > 0.99,
+        "center aft hangar doorway must allow unobstructed 3P camera sightline into Aft Corridor (dfrac={dfrac})"
     );
 
     // 3. Live Starfighter 3P snapshot right near Cruiser stern hull never clips inside Cruiser hull!

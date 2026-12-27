@@ -326,6 +326,15 @@ impl SubsystemKind {
             Self::Turrets => "TURRETS",
         }
     }
+
+    pub const fn core_label(self) -> &'static str {
+        match self {
+            Self::ShieldGenerator => "SHIELD CORE",
+            Self::Bridge => "BRIDGE CORE",
+            Self::Engines => "ENGINE CORE",
+            Self::Turrets => "TURRET CORE",
+        }
+    }
 }
 
 #[derive(Debug, Clone)]

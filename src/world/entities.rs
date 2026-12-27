@@ -177,6 +177,38 @@ impl CapitalShip {
         self.local_to_world(self.subsystems[idx].local_offset)
     }
 
+    /// Exact local-space center of each walkable Internal Subsystem Core (PRD 024).
+    /// Single source of truth shared by rendering, hit detection, splash, repair & HUD waypoints.
+    #[inline]
+    pub const fn internal_subsystem_local_pos(kind: SubsystemKind) -> Vec3 {
+        match kind {
+            SubsystemKind::ShieldGenerator => Vec3::new(-23.0, -12.0, -55.0),
+            SubsystemKind::Turrets => Vec3::new(23.0, -12.0, -55.0),
+            SubsystemKind::Bridge => Vec3::new(0.0, -12.0, -100.0),
+            SubsystemKind::Engines => Vec3::new(0.0, -12.0, 112.0),
+        }
+    }
+
+    /// Hit-sphere radius around each Internal Subsystem Core (larger than its solid pylon OBB).
+    #[inline]
+    pub const fn internal_subsystem_hit_radius(kind: SubsystemKind) -> f32 {
+        match kind {
+            SubsystemKind::ShieldGenerator | SubsystemKind::Turrets => 5.0,
+            SubsystemKind::Bridge => 5.2,
+            SubsystemKind::Engines => 5.5,
+        }
+    }
+
+    #[inline]
+    pub fn internal_subsystem_world_pos(&self, kind: SubsystemKind) -> Vec3 {
+        self.local_to_world(Self::internal_subsystem_local_pos(kind))
+    }
+
+    #[inline]
+    pub fn internal_subsystem_world_pos_idx(&self, idx: usize) -> Vec3 {
+        self.internal_subsystem_world_pos(self.subsystems[idx].kind)
+    }
+
     #[inline]
     pub fn hangar_center_world(&self) -> Vec3 {
         self.local_to_world(Vec3::new(0.0, self.hangar_deck_local_y + 2.4, 22.0))
@@ -193,6 +225,28 @@ impl CapitalShip {
             && local.z <= self.hangar_local_max.z
     }
 
+    /// True if cruiser-local `local` lies inside either the Fore Engineering/Command Wing
+    /// or the Aft Reactor Wing (`y in [-17.5..-7.0]`).
+    #[inline(never)]
+    pub fn is_in_interior_wing_local(local: Vec3) -> bool {
+        if local.y < -17.5 || local.y > -7.0 {
+            return false;
+        }
+        let ax = local.x.abs();
+        (ax <= 10.5 && local.z >= -80.5 && local.z <= -21.5)
+            || ((9.5..=32.5).contains(&ax) && local.z >= -72.5 && local.z <= -37.5)
+            || (ax <= 18.5 && local.z >= -112.5 && local.z <= -79.5)
+            || (ax <= 10.5 && local.z >= 65.5 && local.z <= 86.5)
+            || (ax <= 24.5 && local.z >= 85.5 && local.z <= 132.5)
+    }
+
+    /// True if `world_pos` is anywhere inside the Hangar Bay OR walkable Fore/Aft interior wings.
+    #[inline(never)]
+    pub fn is_in_interior(&self, world_pos: Vec3) -> bool {
+        self.is_in_hangar(world_pos)
+            || Self::is_in_interior_wing_local(self.world_to_local(world_pos))
+    }
+
     #[inline]
     pub fn hangar_deck_world_y(&self, world_pos: Vec3) -> Option<f32> {
         let local = self.world_to_local(world_pos);
@@ -204,6 +258,42 @@ impl CapitalShip {
             && local.y <= self.hangar_local_max.y + 4.0
         {
             Some(self.position.y + self.hangar_deck_local_y)
+        } else {
+            None
+        }
+    }
+
+    /// Seamless deck support elevation across both the Hangar Bay and Fore/Aft interior wings.
+    #[inline(never)]
+    pub fn interior_deck_world_y(&self, world_pos: Vec3) -> Option<f32> {
+        if let Some(y) = self.hangar_deck_world_y(world_pos) {
+            return Some(y);
+        }
+        let local = self.world_to_local(world_pos);
+        if local.y >= self.hangar_deck_local_y - 6.0
+            && local.y <= -6.0
+            && Self::is_in_interior_wing_local(Vec3::new(local.x, -12.0, local.z))
+        {
+            Some(self.position.y + self.hangar_deck_local_y)
+        } else {
+            None
+        }
+    }
+
+    /// Overhead interior ceiling limit (`-7.5` in Fore/Aft wings, `+8.0` in Hangar Bay).
+    #[inline(never)]
+    pub fn interior_ceiling_world_y(&self, world_pos: Vec3) -> Option<f32> {
+        let local = self.world_to_local(world_pos);
+        if local.y < self.hangar_deck_local_y - 2.0 || local.y > self.hangar_local_max.y + 1.0 {
+            return None;
+        }
+        if Self::is_in_interior_wing_local(Vec3::new(local.x, -12.0, local.z)) {
+            Some(self.position.y - 7.5)
+        } else if local.x.abs() <= self.hangar_local_max.x
+            && local.z >= self.hangar_local_min.z
+            && local.z <= self.hangar_local_max.z
+        {
+            Some(self.position.y + self.hangar_local_max.y)
         } else {
             None
         }
@@ -294,6 +384,8 @@ pub struct Trooper {
     pub in_ship_id: Option<u32>,
     pub in_tank_id: Option<u32>,
     pub on_cruiser_hangar: Option<usize>,
+    /// Assigned home Capital Cruiser for interior Marine Defenders (`None` for ground troops/player).
+    pub cruiser_home: Option<usize>,
     // AI fields
     pub ai_state: InfantryAiState,
     pub target_cp: usize,
@@ -361,6 +453,7 @@ impl Trooper {
             in_ship_id: None,
             in_tank_id: None,
             on_cruiser_hangar: None,
+            cruiser_home: None,
             ai_state: InfantryAiState::AdvanceToObjective,
             target_cp: 2,
             strafe_sign: if id.is_multiple_of(2) { 1.0 } else { -1.0 },
@@ -933,10 +1026,11 @@ impl Projectile {
         }
     }
 
-    /// Bonus damage multiplier vs Capital Cruiser Subsystems (`Missile/SuppressedBolt: 1.35x`).
+    /// Bonus damage multiplier vs Capital Cruiser Subsystems (`EmpRocket: 1.5x`, `Missile/SuppressedBolt: 1.35x`).
     #[inline]
     pub const fn subsystem_multiplier(&self) -> f32 {
         match self.kind {
+            ProjectileKind::EmpRocket => 1.5,
             ProjectileKind::Missile | ProjectileKind::SuppressedBolt => 1.35,
             _ => 1.0,
         }

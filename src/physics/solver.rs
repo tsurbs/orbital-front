@@ -6,7 +6,7 @@ use crate::physics::primitives::{Contact, ray_sphere, sphere_sphere_contact};
 use crate::physics::world_colliders::{
     arch_capsule_deepest_contact, arch_sphere_deepest_contact, cruiser_capsule_contact,
     cruiser_sphere_contact, hover_tank_obb, landing_pad_support_y, raycast_cruiser_hull,
-    starfighter_obbs, structure_obb,
+    raycast_cruiser_interior, starfighter_obbs, structure_obb,
 };
 use crate::world::World;
 
@@ -1026,10 +1026,15 @@ pub fn raycast_camera_fraction(world: &World, pivot: Vec3, desired_eye: Vec3) ->
         }
     }
 
-    // 2. Orbital regime: Capital Cruiser composite hull OBBs + orbital Asteroid spheres
+    // 2. Orbital regime: Capital Cruiser carved interior (when inside) OR composite hull + Asteroids
     if pivot.y > 2200.0 || desired_eye.y > 2200.0 {
         for cruiser in &world.capital_ships {
-            if let Some((t, _)) = raycast_cruiser_hull(cruiser, pivot, dir, best_t, 0.35)
+            let hit_res = if cruiser.is_in_interior(pivot) {
+                raycast_cruiser_interior(cruiser, pivot, dir, best_t, 0.25, true)
+            } else {
+                raycast_cruiser_hull(cruiser, pivot, dir, best_t, 0.35)
+            };
+            if let Some((t, _)) = hit_res
                 && t < best_t
             {
                 best_t = t;
