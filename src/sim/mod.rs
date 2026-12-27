@@ -4355,19 +4355,53 @@ fn emit_blast_door_and_hangar_visuals(
         let pulse = 0.65 + 0.35 * (time * 12.0).sin();
         let status_col = match door.state {
             crate::world::BlastDoorState::Closed => [1.0, 0.18, 0.14, 1.0],
-            crate::world::BlastDoorState::Opening | crate::world::BlastDoorState::Closing => {
-                [pulse, 0.72 * pulse, 0.12 * pulse, 1.0]
-            }
             crate::world::BlastDoorState::Open => [0.20, 0.96, 0.78, 1.0],
+            _ => [pulse, 0.72 * pulse, 0.12 * pulse, 1.0],
         };
-        let mut emit_door_bar = |s_off: f32,
-                                 s_w: f32,
-                                 yc: f32,
-                                 h: f32,
-                                 t: f32,
-                                 col: &[f32; 4],
-                                 mat: &[f32; 4],
-                                 sh: bool| {
+        let bars: [(f32, f32, f32, f32, f32, bool); 5] = [
+            (
+                0.0,
+                door.opening_width - 0.35,
+                door.center.y + door.door_height - 0.10,
+                0.22,
+                door.thickness + 0.32,
+                false,
+            ),
+            (
+                -(clear_half + leaf_w * 0.5),
+                leaf_w,
+                y_mid,
+                door.door_height - 0.08,
+                door.thickness,
+                true,
+            ),
+            (
+                clear_half + leaf_w * 0.5,
+                leaf_w,
+                y_mid,
+                door.door_height - 0.08,
+                door.thickness,
+                true,
+            ),
+            (
+                -(clear_half + 0.09),
+                0.14,
+                y_mid,
+                door.door_height - 0.35,
+                door.thickness + 0.12,
+                false,
+            ),
+            (
+                clear_half + 0.09,
+                0.14,
+                y_mid,
+                door.door_height - 0.35,
+                door.thickness + 0.12,
+                false,
+            ),
+        ];
+        let count = if leaf_w > 0.06 { 5 } else { 1 };
+        for &(s_off, s_w, yc, h, t, is_leaf) in &bars[..count] {
             let (pos, sc) = if door.axis_x {
                 (
                     Vec3::new(door.center.x + s_off, yc, door.center.z),
@@ -4385,61 +4419,23 @@ fn emit_blast_door_and_hangar_visuals(
                 &pos,
                 &Quat::IDENTITY,
                 &sc,
-                col,
-                mat,
-                sh,
+                if is_leaf { &LEAF_COL } else { &status_col },
+                if is_leaf { &LEAF_MAT } else { &GLOW_MAT },
+                is_leaf,
             );
-        };
-        if leaf_w > 0.06 {
-            for &side in &[-1.0f32, 1.0] {
-                emit_door_bar(
-                    side * (clear_half + leaf_w * 0.5),
-                    leaf_w,
-                    y_mid,
-                    door.door_height - 0.08,
-                    door.thickness,
-                    &LEAF_COL,
-                    &LEAF_MAT,
-                    true,
-                );
-                emit_door_bar(
-                    side * (clear_half + 0.09),
-                    0.14,
-                    y_mid,
-                    door.door_height - 0.35,
-                    door.thickness + 0.12,
-                    &status_col,
-                    &GLOW_MAT,
-                    false,
-                );
-            }
         }
-        emit_door_bar(
-            0.0,
-            door.opening_width - 0.35,
-            door.center.y + door.door_height - 0.10,
-            0.22,
-            door.thickness + 0.32,
-            &status_col,
-            &GLOW_MAT,
-            false,
-        );
     }
 
-    // Translucent glowing Mag-Con Containment Shields across Launch Hangar Bay mouths
     for bay in arch.hangar_bays.iter().flatten() {
         let fc = bay.faction.color();
-        let sh_col = [fc[0], fc[1], fc[2], 0.11];
-        let sh_mat = [0.0, 0.2, 1.15, 3.0];
-        let sc = [bay.mouth_half_w * 2.0, bay.mouth_half_h * 2.0, 0.20];
         push_inst(
             additive,
             MeshId::Cube,
             &bay.mouth_center,
             &Quat::IDENTITY,
-            &sc,
-            &sh_col,
-            &sh_mat,
+            &[bay.mouth_half_w * 2.0, bay.mouth_half_h * 2.0, 0.20],
+            &[fc[0], fc[1], fc[2], 0.11],
+            &[0.0, 0.2, 1.15, 3.0],
             false,
         );
     }

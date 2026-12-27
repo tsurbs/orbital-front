@@ -159,7 +159,7 @@ impl Floorplan {
         &self.rooms[..self.room_count]
     }
 
-    #[inline(never)]
+    #[inline]
     fn cell_at(&self, x: usize, z: usize) -> CellKind {
         self.cells
             .get(cell_idx(x, z))
@@ -167,12 +167,12 @@ impl Floorplan {
             .unwrap_or(CellKind::Void)
     }
 
-    #[inline(never)]
+    #[inline]
     fn rid_at(&self, x: usize, z: usize) -> u8 {
         self.room_ids.get(cell_idx(x, z)).copied().unwrap_or(0)
     }
 
-    #[inline(never)]
+    #[inline]
     fn set_cell(&mut self, x: usize, z: usize, kind: CellKind, rid: u8) {
         let idx = cell_idx(x, z);
         if let Some(c) = self.cells.get_mut(idx) {
@@ -289,46 +289,28 @@ impl Floorplan {
         fp.try_add_mirrored_aux(a3x, a3z, a3w, a3h);
 
         // 5. Carve Multi-Route Loop Corridors (every carve automatically mirrored 180 deg)
-        // Route 1: Main Central Spine (Hangar A -> Atrium C -> Hangar E) with seed-varied offset
-        let spine_col = match rng.range_usize(0, 3) {
-            0 => 7,
-            1 => 6,
-            _ => 8,
-        };
-        fp.carve_mirrored_path((7, 2), (spine_col, 5), false);
-        fp.carve_mirrored_path((spine_col, 5), (7, 8), true);
-
-        // Route 2: Primary West Flank (Hangar A West exit -> Wing B -> Atrium C West face)
-        let bend_ab = rng.next_bool(0.5);
-        fp.carve_mirrored_path((6, 1), (bx, bz), bend_ab);
-        let bend_bc = rng.next_bool(0.5);
-        fp.carve_mirrored_path((bx + 1, bz + 1), (6, 9), bend_bc);
-
-        // Route 3: Opposite East Bypass (Hangar A East exit -> Aux1 -> Wing D North -> Atrium East)
-        let aux1_cx = aux1_x;
-        let aux1_cz = aux1_z;
-        fp.carve_mirrored_path((8, 2), (aux1_cx, aux1_cz), rng.next_bool(0.5));
-        fp.carve_mirrored_path((aux1_cx, aux1_cz + 1), (dx, dz), rng.next_bool(0.5));
-        fp.carve_mirrored_path((aux1_cx, aux1_cz + 1), (8, 8), true);
-
-        // Route 4: Cross-wing tactical connector linking Wing B to Spine & outer perimeter loop
+        let spine_col = [7usize, 6, 8][rng.range_usize(0, 3)];
         let cross_z = (bz + 1).min(7);
-        fp.carve_mirrored_path((bx + 1, cross_z), (7, cross_z), true);
-        // Ensure every AuxRoom is stitched to the spine/corridor network with >= 2 routes
-        let mut aux_anchors = [(0usize, 0usize); MAX_FLOORPLAN_ROOMS];
-        let mut aux_n = 0usize;
-        for r in fp.rooms() {
-            if r.kind == CellKind::AuxRoom && r.z0 < GRID_H / 2 && aux_n < aux_anchors.len() {
-                aux_anchors[aux_n] = (r.x0 + r.w / 2, r.z0 + r.h / 2);
-                aux_n += 1;
-            }
+        let routes = [
+            ((7, 2), (spine_col, 5), false),
+            ((spine_col, 5), (7, 8), true),
+            ((6, 1), (bx, bz), rng.next_bool(0.5)),
+            ((bx + 1, bz + 1), (6, 9), rng.next_bool(0.5)),
+            ((8, 2), (aux1_x, aux1_z), rng.next_bool(0.5)),
+            ((aux1_x, aux1_z + 1), (dx, dz), rng.next_bool(0.5)),
+            ((aux1_x, aux1_z + 1), (8, 8), true),
+            ((bx + 1, cross_z), (7, cross_z), true),
+        ];
+        for &(a, b, xf) in &routes {
+            fp.carve_mirrored_path(a, b, xf);
         }
-        for &(ax, az) in &aux_anchors[..aux_n] {
-            fp.carve_mirrored_path((ax, az), (7, az.clamp(3, 7)), true);
-            if ax < 6 {
-                fp.carve_mirrored_path((ax, az), (bx, bz), false);
-            } else {
-                fp.carve_mirrored_path((ax, az), (8, 2), false);
+        // Ensure every AuxRoom is stitched to the spine/corridor network with >= 2 routes
+        for ri in 0..fp.room_count {
+            let r = fp.rooms[ri];
+            if r.kind == CellKind::AuxRoom && r.z0 < GRID_H / 2 {
+                let (ax, az) = (r.x0 + r.w / 2, r.z0 + r.h / 2);
+                fp.carve_mirrored_path((ax, az), (7, az.clamp(3, 7)), true);
+                fp.carve_mirrored_path((ax, az), if ax < 6 { (bx, bz) } else { (8, 2) }, false);
             }
         }
 
@@ -938,6 +920,41 @@ impl<'a> ChunkEmitter<'a> {
         }
     }
 
+    /// Emits a box relative to `(cx, cz)` using `[dx0, y0, dz0, dx1, y1, dz1]`, flipping Z by `z_sign`.
+    #[inline(never)]
+    fn emit_rel(&mut self, style: u8, cx: f32, cz: f32, z_sign: f32, b: [f32; 6], col: &[f32; 4]) {
+        let za = cz + b[2] * z_sign;
+        let zb = cz + b[5] * z_sign;
+        self.emit(
+            style,
+            [cx + b[0], b[1], za.min(zb)],
+            [cx + b[3], b[4], za.max(zb)],
+            col,
+        );
+    }
+
+    #[inline(never)]
+    fn emit_table(
+        &mut self,
+        cx: f32,
+        cz: f32,
+        z_sign: f32,
+        items: &[(u8, u8, [i16; 6])],
+        cols: &[&[f32; 4]],
+    ) {
+        for &(style, ci, cm) in items {
+            let b = [
+                cm[0] as f32 * 0.01,
+                cm[1] as f32 * 0.01,
+                cm[2] as f32 * 0.01,
+                cm[3] as f32 * 0.01,
+                cm[4] as f32 * 0.01,
+                cm[5] as f32 * 0.01,
+            ];
+            self.emit_rel(style, cx, cz, z_sign, b, cols[ci as usize]);
+        }
+    }
+
     #[inline(never)]
     fn finish(self) {
         let box_len = (self.arch.boxes.len() - self.box_start) as u16;
@@ -1001,6 +1018,63 @@ pub fn build_indoor_base(map: &MapSpec) -> ArchitectureWorld {
     };
 
     // 1. Emit Room Chunks (1 BuildingInstance per room: floor, ceiling, ribs, cover, lights)
+    // Compact cm-scaled feature tables: (style, col_idx[0=trim,1=r_glow,2=van,3=dom,4=zero], [dx0,y0,dz0,dx1,y1,dz1] in cm)
+    const ATRIUM_STATIC: [(u8, u8, [i16; 6]); 26] = [
+        // 4 structural corner columns + 4 vertical glow strips
+        (S_TRIM, 0, [-1645, 0, -1645, -1435, 1350, -1435]),
+        (S_TRIM, 0, [1435, 0, -1645, 1645, 1350, -1435]),
+        (S_TRIM, 0, [-1645, 0, 1435, -1435, 1350, 1645]),
+        (S_TRIM, 0, [1435, 0, 1435, 1645, 1350, 1645]),
+        (S_GLOW, 1, [-1438, 100, -1562, -1426, 1230, -1518]),
+        (S_GLOW, 1, [1426, 100, -1562, 1438, 1230, -1518]),
+        (S_GLOW, 1, [-1438, 100, 1518, -1426, 1230, 1562]),
+        (S_GLOW, 1, [1426, 100, 1518, 1438, 1230, 1562]),
+        // 4 ceiling Z-ribs + 2 ceiling X-ribs
+        (S_DTRIM, 0, [-1750, 1265, -1095, 1750, 1350, -1005]),
+        (S_DTRIM, 0, [-1750, 1265, -395, 1750, 1350, -305]),
+        (S_DTRIM, 0, [-1750, 1265, 305, 1750, 1350, 395]),
+        (S_DTRIM, 0, [-1750, 1265, 1005, 1750, 1350, 1095]),
+        (S_DTRIM, 0, [-1095, 1280, -1750, -1005, 1350, 1750]),
+        (S_DTRIM, 0, [1005, 1280, -1750, 1095, 1350, 1750]),
+        // 4 glowing skylights
+        (S_GLOW, 1, [-860, 1334, -260, -340, 1348, 260]),
+        (S_GLOW, 1, [340, 1334, -260, 860, 1348, 260]),
+        (S_GLOW, 1, [-260, 1334, -860, 260, 1348, -340]),
+        (S_GLOW, 1, [-260, 1334, 340, 260, 1348, 860]),
+        // 4 waist-high cover alcoves
+        (S_SILL, 0, [-1100, 0, -615, -740, 124, -505]),
+        (S_SILL, 0, [740, 0, 505, 1100, 124, 615]),
+        (S_SILL, 0, [-615, 0, 740, -505, 124, 1100]),
+        (S_SILL, 0, [505, 0, -1100, 615, 124, -740]),
+        // 4 floor guide strips (Z faction + X accent)
+        (S_GLOW, 2, [-18, 13, -1750, 18, 18, -750]),
+        (S_GLOW, 3, [-18, 13, 750, 18, 18, 1750]),
+        (S_GLOW, 1, [-1750, 13, -18, -750, 18, 18]),
+        (S_GLOW, 1, [750, 13, -18, 1750, 18, 18]),
+    ];
+    // HangarBay features in local cm with mouth at z = +1200 * z_sign (z_sign = -1 Van, +1 Dom)
+    const HANGAR_STATIC: [(u8, u8, [i16; 6]); 13] = [
+        (S_TRIM, 0, [-1830, -120, 1140, -1300, 1572, 1260]),
+        (S_TRIM, 0, [1300, -120, 1140, 1830, 1572, 1260]),
+        (S_TRIM, 0, [-1300, 1250, 1140, 1300, 1572, 1260]),
+        (S_GLOW, 1, [-1280, 1218, 1134, 1280, 1246, 1266]),
+        (S_SHIELD, 4, [-1300, 0, 1165, 1300, 1250, 1235]),
+        (S_DTRIM, 0, [-1240, 1425, -1150, -1160, 1500, 1150]),
+        (S_DTRIM, 0, [-440, 1425, -1150, -360, 1500, 1150]),
+        (S_DTRIM, 0, [360, 1425, -1150, 440, 1500, 1150]),
+        (S_DTRIM, 0, [1160, 1425, -1150, 1240, 1500, 1150]),
+        (S_GLOW, 1, [-596, 13, -1100, -564, 18, 1100]),
+        (S_GLOW, 1, [564, 13, -1100, 596, 18, 1100]),
+        (S_SILL, 0, [-1480, 0, -220, -1160, 122, 220]),
+        (S_SILL, 0, [1160, 0, -220, 1480, 122, 220]),
+    ];
+    const WING_STATIC: [(u8, u8, [i16; 6]); 4] = [
+        (S_DTRIM, 0, [-1150, 895, -35, 1150, 960, 35]),
+        (S_GLOW, 1, [-420, 944, -28, 420, 958, 28]),
+        (S_SILL, 0, [-170, 0, -395, 170, 122, -285]),
+        (S_SILL, 0, [-170, 0, 285, 170, 122, 395]),
+    ];
+
     for room in fp.rooms() {
         let (x0, z0) = cell_min_xz(room.x0, room.z0);
         let x1 = x0 + (room.w as f32) * CELL_SIZE;
@@ -1022,6 +1096,7 @@ pub fn build_indoor_base(map: &MapSpec) -> ArchitectureWorld {
             Faction::Dominion => (DOM_GLOW, [1.0, 0.54, 0.44]),
             Faction::Neutral => (pal.accent, pal.light_rgb),
         };
+        let cols: [&[f32; 4]; 5] = [&pal.trim, &r_glow, &VAN_GLOW, &DOM_GLOW, &ZERO_COL];
 
         let mut em = ChunkEmitter::begin(&mut arch);
         em.emit(
@@ -1038,141 +1113,12 @@ pub fn build_indoor_base(map: &MapSpec) -> ArchitectureWorld {
         );
 
         match room.kind {
-            CellKind::Atrium => {
-                for &(sx, sz) in &[(-1.0f32, -1.0f32), (1.0, -1.0), (-1.0, 1.0), (1.0, 1.0)] {
-                    let (px, pz) = (cx + sx * 15.4, cz + sz * 15.4);
-                    em.emit(
-                        S_TRIM,
-                        [px - 1.05, 0.0, pz - 1.05],
-                        [px + 1.05, ceil, pz + 1.05],
-                        &pal.trim,
-                    );
-                    em.emit(
-                        S_GLOW,
-                        [px - sx * 1.14, 1.0, pz - 0.22],
-                        [px - sx * 1.02, ceil - 1.2, pz + 0.22],
-                        &pal.accent,
-                    );
-                }
-                for &rz in &[-10.5f32, -3.5, 3.5, 10.5] {
-                    em.emit(
-                        S_DTRIM,
-                        [x0 + 0.5, ceil - 0.85, cz + rz - 0.45],
-                        [x1 - 0.5, ceil, cz + rz + 0.45],
-                        &pal.trim,
-                    );
-                }
-                for &rx in &[-10.5f32, 10.5] {
-                    em.emit(
-                        S_DTRIM,
-                        [cx + rx - 0.45, ceil - 0.70, z0 + 0.5],
-                        [cx + rx + 0.45, ceil, z1 - 0.5],
-                        &pal.trim,
-                    );
-                }
-                for &(lx, lz) in &[(-6.0f32, 0.0f32), (6.0, 0.0), (0.0, -6.0), (0.0, 6.0)] {
-                    em.emit(
-                        S_GLOW,
-                        [cx + lx - 2.6, ceil - 0.16, cz + lz - 2.6],
-                        [cx + lx + 2.6, ceil - 0.02, cz + lz + 2.6],
-                        &pal.accent,
-                    );
-                }
-                for &(ox, oz, w, d) in &[
-                    (-9.2f32, -5.6f32, 3.6f32, 1.1f32),
-                    (9.2, 5.6, 3.6, 1.1),
-                    (-5.6, 9.2, 1.1, 3.6),
-                    (5.6, -9.2, 1.1, 3.6),
-                ] {
-                    em.emit(
-                        S_SILL,
-                        [cx + ox - w * 0.5, 0.0, cz + oz - d * 0.5],
-                        [cx + ox + w * 0.5, 1.24, cz + oz + d * 0.5],
-                        &pal.trim,
-                    );
-                }
-                for &s in &[-1.0f32, 1.0] {
-                    let g = if s < 0.0 { &VAN_GLOW } else { &DOM_GLOW };
-                    em.emit(
-                        S_GLOW,
-                        [cx - 0.18, 0.13, cz + s * 7.5],
-                        [cx + 0.18, 0.18, cz + s * 17.5],
-                        g,
-                    );
-                    em.emit(
-                        S_GLOW,
-                        [cx + s * 7.5, 0.13, cz - 0.18],
-                        [cx + s * 17.5, 0.18, cz + 0.18],
-                        &pal.accent,
-                    );
-                }
-            }
+            CellKind::Atrium => em.emit_table(cx, cz, 1.0, &ATRIUM_STATIC, &cols),
             CellKind::HangarBay => {
                 let is_van = room.cp_id == Some(0);
-                let mouth_z = if is_van { z0 } else { z1 };
-                let ship_z = if is_van { z0 + 7.4 } else { z1 - 7.4 };
-                em.emit(
-                    S_TRIM,
-                    [x0 - 0.3, -1.2, mouth_z - 0.6],
-                    [cx - HANGAR_MOUTH_HALF_W, ceil + 0.72, mouth_z + 0.6],
-                    &pal.trim,
-                );
-                em.emit(
-                    S_TRIM,
-                    [cx + HANGAR_MOUTH_HALF_W, -1.2, mouth_z - 0.6],
-                    [x1 + 0.3, ceil + 0.72, mouth_z + 0.6],
-                    &pal.trim,
-                );
-                em.emit(
-                    S_TRIM,
-                    [cx - HANGAR_MOUTH_HALF_W, HANGAR_MOUTH_H, mouth_z - 0.6],
-                    [cx + HANGAR_MOUTH_HALF_W, ceil + 0.72, mouth_z + 0.6],
-                    &pal.trim,
-                );
-                em.emit(
-                    S_GLOW,
-                    [
-                        cx - HANGAR_MOUTH_HALF_W + 0.2,
-                        HANGAR_MOUTH_H - 0.32,
-                        mouth_z - 0.66,
-                    ],
-                    [
-                        cx + HANGAR_MOUTH_HALF_W - 0.2,
-                        HANGAR_MOUTH_H - 0.04,
-                        mouth_z + 0.66,
-                    ],
-                    &r_glow,
-                );
-                em.emit(
-                    S_SHIELD,
-                    [cx - HANGAR_MOUTH_HALF_W, 0.0, mouth_z - 0.35],
-                    [cx + HANGAR_MOUTH_HALF_W, HANGAR_MOUTH_H, mouth_z + 0.35],
-                    &ZERO_COL,
-                );
-                for &rx in &[-12.0f32, -4.0, 4.0, 12.0] {
-                    em.emit(
-                        S_DTRIM,
-                        [cx + rx - 0.4, ceil - 0.75, z0 + 0.5],
-                        [cx + rx + 0.4, ceil, z1 - 0.5],
-                        &pal.trim,
-                    );
-                }
-                for &sx in &[-5.8f32, 5.8] {
-                    em.emit(
-                        S_GLOW,
-                        [cx + sx - 0.16, 0.13, z0 + 1.0],
-                        [cx + sx + 0.16, 0.18, z1 - 1.0],
-                        &r_glow,
-                    );
-                }
-                for &sx in &[-13.2f32, 13.2] {
-                    em.emit(
-                        S_SILL,
-                        [cx + sx - 1.6, 0.0, cz - 2.2],
-                        [cx + sx + 1.6, 1.22, cz + 2.2],
-                        &pal.trim,
-                    );
-                }
+                let z_sign = if is_van { -1.0 } else { 1.0 };
+                let mouth_z = cz + z_sign * 12.0;
+                em.emit_table(cx, cz, z_sign, &HANGAR_STATIC, &cols);
                 em.arch.hangar_bays[usize::from(!is_van)] = Some(HangarBaySpec {
                     faction: room.faction,
                     min: Vec3::new(x0, BASE_FLOOR_Y, z0),
@@ -1180,69 +1126,45 @@ pub fn build_indoor_base(map: &MapSpec) -> ArchitectureWorld {
                     mouth_center: Vec3::new(cx, BASE_FLOOR_Y + HANGAR_MOUTH_H * 0.5, mouth_z),
                     mouth_half_w: HANGAR_MOUTH_HALF_W,
                     mouth_half_h: HANGAR_MOUTH_H * 0.5,
-                    launch_dir: if is_van { Vec3::NEG_Z } else { Vec3::Z },
-                    ship_spawn: Vec3::new(cx, BASE_FLOOR_Y + 2.4, ship_z),
+                    launch_dir: Vec3::new(0.0, 0.0, z_sign),
+                    ship_spawn: Vec3::new(cx, BASE_FLOOR_Y + 2.4, mouth_z - z_sign * 7.4),
                 });
             }
-            CellKind::WingCommand => {
-                em.emit(
-                    S_DTRIM,
-                    [x0 + 0.5, ceil - 0.65, cz - 0.35],
-                    [x1 - 0.5, ceil, cz + 0.35],
-                    &pal.trim,
-                );
-                em.emit(
-                    S_GLOW,
-                    [cx - 4.2, ceil - 0.16, cz - 0.28],
-                    [cx + 4.2, ceil - 0.02, cz + 0.28],
-                    &r_glow,
-                );
-                for &oz in &[-3.4f32, 3.4] {
-                    em.emit(
-                        S_SILL,
-                        [cx - 1.7, 0.0, cz + oz - 0.55],
-                        [cx + 1.7, 1.22, cz + oz + 0.55],
-                        &pal.trim,
-                    );
-                }
-            }
+            CellKind::WingCommand => em.emit_table(cx, cz, 1.0, &WING_STATIC, &cols),
             CellKind::AuxRoom => {
-                em.emit(
+                em.emit_rel(
                     S_GLOW,
-                    [cx - 2.6, ceil - 0.16, cz - 0.24],
-                    [cx + 2.6, ceil - 0.02, cz + 0.24],
+                    cx,
+                    cz,
+                    1.0,
+                    [-2.6, ceil - 0.16, -0.24, 2.6, ceil - 0.02, 0.24],
                     &r_glow,
                 );
                 if room.w == 2 && room.h == 2 {
-                    if rng.next_bool(0.5) {
-                        em.emit(
-                            S_TRIM,
-                            [cx - 1.5, 0.0, cz - 1.5],
-                            [cx + 1.5, ceil, cz + 1.5],
-                            &pal.trim,
-                        );
+                    let (st, b) = if rng.next_bool(0.5) {
+                        (S_TRIM, [-1.5, 0.0, -1.5, 1.5, ceil, 1.5])
                     } else {
-                        em.emit(
-                            S_SILL,
-                            [cx - 2.4, 0.0, cz - 0.75],
-                            [cx + 2.4, 1.24, cz + 0.75],
-                            &pal.trim,
-                        );
-                    }
+                        (S_SILL, [-2.4, 0.0, -0.75, 2.4, 1.24, 0.75])
+                    };
+                    em.emit_rel(st, cx, cz, 1.0, b, &pal.trim);
                 } else if room.w >= 3 && room.h >= 2 {
                     for &ox in &[-4.2f32, 4.2] {
-                        em.emit(
+                        em.emit_rel(
                             S_SILL,
-                            [cx + ox - 1.2, 0.0, cz - 0.65],
-                            [cx + ox + 1.2, 1.22, cz + 0.65],
+                            cx,
+                            cz,
+                            1.0,
+                            [ox - 1.2, 0.0, -0.65, ox + 1.2, 1.22, 0.65],
                             &pal.trim,
                         );
                     }
                 } else {
-                    em.emit(
+                    em.emit_rel(
                         S_SILL,
-                        [x0 + 0.6, 0.0, cz - 1.2],
-                        [x0 + 2.2, 1.20, cz + 1.2],
+                        x0,
+                        cz,
+                        1.0,
+                        [0.6, 0.0, -1.2, 2.2, 1.20, 1.2],
                         &pal.trim,
                     );
                 }
@@ -1254,8 +1176,8 @@ pub fn build_indoor_base(map: &MapSpec) -> ArchitectureWorld {
         match room.kind {
             CellKind::Atrium => {
                 push_room_light(&mut arch, cx, ceil - 2.2, cz, 42.0, pal.light_rgb, 5.2);
-                for &(ox, oz) in &[(-11.0f32, -11.0f32), (11.0, 11.0)] {
-                    push_room_light(&mut arch, cx + ox, 6.5, cz + oz, 28.0, pal.light_rgb, 3.4);
+                for &o in &[-11.0f32, 11.0] {
+                    push_room_light(&mut arch, cx + o, 6.5, cz + o, 28.0, pal.light_rgb, 3.4);
                 }
             }
             CellKind::HangarBay => {
@@ -1355,109 +1277,75 @@ pub fn build_indoor_base(map: &MapSpec) -> ArchitectureWorld {
         }
     }
 
-    // -------------------------------------------------------------------------
     // 3. Emit Airtight Perimeter Walls, Partition Walls, Archways, Blast Doors & Windows
-    //    Streamed directly into 4 spatial quadrant chunks (zero intermediate Vec<WallTask>!)
-    // -------------------------------------------------------------------------
     for quad in 0..4usize {
         let mut em = ChunkEmitter::begin(&mut arch);
-        // Vertical boundaries (between x-1 and x, wall runs along Z)
-        for z in 0..GRID_H {
-            for x in 0..=GRID_W {
-                let left = if x > 0 {
-                    fp.cells[cell_idx(x - 1, z)]
-                } else {
-                    CellKind::Void
-                };
-                let right = if x < GRID_W {
-                    fp.cells[cell_idx(x, z)]
-                } else {
-                    CellKind::Void
-                };
-                if left == CellKind::Void && right == CellKind::Void {
-                    continue;
+        for axis_i in 0..2u8 {
+            let axis_x = axis_i != 0;
+            let z_lim = GRID_H + usize::from(axis_x);
+            let x_lim = GRID_W + usize::from(!axis_x);
+            for z in 0..z_lim {
+                for x in 0..x_lim {
+                    let a = if axis_x {
+                        if z > 0 {
+                            fp.cell_at(x, z - 1)
+                        } else {
+                            CellKind::Void
+                        }
+                    } else if x > 0 {
+                        fp.cell_at(x - 1, z)
+                    } else {
+                        CellKind::Void
+                    };
+                    let b = if (axis_x && z < GRID_H) || (!axis_x && x < GRID_W) {
+                        fp.cell_at(x, z)
+                    } else {
+                        CellKind::Void
+                    };
+                    if a == CellKind::Void && b == CellKind::Void {
+                        continue;
+                    }
+                    if axis_x
+                        && ((z == 1 && (6..=8).contains(&x) && b == CellKind::HangarBay)
+                            || (z == 18 && (6..=8).contains(&x) && a == CellKind::HangarBay))
+                    {
+                        continue;
+                    }
+                    let edge = if a != CellKind::Void && b != CellKind::Void {
+                        if axis_x {
+                            fp.edge_between(x, z - 1, x, z)
+                        } else {
+                            fp.edge_between(x - 1, z, x, z)
+                        }
+                    } else {
+                        EdgeKind::Solid
+                    };
+                    if edge == EdgeKind::Open {
+                        continue;
+                    }
+                    let (gx0, gz0) = cell_min_xz(x.min(GRID_W - 1), z.min(GRID_H - 1));
+                    let (pos, span0, qx, qz) = if axis_x {
+                        let bz = if z < GRID_H { gz0 } else { gz0 + CELL_SIZE };
+                        (bz, gx0, gx0 + CELL_SIZE * 0.5, bz)
+                    } else {
+                        let bx = if x < GRID_W { gx0 } else { gx0 + CELL_SIZE };
+                        (bx, gz0, bx, gz0 + CELL_SIZE * 0.5)
+                    };
+                    if usize::from(qx >= 0.0) + usize::from(qz >= 0.0) * 2 != quad {
+                        continue;
+                    }
+                    emit_wall_edge(
+                        &mut em,
+                        axis_x,
+                        pos,
+                        span0,
+                        span0 + CELL_SIZE,
+                        a.ceiling_height().max(b.ceiling_height()),
+                        edge,
+                        &pal,
+                        zone_glow(z.min(GRID_H - 1)),
+                    );
                 }
-                let edge = if left != CellKind::Void && right != CellKind::Void {
-                    fp.v_edges[v_edge_idx(x - 1, z)]
-                } else {
-                    EdgeKind::Solid
-                };
-                if edge == EdgeKind::Open {
-                    continue;
-                }
-                let (bx, bz0) = if x < GRID_W {
-                    cell_min_xz(x, z)
-                } else {
-                    let (lx, lz) = cell_min_xz(x - 1, z);
-                    (lx + CELL_SIZE, lz)
-                };
-                let q = usize::from(bx >= 0.0) + usize::from(bz0 + CELL_SIZE * 0.5 >= 0.0) * 2;
-                if q != quad {
-                    continue;
-                }
-                emit_wall_edge(
-                    &mut em,
-                    false,
-                    bx,
-                    bz0,
-                    bz0 + CELL_SIZE,
-                    left.ceiling_height().max(right.ceiling_height()),
-                    edge,
-                    &pal,
-                    zone_glow(z),
-                );
-            }
-        }
-        // Horizontal boundaries (between z-1 and z, wall runs along X)
-        for z in 0..=GRID_H {
-            for x in 0..GRID_W {
-                let north = if z > 0 {
-                    fp.cells[cell_idx(x, z - 1)]
-                } else {
-                    CellKind::Void
-                };
-                let south = if z < GRID_H {
-                    fp.cells[cell_idx(x, z)]
-                } else {
-                    CellKind::Void
-                };
-                if north == CellKind::Void && south == CellKind::Void {
-                    continue;
-                }
-                if (z == 1 && (6..=8).contains(&x) && south == CellKind::HangarBay)
-                    || (z == 18 && (6..=8).contains(&x) && north == CellKind::HangarBay)
-                {
-                    continue;
-                }
-                let edge = if north != CellKind::Void && south != CellKind::Void {
-                    fp.h_edges[h_edge_idx(x, z - 1)]
-                } else {
-                    EdgeKind::Solid
-                };
-                if edge == EdgeKind::Open {
-                    continue;
-                }
-                let (bx0, bz) = if z < GRID_H {
-                    cell_min_xz(x, z)
-                } else {
-                    let (lx, lz) = cell_min_xz(x, z - 1);
-                    (lx, lz + CELL_SIZE)
-                };
-                let q = usize::from(bx0 + CELL_SIZE * 0.5 >= 0.0) + usize::from(bz >= 0.0) * 2;
-                if q != quad {
-                    continue;
-                }
-                emit_wall_edge(
-                    &mut em,
-                    true,
-                    bz,
-                    bx0,
-                    bx0 + CELL_SIZE,
-                    north.ceiling_height().max(south.ceiling_height()),
-                    edge,
-                    &pal,
-                    zone_glow(z.min(GRID_H - 1)),
-                );
             }
         }
         em.finish();
@@ -1494,8 +1382,8 @@ fn emit_wall_edge(
         };
         em.emit(style, mn, mx, col);
     };
-    match edge {
-        EdgeKind::Solid => put(
+    if edge == EdgeKind::Solid {
+        put(
             S_WALL,
             span0 - 0.15,
             span1 + 0.15,
@@ -1503,101 +1391,76 @@ fn emit_wall_edge(
             top,
             WALL_HALF_T,
             &pal.wall,
-        ),
-        EdgeKind::Archway | EdgeKind::BlastDoor => {
-            let hw = DOOR_CLEAR_W * 0.5;
-            put(
-                S_WALL,
-                span0 - 0.15,
-                mid - hw,
-                -1.2,
-                top,
-                WALL_HALF_T,
-                &pal.wall,
-            );
-            put(
-                S_WALL,
-                mid + hw,
-                span1 + 0.15,
-                -1.2,
-                top,
-                WALL_HALF_T,
-                &pal.wall,
-            );
-            put(
-                S_TRIM,
-                mid - hw - 0.1,
-                mid + hw + 0.1,
-                DOOR_CLEAR_H,
-                top,
-                WALL_HALF_T + 0.06,
-                &pal.trim,
-            );
-            if edge == EdgeKind::BlastDoor {
-                let world_center = if axis_x {
-                    Vec3::new(mid, BASE_FLOOR_Y, pos)
-                } else {
-                    Vec3::new(pos, BASE_FLOOR_Y, mid)
-                };
-                em.arch.blast_doors.push(BlastDoor::new(
-                    world_center,
-                    axis_x,
-                    DOOR_CLEAR_W,
-                    DOOR_CLEAR_H,
-                    WALL_HALF_T * 1.45,
-                ));
+        );
+        return;
+    }
+    if edge == EdgeKind::Open {
+        return;
+    }
+    let is_win = edge == EdgeKind::WindowWall;
+    let hw = if is_win { 3.4 } else { DOOR_CLEAR_W * 0.5 };
+    let lintel_y = if is_win { 3.15 } else { DOOR_CLEAR_H };
+    put(
+        S_WALL,
+        span0 - 0.15,
+        mid - hw,
+        -1.2,
+        top,
+        WALL_HALF_T,
+        &pal.wall,
+    );
+    put(
+        S_WALL,
+        mid + hw,
+        span1 + 0.15,
+        -1.2,
+        top,
+        WALL_HALF_T,
+        &pal.wall,
+    );
+    put(
+        S_TRIM,
+        mid - hw - 0.1,
+        mid + hw + 0.1,
+        lintel_y,
+        top,
+        WALL_HALF_T + if is_win { 0.0 } else { 0.06 },
+        &pal.trim,
+    );
+    match edge {
+        EdgeKind::BlastDoor => {
+            let wc = if axis_x {
+                Vec3::new(mid, BASE_FLOOR_Y, pos)
             } else {
-                put(
-                    S_GLOW,
-                    mid - hw + 0.25,
-                    mid + hw - 0.25,
-                    DOOR_CLEAR_H - 0.18,
-                    DOOR_CLEAR_H + 0.02,
-                    WALL_HALF_T + 0.14,
-                    &glow,
-                );
-            }
+                Vec3::new(pos, BASE_FLOOR_Y, mid)
+            };
+            em.arch.blast_doors.push(BlastDoor::new(
+                wc,
+                axis_x,
+                DOOR_CLEAR_W,
+                DOOR_CLEAR_H,
+                WALL_HALF_T * 1.45,
+            ));
         }
-        EdgeKind::WindowWall => {
-            let hw = 3.4;
-            put(
-                S_WALL,
-                span0 - 0.15,
-                mid - hw,
-                -1.2,
-                top,
-                WALL_HALF_T,
-                &pal.wall,
-            );
-            put(
-                S_WALL,
-                mid + hw,
-                span1 + 0.15,
-                -1.2,
-                top,
-                WALL_HALF_T,
-                &pal.wall,
-            );
-            put(
-                S_SILL,
-                mid - hw,
-                mid + hw,
-                0.0,
-                1.18,
-                WALL_HALF_T,
-                &pal.trim,
-            );
-            put(
-                S_TRIM,
-                mid - hw - 0.1,
-                mid + hw + 0.1,
-                3.15,
-                top,
-                WALL_HALF_T,
-                &pal.trim,
-            );
-        }
-        EdgeKind::Open => {}
+        EdgeKind::Archway => put(
+            S_GLOW,
+            mid - hw + 0.25,
+            mid + hw - 0.25,
+            DOOR_CLEAR_H - 0.18,
+            DOOR_CLEAR_H + 0.02,
+            WALL_HALF_T + 0.14,
+            &glow,
+        ),
+        EdgeKind::WindowWall => put(
+            S_SILL,
+            mid - hw,
+            mid + hw,
+            0.0,
+            1.18,
+            WALL_HALF_T,
+            &pal.trim,
+        ),
+        _ => {}
     }
 }
 
@@ -1647,47 +1510,38 @@ fn build_indoor_navgraph(fp: &Floorplan, arch: &mut ArchitectureWorld) {
         }
     }
 
-    // Link adjacent carved cells across Open edges directly, and across Doorways/BlastDoors
-    // through an explicit doorway-midpoint NavNode so AI always centers cleanly on doorways!
-    let mut link_pair = |ax: usize, az: usize, bx: usize, bz: usize, edge: EdgeKind| {
-        let na = cell_node[cell_idx(ax, az)];
-        let nb = cell_node[cell_idx(bx, bz)];
-        if na == u8::MAX || nb == u8::MAX || !edge.is_passable() {
-            return;
-        }
-        if edge.is_door() && arch.nav.nodes.len() < MAX_NAV_NODES {
-            let ca = cell_center_xz(ax, az);
-            let cb = cell_center_xz(bx, bz);
-            let mid = (ca + cb) * 0.5;
-            if let Some(d_nid) =
-                arch.nav
-                    .push_node_pub(Vec3::new(mid.x, BASE_FLOOR_Y + 0.12, mid.y), None, true)
-            {
-                let w = if edge == EdgeKind::BlastDoor {
-                    1.08
-                } else {
-                    1.0
-                };
-                arch.nav.push_edge_pub(na, d_nid, w);
-                arch.nav.push_edge_pub(d_nid, nb, w);
-                return;
-            }
-        }
-        arch.nav.push_edge_pub(na, nb, 1.0);
-    };
-
     for z in 1..(GRID_H - 1) {
         for x in 1..(GRID_W - 1) {
-            if fp.cells[cell_idx(x, z)] == CellKind::Void {
+            let na = cell_node[cell_idx(x, z)];
+            if na == u8::MAX {
                 continue;
             }
-            if x + 1 < GRID_W - 1 && fp.cells[cell_idx(x + 1, z)] != CellKind::Void {
-                let e = fp.v_edges[v_edge_idx(x, z)];
-                link_pair(x, z, x + 1, z, e);
-            }
-            if z + 1 < GRID_H - 1 && fp.cells[cell_idx(x, z + 1)] != CellKind::Void {
-                let e = fp.h_edges[h_edge_idx(x, z)];
-                link_pair(x, z, x, z + 1, e);
+            for d in [1usize, 3usize] {
+                if let Some((nx, nz)) = step_cell(x, z, d) {
+                    let nb = cell_node[cell_idx(nx, nz)];
+                    let edge = fp.edge_between(x, z, nx, nz);
+                    if nb == u8::MAX || !edge.is_passable() {
+                        continue;
+                    }
+                    if edge.is_door() && arch.nav.nodes.len() < MAX_NAV_NODES {
+                        let mid = (cell_center_xz(x, z) + cell_center_xz(nx, nz)) * 0.5;
+                        if let Some(d_nid) = arch.nav.push_node_pub(
+                            Vec3::new(mid.x, BASE_FLOOR_Y + 0.12, mid.y),
+                            None,
+                            true,
+                        ) {
+                            let w = if edge == EdgeKind::BlastDoor {
+                                1.08
+                            } else {
+                                1.0
+                            };
+                            arch.nav.push_edge_pub(na, d_nid, w);
+                            arch.nav.push_edge_pub(d_nid, nb, w);
+                            continue;
+                        }
+                    }
+                    arch.nav.push_edge_pub(na, nb, 1.0);
+                }
             }
         }
     }
