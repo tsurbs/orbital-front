@@ -1,6 +1,6 @@
 //! Exhaustive automated physics stress & regression test suite (PRD 020).
 
-use crate::math::{Quat, Vec2, Vec3};
+use crate::math::{Quat, QuatExt, Vec2, Vec3, Vec3Swizzles};
 use crate::physics::{
     INFANTRY_MAX_SLOPE_COS, Obb, TANK_MAX_SLOPE_COS, TERRAIN_CELL_STEP, TERRAIN_INNER_CELLS,
     TERRAIN_INNER_HALF, cruiser_sphere_contact, hover_tank_obb, move_and_slide_infantry,
@@ -25,7 +25,7 @@ fn find_steep_hill(world: &World, max_cos: f32) -> (Vec3, Vec2, Vec2) {
             let (_, n) = world.terrain.sample(&world.map, x, z);
             if n.y < max_cos - 0.08 {
                 let down = Vec2::new(n.x, n.z).normalize_or_zero();
-                if down.length_sq() < 0.5 {
+                if down.length_squared() < 0.5 {
                     continue;
                 }
                 let uphill = -down;
@@ -804,7 +804,7 @@ fn boosted_starfighter_380ms_deflects_off_hills_towers_asteroids_ships_cruiser_a
         220.0,
     );
     let dive_dir = Vec3::new(0.4, -0.85, 0.33).normalize();
-    let rot = Quat::looking_to(dive_dir, Vec3::UP);
+    let rot = Quat::looking_to(dive_dir, Vec3::Y);
     let mut vel = dive_dir * 380.0;
     let mut deflected = false;
     for _ in 0..20 {
@@ -949,7 +949,7 @@ fn boosted_starfighter_380ms_deflects_off_hills_towers_asteroids_ships_cruiser_a
     }
     let mut hpos = cruiser.local_to_world(Vec3::new(-85.0, -4.0, 22.0));
     let into_hangar = cruiser.rotation.mul_vec3(Vec3::X).normalize();
-    let hrot = Quat::looking_to(into_hangar, Vec3::UP);
+    let hrot = Quat::looking_to(into_hangar, Vec3::Y);
     for _ in 0..75 {
         let mv = move_and_slide_starfighter(
             &mut world,
@@ -1060,7 +1060,7 @@ fn third_person_camera_stays_above_hills_and_outside_walls_and_cruiser_hulls() {
         s.pilot = PilotKind::Player;
         // Position right in front of stern hull looking away so chase camera wants to push into stern!
         s.position = cruiser.local_to_world(Vec3::new(0.0, 0.0, 216.0));
-        s.rotation = Quat::looking_to(cruiser.rotation.mul_vec3(Vec3::Z), Vec3::UP);
+        s.rotation = Quat::looking_to(cruiser.rotation.mul_vec3(Vec3::Z), Vec3::Y);
         s.speed = 60.0;
     }
     sim.world.player_mut().in_ship_id = Some(ship_id);

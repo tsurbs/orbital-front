@@ -1,4 +1,4 @@
-use crate::math::{PI, Quat, TAU, Vec2, Vec3};
+use crate::math::{PI, Quat, QuatExt, TAU, Vec2, Vec3};
 use crate::procgen::builder::{MeshBuilder, palette};
 use crate::types::MeshData;
 

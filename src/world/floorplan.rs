@@ -1350,6 +1350,69 @@ impl Floorplan {
                     }
                 }
             }
+            // If the room still has < 2 exits (only touched 1 carved neighbor), carve a second
+            // corridor from another perimeter Void neighbor to the nearest carved cell outside.
+            if self.count_room_exits(&room) < 2 {
+                let mut launch = None;
+                'find_void: for z in room.z0..(room.z0 + room.h) {
+                    for x in room.x0..(room.x0 + room.w) {
+                        for d in 0..4 {
+                            if let Some((nx, nz)) = self.step_cell(x, z, d)
+                                && nx > 0
+                                && nx < gw - 1
+                                && nz > 0
+                                && nz < gh - 1
+                                && self.cell_at(nx, nz) == CellKind::Void
+                            {
+                                launch = Some((x, z, nx, nz));
+                                break 'find_void;
+                            }
+                        }
+                    }
+                }
+                if let Some((rx, rz, nx, nz)) = launch {
+                    let mut best = None;
+                    let mut best_d = usize::MAX;
+                    for z in 1..(gh - 1) {
+                        for x in 1..(gw - 1) {
+                            if self.cell_at(x, z) != CellKind::Void && self.rid_at(x, z) != room.id
+                            {
+                                let dist = x.abs_diff(nx) + z.abs_diff(nz);
+                                if dist < best_d {
+                                    best_d = dist;
+                                    best = Some((x, z));
+                                }
+                            }
+                        }
+                    }
+                    if let Some((tx, tz)) = best {
+                        self.carve_path((nx, nz), (tx, tz), true);
+                        self.set_edge_auto(rx, rz, nx, nz, EdgeKind::Archway);
+                        for z in 1..(gh - 1) {
+                            for x in 1..(gw - 1) {
+                                if self.cell_at(x, z) != CellKind::Void {
+                                    for d in [1usize, 3] {
+                                        if let Some((ax, az)) = self.step_cell(x, z, d)
+                                            && self.cell_at(ax, az) != CellKind::Void
+                                            && !self.edge_between(x, z, ax, az).is_passable()
+                                            && (self.rid_at(x, z) == 0 || self.rid_at(ax, az) == 0)
+                                        {
+                                            let ek = if self.rid_at(x, z) == 0
+                                                && self.rid_at(ax, az) == 0
+                                            {
+                                                EdgeKind::Open
+                                            } else {
+                                                EdgeKind::Archway
+                                            };
+                                            self.set_edge_auto(x, z, ax, az, ek);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
         }
 
         let (sx, sz) = self.rooms[self.van_hangar_room].center_cell();
@@ -2491,7 +2554,7 @@ fn build_indoor_navgraph(fp: &Floorplan, arch: &mut ArchitectureWorld) {
                     }
                     let npos = arch.nav.nodes[nid as usize].pos;
                     let delta = Vec3::new(npos.x - orig.x, 0.0, npos.z - orig.z);
-                    let d2 = delta.length_sq();
+                    let d2 = delta.length_squared();
                     if d2 < nearest_d2 {
                         nearest_d2 = d2;
                         nearest_nid = nid;

@@ -1761,7 +1761,7 @@ impl MapSpec {
                     let pp = Vec2::new(pad.x, pad.z);
                     for corr in corridors.iter().take(corridor_count) {
                         let ab = corr.b - corr.a;
-                        let len_sq = ab.length_sq().max(1.0);
+                        let len_sq = ab.length_squared().max(1.0);
                         let t = clamp((pp - corr.a).dot(ab) / len_sq, 0.0, 1.0);
                         let d_seg = (pp - (corr.a + ab * t)).length();
                         if d_seg < pad.radius + 32.0 {
@@ -1979,7 +1979,7 @@ impl MapSpec {
         let mut best = f32::INFINITY;
         for c in self.corridors() {
             let ab = c.b - c.a;
-            let len_sq = ab.length_sq().max(1.0);
+            let len_sq = ab.length_squared().max(1.0);
             let t = clamp((p - c.a).dot(ab) / len_sq, 0.0, 1.0);
             let closest = c.a + ab * t;
             best = best.min((p - closest).length());
@@ -2056,7 +2056,7 @@ impl MapSpec {
         );
         for c in self.corridors() {
             let ab = c.b - c.a;
-            let len_sq = ab.length_sq().max(1.0);
+            let len_sq = ab.length_squared().max(1.0);
             let t = clamp((p - c.a).dot(ab) / len_sq, 0.0, 1.0);
             let closest = c.a + ab * t;
             let d = (p - closest).length();

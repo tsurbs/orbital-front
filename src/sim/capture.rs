@@ -1,4 +1,4 @@
-use crate::math::{PI, Quat, Vec2, Vec3, clamp, deg_to_rad};
+use crate::math::{PI, Quat, QuatExt, Vec2, Vec3, clamp, deg_to_rad};
 use crate::types::{
     AltitudeRegime, CaptureShot, Faction, GamePhase, InfantryClass, InputState, KillFeedEntry,
     ScorePopup, TelemetrySnapshot,
@@ -85,7 +85,7 @@ pub fn build_capture_tour(sim: &mut Simulation, aspect: f32) -> Vec<CaptureShot>
             Some(&CameraOverride {
                 eye,
                 target: Vec3::new(tgt_xz.x, cp2.y + 20.0, tgt_xz.y),
-                up: Vec3::UP,
+                up: Vec3::Y,
                 fov_deg: 68.0,
                 reentry_intensity: 0.0,
                 speed_factor: 0.0,
@@ -296,8 +296,8 @@ pub fn build_capture_tour(sim: &mut Simulation, aspect: f32) -> Vec<CaptureShot>
             enemy.health = 154.0;
             enemy.shield = 44.0;
             enemy.velocity =
-                (right * 90.0 + fwd * 45.0 + Vec3::UP * 12.0).normalize_or_zero() * 115.0;
-            enemy.rotation = Quat::looking_to(enemy.velocity.normalize_or_zero(), Vec3::UP);
+                (right * 90.0 + fwd * 45.0 + Vec3::Y * 12.0).normalize_or_zero() * 115.0;
+            enemy.rotation = Quat::looking_to(enemy.velocity.normalize_or_zero(), Vec3::Y);
         }
         {
             let s = &mut sim.world.starfighters[player_ship_idx];
@@ -330,14 +330,14 @@ pub fn build_capture_tour(sim: &mut Simulation, aspect: f32) -> Vec<CaptureShot>
                     throttle: 0.88,
                     boost: 0.86,
                     boosting: false,
-                    vel: fwd * 188.0 + Vec3::UP * 25.0,
+                    vel: fwd * 188.0 + Vec3::Y * 25.0,
                     reentry: 0.0,
                     lock: Some(LockTarget::Starfighter(target_enemy_id)),
                     lock_prog: 0.78,
                     flash: 0.04,
                 },
-                eye: ship_pos - fwd * 22.0 + Vec3::UP * 6.5 - right * 3.0,
-                target: ship_pos + fwd * 120.0 - Vec3::UP * 14.0,
+                eye: ship_pos - fwd * 22.0 + Vec3::Y * 6.5 - right * 3.0,
+                target: ship_pos + fwd * 120.0 - Vec3::Y * 14.0,
                 fov: 68.0,
                 reentry_cam: 0.0,
                 speed_fac: 0.25,
@@ -367,7 +367,7 @@ pub fn build_capture_tour(sim: &mut Simulation, aspect: f32) -> Vec<CaptureShot>
         let rot = Quat::from_euler_yxz(ypb[0], ypb[1], ypb[2]);
         let fwd = rot.forward();
         let right = rot.right();
-        let eye = ship_pos - fwd * 21.0 + Vec3::UP * 5.2;
+        let eye = ship_pos - fwd * 21.0 + Vec3::Y * 5.2;
 
         for cloud in &mut sim.world.clouds {
             if cloud.position.distance(eye) < 135.0 {
@@ -376,10 +376,10 @@ pub fn build_capture_tour(sim: &mut Simulation, aspect: f32) -> Vec<CaptureShot>
         }
         let cc = sim.world.map.biome.def().cloud_color;
         let cloud_spots = [
-            ship_pos + right * 155.0 + fwd * 125.0 - Vec3::UP * 35.0,
-            ship_pos - right * 165.0 + fwd * 145.0 + Vec3::UP * 20.0,
-            ship_pos + right * 105.0 + fwd * 270.0 + Vec3::UP * 55.0,
-            ship_pos - right * 125.0 + fwd * 65.0 - Vec3::UP * 80.0,
+            ship_pos + right * 155.0 + fwd * 125.0 - Vec3::Y * 35.0,
+            ship_pos - right * 165.0 + fwd * 145.0 + Vec3::Y * 20.0,
+            ship_pos + right * 105.0 + fwd * 270.0 + Vec3::Y * 55.0,
+            ship_pos - right * 125.0 + fwd * 65.0 - Vec3::Y * 80.0,
         ];
         for (cloud, &cpos) in sim.world.clouds.iter_mut().zip(cloud_spots.iter()) {
             cloud.position = cpos;
@@ -401,7 +401,7 @@ pub fn build_capture_tour(sim: &mut Simulation, aspect: f32) -> Vec<CaptureShot>
                     throttle: 1.0,
                     boost: 0.62,
                     boosting: true,
-                    vel: fwd * 378.0 + Vec3::UP * 11.0,
+                    vel: fwd * 378.0 + Vec3::Y * 11.0,
                     reentry: 0.0,
                     lock: Some(LockTarget::CruiserSubsystem(1, 0)),
                     lock_prog: 0.35,
@@ -431,12 +431,12 @@ pub fn build_capture_tour(sim: &mut Simulation, aspect: f32) -> Vec<CaptureShot>
         let sov_pos = sim.world.capital_ships[1].position;
         let orb_mid = (res_pos + sov_pos) * 0.5;
         let res_to_sov = (sov_pos - res_pos).normalize_or_zero();
-        let lateral = res_to_sov.cross(Vec3::UP).normalize_or_zero();
+        let lateral = res_to_sov.cross(Vec3::Y).normalize_or_zero();
         let half_span = res_pos.distance(sov_pos) * 0.5;
         let vantage_dist = (half_span * 1.55).max(780.0);
 
-        let ship_pos = orb_mid - lateral * vantage_dist + Vec3::UP * 315.0;
-        let battle_focus = orb_mid - Vec3::UP * 165.0;
+        let ship_pos = orb_mid - lateral * vantage_dist + Vec3::Y * 315.0;
+        let battle_focus = orb_mid - Vec3::Y * 165.0;
         let [yaw, pitch] = aim_yp(ship_pos, battle_focus);
         let bank = -0.18;
         let rot = Quat::from_euler_yxz(yaw, pitch, bank);
@@ -445,7 +445,7 @@ pub fn build_capture_tour(sim: &mut Simulation, aspect: f32) -> Vec<CaptureShot>
 
         // Keep foreground orbital asteroids clear of the Shot 5 camera sightline to the cruiser duel
         let view_vec = battle_focus - ship_pos;
-        let view_len_sq = view_vec.length_sq().max(1.0);
+        let view_len_sq = view_vec.length_squared().max(1.0);
         for rock in &mut sim.world.asteroids {
             let t = clamp(
                 (rock.position - ship_pos).dot(view_vec) / view_len_sq,
@@ -455,7 +455,7 @@ pub fn build_capture_tour(sim: &mut Simulation, aspect: f32) -> Vec<CaptureShot>
             let closest = ship_pos + view_vec * t;
             let delta = rock.position - closest;
             if delta.length() < 260.0 {
-                let push = if delta.length_sq() > 1.0 {
+                let push = if delta.length_squared() > 1.0 {
                     delta.normalize_or_zero()
                 } else {
                     right
@@ -469,7 +469,7 @@ pub fn build_capture_tour(sim: &mut Simulation, aspect: f32) -> Vec<CaptureShot>
             let is_van = k % 2 == 0;
             let off_y = ((k % 4) as f32 - 1.5) * 28.0 + if is_van { 18.0 } else { -12.0 };
             let off_lat = ((k % 3) as f32 - 1.0) * 52.0;
-            let bolt_pos = res_pos.lerp(sov_pos, t) + Vec3::UP * off_y + lateral * off_lat;
+            let bolt_pos = res_pos.lerp(sov_pos, t) + Vec3::Y * off_y + lateral * off_lat;
             let dir = if is_van {
                 res_to_sov + Vec3::new(0.0, 0.03, 0.0)
             } else {
@@ -516,19 +516,19 @@ pub fn build_capture_tour(sim: &mut Simulation, aspect: f32) -> Vec<CaptureShot>
 
         let orbital_dogs: [(Vec3, Vec3); 4] = [
             (
-                orb_mid - lateral * 210.0 + res_to_sov * 45.0 + Vec3::UP * 85.0,
+                orb_mid - lateral * 210.0 + res_to_sov * 45.0 + Vec3::Y * 85.0,
                 res_to_sov + lateral * 0.4,
             ),
             (
-                orb_mid - lateral * 95.0 - res_to_sov * 30.0 + Vec3::UP * 25.0,
-                res_to_sov - Vec3::UP * 0.15,
+                orb_mid - lateral * 95.0 - res_to_sov * 30.0 + Vec3::Y * 25.0,
+                res_to_sov - Vec3::Y * 0.15,
             ),
             (
-                orb_mid + lateral * 120.0 + res_to_sov * 90.0 + Vec3::UP * 65.0,
+                orb_mid + lateral * 120.0 + res_to_sov * 90.0 + Vec3::Y * 65.0,
                 -res_to_sov - lateral * 0.3,
             ),
             (
-                orb_mid - lateral * 310.0 - res_to_sov * 110.0 + Vec3::UP * 125.0,
+                orb_mid - lateral * 310.0 - res_to_sov * 110.0 + Vec3::Y * 125.0,
                 res_to_sov + lateral * 0.5,
             ),
         ];
@@ -544,7 +544,7 @@ pub fn build_capture_tour(sim: &mut Simulation, aspect: f32) -> Vec<CaptureShot>
                 (p, d, 165.0)
             } else if !staged_flanker && f.faction == Faction::Dominion {
                 staged_flanker = true;
-                let fp = ship_pos + right * 360.0 - fwd * 140.0 + Vec3::UP * 45.0;
+                let fp = ship_pos + right * 360.0 - fwd * 140.0 + Vec3::Y * 45.0;
                 (fp, ship_pos - fp, 180.0)
             } else {
                 continue;
@@ -552,7 +552,7 @@ pub fn build_capture_tour(sim: &mut Simulation, aspect: f32) -> Vec<CaptureShot>
             let dir = dir.normalize_or_zero();
             f.alive = true;
             f.position = dpos;
-            f.rotation = Quat::looking_to(dir, Vec3::UP);
+            f.rotation = Quat::looking_to(dir, Vec3::Y);
             f.velocity = dir * spd;
             f.speed = spd;
         }
@@ -577,7 +577,7 @@ pub fn build_capture_tour(sim: &mut Simulation, aspect: f32) -> Vec<CaptureShot>
                     lock_prog: 0.92,
                     flash: 0.0,
                 },
-                eye: ship_pos - fwd * 25.0 + Vec3::UP * 7.5 + right * 4.0,
+                eye: ship_pos - fwd * 25.0 + Vec3::Y * 7.5 + right * 4.0,
                 target: battle_focus,
                 fov: 68.0,
                 reentry_cam: 0.0,
@@ -602,7 +602,7 @@ pub fn build_capture_tour(sim: &mut Simulation, aspect: f32) -> Vec<CaptureShot>
         let fwd = rot.forward();
 
         let dive_vec = dive_target - ship_pos;
-        let dive_len_sq = dive_vec.length_sq().max(1.0);
+        let dive_len_sq = dive_vec.length_squared().max(1.0);
         for cloud in &mut sim.world.clouds {
             let t = clamp(
                 (cloud.position - ship_pos).dot(dive_vec) / dive_len_sq,
@@ -674,7 +674,7 @@ pub fn build_capture_tour(sim: &mut Simulation, aspect: f32) -> Vec<CaptureShot>
         let st_xz = cp2_off(&sim.world.map, -110.0, -185.0);
         let st_y = 155.0f32.max(sim.world.map.terrain_height(st_xz.x, st_xz.y) + 92.0);
         let ship_pos = Vec3::new(st_xz.x, st_y, st_xz.y);
-        let strafe_target = cp2 + Vec3::UP * 4.0;
+        let strafe_target = cp2 + Vec3::Y * 4.0;
         let [yaw, pitch] = aim_yp(ship_pos, strafe_target);
         let bank = -0.28;
         let fwd = Quat::from_euler_yxz(yaw, pitch, bank).forward();
@@ -700,7 +700,7 @@ pub fn build_capture_tour(sim: &mut Simulation, aspect: f32) -> Vec<CaptureShot>
                     lock_prog: 0.64,
                     flash: 0.0,
                 },
-                eye: ship_pos - fwd * 21.0 + Vec3::UP * 5.8,
+                eye: ship_pos - fwd * 21.0 + Vec3::Y * 5.8,
                 target: strafe_target,
                 fov: 66.0,
                 reentry_cam: 0.0,
@@ -834,7 +834,7 @@ fn stage_flight_shot(
     let ov = CameraOverride {
         eye: cfg.eye,
         target: cfg.target,
-        up: Vec3::UP,
+        up: Vec3::Y,
         fov_deg: cfg.fov,
         reentry_intensity: cfg.reentry_cam,
         speed_factor: cfg.speed_fac,
@@ -972,7 +972,7 @@ fn build_indoor_capture_tour(sim: &mut Simulation, aspect: f32) -> Vec<CaptureSh
     let mut cam = CameraOverride {
         eye: hero_pos + Vec3::new(-7.5, 5.4, -7.2),
         target: hero_pos + Vec3::new(2.0, 2.2, 2.0),
-        up: Vec3::UP,
+        up: Vec3::Y,
         fov_deg: 72.0,
         reentry_intensity: 0.0,
         speed_factor: 0.0,

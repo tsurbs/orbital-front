@@ -218,8 +218,8 @@ impl GamepadState {
         self.stick_nav_dir = next_nav;
 
         cur != 0
-            || self.move_stick.length_sq() > 1e-6
-            || self.look_stick.length_sq() > 1e-6
+            || self.move_stick.length_squared() > 1e-6
+            || self.look_stick.length_squared() > 1e-6
             || self.lt > 0.10
             || self.rt > 0.10
     }

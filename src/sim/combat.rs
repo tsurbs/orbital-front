@@ -101,7 +101,7 @@ impl MatchState<'_> {
 
     pub fn push_damage_direction(&mut self, from_world_dir: Vec3) {
         let mut xz = Vec2::new(from_world_dir.x, from_world_dir.z);
-        if xz.length_sq() < 1e-6 {
+        if xz.length_squared() < 1e-6 {
             xz = Vec2::new(0.0, -1.0);
         } else {
             xz = xz.normalize_or_zero();
@@ -318,10 +318,10 @@ pub fn step_projectiles_and_explosions(dt: f32, world: &mut World, state: &mut M
             if next_pos.y <= ground_y {
                 let hit_pos = Vec3::new(next_pos.x, ground_y + 0.35, next_pos.z);
                 let solid_earlier = solid_hit.is_some_and(|(hp, _)| {
-                    hp.distance_sq(prev_pos) + 1e-3 < hit_pos.distance_sq(prev_pos)
+                    hp.distance_squared(prev_pos) + 1e-3 < hit_pos.distance_squared(prev_pos)
                 });
                 if !solid_earlier {
-                    if try_bounce_weapon_shot(&mut proj, hit_pos, Vec3::UP, &mut world.explosions) {
+                    if try_bounce_weapon_shot(&mut proj, hit_pos, Vec3::Y, &mut world.explosions) {
                         survivors.push(proj);
                         continue;
                     }
@@ -631,7 +631,7 @@ pub fn step_projectiles_and_explosions(dt: f32, world: &mut World, state: &mut M
                 let headshot =
                     proj.can_headshot() && segment_sphere_hit(prev_pos, seg_end, head, 0.36);
                 if headshot || segment_sphere_hit(prev_pos, seg_end, chest, hit_r) {
-                    let d2 = prev_pos.distance_sq(if headshot { head } else { chest });
+                    let d2 = prev_pos.distance_squared(if headshot { head } else { chest });
                     if hit_n < hits.len() {
                         hits[hit_n] = (ti, d2, headshot);
                         hit_n += 1;
@@ -1445,14 +1445,14 @@ pub fn step_conquest(
 #[inline(never)]
 pub fn segment_sphere_hit(a: Vec3, b: Vec3, center: Vec3, radius: f32) -> bool {
     let ab = b - a;
-    let len_sq = ab.length_sq();
+    let len_sq = ab.length_squared();
     let closest = if len_sq > 1e-8 {
         let t = clamp((center - a).dot(ab) / len_sq, 0.0, 1.0);
         a + ab * t
     } else {
         a
     };
-    closest.distance_sq(center) <= radius * radius
+    closest.distance_squared(center) <= radius * radius
 }
 
 #[cfg(test)]

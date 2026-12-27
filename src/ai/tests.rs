@@ -2,7 +2,7 @@
 //! Starfighter lookahead, and multi-seed anti-wall-pinning stress tests (PRD 022).
 
 use super::*;
-use crate::math::{Vec2, Vec3};
+use crate::math::{QuatExt, Vec2, Vec3, Vec3Swizzles};
 use crate::physics::{INFANTRY_MAX_SLOPE_COS, overlaps_any_solid_capsule, probe_ground_obstacle};
 use crate::sim::Simulation;
 use crate::types::{Faction, GamePhase, InputState, MeshId};
@@ -266,78 +266,87 @@ fn trooper_navigates_around_and_through_rotated_interior_building() {
 
 #[test]
 fn trooper_combat_strafing_beside_wall_flips_instead_of_grinding() {
-    let mut world = World::new(42);
-    let b = world
-        .arch
-        .buildings
-        .iter()
-        .find(|b| b.is_roofed)
-        .expect("roofed building")
-        .clone();
-    let b_center = (b.world_aabb.min + b.world_aabb.max) * 0.5;
-    let half_r = ((b.world_aabb.max.x - b.world_aabb.min.x) * 0.5)
-        .max((b.world_aabb.max.z - b.world_aabb.min.z) * 0.5);
-
-    // Find a spot 1.4m outside the building wall with an enemy visible parallel to the wall
+    let mut world = World::from_map(crate::terrain_math::MapSpec::generate(
+        42,
+        crate::terrain_math::MapOverrides {
+            biome: Some(crate::terrain_math::BiomeId::RedCanyon),
+            archetype: Some(crate::terrain_math::MapArchetype::CanyonCitadel),
+            ..crate::terrain_math::MapOverrides::default()
+        },
+    ));
+    // Find a spot beside a roofed building wall where diagonal combat strafe hits the wall
     let mut setup: Option<(Vec3, Vec3, f32)> = None;
-    for k in 0..16 {
-        let a = (k as f32) * (TAU / 16.0);
-        let out_dir = Vec3::new(a.cos(), 0.0, a.sin());
-        // Walk outward from building edge until clear, then place trooper right beside the wall
-        let mut edge_dist = half_r;
-        let mut found_pos = None;
-        while edge_dist < half_r + 8.0 {
-            let cx = b_center.x + out_dir.x * edge_dist;
-            let cz = b_center.z + out_dir.z * edge_dist;
-            let p = Vec3::new(cx, world.ground_support_y(cx, cz), cz);
-            if !overlaps_any_solid_capsule(&world, p, 1.85, 0.9, None, None) {
-                // Confirm the wall is immediately behind (-out_dir) within 2.0m
-                let feel = p + Vec3::new(0.0, 0.72, 0.0);
-                if probe_ground_obstacle(
-                    &world,
-                    feel,
-                    -out_dir,
-                    2.2,
-                    0.58,
-                    INFANTRY_MAX_SLOPE_COS,
-                    None,
-                )
-                .is_some()
-                    && probe_ground_obstacle(
+    'buildings: for b in world.arch.buildings.iter().filter(|b| b.is_roofed).cloned() {
+        let b_center = (b.world_aabb.min + b.world_aabb.max) * 0.5;
+        let half_r = ((b.world_aabb.max.x - b.world_aabb.min.x) * 0.5)
+            .max((b.world_aabb.max.z - b.world_aabb.min.z) * 0.5);
+        for k in 0..16 {
+            let a = (k as f32) * (TAU / 16.0);
+            let out_dir = Vec3::new(a.cos(), 0.0, a.sin());
+            let to_enemy = Vec3::new(out_dir.z, 0.0, -out_dir.x);
+            let diag_into_wall = (to_enemy * 0.65 - out_dir * 0.75).normalize_or_zero();
+            let mut edge_dist = half_r;
+            let mut found_pos = None;
+            while edge_dist < half_r + 8.0 {
+                let cx = b_center.x + out_dir.x * edge_dist;
+                let cz = b_center.z + out_dir.z * edge_dist;
+                let p = Vec3::new(cx, world.ground_support_y(cx, cz), cz);
+                if !overlaps_any_solid_capsule(&world, p, 1.85, 0.9, None, None) {
+                    let feel = p + Vec3::new(0.0, 0.72, 0.0);
+                    if probe_ground_obstacle(
                         &world,
                         feel,
-                        out_dir,
-                        6.0,
+                        -out_dir,
+                        2.2,
                         0.58,
                         INFANTRY_MAX_SLOPE_COS,
                         None,
                     )
-                    .is_none()
-                {
-                    found_pos = Some(p);
-                    break;
+                    .is_some()
+                        && probe_ground_obstacle(
+                            &world,
+                            feel,
+                            diag_into_wall,
+                            2.5,
+                            0.58,
+                            INFANTRY_MAX_SLOPE_COS,
+                            None,
+                        )
+                        .is_some()
+                        && probe_ground_obstacle(
+                            &world,
+                            feel,
+                            out_dir,
+                            6.0,
+                            0.58,
+                            INFANTRY_MAX_SLOPE_COS,
+                            None,
+                        )
+                        .is_none()
+                    {
+                        found_pos = Some(p);
+                        break;
+                    }
                 }
+                edge_dist += 0.5;
             }
-            edge_dist += 0.5;
-        }
-        let Some(t_pos) = found_pos else {
-            continue;
-        };
-        // Place enemy 34m away along wall tangent so strafe_right = -out_dir (STRAIGHT INTO WALL!)
-        let to_enemy = Vec3::new(out_dir.z, 0.0, -out_dir.x);
-        // Check: strafe_right = (-to_enemy.z, 0, to_enemy.x) = (out_dir.x, 0, out_dir.z) = +out_dir,
-        // so strafe_sign = -1.0 drives straight into -out_dir (the wall)!
-        let ex = t_pos.x + to_enemy.x * 34.0;
-        let ez = t_pos.z + to_enemy.z * 34.0;
-        let e_pos = Vec3::new(ex, world.ground_support_y(ex, ez), ez);
-        if !overlaps_any_solid_capsule(&world, e_pos, 1.85, 1.0, None, None)
-            && world.has_line_of_sight(
-                t_pos + Vec3::new(0.0, 1.55, 0.0),
-                e_pos + Vec3::new(0.0, 1.25, 0.0),
-            )
-        {
-            setup = Some((t_pos, e_pos, -1.0));
-            break;
+            let Some(t_pos) = found_pos else {
+                continue;
+            };
+            // Place enemy 34m away along wall tangent so strafe_right = +out_dir,
+            // and strafe_sign = -1.0 drives straight into -out_dir (the wall)!
+            let ex = t_pos.x + to_enemy.x * 34.0;
+            let ez = t_pos.z + to_enemy.z * 34.0;
+            let e_pos = Vec3::new(ex, world.ground_support_y(ex, ez), ez);
+            if !overlaps_any_solid_capsule(&world, e_pos, 1.85, 1.0, None, None)
+                && world.has_line_of_sight(
+                    t_pos + Vec3::new(0.0, 1.55, 0.0),
+                    e_pos + Vec3::new(0.0, 1.25, 0.0),
+                )
+            {
+                setup = Some((t_pos, e_pos, -1.0));
+                break 'buildings;
+            }
         }
     }
     let (t_pos, e_pos, bad_sign) = setup.expect("expected valid combat-beside-wall setup");
@@ -345,10 +354,12 @@ fn trooper_combat_strafing_beside_wall_flips_instead_of_grinding() {
     isolate_world(&mut world, Some(1), None);
     {
         let t = &mut world.troopers[1];
+        let to_e = (e_pos - t_pos).normalize_or_zero();
         t.faction = Faction::Vanguard;
         t.class = InfantryClass::Trooper;
         t.position = t_pos;
         t.stuck_anchor = t_pos;
+        t.yaw = (-to_e.x).atan2(-to_e.z);
         t.strafe_sign = bad_sign; // initially points straight into wall!
         t.decision_timer = 99.0;
         t.fire_cooldown = 99.0; // focus purely on combat strafing movement
@@ -358,6 +369,10 @@ fn trooper_combat_strafing_beside_wall_flips_instead_of_grinding() {
         let e = &mut world.troopers[15];
         e.alive = true;
         e.faction = Faction::Dominion;
+        e.apply_class(InfantryClass::Trooper);
+        e.in_ship_id = None;
+        e.in_tank_id = None;
+        e.cloak_timer = 0.0;
         e.position = e_pos;
         e.stuck_anchor = e_pos;
         e.decision_timer = 99.0;
@@ -391,14 +406,25 @@ fn trooper_combat_strafing_beside_wall_flips_instead_of_grinding() {
 
 #[test]
 fn trooper_steers_around_steep_cliff_without_pinning() {
-    let mut world = World::new(42);
+    let mut world = World::from_map(crate::terrain_math::MapSpec::generate(
+        42,
+        crate::terrain_math::MapOverrides {
+            biome: Some(crate::terrain_math::BiomeId::RedCanyon),
+            archetype: Some(crate::terrain_math::MapArchetype::CanyonCitadel),
+            ..crate::terrain_math::MapOverrides::default()
+        },
+    ));
     world.arch.nav.nodes.clear();
     world.arch.nav.next_hop.clear();
 
     // Find a walkable foot right in front of an unwalkable steep cliff (> 46 deg)
+    let min_y = world
+        .map
+        .liquid_level
+        .map_or(f32::NEG_INFINITY, |ly| ly + 3.0);
     let mut site: Option<(Vec3, Vec3)> = None;
-    'search: for ix in -36..=36 {
-        for iz in -36..=36 {
+    'search: for ix in -14..=14 {
+        for iz in -14..=14 {
             let x = (ix as f32) * 26.0;
             let z = (iz as f32) * 26.0;
             let (_, n) = world.terrain.sample(&world.map, x, z);
@@ -406,17 +432,26 @@ fn trooper_steers_around_steep_cliff_without_pinning() {
                 continue;
             }
             let down = Vec3::new(n.x, 0.0, n.z).normalize_or_zero();
-            if down.length_sq() < 0.5 {
+            if down.length_squared() < 0.5 {
                 continue;
             }
             let sx = x + down.x * 10.0;
             let sz = z + down.z * 10.0;
             let (sy, sn) = world.terrain.sample(&world.map, sx, sz);
-            if sn.y < INFANTRY_MAX_SLOPE_COS + 0.08 {
+            if sy < min_y || sn.y < INFANTRY_MAX_SLOPE_COS + 0.08 {
                 continue;
             }
             let start = Vec3::new(sx, world.ground_support_y(sx, sz).max(sy), sz);
             if overlaps_any_solid_capsule(&world, start, 1.85, 1.0, None, None) {
+                continue;
+            }
+            let feel = start + Vec3::new(0.0, 0.72, 0.0);
+            let tang = Vec3::new(-down.z, 0.0, down.x);
+            let open_contour = [tang, -tang].iter().any(|&dir| {
+                probe_ground_obstacle(&world, feel, dir, 14.0, 0.58, INFANTRY_MAX_SLOPE_COS, None)
+                    .is_none()
+            });
+            if !open_contour {
                 continue;
             }
             let goal = Vec3::new(x - down.x * 24.0, sy, z - down.z * 24.0);
@@ -625,7 +660,7 @@ fn starfighter_low_altitude_terrain_and_asteroid_lookahead_works() {
         let f = &mut world.starfighters[f_low];
         f.alive = true;
         f.position = Vec3::new(0.0, ground_y + 52.0, 0.0);
-        f.rotation = Quat::looking_to(Vec3::new(0.0, -0.35, -1.0).normalize_or_zero(), Vec3::UP);
+        f.rotation = Quat::looking_to(Vec3::new(0.0, -0.35, -1.0).normalize_or_zero(), Vec3::Y);
         f.speed = 140.0;
         f.velocity = f.rotation.forward() * f.speed;
         f.ai_role = FighterAiRole::GroundStrafe;
@@ -637,7 +672,7 @@ fn starfighter_low_altitude_terrain_and_asteroid_lookahead_works() {
         let f = &mut world.starfighters[f_orb];
         f.alive = true;
         f.position = rock.position + Vec3::new(0.0, 0.0, rock.radius + 95.0);
-        f.rotation = Quat::looking_to(Vec3::NEG_Z, Vec3::UP);
+        f.rotation = Quat::looking_to(Vec3::NEG_Z, Vec3::Y);
         f.speed = 155.0;
         f.velocity = f.rotation.forward() * f.speed;
         f.ai_role = FighterAiRole::OrbitalDogfight;

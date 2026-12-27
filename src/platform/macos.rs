@@ -343,7 +343,7 @@ impl PlatformWindow {
                         );
                         input.mouse_delta.x += delta.x;
                         input.mouse_delta.y += delta.y;
-                        if delta.length_sq() > 4.0 {
+                        if delta.length_squared() > 4.0 {
                             input.using_gamepad = false;
                         }
                         self.update_mouse_pos(&event, input);

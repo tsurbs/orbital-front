@@ -1,7 +1,7 @@
 //! Dynamic planetary weather simulation, lightning/thunder timing, and indoor-aware 3D
 //! camera-relative precipitation particle emission (PRD 019).
 
-use crate::math::{Mat4, Quat, TAU, Vec2, Vec3, clamp, smoothstep};
+use crate::math::{Mat4, Quat, QuatExt, TAU, Vec2, Vec3, clamp, smoothstep};
 use crate::terrain_math::{MapSpec, WeatherKind};
 use crate::types::{MeshId, PointLight, RenderInstance};
 
@@ -294,7 +294,7 @@ impl WeatherState {
             );
 
             // Keep immediate camera lens clear and strictly exclude particles under indoor roofs!
-            if pos.distance_sq(eye) < 12.25 || arch.ceiling_limit_y(pos, 0.18).is_some() {
+            if pos.distance_squared(eye) < 12.25 || arch.ceiling_limit_y(pos, 0.18).is_some() {
                 continue;
             }
 
@@ -436,11 +436,7 @@ mod tests {
             "blizzard must emit snowflakes outside doorway"
         );
         for inst in &trans {
-            let p = Vec3::new(
-                inst.model.cols[3][0],
-                inst.model.cols[3][1],
-                inst.model.cols[3][2],
-            );
+            let p = inst.model.w_axis.truncate();
             assert!(
                 arch.ceiling_limit_y(p, 0.18).is_none(),
                 "precipitation particle must never spawn beneath a roof at {p:?}"

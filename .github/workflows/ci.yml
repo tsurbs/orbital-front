@@ -44,7 +44,7 @@ jobs:
       - name: Build release binary
         run: cargo build --release
 
-      - name: Report release binary size
+      - name: Report release binary size and verify zero flt2dec symbols
         run: |
           BIN="target/release/orbital-front"
           SIZE=$(stat -f%z "$BIN")

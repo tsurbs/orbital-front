@@ -4,7 +4,7 @@ pub mod floorplan;
 pub mod foliage;
 pub mod weather;
 
-use crate::math::{Aabb, PI, Quat, Rng, TAU, Vec2, Vec3, clamp};
+use crate::math::{Aabb, PI, Quat, QuatExt, Rng, TAU, Vec2, Vec3, clamp};
 use crate::physics::{self, TerrainCollider};
 use crate::terrain_math::{AsteroidPattern, MapOverrides, MapSpec};
 use crate::types::{Faction, InfantryClass, MeshId, RenderInstance};
@@ -193,7 +193,7 @@ impl World {
         };
         let p_to_c = Vec3::new(cp_mid.x - player_spawn.x, 0.0, cp_mid.z - player_spawn.z)
             .normalize_or_zero();
-        let player_yaw = if p_to_c.length_sq() > 1e-4 {
+        let player_yaw = if p_to_c.length_squared() > 1e-4 {
             (-p_to_c.x).atan2(-p_to_c.z)
         } else {
             van_yaw
@@ -256,13 +256,13 @@ impl World {
                 let tgt_pos = self.command_posts[target_cp].position;
                 let pref =
                     Vec3::new(tgt_pos.x - sp_pos.x, 0.0, tgt_pos.z - sp_pos.z).normalize_or_zero();
-                let pref = if pref.length_sq() > 1e-4 {
+                let pref = if pref.length_squared() > 1e-4 {
                     pref
                 } else {
                     fwd_dir
                 };
                 let pos = self.initial_cp_spawn_point(spawn_cp, pref, i);
-                let face_yaw = if pref.length_sq() > 1e-4 {
+                let face_yaw = if pref.length_squared() > 1e-4 {
                     (-pref.x).atan2(-pref.z)
                 } else {
                     yaw
@@ -307,7 +307,7 @@ impl World {
             let faction = self.command_posts[owner_cp].owner;
             let to_center =
                 Vec3::new(cp_mid.x - pad_pos.x, 0.0, cp_mid.z - pad_pos.z).normalize_or_zero();
-            let rot = Quat::looking_to(to_center, Vec3::UP);
+            let rot = Quat::looking_to(to_center, Vec3::Y);
             let ship_pos = pad_pos + Vec3::new(0.0, 2.4, 0.0);
             let id = self.alloc_id();
             self.starfighters.push(Starfighter::new_parked(
@@ -325,7 +325,7 @@ impl World {
             let Some(bay) = self.arch.hangar_bays[bay_idx] else {
                 continue;
             };
-            let rot = Quat::looking_to(bay.launch_dir, Vec3::UP);
+            let rot = Quat::looking_to(bay.launch_dir, Vec3::Y);
             let id = self.alloc_id();
             let mut ship =
                 Starfighter::new_parked(id, bay.faction, bay.ship_spawn, rot, None, None);
@@ -339,7 +339,7 @@ impl World {
             let faction = self.capital_ships[ship_idx].faction;
             let pos = self.capital_ships[ship_idx].hangar_center_world();
             let exit_dir = self.capital_ships[ship_idx].rotation.right();
-            let rot = Quat::looking_to(exit_dir, Vec3::UP);
+            let rot = Quat::looking_to(exit_dir, Vec3::Y);
             let id = self.alloc_id();
             self.starfighters.push(Starfighter::new_parked(
                 id,
@@ -540,7 +540,7 @@ impl World {
         };
         let is_indoor = self.arch.is_indoor_base;
         let pref_xz = Vec2::new(preferred_dir.x, preferred_dir.z).normalize_or_zero();
-        let base_angle = if pref_xz.length_sq() > 1e-4 {
+        let base_angle = if pref_xz.length_squared() > 1e-4 {
             pref_xz.y.atan2(pref_xz.x)
         } else {
             0.0
@@ -581,7 +581,7 @@ impl World {
                         .hangar_bays
                         .iter()
                         .flatten()
-                        .any(|b| b.ship_spawn.distance_sq(cand) < 56.25)
+                        .any(|b| b.ship_spawn.distance_squared(cand) < 56.25)
                 {
                     continue;
                 }
@@ -654,7 +654,7 @@ impl World {
             if i == cp_idx || other.owner == faction {
                 continue;
             }
-            let d2 = other.position.distance_sq(cp.position);
+            let d2 = other.position.distance_squared(cp.position);
             if best_focus.is_none_or(|(_, bd)| d2 < bd) {
                 best_focus = Some((other.position, d2));
             }
@@ -694,7 +694,7 @@ impl World {
             return Vec3::ZERO;
         };
         let pref_xz = Vec2::new(preferred_dir.x, preferred_dir.z).normalize_or_zero();
-        let base_angle = if pref_xz.length_sq() > 1e-4 {
+        let base_angle = if pref_xz.length_squared() > 1e-4 {
             pref_xz.y.atan2(pref_xz.x)
         } else {
             rng_seed_angle
@@ -739,7 +739,7 @@ impl World {
                     && self
                         .starfighters
                         .iter()
-                        .any(|s| s.alive && s.position.distance_sq(cand) < 64.0)
+                        .any(|s| s.alive && s.position.distance_squared(cand) < 64.0)
                 {
                     continue;
                 }

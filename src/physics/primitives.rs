@@ -137,7 +137,7 @@ pub fn local_sphere_box_contact(p: Vec3, radius: f32, bmin: Vec3, bmax: Vec3) ->
     let cy = clamp(p.y, bmin.y, bmax.y);
     let cz = clamp(p.z, bmin.z, bmax.z);
     let d = Vec3::new(p.x - cx, p.y - cy, p.z - cz);
-    let d2 = d.length_sq();
+    let d2 = d.length_squared();
     if d2 >= radius * radius {
         return None;
     }
@@ -183,7 +183,7 @@ pub fn local_segment_box_contact(
     bmax: Vec3,
 ) -> Option<Contact> {
     let d = b - a;
-    if d.length_sq() < 1e-8 {
+    if d.length_squared() < 1e-8 {
         return local_sphere_box_contact(a, r, bmin, bmax);
     }
 
@@ -218,7 +218,7 @@ pub fn local_segment_box_contact(
             clamp(p.y, bmin.y, bmax.y),
             clamp(p.z, bmin.z, bmax.z),
         );
-        let dist2 = (p - q).length_sq();
+        let dist2 = (p - q).length_squared();
         if dist2 < best_d2 {
             best_d2 = dist2;
             best_t = t;
@@ -233,7 +233,7 @@ pub fn local_segment_box_contact(
         clamp(p_best.z, bmin.z, bmax.z),
     );
     let diff = p_best - q_best;
-    let d2 = diff.length_sq();
+    let d2 = diff.length_squared();
     if d2 >= r * r {
         return None;
     }
@@ -278,7 +278,7 @@ pub fn local_segment_box_contact(
 pub fn sphere_sphere_contact(a_pos: Vec3, a_r: f32, b_pos: Vec3, b_r: f32) -> Option<Contact> {
     let d = a_pos - b_pos;
     let sum_r = a_r + b_r;
-    let d2 = d.length_sq();
+    let d2 = d.length_squared();
     if d2 >= sum_r * sum_r {
         return None;
     }
@@ -307,10 +307,10 @@ pub fn ray_sphere(
 ) -> Option<(f32, Vec3)> {
     let oc = origin - center;
     let b = oc.dot(dir);
-    let c = oc.length_sq() - radius * radius;
+    let c = oc.length_squared() - radius * radius;
     if c <= 0.0 {
         let n = oc.normalize_or_zero();
-        return Some((0.0, if n.length_sq() > 0.5 { n } else { -dir }));
+        return Some((0.0, if n.length_squared() > 0.5 { n } else { -dir }));
     }
     if b > 0.0 {
         return None;

@@ -1,7 +1,7 @@
 //! Single-level procedural indoor architecture, local-frame OBB colliders, swept raycasts,
 //! interior lighting, and precomputed portal `NavGraph` routing (PRD 018).
 
-use crate::math::{Aabb, PI, Quat, Rng, Vec2, Vec3, clamp};
+use crate::math::{Aabb, PI, Quat, Rng, Vec2, Vec3, Vec3Swizzles, clamp};
 use crate::terrain_math::{BiomeId, BuildingDensity, MAX_CPS, MapArchetype, MapSize, MapSpec};
 use crate::types::{Faction, FloorplanRect, MeshId, PointLight, RenderInstance};
 
@@ -1004,7 +1004,7 @@ impl ArchitectureWorld {
             return false;
         }
         let d_xz = Vec2::new(dir.x, dir.z).normalize_or_zero();
-        if d_xz.length_sq() < 0.25 {
+        if d_xz.length_squared() < 0.25 {
             return false;
         }
         for door in &self.blast_doors {
@@ -1303,7 +1303,7 @@ fn site_valid(
         // Preserve >= 22 m unobstructed main hover-tank thoroughfare & clear flank corridor centerlines
         for (ci, c) in map.corridors().iter().enumerate() {
             let ab = c.b - c.a;
-            let len_sq = ab.length_sq().max(1.0);
+            let len_sq = ab.length_squared().max(1.0);
             let p = Vec2::new(x, z);
             let t = clamp((p - c.a).dot(ab) / len_sq, 0.0, 1.0);
             let d = (p - (c.a + ab * t)).length();
@@ -1397,7 +1397,7 @@ fn site_valid_extra(
     // Preserve >= 24 m central main-corridor hover-tank thoroughfare & clear flank corridor centerlines
     for (ci, c) in map.corridors().iter().enumerate() {
         let ab = c.b - c.a;
-        let len_sq = ab.length_sq().max(1.0);
+        let len_sq = ab.length_squared().max(1.0);
         let t = clamp((p - c.a).dot(ab) / len_sq, 0.0, 1.0);
         let min_clear = if ci < 2 { 13.0 } else { 8.5 };
         if (p - (c.a + ab * t)).length() < min_clear + hx.min(hz) {
@@ -1410,7 +1410,7 @@ fn site_valid_extra(
             let a = lane[k];
             let b = lane[(k + 1) % lane.len()];
             let ab = b - a;
-            let len_sq = ab.length_sq().max(1.0);
+            let len_sq = ab.length_squared().max(1.0);
             let t = clamp((p - a).dot(ab) / len_sq, 0.0, 1.0);
             if (p - (a + ab * t)).length() < 8.5 + r_bound {
                 return None;
@@ -2697,9 +2697,7 @@ mod tests {
                 arch.lights.len()
             );
             assert!(
-                arch.visuals
-                    .iter()
-                    .all(|v| v.model.cols[0].iter().all(|x| x.is_finite())),
+                arch.visuals.iter().all(|v| v.model.is_finite()),
                 "seed {seed} emitted non-finite visual matrix"
             );
 
@@ -2827,11 +2825,7 @@ mod tests {
 
                     assert!(!arch.is_indoor_base);
                     assert!(arch.visuals.len() <= MAX_ARCH_VISUALS);
-                    assert!(
-                        arch.visuals
-                            .iter()
-                            .all(|v| v.model.cols[0].iter().all(|x| x.is_finite()))
-                    );
+                    assert!(arch.visuals.iter().all(|v| v.model.is_finite()));
 
                     // 1. Starfighter landing pads strictly clear
                     for pad in &map.landing_pads {
