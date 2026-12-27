@@ -134,6 +134,7 @@ pub enum GamePhase {
     #[default]
     Title,
     Playing,
+    Paused,
     Respawn,
     Victory,
     Defeat,
@@ -748,10 +749,11 @@ pub enum Key {
     BracketLeft = 32,
     BracketRight = 33,
     T = 34,
+    P = 35,
 }
 
 impl Key {
-    pub const COUNT: usize = 35;
+    pub const COUNT: usize = 36;
 
     #[inline]
     pub const fn index(self) -> usize {
@@ -998,7 +1000,7 @@ mod tests {
     #[test]
     fn input_state_trackpad_helpers_scroll_reset_and_focus_clear_work() {
         let mut input = InputState::default();
-        assert_eq!(Key::T.index() + 1, Key::COUNT);
+        assert_eq!(Key::P.index() + 1, Key::COUNT);
         assert!(!input.has_precise_scroll);
         assert_eq!(input.scroll_delta_x, 0.0);
 

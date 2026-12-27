@@ -142,6 +142,7 @@ pub struct Simulation {
     ticket_bleed_accum: f32,
     reentry_sound_cooldown: f32,
     match_end_sound_played: bool,
+    suppress_lmb_until_release: bool,
 }
 
 impl Simulation {
@@ -186,6 +187,7 @@ impl Simulation {
             ticket_bleed_accum: 0.0,
             reentry_sound_cooldown: 0.0,
             match_end_sound_played: false,
+            suppress_lmb_until_release: false,
         }
     }
 
@@ -203,25 +205,27 @@ impl Simulation {
         self.game_phase = GamePhase::Playing;
     }
 
-    pub fn step(&mut self, dt: f32, input: &InputState) -> (Vec<SoundEvent>, EngineAudioState) {
-        let dt = clamp(dt, 0.0001, 0.05);
-        self.time += dt;
+    #[inline(never)]
+    fn apply_resume_fire_guard(&mut self, min_cd: f32) {
+        let p = self.world.player_mut();
+        p.fire_cooldown = p.fire_cooldown.max(min_cd);
+        if let Some(ship_id) = p.in_ship_id
+            && let Some(ship) = self.world.fighter_by_id_mut(ship_id)
+        {
+            ship.fire_cooldown = ship.fire_cooldown.max(min_cd);
+        }
+    }
 
-        let mut sounds: Vec<SoundEvent> = Vec::with_capacity(8);
+    pub fn step(&mut self, dt: f32, input: &InputState) -> (Vec<SoundEvent>, EngineAudioState) {
+        self.cursor_locked = input.cursor_locked;
 
         if input.just_pressed(Key::F3) {
             self.show_telemetry = !self.show_telemetry;
         }
-        if input.just_pressed(Key::V) {
-            self.first_person = !self.first_person;
-        }
-        if input.just_pressed(Key::BracketLeft) {
-            self.sens_step = (self.sens_step - 1).max(0);
-            self.look_sensitivity = 0.4 + (self.sens_step as f32) * 0.2;
-            self.control_alert_text = SENS_LABELS[self.sens_step as usize];
-            self.control_alert_timer = 1.6;
-        } else if input.just_pressed(Key::BracketRight) {
-            self.sens_step = (self.sens_step + 1).min(9);
+        let sens_dir = i8::from(input.just_pressed(Key::BracketRight))
+            - i8::from(input.just_pressed(Key::BracketLeft));
+        if sens_dir != 0 {
+            self.sens_step = (self.sens_step + sens_dir).clamp(0, 9);
             self.look_sensitivity = 0.4 + (self.sens_step as f32) * 0.2;
             self.control_alert_text = SENS_LABELS[self.sens_step as usize];
             self.control_alert_timer = 1.6;
@@ -234,6 +238,41 @@ impl Simulation {
                 "FLIGHT PITCH NORMAL"
             };
             self.control_alert_timer = 1.8;
+        }
+
+        let pause_key = input.just_pressed(Key::Escape) || input.just_pressed(Key::P);
+        if self.game_phase == GamePhase::Paused
+            || (self.game_phase == GamePhase::Playing && pause_key)
+        {
+            if self.game_phase == GamePhase::Playing {
+                self.game_phase = GamePhase::Paused;
+                self.interact_prompt = None;
+            } else if input.just_pressed(Key::R) {
+                self.reset_match();
+            } else if pause_key || input.just_pressed(Key::Enter) || input.mouse_left_pressed {
+                self.game_phase = GamePhase::Playing;
+                self.suppress_lmb_until_release = input.mouse_left_down;
+                self.apply_resume_fire_guard(0.15);
+            }
+            self.smooth_mouse_delta = Vec2::ZERO;
+            self.kb_look_ramp = 0.0;
+            return (Vec::new(), self.build_engine_audio_state());
+        }
+
+        let dt = clamp(dt, 0.0001, 0.05);
+        self.time += dt;
+
+        let mut sounds: Vec<SoundEvent> = Vec::with_capacity(8);
+
+        if input.just_pressed(Key::V) {
+            self.first_person = !self.first_person;
+        }
+        if self.suppress_lmb_until_release {
+            if !input.mouse_left_down {
+                self.suppress_lmb_until_release = false;
+            } else {
+                self.apply_resume_fire_guard(0.08);
+            }
         }
 
         // Gentle trackpad look smoothing + ramped keyboard look axis (Arrows / I,J,K,L)
@@ -251,7 +290,6 @@ impl Simulation {
         let kb_axis = raw_kb * lerp(0.38, 1.0, self.kb_look_ramp);
 
         // Decay transient UI & feedback timers
-        self.cursor_locked = input.cursor_locked;
         self.hit_marker = (self.hit_marker - dt).max(0.0);
         self.kill_marker = (self.kill_marker - dt).max(0.0);
         self.damage_flash = (self.damage_flash - dt).max(0.0);
@@ -303,6 +341,7 @@ impl Simulation {
                     self.game_phase = GamePhase::Playing;
                 }
             }
+            GamePhase::Paused => {}
             GamePhase::Victory | GamePhase::Defeat => {
                 if input.just_pressed(Key::R)
                     || input.just_pressed(Key::Enter)
@@ -1020,6 +1059,7 @@ impl Simulation {
     }
 
     fn build_engine_audio_state(&self) -> EngineAudioState {
+        let muted = matches!(self.game_phase, GamePhase::Title | GamePhase::Paused);
         if let Some(ship_id) = self.world.player().in_ship_id
             && let Some(ship) = self.world.fighter_by_id(ship_id)
         {
@@ -1030,7 +1070,7 @@ impl Simulation {
                 boosting: ship.boosting,
                 altitude: ship.position.y,
                 reentry_intensity: ship.reentry_intensity,
-                muted: self.game_phase == GamePhase::Title,
+                muted,
             };
         }
         EngineAudioState {
@@ -1040,7 +1080,7 @@ impl Simulation {
             boosting: false,
             altitude: self.world.player().position.y,
             reentry_intensity: 0.0,
-            muted: self.game_phase == GamePhase::Title,
+            muted,
         }
     }
 
@@ -4416,5 +4456,188 @@ mod tests {
                 .any(|i| i.mesh == MeshId::ExplosionSphere),
             "firing starfighter should emit additive wingtip muzzle flashes"
         );
+    }
+
+    #[test]
+    fn pause_freezes_simulation_mutes_audio_and_allows_utility_hotkeys() {
+        let mut sim = Simulation::new(210);
+        // Esc / P on Title screen must not enter Paused
+        let mut title_pause = InputState::default();
+        title_pause.set_key(Key::Escape, true);
+        title_pause.set_key(Key::P, true);
+        sim.step(1.0 / 60.0, &title_pause);
+        assert_eq!(sim.game_phase, GamePhase::Title);
+
+        sim.game_phase = GamePhase::Playing;
+        let idle = InputState::default();
+        for _ in 0..30 {
+            sim.step(1.0 / 60.0, &idle);
+        }
+        sim.interact_prompt = Some("[E] BOARD STARFIGHTER".to_string());
+
+        // Press P during Playing -> immediate Paused, cleared interact_prompt, muted audio
+        let mut pause_in = InputState::default();
+        pause_in.set_key(Key::P, true);
+        let (ev, eng) = sim.step(1.0 / 60.0, &pause_in);
+        assert_eq!(sim.game_phase, GamePhase::Paused);
+        assert!(sim.interact_prompt.is_none());
+        assert!(ev.is_empty());
+        assert!(eng.muted, "continuous audio must be muted while paused");
+
+        // Snapshot full simulation state
+        let frozen_time = sim.time;
+        let frozen_player_pos = sim.world.player().position;
+        let frozen_cloud_pos = sim.world.clouds[0].position;
+        let frozen_asteroid_rot = sim.world.asteroids[0].rotation;
+        let frozen_ai_positions: Vec<Vec3> =
+            sim.world.troopers.iter().map(|t| t.position).collect();
+        let frozen_proj_count = sim.world.projectiles.len();
+        let frozen_tickets = (sim.vanguard_tickets, sim.dominion_tickets);
+
+        // Step 60 frames while paused with movement/look inputs -> everything stays completely frozen
+        let mut busy = InputState::default();
+        busy.set_key(Key::W, true);
+        busy.set_key(Key::Space, true);
+        busy.set_key(Key::F, true);
+        busy.mouse_delta = Vec2::new(24.0, -12.0);
+        for _ in 0..60 {
+            let (ev, eng) = sim.step(1.0 / 60.0, &busy);
+            assert!(ev.is_empty());
+            assert!(eng.muted);
+            busy.begin_frame();
+        }
+        assert_eq!(sim.time, frozen_time);
+        assert_eq!(sim.world.player().position, frozen_player_pos);
+        assert_eq!(sim.world.clouds[0].position, frozen_cloud_pos);
+        assert_eq!(sim.world.asteroids[0].rotation, frozen_asteroid_rot);
+        let after_ai_positions: Vec<Vec3> = sim.world.troopers.iter().map(|t| t.position).collect();
+        assert_eq!(after_ai_positions, frozen_ai_positions);
+        assert_eq!(sim.world.projectiles.len(), frozen_proj_count);
+        assert_eq!((sim.vanguard_tickets, sim.dominion_tickets), frozen_tickets);
+
+        // Utility hotkeys (F3, [/], T) still work cleanly while paused without advancing time
+        let base_sens = sim.look_sensitivity;
+        let mut util = InputState::default();
+        util.set_key(Key::F3, true);
+        util.set_key(Key::BracketRight, true);
+        util.set_key(Key::T, true);
+        sim.step(1.0 / 60.0, &util);
+        assert_eq!(sim.game_phase, GamePhase::Paused);
+        assert_eq!(sim.time, frozen_time);
+        assert!(sim.show_telemetry);
+        assert!(sim.look_sensitivity > base_sens);
+        assert!(sim.invert_flight_pitch);
+    }
+
+    #[test]
+    fn pause_resume_variants_prevent_stray_fire_and_r_restarts_match() {
+        let mut sim = Simulation::new(211);
+        sim.game_phase = GamePhase::Playing;
+
+        // Verify Esc pauses and Esc / P / Enter each resume cleanly without firing
+        for resume_key in [Key::Escape, Key::P, Key::Enter] {
+            let mut esc = InputState::default();
+            esc.set_key(Key::Escape, true);
+            sim.step(1.0 / 60.0, &esc);
+            assert_eq!(sim.game_phase, GamePhase::Paused);
+
+            let proj_before = sim.world.projectiles.len();
+            let mut res = InputState::default();
+            res.set_key(resume_key, true);
+            let (ev, eng) = sim.step(1.0 / 60.0, &res);
+            assert_eq!(sim.game_phase, GamePhase::Playing);
+            assert!(!eng.muted);
+            assert!(ev.is_empty());
+            assert_eq!(sim.world.projectiles.len(), proj_before);
+        }
+
+        // Click-to-resume (held across multiple frames) must NEVER fire a stray infantry shot
+        let mut pause_in = InputState::default();
+        pause_in.set_key(Key::P, true);
+        sim.step(1.0 / 60.0, &pause_in);
+        assert_eq!(sim.game_phase, GamePhase::Paused);
+        sim.world.player_mut().fire_cooldown = 0.0;
+        let heat_before = sim.world.player().weapon_heat;
+
+        let mut click = InputState::default();
+        click.set_mouse_left(true);
+        let (ev0, eng0) = sim.step(1.0 / 60.0, &click);
+        assert_eq!(sim.game_phase, GamePhase::Playing);
+        assert!(!eng0.muted);
+        assert!(ev0.is_empty());
+        assert_eq!(sim.world.player().weapon_heat, heat_before);
+
+        // Keep LMB held for 12 more frames -> still zero stray shots
+        click.begin_frame();
+        for _ in 0..12 {
+            sim.step(1.0 / 60.0, &click);
+            assert_eq!(
+                sim.world.player().weapon_heat,
+                heat_before,
+                "holding resume click must not fire a stray infantry bolt"
+            );
+        }
+
+        // Release LMB, let guard finish, then intentional click fires normally
+        click.set_mouse_left(false);
+        for _ in 0..10 {
+            sim.step(1.0 / 60.0, &click);
+        }
+        click.set_mouse_left(true);
+        sim.step(1.0 / 60.0, &click);
+        assert!(
+            sim.world.player().weapon_heat > heat_before,
+            "intentional click after releasing resume click must fire"
+        );
+
+        // Also verify click-to-resume guard while piloting a starfighter
+        let pad_idx = sim
+            .world
+            .starfighters
+            .iter()
+            .position(|s| s.faction == Faction::Vanguard && s.pilot == PilotKind::Parked)
+            .unwrap();
+        let ship_id = sim.world.starfighters[pad_idx].id;
+        sim.world.starfighters[pad_idx].pilot = PilotKind::Player;
+        sim.world.starfighters[pad_idx].fire_cooldown = 0.0;
+        sim.world.starfighters[pad_idx].weapon_heat = 0.0;
+        sim.world.player_mut().in_ship_id = Some(ship_id);
+
+        let mut p_ship = InputState::default();
+        p_ship.set_key(Key::Escape, true);
+        let (_, eng_ship_paused) = sim.step(1.0 / 60.0, &p_ship);
+        assert_eq!(sim.game_phase, GamePhase::Paused);
+        assert!(eng_ship_paused.muted);
+
+        let mut ship_click = InputState::default();
+        ship_click.set_mouse_left(true);
+        sim.step(1.0 / 60.0, &ship_click);
+        assert_eq!(sim.game_phase, GamePhase::Playing);
+        ship_click.begin_frame();
+        for _ in 0..6 {
+            sim.step(1.0 / 60.0, &ship_click);
+            assert_eq!(
+                sim.world.fighter_by_id(ship_id).unwrap().weapon_heat,
+                0.0,
+                "holding resume click in starfighter must not fire stray lasers"
+            );
+        }
+
+        // Press R while Paused -> clean reset_match() preserving user preferences
+        sim.show_telemetry = true;
+        sim.invert_flight_pitch = true;
+        sim.vanguard_tickets = 77;
+        sim.dominion_tickets = 42;
+        sim.game_phase = GamePhase::Paused;
+        let mut restart = InputState::default();
+        restart.set_key(Key::R, true);
+        let (_, eng_restart) = sim.step(1.0 / 60.0, &restart);
+        assert_eq!(sim.game_phase, GamePhase::Playing);
+        assert!(!eng_restart.muted);
+        assert_eq!(sim.vanguard_tickets, INITIAL_TICKETS);
+        assert_eq!(sim.dominion_tickets, INITIAL_TICKETS);
+        assert_eq!(sim.time, 0.0);
+        assert!(sim.show_telemetry);
+        assert!(sim.invert_flight_pitch);
     }
 }
