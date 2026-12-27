@@ -18,6 +18,32 @@ jobs:
         with:
           components: rustfmt, clippy
 
+      - name: Check curated dependency allowlist
+        run: |
+          python3 -c '
+          import json, subprocess, sys
+          allow = {
+              "glam",
+              "fastrand",
+              "pico-args",
+              "bytemuck",
+              "objc2",
+              "objc2-core-foundation",
+              "objc2-foundation",
+              "objc2-metal",
+              "objc2-app-kit",
+              "objc2-quartz-core",
+              "objc2-game-controller",
+          }
+          meta = json.loads(subprocess.check_output(["cargo", "metadata", "--no-deps", "--format-version", "1"]))
+          deps = {d["name"] for p in meta["packages"] for d in p["dependencies"]}
+          disallowed = sorted(deps - allow)
+          print("Direct dependencies:", sorted(deps))
+          if disallowed:
+              print(f"::error::Disallowed direct dependencies: {disallowed}")
+              sys.exit(1)
+          '
+
       - name: Check formatting
         run: cargo fmt --check
 
@@ -30,12 +56,16 @@ jobs:
       - name: Build release binary
         run: cargo build --release
 
-      - name: Report release binary size
+      - name: Report release binary size and verify zero flt2dec symbols
         run: |
           BIN="target/release/orbital-front"
           SIZE=$(stat -f%z "$BIN")
           GZIP_SIZE=$(gzip -c "$BIN" | wc -c | tr -d ' ')
           echo "Release binary: $BIN ($SIZE bytes / $((SIZE / 1024)) KiB; gzipped: $GZIP_SIZE bytes / $((GZIP_SIZE / 1024)) KiB)"
+          if nm "$BIN" 2>/dev/null | grep -q "flt2dec"; then
+            echo "::error::core::num::flt2dec symbol detected in release binary"
+            exit 1
+          fi
           if [ "$SIZE" -gt 880640 ]; then
             echo "::error::Release binary exceeded 860 KiB budget ($SIZE bytes)"
             exit 1
