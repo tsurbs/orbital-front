@@ -932,8 +932,8 @@ impl MapSpec {
         }
 
         // 3. Dramatic outer mountain ring framing the tighter ~850m battlefield (r = 680m .. 2350m)
-        let outer_ring = smoothstep(680.0, 980.0, dist_center)
-            * (1.0 - smoothstep(1550.0, 2350.0, dist_center));
+        let outer_ring =
+            smoothstep(680.0, 980.0, dist_center) * (1.0 - smoothstep(1550.0, 2350.0, dist_center));
         let mountain_peaks =
             self.noise.outer_ring_amp + 125.0 * self.canyon_ridge(x * 0.85, z * 0.85) + 40.0 * fbm;
         h += outer_ring * mountain_peaks;
