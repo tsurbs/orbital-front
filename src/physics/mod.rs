@@ -20,5 +20,7 @@ pub use terrain::{
 pub use world_colliders::{
     CRUISER_CORE_COLLIDERS, CRUISER_INTERIOR_COVER, CRUISER_INTERIOR_WALLS,
     cruiser_capsule_contact, cruiser_sphere_contact, hover_tank_obb, landing_pad_support_y,
-    raycast_cruiser_hull, raycast_cruiser_interior, starfighter_obbs, structure_obb,
+    natural_obstacle_capsule_contact, natural_obstacle_sphere_contact,
+    probe_natural_obstacle_padded, raycast_cruiser_hull, raycast_cruiser_interior,
+    raycast_natural_obstacle, starfighter_obbs, structure_obb,
 };

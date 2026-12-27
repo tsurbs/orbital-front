@@ -998,6 +998,7 @@ impl Simulation {
             (h, p.grounded, p.velocity.y)
         };
 
+        let (liq_kind, liq_level) = (self.world.map.liquid_kind, self.world.map.liquid_level);
         {
             let p = self.world.player_mut();
             p.fire_cooldown = (p.fire_cooldown - dt).max(0.0);
@@ -1081,7 +1082,13 @@ impl Simulation {
                 } else {
                     4.8
                 };
-                (move_wish * p.move_speed(), rate)
+                let wading = matches!(
+                    liq_kind,
+                    crate::terrain_math::LiquidKind::Water
+                        | crate::terrain_math::LiquidKind::IceWater
+                ) && liq_level.is_some_and(|ly| p.position.y < ly - 0.12);
+                let speed_mul = if wading { 0.78 } else { 1.0 };
+                (move_wish * (p.move_speed() * speed_mul), rate)
             };
 
             let h_blend = clamp(dt * accel_rate, 0.0, 1.0);
@@ -1220,6 +1227,26 @@ impl Simulation {
             }
         } else {
             self.boarded_enemy_cruiser_alerted = false;
+        }
+
+        // Molten Lava environmental hazard for infantry on foot (`28 HP/s`; Hover Tanks & Jetpacks clear!)
+        if self.world.map.liquid_kind == crate::terrain_math::LiquidKind::Lava
+            && let Some(liq_y) = self.world.map.liquid_level
+        {
+            let in_lava = {
+                let p = self.world.player();
+                p.alive && !p.in_vehicle() && p.position.y < liq_y + 0.35
+            };
+            if in_lava {
+                let (shield_hit, killed) = self.world.player_mut().take_damage(28.0 * dt);
+                self.damage_flash = self.damage_flash.max(0.28);
+                if shield_hit {
+                    AudioCue::push_ui(sounds, SoundEvent::ShieldHit);
+                }
+                if killed {
+                    self.world.player_mut().respawn_timer = 3.5;
+                }
+            }
         }
 
         if landing_impact > 0.0 {
@@ -1969,6 +1996,56 @@ impl Simulation {
             true,
         );
 
+        // 1b. Outdoor Liquid Plane (shimmering Water / IceWater / pulsing glowing Lava at `liquid_level`)
+        let mut light_scores = [0.0f32; 32];
+        if !self.world.arch.is_indoor_base
+            && let Some(liq_y) = self.world.map.liquid_level
+        {
+            let shimmer = 0.5 + 0.5 * (self.time * 2.2).sin();
+            let (col, mat) = match self.world.map.liquid_kind {
+                crate::terrain_math::LiquidKind::Water => (
+                    [0.09, 0.38 + shimmer * 0.03, 0.56 + shimmer * 0.03, 1.0],
+                    [0.24, 0.14, 0.03, 0.0],
+                ),
+                crate::terrain_math::LiquidKind::IceWater => (
+                    [0.44, 0.70 + shimmer * 0.03, 0.86, 1.0],
+                    [0.20, 0.12, 0.05, 0.0],
+                ),
+                crate::terrain_math::LiquidKind::Lava => (
+                    [1.0, 0.30 + shimmer * 0.06, 0.04, 1.0],
+                    [0.0, 0.34, 1.45 + shimmer * 0.40, 0.0],
+                ),
+                crate::terrain_math::LiquidKind::None => ([0.0; 4], [0.0; 4]),
+            };
+            if self.world.map.liquid_kind != crate::terrain_math::LiquidKind::None {
+                let lp_pos = Vec3::new(0.0, liq_y - 0.15, 0.0);
+                let lp_sc = [2280.0, 0.30, 2280.0];
+                push_inst(
+                    &mut snap.opaque,
+                    MeshId::Cube,
+                    &lp_pos,
+                    &Quat::IDENTITY,
+                    &lp_sc,
+                    &col,
+                    &mat,
+                    false,
+                );
+                if self.world.map.liquid_kind == crate::terrain_math::LiquidKind::Lava {
+                    let glow_p = Vec3::new(cam.target.x, liq_y + 12.0, cam.target.z);
+                    push_light(
+                        &mut snap.lights,
+                        &mut light_scores,
+                        &eye,
+                        &glow_p,
+                        160.0,
+                        &[1.0, 0.34, 0.06, 1.0],
+                        3.0 + shimmer * 0.8,
+                        1.2,
+                    );
+                }
+            }
+        }
+
         // 2. Giant Curved Planetary Sphere Backdrop (`detail_id = 6.0`)
         let pr = [PLANET_RADIUS; 3];
         push_inst(
@@ -1983,7 +2060,6 @@ impl Simulation {
         );
 
         // 3. Command Posts + Tall Pulsing Skybeams
-        let mut light_scores = [0.0f32; 32];
         for cp in &self.world.command_posts {
             let color = cp.owner.color();
             push_inst(
@@ -2064,8 +2140,9 @@ impl Simulation {
             );
         }
 
-        // 5b. Procedural Walk-In Architecture, Animated Blast Doors, Mag-Con Hangar Shields & Lights
+        // 5b. Procedural Walk-In Architecture, Natural Outdoor Obstacles, Blast Doors & Lights
         snap.opaque.extend_from_slice(&self.world.arch.visuals);
+        snap.opaque.extend_from_slice(&self.world.natural_visuals);
         emit_blast_door_and_hangar_visuals(
             &self.world.arch,
             self.time,
@@ -3449,6 +3526,17 @@ impl Simulation {
                         clamp((-ship.velocity.y - 35.0) / 80.0, 0.35, 1.0),
                     );
                 }
+            }
+            if player.alive
+                && !player.in_vehicle()
+                && self.world.map.liquid_kind == crate::terrain_math::LiquidKind::Lava
+                && self
+                    .world
+                    .map
+                    .liquid_level
+                    .is_some_and(|ly| player.position.y < ly + 0.35)
+            {
+                push_alert(alerts, "LAVA HAZARD", AlertSeverity::Critical, 1.0);
             }
             if player.alive && (hud.player_health / hud.player_max_health.max(1.0)) < 0.25 {
                 let hp_frac = hud.player_health / hud.player_max_health.max(1.0);
