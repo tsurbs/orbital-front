@@ -222,8 +222,8 @@ impl World {
             let mut owned_n = 0usize;
             let mut target_cps = [0usize; crate::terrain_math::MAX_CPS];
             let mut target_n = 0usize;
-            for ci in 0..cp_count {
-                if self.command_posts[ci].owner == fac {
+            for (ci, cp) in self.command_posts.iter().enumerate().take(cp_count) {
+                if cp.owner == fac {
                     owned_cps[owned_n] = ci;
                     owned_n += 1;
                 } else {

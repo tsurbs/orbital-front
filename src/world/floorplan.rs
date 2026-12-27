@@ -1229,8 +1229,7 @@ impl Floorplan {
         // Collect all spacious non-hangar rooms (`area >= 2`) as CP candidates
         let mut cand_rooms = [0usize; MAX_FLOORPLAN_ROOMS];
         let mut cand_n = 0usize;
-        for ri in 0..self.room_count {
-            let r = self.rooms[ri];
+        for (ri, r) in self.rooms.iter().copied().enumerate().take(self.room_count) {
             if r.kind != CellKind::HangarBay && r.w * r.h >= 2 && cand_n < cand_rooms.len() {
                 cand_rooms[cand_n] = ri;
                 cand_n += 1;
@@ -1388,8 +1387,7 @@ impl Floorplan {
         // (NEVER blindly `(0, 0)` since RingComplex has a solid void at center!).
         let mut best_hero = ordered[1.min(self.cp_count - 1)];
         let mut best_hero_score = -1i32;
-        for ri in 0..self.room_count {
-            let r = self.rooms[ri];
+        for (ri, r) in self.rooms.iter().copied().enumerate().take(self.room_count) {
             if r.kind == CellKind::HangarBay {
                 continue;
             }
@@ -2223,8 +2221,7 @@ fn emit_wall_edge(
 #[inline(never)]
 fn build_indoor_navgraph(fp: &Floorplan, arch: &mut ArchitectureWorld) {
     // Nodes 0..cp_count: exact Command Post centers
-    for cp_id in 0..fp.cp_count {
-        let xz = fp.cp_world_xz[cp_id];
+    for (cp_id, &xz) in fp.cp_world_xz.iter().enumerate().take(fp.cp_count) {
         arch.nav.push_node_pub(
             Vec3::new(xz.x, BASE_FLOOR_Y + 0.12, xz.y),
             Some(cp_id as u8),
@@ -2418,9 +2415,9 @@ mod tests {
                 "{layout:?}: expected >= 4 blast doors"
             );
             // All 7 CPs must be reachable in NavGraph from node 0
-            for cp in 0..7 {
+            for (cp, &dist) in arch.nav.dist_to_cp[0].iter().enumerate().take(7) {
                 assert!(
-                    arch.nav.dist_to_cp[0][cp].is_finite(),
+                    dist.is_finite(),
                     "{layout:?}: NavGraph cannot reach CP {cp} from CP 0"
                 );
             }
@@ -2451,9 +2448,9 @@ mod tests {
                 assert_eq!(map.cps()[0].initial_faction, Faction::Vanguard);
                 assert_eq!(map.cps()[cp_n - 1].initial_faction, Faction::Dominion);
                 let arch = build_indoor_base(&map);
-                for cp in 0..cp_n {
+                for (cp, &dist) in arch.nav.dist_to_cp[0].iter().enumerate().take(cp_n) {
                     assert!(
-                        arch.nav.dist_to_cp[0][cp].is_finite(),
+                        dist.is_finite(),
                         "{layout:?} ({cp_n} CPs): CP {cp} unreachable in NavGraph"
                     );
                 }
