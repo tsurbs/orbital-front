@@ -572,6 +572,9 @@ impl Trooper {
         } else {
             0.0
         };
+        let profile = crate::world::factions::FactionProfile::for_faction(faction);
+        let max_health = class.max_health() * profile.hp_mul;
+        let max_shield = class.max_shield() * profile.shield_mul;
         Self {
             id,
             is_player,
@@ -595,10 +598,10 @@ impl Trooper {
             yaw: initial_yaw,
             pitch: 0.0,
             grounded: true,
-            health: class.max_health(),
-            max_health: class.max_health(),
-            shield: class.max_shield(),
-            max_shield: class.max_shield(),
+            health: max_health,
+            max_health,
+            shield: max_shield,
+            max_shield,
             shield_regen_delay: 0.0,
             weapon_heat: 0.0,
             overheated: false,
@@ -650,8 +653,9 @@ impl Trooper {
         if !self.is_player {
             self.weapon_variant = crate::sim::weapons::ai_variant_for_trooper(self.id, class);
         }
-        self.max_health = class.max_health();
-        self.max_shield = class.max_shield();
+        let profile = crate::world::factions::FactionProfile::for_faction(self.faction);
+        self.max_health = class.max_health() * profile.hp_mul;
+        self.max_shield = class.max_shield() * profile.shield_mul;
         self.health = self.max_health;
         self.shield = self.max_shield;
         self.weapon_heat = 0.0;
@@ -725,7 +729,8 @@ impl Trooper {
         if self.aiming {
             speed * 0.62
         } else if self.sprinting {
-            speed * 1.48
+            let profile = crate::world::factions::FactionProfile::for_faction(self.faction);
+            speed * 1.48 * profile.sprint_mul
         } else {
             speed
         }
@@ -755,7 +760,11 @@ impl Trooper {
             return (false, false);
         }
         self.cloak_timer = 0.0;
-        self.shield_regen_delay = self.shield_regen_delay.max(3.2 + emp_stall_sec.max(0.0));
+        let base_delay =
+            crate::world::factions::FactionProfile::for_faction(self.faction).shield_regen_delay;
+        self.shield_regen_delay = self
+            .shield_regen_delay
+            .max(base_delay + emp_stall_sec.max(0.0));
         self.hit_flash = 0.22;
         let (shield_hit, killed) = if bypass_shield {
             self.health = (self.health - amount).max(0.0);

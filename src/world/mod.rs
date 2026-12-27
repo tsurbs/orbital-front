@@ -1,5 +1,6 @@
 pub mod architecture;
 pub mod entities;
+pub mod factions;
 pub mod floorplan;
 pub mod foliage;
 pub mod weather;
@@ -15,6 +16,12 @@ pub use architecture::{
     HangarBaySpec, NavGraph, NavNode,
 };
 pub use entities::*;
+pub use factions::{
+    DOMINION_PROFILE, FactionProfile, MARINE_PATROL_PAIRS, MARINE_SLOTS, MAX_BONUS_AI_PER_SIDE,
+    NEUTRAL_PROFILE, RosterConfig, VANGUARD_PROFILE, ai_class_for_slot, faction_full_name,
+    flagship_index, flagship_name, parse_faction_cli, roster_for_size, sanitize_playable,
+    toggle_playable,
+};
 pub use foliage::{NaturalObstacle, NaturalObstacleKind};
 pub use weather::WeatherState;
 
@@ -136,9 +143,9 @@ impl World {
             clouds,
             asteroids,
             capital_ships,
-            troopers: Vec::with_capacity(32),
-            starfighters: Vec::with_capacity(24),
-            hover_tanks: Vec::with_capacity(4),
+            troopers: Vec::with_capacity(64),
+            starfighters: Vec::with_capacity(32),
+            hover_tanks: Vec::with_capacity(8),
             projectiles: Vec::with_capacity(192),
             explosions: Vec::with_capacity(48),
             next_entity_id: 1,
@@ -165,43 +172,64 @@ impl World {
 
         let van_to_center =
             Vec3::new(cp_mid.x - cp_van.x, 0.0, cp_mid.z - cp_van.z).normalize_or_zero();
-        let van_right = Vec3::new(-van_to_center.z, 0.0, van_to_center.x);
         let van_yaw = (-van_to_center.x).atan2(-van_to_center.z);
         let dom_to_center =
             Vec3::new(cp_mid.x - cp_dom.x, 0.0, cp_mid.z - cp_dom.z).normalize_or_zero();
         let dom_yaw = (-dom_to_center.x).atan2(-dom_to_center.z);
 
-        // 1. Player Trooper (index 0)
+        // 1. Player Trooper (index 0) — spawns at chosen playable faction's Home CP / Hangar
         let is_indoor = self.arch.is_indoor_base;
+        let roster = roster_for_size(self.map.map_size, is_indoor);
+        let player_faction = sanitize_playable(Some(self.map.player_faction));
+        let (player_home_cp, player_cp_pos, player_fwd, player_yaw_default) =
+            if player_faction == Faction::Dominion {
+                (dom_home_cp, cp_dom, dom_to_center, dom_yaw)
+            } else {
+                (van_home_cp, cp_van, van_to_center, van_yaw)
+            };
+        let player_right = Vec3::new(-player_fwd.z, 0.0, player_fwd.x);
         let player_spawn = if is_indoor {
-            // Spawn inside Vanguard Hangar Bay beside the parked Starfighter!
-            let bay_pos = Vec3::new(
-                cp_van.x - 8.5,
-                self.ground_support_y(cp_van.x - 8.5, cp_van.z - 2.0),
-                cp_van.z - 2.0,
-            );
+            // Spawn inside player's Launch Hangar Bay beside the parked Starfighter!
+            let bay_pos = self
+                .arch
+                .hangar_bays
+                .iter()
+                .flatten()
+                .find(|b| b.faction == player_faction)
+                .map(|b| {
+                    let side = Vec3::new(-b.launch_dir.z, 0.0, b.launch_dir.x).normalize_or_zero();
+                    let cand = b.ship_spawn + side * 8.5;
+                    Vec3::new(cand.x, self.ground_support_y(cand.x, cand.z), cand.z)
+                })
+                .unwrap_or_else(|| {
+                    Vec3::new(
+                        player_cp_pos.x - 8.5,
+                        self.ground_support_y(player_cp_pos.x - 8.5, player_cp_pos.z - 2.0),
+                        player_cp_pos.z - 2.0,
+                    )
+                });
             if self.arch.ground_floor_y(bay_pos.x, bay_pos.z).is_some()
                 && !self.overlaps_any_structure(bay_pos, 1.0, 1.85)
             {
                 bay_pos
             } else {
-                self.safe_spawn_point_for_cp(van_home_cp, van_to_center, Faction::Vanguard, 0.0)
+                self.safe_spawn_point_for_cp(player_home_cp, player_fwd, player_faction, 0.0)
             }
         } else {
-            let player_pref_dir = (van_to_center * 0.16 + van_right * 0.987).normalize_or_zero();
-            self.safe_spawn_point_for_cp(van_home_cp, player_pref_dir, Faction::Vanguard, 0.0)
+            let player_pref_dir = (player_fwd * 0.16 + player_right * 0.987).normalize_or_zero();
+            self.safe_spawn_point_for_cp(player_home_cp, player_pref_dir, player_faction, 0.0)
         };
         let p_to_c = Vec3::new(cp_mid.x - player_spawn.x, 0.0, cp_mid.z - player_spawn.z)
             .normalize_or_zero();
         let player_yaw = if p_to_c.length_squared() > 1e-4 {
             (-p_to_c.x).atan2(-p_to_c.z)
         } else {
-            van_yaw
+            player_yaw_default
         };
         let mut player = Trooper::new(
             self.alloc_id(),
             true,
-            Faction::Vanguard,
+            player_faction,
             InfantryClass::Trooper,
             player_spawn,
         );
@@ -209,16 +237,9 @@ impl World {
         player.legs_yaw = player_yaw;
         self.troopers.push(player);
 
-        // 2. Autonomous AI Infantry (16/side = 32 AI in IndoorBase; 14/side = 28 AI outdoors)
+        // 2. Autonomous AI Infantry scaled by MapSize (PRD 038)
         //    Distributed across ALL owned CPs & fanned out to distinct non-owned fronts!
-        const CLASSES: [InfantryClass; 5] = [
-            InfantryClass::Trooper,
-            InfantryClass::Trooper,
-            InfantryClass::Heavy,
-            InfantryClass::Marksman,
-            InfantryClass::Engineer,
-        ];
-        let ai_per_side = if is_indoor { 16 } else { 14 };
+        let ai_per_side = roster.ground_ai_per_side;
         for side in 0..2 {
             let (fac, fwd_dir, yaw, home_cp) = if side == 0 {
                 (Faction::Vanguard, van_to_center, van_yaw, van_home_cp)
@@ -247,7 +268,7 @@ impl World {
                 target_n = 1;
             }
             for i in 0..ai_per_side {
-                let class = CLASSES[i % CLASSES.len()];
+                let class = ai_class_for_slot(fac, i);
                 let target_cp = target_cps[i % target_n];
                 // Anchor every initial ground AI trooper strictly to one of its faction's
                 // owned starting Command Posts (round-robin; never neutral or mid-field).
@@ -277,16 +298,12 @@ impl World {
             }
         }
 
-        // 2b. 6 Cruiser Marine Defenders (3 on VCS RESOLUTE, 3 on IDS SOVEREIGN) guarding
-        //     the Hangar Doorways, Fore Engineering Corridor, and Aft Reactor Bay (PRD 024).
-        const MARINE_SLOTS: [([f32; 3], InfantryClass); 3] = [
-            ([0.0, -15.5, -12.0], InfantryClass::Trooper),
-            ([0.0, -15.5, -55.0], InfantryClass::Heavy),
-            ([0.0, -15.5, 96.0], InfantryClass::Trooper),
-        ];
+        // 2b. MapSize-scaled Cruiser Marine Defenders (3/5/6 per ship) guarding Hangar doorways,
+        //     Fore Spine, Port Shield Chamber, Command Vault & Aft Reactor Bay (PRD 024 & PRD 038).
+        let marines_per_ship = roster.cruiser_marines_per_ship.min(MARINE_SLOTS.len());
         for ci in 0..self.capital_ships.len() {
             let ship_fac = self.capital_ships[ci].faction;
-            for (slot_i, &(lpos, cls)) in MARINE_SLOTS.iter().enumerate() {
+            for (slot_i, &(lpos, cls)) in MARINE_SLOTS.iter().take(marines_per_ship).enumerate() {
                 let wpos = self.capital_ships[ci].local_to_world(Vec3::from_array(lpos));
                 let mut m = Trooper::new(self.alloc_id(), false, ship_fac, cls, wpos);
                 m.cruiser_home = Some(ci);
@@ -351,27 +368,29 @@ impl World {
             ));
         }
 
-        // 4. 12 Autonomous AI Starfighters (6 Vanguard, 6 Dominion) anchored to orbital midpoint & CP2
+        // 4. MapSize-scaled Autonomous AI Starfighters (6/8/10 per side)
         let orb_mid = (self.capital_ships[0].position + self.capital_ships[1].position) * 0.5;
+        let fighters_per_side = roster.ai_fighters_per_side;
         for f_idx in 0..2 {
             let faction = if f_idx == 0 {
                 Faction::Vanguard
             } else {
                 Faction::Dominion
             };
-            for i in 0..6 {
-                let role = match i {
+            for i in 0..fighters_per_side {
+                let role = match i % 6 {
                     0 | 1 => FighterAiRole::OrbitalDogfight,
                     2 | 3 => FighterAiRole::CruiserAssault,
                     _ => FighterAiRole::GroundStrafe,
                 };
-                let angle = (i as f32) * (TAU / 6.0) + (f_idx as f32) * 0.55;
+                let angle =
+                    (i as f32) * (TAU / (fighters_per_side.max(1) as f32)) + (f_idx as f32) * 0.55;
                 let pos = match role {
                     FighterAiRole::OrbitalDogfight | FighterAiRole::CruiserAssault => {
-                        let r = 280.0 + (i as f32) * 55.0;
+                        let r = 280.0 + ((i % 4) as f32) * 55.0;
                         Vec3::new(
                             orb_mid.x + angle.cos() * r,
-                            orb_mid.y + ((i as f32) - 1.5) * 70.0,
+                            orb_mid.y + (((i % 4) as f32) - 1.5) * 70.0,
                             orb_mid.z + angle.sin() * r,
                         )
                     }
@@ -399,31 +418,72 @@ impl World {
             }
         }
 
-        // 5. 4 Hover Tanks (outdoor combined-arms only; disabled in pure IndoorBase mode)
+        // 5. MapSize-scaled Hover Tanks (outdoor combined-arms only; disabled in pure IndoorBase mode)
         if !is_indoor {
             let liq_floor = self.map.liquid_level.unwrap_or(f32::NEG_INFINITY);
-            for (idx, (fac, phase)) in [(Faction::Vanguard, 0.0f32), (Faction::Dominion, PI)]
+            for (idx, (fac, base_phase)) in [(Faction::Vanguard, 0.0f32), (Faction::Dominion, PI)]
                 .into_iter()
                 .enumerate()
             {
-                let start = self.map.tank_lanes[idx][0];
-                let pos = Vec3::new(
-                    start.x,
-                    self.map.terrain_height(start.x, start.y).max(liq_floor) + 1.45,
-                    start.y,
-                );
-                let id = self.alloc_id();
-                self.hover_tanks
-                    .push(HoverTank::new_ai(id, fac, pos, phase));
+                let lane = self.map.tank_lanes[idx];
+                const LATERAL_OFFSETS: [f32; 7] = [0.0, 12.0, -12.0, 20.0, -20.0, 28.0, -28.0];
+                for ti in 0..roster.ai_tanks_per_side {
+                    let mut chosen_pos: Option<Vec3> = None;
+                    'search: for w_off in 0..lane.len() {
+                        let wi = (ti + w_off) % lane.len();
+                        let wp = lane[wi];
+                        let next_wp = lane[(wi + 1) % lane.len()];
+                        let perp = {
+                            let d = (next_wp - wp).normalize_or_zero();
+                            Vec2::new(-d.y, d.x)
+                        };
+                        for &lat in &LATERAL_OFFSETS {
+                            let sx = clamp(wp.x + perp.x * lat, -1080.0, 1080.0);
+                            let sz = clamp(wp.y + perp.y * lat, -1080.0, 1080.0);
+                            if self.map.terrain_normal(sx, sz).y < 0.78 {
+                                continue;
+                            }
+                            let gy = self.map.terrain_height(sx, sz).max(liq_floor);
+                            let ground_pos = Vec3::new(sx, gy, sz);
+                            let cand = Vec3::new(sx, gy + 1.45, sz);
+                            let too_close = self
+                                .hover_tanks
+                                .iter()
+                                .any(|t| t.alive && t.position.distance_squared(cand) < 110.25);
+                            if too_close
+                                || self.arch.overlaps_footprint(sx, sz, 9.0)
+                                || self.overlaps_any_structure(ground_pos, 4.4, 3.6)
+                            {
+                                continue;
+                            }
+                            chosen_pos = Some(cand);
+                            break 'search;
+                        }
+                    }
+                    let pos = chosen_pos.unwrap_or_else(|| {
+                        let wp = lane[ti % lane.len()];
+                        let gy = self.map.terrain_height(wp.x, wp.y).max(liq_floor);
+                        let mut res =
+                            self.resolve_structure_collision(Vec3::new(wp.x, gy, wp.y), 4.4, 3.6);
+                        res.y = self.ground_support_y(res.x, res.z).max(liq_floor) + 1.45;
+                        res
+                    });
+                    let id = self.alloc_id();
+                    let phase = base_phase + (ti as f32) * 2.1;
+                    self.hover_tanks
+                        .push(HoverTank::new_ai(id, fac, pos, phase));
+                }
             }
             for (fac, home_cp) in [
                 (Faction::Vanguard, van_home_cp),
                 (Faction::Dominion, dom_home_cp),
             ] {
-                let (pos, yaw) = self.parked_tank_spawn(home_cp);
-                let id = self.alloc_id();
-                self.hover_tanks
-                    .push(HoverTank::new_parked(id, fac, pos, yaw, Some(home_cp)));
+                for _ in 0..roster.parked_tanks_per_side {
+                    let (pos, yaw) = self.parked_tank_spawn(home_cp);
+                    let id = self.alloc_id();
+                    self.hover_tanks
+                        .push(HoverTank::new_parked(id, fac, pos, yaw, Some(home_cp)));
+                }
             }
         }
     }
@@ -432,7 +492,7 @@ impl World {
     /// near `cp_idx` clear of structures, landing pads, and CP plinths.
     #[inline(never)]
     pub fn parked_tank_spawn(&self, cp_idx: usize) -> (Vec3, f32) {
-        const SHOULDER_OFFSETS: [(f32, f32); 8] = [
+        const SHOULDER_OFFSETS: [(f32, f32); 12] = [
             (34.0, 16.0),
             (46.0, 16.0),
             (34.0, -16.0),
@@ -441,6 +501,10 @@ impl World {
             (58.0, -14.0),
             (26.0, 22.0),
             (26.0, -22.0),
+            (70.0, 18.0),
+            (70.0, -18.0),
+            (40.0, 30.0),
+            (40.0, -30.0),
         ];
         let cp = &self.command_posts[cp_idx.min(self.command_posts.len() - 1)];
         let center_idx = self.map.center_cp_idx();
@@ -464,6 +528,17 @@ impl World {
                 dx * dx + dz * dz >= (pad.spec.radius + 7.5).powi(2)
             });
             if !clear_pads {
+                continue;
+            }
+            let clear_tanks = self.hover_tanks.iter().all(|t| {
+                if !t.alive {
+                    return true;
+                }
+                let dx = x - t.position.x;
+                let dz = z - t.position.z;
+                dx * dx + dz * dz >= 10.5 * 10.5
+            });
+            if !clear_tanks {
                 continue;
             }
             let gy = self.ground_support_y(x, z);

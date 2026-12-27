@@ -1033,6 +1033,7 @@ pub struct HudState {
     pub vanguard_tickets: i32,
     pub dominion_tickets: i32,
     pub max_tickets: i32,
+    pub player_faction: Faction,
     pub command_posts: Vec<CommandPostHud>,
     pub vanguard_cruiser: CapitalShipHud,
     pub dominion_cruiser: CapitalShipHud,
@@ -1153,6 +1154,7 @@ impl Default for HudState {
             vanguard_tickets: 150,
             dominion_tickets: 150,
             max_tickets: 150,
+            player_faction: Faction::Vanguard,
             command_posts: Vec::new(),
             vanguard_cruiser: CapitalShipHud {
                 name: "VCS RESOLUTE",
