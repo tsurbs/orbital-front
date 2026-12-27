@@ -2943,11 +2943,11 @@ fn draw_respawn_overlay(b: &mut HudBuilder<'_>, hud: &HudState) {
             let w = (p1.x - p0.x).max(2.0);
             let h = (p1.y - p0.y).max(2.0);
             let (fill, border) = match r.kind {
-                1 => (0x1644_6ED0, ca(CYAN_ACCENT, 210)),   // Central Reactor Atrium
+                1 => (0x1644_6ED0, ca(CYAN_ACCENT, 210)), // Central Reactor Atrium
                 2 => (0x1232_5AC4, ca(VANGUARD_BLUE, 185)), // Launch Hangar Bays
-                3 => (0x102C_4EB8, ca(CYAN_ACCENT, 165)),   // Wing Command Rooms
-                4 => (0x0C22_3CA8, ca(CYAN_ACCENT, 125)),   // Auxiliary Chambers
-                _ => (0x091A_3098, ca(CYAN_ACCENT, 92)),    // Corridors
+                3 => (0x102C_4EB8, ca(CYAN_ACCENT, 165)), // Wing Command Rooms
+                4 => (0x0C22_3CA8, ca(CYAN_ACCENT, 125)), // Auxiliary Chambers
+                _ => (0x091A_3098, ca(CYAN_ACCENT, 92)),  // Corridors
             };
             b.rect(p0.x, p0.y, w, h, fill, 1.0);
             b.rbox(p0.x, p0.y, w, h, border, 1.0, 1.0);
