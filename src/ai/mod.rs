@@ -412,6 +412,9 @@ impl AiController {
             .collect();
 
         for idx in 0..world.hover_tanks.len() {
+            if world.hover_tanks[idx].pilot != PilotKind::Ai {
+                continue;
+            }
             let (alive, faction, phase, pos, cur_yaw) = {
                 let tank = &mut world.hover_tanks[idx];
                 if !tank.alive {

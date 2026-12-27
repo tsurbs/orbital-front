@@ -289,6 +289,7 @@ pub struct Trooper {
     pub jump_buffer: f32,
     pub last_fire_cd: f32,
     pub in_ship_id: Option<u32>,
+    pub in_tank_id: Option<u32>,
     pub on_cruiser_hangar: Option<usize>,
     // AI fields
     pub ai_state: InfantryAiState,
@@ -354,6 +355,7 @@ impl Trooper {
             jump_buffer: 0.0,
             last_fire_cd: 0.0,
             in_ship_id: None,
+            in_tank_id: None,
             on_cruiser_hangar: None,
             ai_state: InfantryAiState::AdvanceToObjective,
             target_cp: 2,
@@ -376,6 +378,11 @@ impl Trooper {
         self.fire_cooldown = 0.0;
         self.ammo = MAX_SECONDARY_AMMO;
         self.resupply_timer = 0.0;
+    }
+
+    #[inline]
+    pub fn in_vehicle(&self) -> bool {
+        self.in_ship_id.is_some() || self.in_tank_id.is_some()
     }
 
     #[inline]
@@ -464,11 +471,25 @@ impl BoardingKind {
             Self::TransferAlliedAi => "[E] TRANSFER TO ALLIED STARFIGHTER",
         }
     }
+
+    pub const fn tank_prompt(self) -> &'static str {
+        match self {
+            Self::BoardParked => "[E] BOARD HOVER TANK",
+            Self::HijackEnemy => "[E] HIJACK ENEMY HOVER TANK",
+            Self::CommandAlliedAi | Self::TransferAlliedAi => "[E] TAKE COMMAND OF HOVER TANK",
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct BoardingCandidate {
     pub ship_idx: usize,
+    pub kind: BoardingKind,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TankBoardingCandidate {
+    pub tank_idx: usize,
     pub kind: BoardingKind,
 }
 
@@ -652,51 +673,91 @@ impl Starfighter {
 pub struct HoverTank {
     pub id: u32,
     pub faction: Faction,
+    pub chassis_faction: Faction,
+    pub pilot: PilotKind,
+    pub home_cp: Option<usize>,
     pub alive: bool,
     pub respawn_timer: f32,
     pub position: Vec3,
     pub velocity: Vec3,
     pub yaw: f32,
     pub turret_yaw: f32,
+    pub turret_pitch: f32,
     pub prev_yaw: f32,
     pub visual_bank: f32,
+    pub slope_pitch: f32,
+    pub slope_roll: f32,
     pub health: f32,
     pub max_health: f32,
     pub shield: f32,
     pub max_shield: f32,
     pub shield_regen_delay: f32,
     pub fire_cooldown: f32,
+    pub coax_cooldown: f32,
+    pub weapon_heat: f32,
+    pub overheated: bool,
+    pub boost: f32,
+    pub boosting: bool,
+    pub recoil_timer: f32,
+    pub muzzle_flash_timer: f32,
     pub patrol_phase: f32,
     pub hit_flash: f32,
 }
 
 impl HoverTank {
-    pub fn new(id: u32, faction: Faction, pos: Vec3, patrol_phase: f32) -> Self {
-        let initial_yaw = if faction == Faction::Vanguard {
-            core::f32::consts::PI
-        } else {
-            0.0
-        };
+    pub fn new_parked(
+        id: u32,
+        faction: Faction,
+        pos: Vec3,
+        yaw: f32,
+        home_cp: Option<usize>,
+    ) -> Self {
         Self {
             id,
             faction,
+            chassis_faction: faction,
+            pilot: PilotKind::Parked,
+            home_cp,
             alive: true,
             respawn_timer: 0.0,
             position: pos,
             velocity: Vec3::ZERO,
-            yaw: initial_yaw,
-            turret_yaw: 0.0,
-            prev_yaw: initial_yaw,
+            yaw,
+            turret_yaw: yaw,
+            turret_pitch: 0.0,
+            prev_yaw: yaw,
             visual_bank: 0.0,
+            slope_pitch: 0.0,
+            slope_roll: 0.0,
             health: 480.0,
             max_health: 480.0,
             shield: 180.0,
             max_shield: 180.0,
             shield_regen_delay: 0.0,
-            fire_cooldown: 0.9,
-            patrol_phase,
+            fire_cooldown: 0.0,
+            coax_cooldown: 0.0,
+            weapon_heat: 0.0,
+            overheated: false,
+            boost: 1.0,
+            boosting: false,
+            recoil_timer: 0.0,
+            muzzle_flash_timer: 0.0,
+            patrol_phase: 0.0,
             hit_flash: 0.0,
         }
+    }
+
+    pub fn new_ai(id: u32, faction: Faction, pos: Vec3, patrol_phase: f32) -> Self {
+        let initial_yaw = if faction == Faction::Vanguard {
+            core::f32::consts::PI
+        } else {
+            0.0
+        };
+        let mut t = Self::new_parked(id, faction, pos, initial_yaw, None);
+        t.pilot = PilotKind::Ai;
+        t.patrol_phase = patrol_phase;
+        t.fire_cooldown = 0.9;
+        t
     }
 
     pub fn take_damage(&mut self, amount: f32) -> (bool, bool) {
@@ -801,11 +862,12 @@ impl Projectile {
         }
     }
 
-    /// Anti-armor multiplier vs Hover Tanks (`Rocket: 2.0x`, `Missile: 1.35x`).
+    /// Anti-armor multiplier vs Hover Tanks (`Rocket: 2.0x`, `TankShell: 1.5x`, `Missile: 1.35x`).
     #[inline]
     pub const fn armor_multiplier_tank(&self) -> f32 {
         match self.kind {
             ProjectileKind::Rocket => 2.0,
+            ProjectileKind::TankShell => 1.5,
             ProjectileKind::Missile => 1.35,
             _ => 1.0,
         }

@@ -3484,7 +3484,7 @@ mod tests {
         );
         // 1 player + 28 AI infantry = 29 troopers
         assert_eq!(sim.world.troopers.len(), 29);
-        assert_eq!(sim.world.hover_tanks.len(), 2);
+        assert_eq!(sim.world.hover_tanks.len(), 4);
         // 6 ground pad ships + 2 cruiser hangar ships + 12 AI starfighters = 20 starfighters
         assert_eq!(sim.world.starfighters.len(), 20);
         // Verify fortifications grounded accurately
