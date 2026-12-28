@@ -60,7 +60,8 @@ impl AiController {
         );
         self.tick_hover_tanks(dt, world);
         self.tick_ai_starfighters(dt, world);
-        self.tick_capital_ships(dt, world);
+        // Capital cruiser dynamics (shield regen, broadside duels, failure states, scrambles,
+        // and -45 ticket shock) are owned by `crate::sim::cruiser_ops`.
 
         outcome
     }
@@ -2096,120 +2097,6 @@ impl AiController {
                             world.starfighters[idx].missile_cooldown = 7.5;
                         }
                     }
-                }
-            }
-        }
-
-        for proj in spawned {
-            world.spawn_projectile(proj);
-        }
-    }
-
-    fn tick_capital_ships(&mut self, dt: f32, world: &mut World) {
-        let ship_count = world.capital_ships.len();
-        if ship_count < 2 {
-            return;
-        }
-
-        let fighter_snap: Vec<(Faction, Vec3, bool, PilotKind)> = world
-            .starfighters
-            .iter()
-            .map(|s| (s.faction, s.position, s.alive, s.pilot))
-            .collect();
-
-        let mut spawned: Vec<Projectile> = Vec::new();
-
-        for idx in 0..ship_count {
-            let enemy_idx = 1 - idx;
-            let enemy_pos = world.capital_ships[enemy_idx].position;
-            let enemy_rot = world.capital_ships[enemy_idx].rotation;
-
-            // Regenerate shields & step cruiser broadside/flak with one indexed borrow
-            let ship = &mut world.capital_ships[idx];
-            ship.shield_flash = (ship.shield_flash - dt).max(0.0);
-            ship.broadside_cooldown -= dt;
-            ship.flak_cooldown -= dt;
-            for sub in &mut ship.subsystems {
-                sub.hit_flash = (sub.hit_flash - dt).max(0.0);
-                if sub.destroyed {
-                    sub.smoke_timer -= dt;
-                }
-            }
-
-            if ship.shield_generator_alive() {
-                if ship.shield_regen_delay > 0.0 {
-                    ship.shield_regen_delay -= dt;
-                } else if ship.shield < ship.max_shield {
-                    ship.shield = (ship.shield + 38.0 * dt).min(ship.max_shield);
-                }
-            } else {
-                ship.shield = 0.0;
-            }
-
-            let faction = ship.faction;
-            let turrets_alive = ship.turrets_alive();
-            let bridge_alive = ship.bridge_alive();
-            let cd_mul = if turrets_alive { 1.0 } else { 4.0 };
-
-            // Maintain legacy flak_cooldown cadence (anti-fighter fire is driven by the 10 exterior auto-turrets)
-            if ship.flak_cooldown <= 0.0 {
-                let ship_pos = ship.position;
-                if fighter_snap.iter().any(|&(ff, fp, alive, pk)| {
-                    alive
-                        && pk != PilotKind::Parked
-                        && ff != faction
-                        && fp.distance(ship_pos) < 680.0
-                }) {
-                    ship.flak_cooldown = self.rng.range_f32(0.75, 1.35) * cd_mul;
-                }
-            }
-
-            // Dramatic long-range Turbolaser Broadside volleys across orbit!
-            if ship.broadside_cooldown <= 0.0 {
-                ship.broadside_cooldown = self.rng.range_f32(0.85, 1.45) * cd_mul;
-                let volley = if turrets_alive { 3 } else { 1 };
-                let color = if faction == Faction::Vanguard {
-                    [0.24, 0.85, 1.0, 1.0]
-                } else {
-                    [1.0, 0.24, 0.18, 1.0]
-                };
-
-                for b in 0..volley {
-                    let side = if (b + idx).is_multiple_of(2) {
-                        -1.0
-                    } else {
-                        1.0
-                    };
-                    let local_origin = Vec3::new(
-                        side * self.rng.range_f32(36.0, 62.0),
-                        self.rng.range_f32(14.0, 32.0),
-                        self.rng.range_f32(-110.0, 60.0),
-                    );
-                    let origin = ship.local_to_world(local_origin);
-                    let spread_scale = if bridge_alive { 48.0 } else { 115.0 };
-                    let target_local = Vec3::new(
-                        self.rng.range_f32(-spread_scale, spread_scale),
-                        self.rng.range_f32(-22.0, 36.0),
-                        self.rng.range_f32(-140.0, 140.0),
-                    );
-                    let target_world = enemy_pos + enemy_rot.mul_vec3(target_local);
-                    let dir = (target_world - origin).normalize_or_zero();
-
-                    let vel = dir * 520.0;
-                    push_ai_proj(
-                        &mut spawned,
-                        &origin,
-                        &vel,
-                        faction,
-                        ProjectileKind::Turbolaser,
-                        14.0,
-                        14.0,
-                        3.0,
-                        3.0,
-                        &[9.5, 9.5, 20.0],
-                        &color,
-                        None,
-                    );
                 }
             }
         }

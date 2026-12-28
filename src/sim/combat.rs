@@ -457,6 +457,9 @@ pub fn step_projectiles_and_explosions(dt: f32, world: &mut World, state: &mut M
                 let in_hull = local.x.abs() < 86.0 && local.y.abs() < 46.0 && local.z.abs() < 212.0;
 
                 if in_shield {
+                    if proj.owner_is_player {
+                        ship.player_contributed = true;
+                    }
                     ship.shield = (ship.shield - proj.damage * proj.shield_multiplier()).max(0.0);
                     ship.shield_regen_delay =
                         ship.shield_regen_delay.max(4.0 + proj.emp_stall_sec());
@@ -476,6 +479,9 @@ pub fn step_projectiles_and_explosions(dt: f32, world: &mut World, state: &mut M
                     hit_cruiser = true;
                     break;
                 } else if in_hull {
+                    if proj.owner_is_player {
+                        ship.player_contributed = true;
+                    }
                     let was_alive = ship.hull > 0.0;
                     ship.hull = (ship.hull - proj.damage * 0.5).max(0.0);
                     push_exp(&mut world.explosions, &next_pos, 12.0, &ORANGE, 0.55);
@@ -1142,13 +1148,15 @@ fn damage_cruiser_subsystem_at(
     let ext_pos = ship.subsystem_world_pos(sub_idx);
     let ship_name = ship.name;
     let ship_faction = ship.faction;
-    let ship_center = ship.position;
 
     let Some(sub) = ship.subsystems.get_mut(sub_idx) else {
         return;
     };
     if sub.destroyed {
         return;
+    }
+    if by_player {
+        ship.player_contributed = true;
     }
     let sub_label = sub.kind.label();
     sub.health = (sub.health - damage).max(0.0);
@@ -1161,17 +1169,14 @@ fn damage_cruiser_subsystem_at(
     }
 
     ship.hull = (ship.hull - damage * 0.65).max(0.0);
-    let mut crippled_now = false;
     if just_destroyed {
         ship.hull = (ship.hull - 320.0).max(0.0);
         if sub_idx == 0 {
             // Shield generator destroyed -> drop cruiser shields completely!
             ship.shield = 0.0;
         }
-        if ship.all_subsystems_destroyed() && !ship.destroyed_notified {
-            ship.destroyed_notified = true;
+        if ship.all_subsystems_destroyed() {
             ship.hull = 0.0;
-            crippled_now = true;
         }
     }
 
@@ -1214,19 +1219,8 @@ fn damage_cruiser_subsystem_at(
             &[ship_name, " ", sub_label, " DESTROYED (-25)"],
             ship_faction.enemy(),
         );
-
-        // If all 4 subsystems are destroyed, trigger massive catastrophic cruiser shock penalty!
-        if crippled_now {
-            state.penalize_faction(ship_faction, 40);
-            push_exp(&mut world.explosions, &ship_center, 88.0, &SUB_ORANGE, 2.2);
-            if by_player {
-                state.push_score("CRUISER CRIPPLED", 500, ship_faction.enemy());
-            }
-            state.push_feed_parts(
-                &[ship_name, " CRIPPLED (-40 TICKETS)"],
-                ship_faction.enemy(),
-            );
-        }
+        // Catastrophic -45 ticket shock, breakup chain blasts, and +500 contributor score
+        // fire once inside `cruiser_ops::step_capital_ship_dynamics` when `hull <= 0.0`.
     } else {
         if by_player {
             state.push_score("SUBSYSTEM HIT", 25, ship_faction.enemy());
@@ -1649,6 +1643,9 @@ pub fn damage_cruiser_turret(
     };
     let ship_name = ship.name;
     let ship_faction = ship.faction;
+    if by_player {
+        ship.player_contributed = true;
+    }
     let Some(turret) = ship.turrets.get_mut(turret_idx) else {
         return;
     };
@@ -1739,6 +1736,7 @@ pub fn step_cruiser_exterior_turrets(
 
     for ship in &mut world.capital_ships {
         let powered = ship.turrets_powered();
+        let fcs_spread_mul = super::cruiser_ops::fcs_spread_multiplier(ship.bridge_alive());
         let ship_fac = ship.faction;
         let ship_fwd = ship.rotation.mul_vec3(Vec3::NEG_Z).normalize_or_zero();
 
@@ -1837,7 +1835,7 @@ pub fn step_cruiser_exterior_turrets(
                     lat_ang_vel,
                     target.rolling,
                     target.boosting,
-                );
+                ) * fcs_spread_mul;
 
                 let ref_up = if t.aim_dir.dot(world_normal).abs() < 0.96 {
                     world_normal
