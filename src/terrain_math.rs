@@ -725,6 +725,7 @@ pub struct MapOverrides {
     pub map_size: Option<MapSize>,
     pub cp_count: Option<usize>,
     pub indoor_layout: Option<IndoorLayoutKind>,
+    pub player_faction: Option<Faction>,
 }
 
 /// Compact data-driven visual palette & atmospheric recipe for one planetary biome.
@@ -1017,6 +1018,7 @@ pub struct MapSpec {
     pub orbital: OrbitalSpec,
     pub sun_dir: Vec3,
     pub sun_color: [f32; 3],
+    pub player_faction: Faction,
 }
 
 /// Parses either a decimal `u64` seed or a case-insensitive ASCII string seed via FNV-1a 64-bit.
@@ -1058,6 +1060,10 @@ impl MapSpec {
             .unwrap_or(MapArchetype::ALL[rng_meta.range_usize(0, MapArchetype::ALL.len())]);
         let building_density = overrides.building_density.unwrap_or_default();
         let map_size = overrides.map_size.unwrap_or_default();
+        let player_faction = match overrides.player_faction {
+            Some(Faction::Dominion) => Faction::Dominion,
+            _ => Faction::Vanguard,
+        };
         let is_indoor = building_density.is_indoor();
         let weather = overrides.weather.unwrap_or_else(|| {
             if is_indoor {
@@ -1897,6 +1903,7 @@ impl MapSpec {
             orbital,
             sun_dir,
             sun_color,
+            player_faction,
         }
     }
 

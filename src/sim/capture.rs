@@ -678,7 +678,13 @@ pub fn build_capture_tour(sim: &mut Simulation, aspect: f32) -> Vec<CaptureShot>
         let [yaw, pitch] = aim_yp(ship_pos, strafe_target);
         let bank = -0.28;
         let fwd = Quat::from_euler_yxz(yaw, pitch, bank).forward();
-        let tank_id = sim.world.hover_tanks[1].id;
+        let tank_id = sim
+            .world
+            .hover_tanks
+            .iter()
+            .find(|t| t.faction == Faction::Dominion && t.alive)
+            .map(|t| t.id)
+            .unwrap_or(sim.world.hover_tanks[0].id);
 
         stage_flight_shot(
             &mut shots,

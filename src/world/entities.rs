@@ -507,6 +507,11 @@ pub struct Trooper {
     pub aiming: bool,
     pub jet_fuel: f32,
     pub cloak_timer: f32,
+    // Directional forearm riot shield state (PRD 039)
+    pub riot_shield_hp: f32,
+    pub riot_shield_max_hp: f32,
+    pub riot_shield_regen_delay: f32,
+    pub riot_shield_flash: f32,
     pub walk_phase: f32,
     pub hit_flash: f32,
     pub spawn_invuln_timer: f32,
@@ -556,6 +561,9 @@ impl Trooper {
         } else {
             0.0
         };
+        let profile = crate::world::factions::FactionProfile::for_faction(faction);
+        let max_health = class.max_health() * profile.hp_mul;
+        let max_shield = class.max_shield() * profile.shield_mul;
         Self {
             id,
             is_player,
@@ -579,11 +587,15 @@ impl Trooper {
             yaw: initial_yaw,
             pitch: 0.0,
             grounded: true,
-            health: class.max_health(),
-            max_health: class.max_health(),
-            shield: class.max_shield(),
-            max_shield: class.max_shield(),
+            health: max_health,
+            max_health,
+            shield: max_shield,
+            max_shield,
             shield_regen_delay: 0.0,
+            riot_shield_hp: crate::sim::shields::riot_shield_max_for(class, false),
+            riot_shield_max_hp: crate::sim::shields::riot_shield_max_for(class, false),
+            riot_shield_regen_delay: 0.0,
+            riot_shield_flash: 0.0,
             weapon_heat: 0.0,
             overheated: false,
             fire_cooldown: 0.0,
@@ -634,10 +646,12 @@ impl Trooper {
         if !self.is_player {
             self.weapon_variant = crate::sim::weapons::ai_variant_for_trooper(self.id, class);
         }
-        self.max_health = class.max_health();
-        self.max_shield = class.max_shield();
+        let profile = crate::world::factions::FactionProfile::for_faction(self.faction);
+        self.max_health = class.max_health() * profile.hp_mul;
+        self.max_shield = class.max_shield() * profile.shield_mul;
         self.health = self.max_health;
         self.shield = self.max_shield;
+        self.init_riot_shield();
         self.weapon_heat = 0.0;
         self.overheated = false;
         self.fire_cooldown = 0.0;
@@ -648,6 +662,17 @@ impl Trooper {
         self.ammo = MAX_SECONDARY_AMMO;
         self.resupply_timer = 0.0;
         self.cloak_timer = 0.0;
+    }
+
+    /// Initializes/refills the trooper's forearm riot shield for its current class and marine role.
+    #[inline]
+    pub fn init_riot_shield(&mut self) {
+        let max_hp =
+            crate::sim::shields::riot_shield_max_for(self.class, self.cruiser_home.is_some());
+        self.riot_shield_max_hp = max_hp;
+        self.riot_shield_hp = max_hp;
+        self.riot_shield_regen_delay = 0.0;
+        self.riot_shield_flash = 0.0;
     }
 
     #[inline]
@@ -697,6 +722,7 @@ impl Trooper {
             InfantryClass::Engineer => 13.2,
             InfantryClass::Jet => 12.8,
             InfantryClass::Infiltrator => 13.8,
+            InfantryClass::Aegis => 11.4,
         };
         let spec = crate::sim::weapons::weapon_spec(self.class, self.weapon_variant);
         let firing_mul =
@@ -709,7 +735,8 @@ impl Trooper {
         if self.aiming {
             speed * 0.62
         } else if self.sprinting {
-            speed * 1.48
+            let profile = crate::world::factions::FactionProfile::for_faction(self.faction);
+            speed * 1.48 * profile.sprint_mul
         } else {
             speed
         }
@@ -739,7 +766,11 @@ impl Trooper {
             return (false, false);
         }
         self.cloak_timer = 0.0;
-        self.shield_regen_delay = self.shield_regen_delay.max(3.2 + emp_stall_sec.max(0.0));
+        let base_delay =
+            crate::world::factions::FactionProfile::for_faction(self.faction).shield_regen_delay;
+        self.shield_regen_delay = self
+            .shield_regen_delay
+            .max(base_delay + emp_stall_sec.max(0.0));
         self.hit_flash = 0.22;
         let (shield_hit, killed) = if bypass_shield {
             self.health = (self.health - amount).max(0.0);
@@ -780,6 +811,23 @@ impl BoardingKind {
         }
     }
 
+    pub const fn fighter_prompt(self, class: FighterClass) -> &'static str {
+        match (self, class) {
+            (Self::BoardParked, FighterClass::Interceptor) => "[E] BOARD INTERCEPTOR",
+            (Self::BoardParked, FighterClass::Striker) => "[E] BOARD STRIKER",
+            (Self::BoardParked, FighterClass::Bomber) => "[E] BOARD BOMBER",
+            (Self::HijackEnemy, FighterClass::Interceptor) => "[E] HIJACK ENEMY INTERCEPTOR",
+            (Self::HijackEnemy, FighterClass::Striker) => "[E] HIJACK ENEMY STRIKER",
+            (Self::HijackEnemy, FighterClass::Bomber) => "[E] HIJACK ENEMY BOMBER",
+            (Self::CommandAlliedAi, FighterClass::Interceptor) => "[E] TAKE COMMAND OF INTERCEPTOR",
+            (Self::CommandAlliedAi, FighterClass::Striker) => "[E] TAKE COMMAND OF STRIKER",
+            (Self::CommandAlliedAi, FighterClass::Bomber) => "[E] TAKE COMMAND OF BOMBER",
+            (Self::TransferAlliedAi, FighterClass::Interceptor) => "[E] TRANSFER TO INTERCEPTOR",
+            (Self::TransferAlliedAi, FighterClass::Striker) => "[E] TRANSFER TO STRIKER",
+            (Self::TransferAlliedAi, FighterClass::Bomber) => "[E] TRANSFER TO BOMBER",
+        }
+    }
+
     pub const fn tank_prompt(self) -> &'static str {
         match self {
             Self::BoardParked => "[E] BOARD HOVER TANK",
@@ -799,6 +847,27 @@ pub struct BoardingCandidate {
 pub struct TankBoardingCandidate {
     pub tank_idx: usize,
     pub kind: BoardingKind,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum FighterClass {
+    Interceptor = 0,
+    #[default]
+    Striker = 1,
+    Bomber = 2,
+}
+
+impl FighterClass {
+    pub const ALL: [Self; 3] = [Self::Interceptor, Self::Striker, Self::Bomber];
+
+    #[inline]
+    pub const fn short_name(self) -> &'static str {
+        match self {
+            Self::Interceptor => "INTERCEPTOR",
+            Self::Striker => "STRIKER",
+            Self::Bomber => "BOMBER",
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -824,6 +893,7 @@ pub struct Starfighter {
     pub id: u32,
     pub faction: Faction,
     pub chassis_faction: Faction,
+    pub class: FighterClass,
     pub pilot: PilotKind,
     pub alive: bool,
     pub respawn_timer: f32,
@@ -881,12 +951,34 @@ impl Starfighter {
         home_pad: Option<usize>,
         home_cruiser: Option<usize>,
     ) -> Self {
+        Self::new_parked_classed(
+            id,
+            faction,
+            FighterClass::Striker,
+            pos,
+            rotation,
+            home_pad,
+            home_cruiser,
+        )
+    }
+
+    pub fn new_parked_classed(
+        id: u32,
+        faction: Faction,
+        class: FighterClass,
+        pos: Vec3,
+        rotation: Quat,
+        home_pad: Option<usize>,
+        home_cruiser: Option<usize>,
+    ) -> Self {
         let fwd = rotation.forward();
         let yaw = (-fwd.x).atan2(-fwd.z);
+        let st = crate::sim::vehicle_specs::effective_fighter_stats(class, faction);
         Self {
             id,
             faction,
             chassis_faction: faction,
+            class,
             pilot: PilotKind::Parked,
             alive: true,
             respawn_timer: 0.0,
@@ -908,10 +1000,10 @@ impl Starfighter {
             boosting: false,
             dodge_roll_timer: 0.0,
             dodge_roll_dir: 1.0,
-            health: 220.0,
-            max_health: 220.0,
-            shield: 120.0,
-            max_shield: 120.0,
+            health: st.max_health,
+            max_health: st.max_health,
+            shield: st.max_shield,
+            max_shield: st.max_shield,
             shield_regen_delay: 0.0,
             weapon_heat: 0.0,
             overheated: false,
@@ -943,13 +1035,27 @@ impl Starfighter {
         orbit_angle: f32,
         strafe_cp: usize,
     ) -> Self {
-        let mut f = Self::new_parked(id, faction, pos, Quat::IDENTITY, None, None);
+        let class = crate::sim::vehicle_specs::ai_role_fighter_class(role, id as usize);
+        Self::new_ai_classed(id, faction, class, pos, role, orbit_angle, strafe_cp)
+    }
+
+    pub fn new_ai_classed(
+        id: u32,
+        faction: Faction,
+        class: FighterClass,
+        pos: Vec3,
+        role: FighterAiRole,
+        orbit_angle: f32,
+        strafe_cp: usize,
+    ) -> Self {
+        let mut f = Self::new_parked_classed(id, faction, class, pos, Quat::IDENTITY, None, None);
         f.pilot = PilotKind::Ai;
         f.ai_role = role;
         f.orbit_angle = orbit_angle;
         f.strafe_cp = strafe_cp;
         f.throttle = 0.72;
-        f.speed = 125.0;
+        f.speed =
+            125.0 * crate::sim::vehicle_specs::effective_fighter_stats(class, faction).speed_mul;
         let dir = Vec3::new(-orbit_angle.sin(), 0.0, orbit_angle.cos()).normalize_or_zero();
         f.rotation = Quat::looking_to(dir, Vec3::Y);
         f.velocity = f.rotation.forward() * f.speed;
@@ -1040,6 +1146,7 @@ impl HoverTank {
         yaw: f32,
         home_cp: Option<usize>,
     ) -> Self {
+        let spec = crate::sim::vehicle_specs::tank_spec(faction);
         Self {
             id,
             faction,
@@ -1057,10 +1164,10 @@ impl HoverTank {
             visual_bank: 0.0,
             slope_pitch: 0.0,
             slope_roll: 0.0,
-            health: 480.0,
-            max_health: 480.0,
-            shield: 180.0,
-            max_shield: 180.0,
+            health: spec.max_health,
+            max_health: spec.max_health,
+            shield: spec.max_shield,
+            max_shield: spec.max_shield,
             shield_regen_delay: 0.0,
             fire_cooldown: 0.0,
             coax_cooldown: 0.0,
@@ -1100,7 +1207,8 @@ impl HoverTank {
         if !self.alive {
             return (false, false);
         }
-        self.shield_regen_delay = 4.0;
+        self.shield_regen_delay =
+            crate::sim::vehicle_specs::tank_spec(self.chassis_faction).shield_regen_delay;
         self.hit_flash = 0.25;
         let (shield_hit, killed) = absorb_shield_health(&mut self.health, &mut self.shield, amount);
         if killed {
@@ -1155,6 +1263,7 @@ pub enum ProjectileKind {
     EmpRocket,
     FighterLaser,
     Missile,
+    ProtonTorpedo,
     TankShell,
     Turbolaser,
     /// Multi-dimensional PRD 033 infantry primary shot with runtime bounce/pierce/flag state.
@@ -1265,6 +1374,9 @@ impl Projectile {
                 crate::sim::weapons::spec_by_id(weapon_id),
                 AwardTier::from_u8(tier),
             ),
+            ProjectileKind::ProtonTorpedo => {
+                crate::sim::vehicle_specs::PROTON_TORPEDO_ANTI_ARMOR_MUL
+            }
             ProjectileKind::Rocket => 2.0,
             ProjectileKind::TankShell | ProjectileKind::EmpRocket => 1.5,
             ProjectileKind::Missile | ProjectileKind::SuppressedBolt => 1.35,
@@ -1284,11 +1396,12 @@ impl Projectile {
             ),
             ProjectileKind::Rocket => 2.0,
             ProjectileKind::EmpRocket => 1.5,
+            ProjectileKind::ProtonTorpedo => 1.35,
             _ => 1.0,
         }
     }
 
-    /// Bonus damage multiplier vs Capital Cruiser Subsystems.
+    /// Bonus damage multiplier vs Capital Cruiser Subsystems and Exterior Auto-Turrets.
     #[inline]
     pub fn subsystem_multiplier(&self) -> f32 {
         match self.kind {
@@ -1298,6 +1411,9 @@ impl Projectile {
                 crate::sim::weapons::spec_by_id(weapon_id),
                 AwardTier::from_u8(tier),
             ),
+            ProjectileKind::ProtonTorpedo => {
+                crate::sim::vehicle_specs::PROTON_TORPEDO_ANTI_ARMOR_MUL
+            }
             ProjectileKind::EmpRocket => 1.5,
             ProjectileKind::Missile | ProjectileKind::SuppressedBolt => 1.35,
             _ => 1.0,

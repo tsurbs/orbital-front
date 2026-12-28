@@ -24,7 +24,8 @@ pub const SCRAMBLE_TRIGGER_RADIUS: f32 = 520.0;
 pub const SCRAMBLE_COOLDOWN_SEC: f32 = 28.0;
 pub const SCRAMBLE_INITIAL_GRACE_SEC: f32 = 4.0;
 pub const SCRAMBLE_WAVE_COUNT: usize = 2;
-pub const SCRAMBLE_ACTIVE_CAP: usize = 8;
+/// Active AI fighter cap allowing a full 2-interceptor scramble wave above `Large` (`10/side`, PRD 038).
+pub const SCRAMBLE_ACTIVE_CAP: usize = 12;
 pub const HULL_BREAKUP_DURATION: f32 = 6.5;
 const BREAKUP_STAGE_INTERVAL: f32 = 0.42;
 const ENGINE_SPARK_INTERVAL: f32 = 0.65;

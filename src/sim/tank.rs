@@ -208,6 +208,8 @@ pub fn step_player_hover_tank(
     }
 
     let tank_fac = world.hover_tanks[tank_idx].faction;
+    let chassis_fac = world.hover_tanks[tank_idx].chassis_faction;
+    let spec = super::vehicle_specs::tank_spec(chassis_fac);
     let wants_cannon = input.primary_fire_down();
     let wants_coax = input.mouse_right_down
         || input.is_down(Key::Q)
@@ -229,7 +231,7 @@ pub fn step_player_hover_tank(
     } else {
         ctrl.mouse_delta.y
     };
-    let sens = ctrl.look_sensitivity;
+    let sens = ctrl.look_sensitivity * spec.turret_slew_mul;
     let yaw_delta =
         -mdx * 0.0024 * sens - ctrl.kb_axis.x * 1.85 * sens * dt - gp_look.x * 2.15 * sens * dt;
     let pitch_delta =
@@ -266,7 +268,7 @@ pub fn step_player_hover_tank(
         if t.shield_regen_delay > 0.0 {
             t.shield_regen_delay -= dt;
         } else if t.shield < t.max_shield {
-            t.shield = (t.shield + 18.0 * dt).min(t.max_shield);
+            t.shield = (t.shield + spec.shield_regen_rate * dt).min(t.max_shield);
         }
 
         let cool_rate = if t.overheated { 0.34 } else { 0.44 };
@@ -292,18 +294,18 @@ pub fn step_player_hover_tank(
         let tfwd = Vec3::new(-ts, 0.0, -tc);
         let tright = Vec3::new(tc, 0.0, -ts);
 
-        let max_spd = if t.boosting { 42.0 } else { 28.0 };
+        let max_spd = if t.boosting { 42.0 } else { 28.0 } * spec.speed_mul;
         let fwd_spd = if t.boosting {
             42.0
         } else if fwd_in >= 0.0 {
             28.0
         } else {
             21.0
-        };
-        let strafe_spd = if t.boosting { 26.0 } else { 19.0 };
+        } * spec.speed_mul;
+        let strafe_spd = if t.boosting { 26.0 } else { 19.0 } * spec.speed_mul;
 
         let mut desired = if t.boosting && fwd_in.abs() < 0.05 && right_in.abs() < 0.05 {
-            tfwd * 42.0
+            tfwd * max_spd
         } else {
             tfwd * (fwd_in * fwd_spd) + tright * (right_in * strafe_spd)
         };
@@ -328,18 +330,18 @@ pub fn step_player_hover_tank(
             let strafe_lead = right_in * 0.24 * if fwd_in < -0.1 { -1.0 } else { 1.0 };
             let desired_hull = wrap_angle(t.turret_yaw - strafe_lead);
             let dy = wrap_angle(desired_hull - t.yaw);
-            t.yaw = wrap_angle(t.yaw + dy * clamp(dt * 3.8, 0.0, 1.0));
+            t.yaw = wrap_angle(t.yaw + dy * clamp(dt * 3.8 * spec.turn_rate_mul, 0.0, 1.0));
         } else {
             let dy = wrap_angle(t.turret_yaw - t.yaw);
             if dy.abs() > 0.72 {
-                t.yaw = wrap_angle(t.yaw + dy * clamp(dt * 2.2, 0.0, 1.0));
+                t.yaw = wrap_angle(t.yaw + dy * clamp(dt * 2.2 * spec.turn_rate_mul, 0.0, 1.0));
             }
         }
 
-        // Primary Heavy Plasma Cannon (F / LMB)
+        // Primary Cannon (F / LMB) — Vanguard Precision vs Dominion Heavy Siege
         if wants_cannon && t.fire_cooldown <= 0.0 {
             fire_cannon = true;
-            t.fire_cooldown = 1.15;
+            t.fire_cooldown = spec.cannon_cooldown;
             t.recoil_timer = 0.24;
             t.muzzle_flash_timer = 0.095;
         }
@@ -350,8 +352,8 @@ pub fn step_player_hover_tank(
             t.missile_cooldown = 3.2;
         } else if wants_coax && !t.overheated && t.coax_cooldown <= 0.0 {
             fire_coax = true;
-            t.coax_cooldown = 0.15;
-            t.weapon_heat = (t.weapon_heat + 0.068).min(1.0);
+            t.coax_cooldown = spec.coax_cooldown;
+            t.weapon_heat = (t.weapon_heat + spec.coax_heat).min(1.0);
             if t.weapon_heat >= 0.99 {
                 t.overheated = true;
             }
@@ -420,7 +422,16 @@ pub fn step_player_hover_tank(
     if fire_cannon {
         let muzzle = pivot + cannon_dir * 5.85;
         let dir = (converge_pt - muzzle).normalize_or_zero();
-        spawn_tank_proj(world, muzzle, dir * 285.0, tank_fac, 0, &bolt_color, None);
+        spawn_tank_proj(
+            world,
+            muzzle,
+            dir * spec.cannon_speed,
+            tank_fac,
+            chassis_fac,
+            0,
+            &bolt_color,
+            None,
+        );
         *fire_bloom = (*fire_bloom + 0.42).min(1.0);
         *recoil_pitch = (*recoil_pitch + 0.032).min(0.085);
         AudioCue::push_ui(sounds, SoundEvent::HeavyFire);
@@ -438,6 +449,7 @@ pub fn step_player_hover_tank(
             muzzle,
             cannon_dir * 215.0 + vel * 0.25,
             tank_fac,
+            chassis_fac,
             2,
             &[1.0, 0.72, 0.20, 1.0],
             homing,
@@ -450,29 +462,41 @@ pub fn step_player_hover_tank(
         for &side in &[-1.55f32, 1.55] {
             let muzzle = pivot + cannon_right * side + cannon_dir * 2.25;
             let dir = (converge_pt - muzzle).normalize_or_zero();
-            spawn_tank_proj(world, muzzle, dir * 270.0, tank_fac, 1, &bolt_color, None);
+            spawn_tank_proj(
+                world,
+                muzzle,
+                dir * 270.0,
+                tank_fac,
+                chassis_fac,
+                1,
+                &bolt_color,
+                None,
+            );
         }
         *fire_bloom = (*fire_bloom + 0.14).min(1.0);
         AudioCue::push_ui(sounds, SoundEvent::BlasterFire);
     }
 }
 
-/// `mode`: `0` = Heavy Plasma Cannon shell, `1` = Twin Coax Blaster bolt, `2` = Guided Anti-Armor Missile.
+/// `mode`: `0` = Primary Cannon shell, `1` = Twin Coax Blaster bolt, `2` = Guided Anti-Armor Missile.
+#[allow(clippy::too_many_arguments)]
 #[inline(never)]
 fn spawn_tank_proj(
     world: &mut World,
     position: Vec3,
     velocity: Vec3,
     faction: Faction,
+    chassis_faction: Faction,
     mode: u8,
     color: &[f32; 4],
     homing_target: Option<LockTarget>,
 ) {
+    let spec = super::vehicle_specs::tank_spec(chassis_faction);
     let (kind, damage, splash_radius, ttl, scale) = match mode {
         0 => (
             ProjectileKind::TankShell,
-            95.0,
-            7.5,
+            spec.cannon_damage,
+            spec.cannon_splash,
             2.8,
             Vec3::new(1.35, 1.35, 2.45),
         ),
@@ -485,10 +509,10 @@ fn spawn_tank_proj(
         ),
         _ => (
             ProjectileKind::InfantryBlaster,
-            18.0,
+            spec.coax_damage,
             0.0,
             1.6,
-            Vec3::new(0.75, 0.75, 1.65),
+            Vec3::from_array(spec.coax_scale),
         ),
     };
     world.spawn_projectile(Projectile {
