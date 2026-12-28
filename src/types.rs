@@ -1051,6 +1051,7 @@ pub struct HudState {
     pub vanguard_tickets: i32,
     pub dominion_tickets: i32,
     pub max_tickets: i32,
+    pub player_faction: Faction,
     pub command_posts: Vec<CommandPostHud>,
     pub vanguard_cruiser: CapitalShipHud,
     pub dominion_cruiser: CapitalShipHud,
@@ -1164,7 +1165,6 @@ pub struct HudState {
     pub class_weapon_variants: [WeaponVariant; 6],
     pub class_mastery: [u32; 6],
     // Physical Shields & Asymmetric Faction Elite Classes (PRD 039)
-    pub player_faction: Faction,
     pub riot_shield_hp: f32,
     pub riot_shield_max_hp: f32,
     pub riot_shield_active: bool,
@@ -1180,6 +1180,7 @@ impl Default for HudState {
             vanguard_tickets: 150,
             dominion_tickets: 150,
             max_tickets: 150,
+            player_faction: Faction::Vanguard,
             command_posts: Vec::new(),
             vanguard_cruiser: CapitalShipHud {
                 name: "VCS RESOLUTE",
@@ -1293,7 +1294,6 @@ impl Default for HudState {
             weapon_charge_is_spool: false,
             class_weapon_variants: [WeaponVariant::PrimaryA; 6],
             class_mastery: [0; 6],
-            player_faction: Faction::Vanguard,
             riot_shield_hp: 0.0,
             riot_shield_max_hp: 0.0,
             riot_shield_active: false,

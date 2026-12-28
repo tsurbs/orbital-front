@@ -142,8 +142,9 @@ impl AiController {
                             self.rng.range_f32(0.0, TAU),
                         );
                         // Symmetric mid-match escalation: once tickets < 115 or player unlocks a
-                        // bonus class, allow up to 2 AI troopers per side to field Jet + faction
-                        // slot-[6] elite (Vanguard: Aegis Warden, Dominion: Shadow Infiltrator).
+                        // bonus class, allow up to `MAX_BONUS_AI_PER_SIDE` AI troopers per side to
+                        // field Jet + faction slot-[6] elite (Vanguard: Aegis Warden, Dominion:
+                        // Shadow Infiltrator).
                         let faction_tickets = if faction == Faction::Vanguard {
                             vanguard_tickets
                         } else {
@@ -166,7 +167,7 @@ impl AiController {
                         }
                         let cur_class = world.troopers[idx].class;
                         let next_class = if escalated
-                            && (jet_n + elite_n) < 2
+                            && (jet_n + elite_n) < crate::world::factions::MAX_BONUS_AI_PER_SIDE
                             && !matches!(
                                 cur_class,
                                 InfantryClass::Jet
@@ -254,10 +255,12 @@ impl AiController {
                 t.detour_timer = (t.detour_timer - dt).max(0.0);
                 t.escape_timer = (t.escape_timer - dt).max(0.0);
                 t.decision_timer -= dt;
+                let regen_rate = crate::world::factions::FactionProfile::for_faction(t.faction)
+                    .shield_regen_rate;
                 if t.shield_regen_delay > 0.0 {
                     t.shield_regen_delay -= dt;
                 } else if t.shield < t.max_shield {
-                    t.shield = (t.shield + 9.0 * dt).min(t.max_shield);
+                    t.shield = (t.shield + regen_rate * dt).min(t.max_shield);
                 }
                 if t.decision_timer <= 0.0 {
                     let fi = usize::from(t.faction != Faction::Vanguard);
@@ -1032,6 +1035,7 @@ impl AiController {
                 let w_var = world.troopers[idx].weapon_variant;
                 let spec = crate::sim::weapons::weapon_spec(class, w_var);
                 let base_dir = (enemy_aim - muzzle).normalize_or_zero();
+                let f_prof = crate::world::factions::FactionProfile::for_faction(faction);
                 let spread = match class {
                     InfantryClass::Marksman => 0.015,
                     InfantryClass::Infiltrator => 0.020,
@@ -1040,7 +1044,7 @@ impl AiController {
                     InfantryClass::Aegis => 0.026,
                     InfantryClass::Trooper => 0.032,
                     InfantryClass::Heavy => 0.048,
-                };
+                } * f_prof.spread_mul;
                 let jitter = Vec3::new(
                     self.rng.range_f32(-spread, spread),
                     self.rng.range_f32(-spread * 0.65, spread * 0.65),
@@ -1050,8 +1054,8 @@ impl AiController {
                 let is_scatter = spec.behavior == crate::sim::weapons::FireBehavior::ScatterPellet;
                 let is_mortar = spec.behavior == crate::sim::weapons::FireBehavior::ArcMortar;
                 let bolt_speed = spec.speed * 0.92;
-                let damage = spec.damage * 0.72;
-                let cooldown = (spec.cooldown * 1.25).max(0.105);
+                let damage = spec.damage * 0.72 * f_prof.damage_mul;
+                let cooldown = (spec.cooldown * 1.25 * f_prof.rof_cd_mul).max(0.095);
                 let splash = spec.splash_radius;
                 let bounces =
                     crate::sim::weapons::effective_bounces(spec, crate::types::AwardTier::Mk1);

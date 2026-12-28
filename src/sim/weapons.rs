@@ -1021,9 +1021,10 @@ pub fn spawn_weapon_shots(
     charge: f32,
     seed_bits: u32,
 ) -> AudioCue {
+    let profile = crate::world::factions::FactionProfile::for_faction(faction);
     let charged = spec.behavior == FireBehavior::ChargeRail && charge >= RAIL_PIERCE_CHARGE_MIN;
     let speed = effective_speed(spec, tier, charge);
-    let mut dmg = effective_damage_base(spec, tier, charge);
+    let mut dmg = effective_damage_base(spec, tier, charge) * profile.damage_mul;
     if ambush {
         dmg *= spec.ambush_mul;
     }
@@ -1053,7 +1054,8 @@ pub fn spawn_weapon_shots(
         spec.spread_hip,
         spec.spread_ads,
         clamp(ads_factor, 0.0, 1.0),
-    ) * tier_spread_mul(tier);
+    ) * tier_spread_mul(tier)
+        * profile.spread_mul;
     let air_extra = if airborne {
         0.018 * spec.airborne_spread_mul
     } else {
@@ -1075,7 +1077,7 @@ pub fn spawn_weapon_shots(
     for i in 0..count {
         let dir = if spec.behavior == FireBehavior::ScatterPellet {
             let (ox, oy) = scatter_pellet_offset(i);
-            let cone_mul = tier_spread_mul(tier);
+            let cone_mul = tier_spread_mul(tier) * profile.spread_mul;
             (aim + right_h * (ox * cone_mul) + up_aim * (oy * cone_mul)).normalize_or_zero()
         } else if spread > 1e-4 {
             let h = seed_bits

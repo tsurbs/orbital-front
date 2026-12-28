@@ -737,7 +737,13 @@ pub fn step_projectiles_and_explosions(dt: f32, world: &mut World, state: &mut M
                 let hit_pt = if headshot { head } else { chest };
                 let mut dmg = proj.effective_damage(hit_pt);
                 if headshot {
-                    dmg *= proj.headshot_multiplier();
+                    let f_hs_bonus = if matches!(proj.kind, ProjectileKind::WeaponShot { .. }) {
+                        crate::world::factions::FactionProfile::for_faction(proj.faction)
+                            .headshot_bonus
+                    } else {
+                        0.0
+                    };
+                    dmg *= proj.headshot_multiplier() + f_hs_bonus;
                 }
                 let is_player_victim = t.is_player;
                 let was_protected = t.spawn_invuln_timer > 0.0;
