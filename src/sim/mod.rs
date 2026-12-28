@@ -3,6 +3,7 @@ pub mod combat;
 pub mod flight;
 pub mod shields;
 pub mod tank;
+pub mod vehicle_specs;
 pub mod weapons;
 
 use crate::ai::AiController;
@@ -35,7 +36,7 @@ use flight::{
     FlightControlParams, LockMode, TargetLockState, build_target_info,
     compute_locked_target_info_for, compute_target_screen_pips_for, damp, damp_vec3,
     evaluate_infantry_friction, locked_target_pos, step_manual_target_lock,
-    step_player_starfighter, try_board_starfighter, vehicle_target_name,
+    step_player_starfighter, try_board_starfighter,
 };
 use tank::{handle_destroyed_player_tank, step_player_hover_tank, try_board_hover_tank};
 
@@ -1186,7 +1187,8 @@ impl Simulation {
         self.interact_prompt = if pick_tank {
             tank_cand.map(|c| c.kind.tank_prompt().to_string())
         } else if let Some(c) = ship_cand {
-            Some(c.kind.prompt().to_string())
+            let fclass = self.world.starfighters[c.ship_idx].class;
+            Some(c.kind.fighter_prompt(fclass).to_string())
         } else if !self.world.arch.blast_doors.is_empty()
             && self
                 .world
@@ -2012,8 +2014,7 @@ impl Simulation {
                     s.alive = true;
                     s.faction = owner;
                     s.chassis_faction = owner;
-                    s.health = s.max_health;
-                    s.shield = s.max_shield;
+                    vehicle_specs::refresh_parked_ship_stats(s);
                     s.position = pad.position + Vec3::new(0.0, 2.4, 0.0);
                     s.rotation = Quat::looking_to(to_center, Vec3::Y);
                 } else if let Some(bay_idx) = home_indoor_bay
@@ -2024,8 +2025,7 @@ impl Simulation {
                     s.alive = true;
                     s.faction = bay.faction;
                     s.chassis_faction = bay.faction;
-                    s.health = s.max_health;
-                    s.shield = s.max_shield;
+                    vehicle_specs::refresh_parked_ship_stats(s);
                     s.position = bay.ship_spawn;
                     s.rotation = rot;
                     let fwd = rot.forward();
@@ -2041,8 +2041,7 @@ impl Simulation {
                     s.alive = true;
                     s.faction = cfac;
                     s.chassis_faction = cfac;
-                    s.health = s.max_health;
-                    s.shield = s.max_shield;
+                    vehicle_specs::refresh_parked_ship_stats(s);
                     s.position = pos;
                     s.rotation = rot;
                     let fwd = rot.forward();
@@ -2807,44 +2806,46 @@ impl Simulation {
                 0.0
             };
             let render_pos = ship.position + Vec3::new(0.0, hover_bob, 0.0);
+            let fspec = vehicle_specs::fighter_class_spec(ship.class);
             let col = apply_hit_flash(SHIP_TINTS[ship.chassis_faction as usize], ship.hit_flash);
             push_inst(
                 &mut snap.opaque,
                 ship.mesh_id(),
                 &render_pos,
                 &ship.rotation,
-                &ONE3,
+                &fspec.hull_scale,
                 &col,
                 &MAT_SHIP,
                 ship.position.y < 850.0,
             );
+            if eye.distance_squared(render_pos) < 420.0 * 420.0 {
+                vehicle_specs::emit_fighter_class_attachments(
+                    ship,
+                    render_pos,
+                    self.time,
+                    &mut snap.opaque,
+                    &mut snap.additive,
+                );
+            }
 
             // Shimmering throttle/boost engine plumes & wingtip muzzle flashes
             if ship.pilot != PilotKind::Parked {
                 let fwd = ship.rotation.forward();
                 let right = ship.rotation.right();
                 let up = ship.rotation.up();
-                let base_len = if ship.boosting {
-                    0.92
-                } else {
-                    0.18 + ship.throttle * 0.34
-                };
-                let plume_len = base_len * (1.0 + 0.12 * (self.time * 38.0 + ship.id as f32).sin());
-                let emissive = if ship.boosting {
-                    4.2
-                } else {
-                    1.8 + ship.throttle * 1.1
-                };
+                let (plume_w, plume_len, emissive) =
+                    vehicle_specs::fighter_plume_params(ship, self.time);
                 let glow_color = if ship.faction == Faction::Vanguard {
                     [0.24, 0.84, 1.0, 0.88]
                 } else {
                     [1.0, 0.34, 0.16, 0.88]
                 };
                 let emat = [0.0, 1.0, emissive, 3.0];
-                let escale = [0.42, 0.42, plume_len];
-                for &side in &[-1.42f32, 1.42] {
-                    let epos =
-                        render_pos - fwd * (6.9 + plume_len * 2.8) + right * side - up * 0.12;
+                let escale = [plume_w, plume_w, plume_len];
+                for &side in &[-1.42f32 * fspec.hull_scale[0], 1.42 * fspec.hull_scale[0]] {
+                    let epos = render_pos - fwd * (6.9 * fspec.hull_scale[2] + plume_len * 2.8)
+                        + right * side
+                        - up * 0.12;
                     push_inst(
                         &mut snap.additive,
                         MeshId::BlasterBolt,
@@ -2862,9 +2863,17 @@ impl Simulation {
                     let fscale = [0.34 * fs, 0.34 * fs, 0.92 * fs];
                     let fmat = [0.0, 1.0, 4.4 * ff, 3.0];
                     let (wx, wy, wz) = if ship.chassis_faction == Faction::Vanguard {
-                        (5.46f32, 1.48f32, 2.42f32)
+                        (
+                            5.46f32 * fspec.hull_scale[0],
+                            1.48f32 * fspec.hull_scale[1],
+                            2.42f32 * fspec.hull_scale[2],
+                        )
                     } else {
-                        (3.72, 2.24, 6.10)
+                        (
+                            3.72 * fspec.hull_scale[0],
+                            2.24 * fspec.hull_scale[1],
+                            6.10 * fspec.hull_scale[2],
+                        )
                     };
                     for &sx in &[-wx, wx] {
                         for &sy in &[-wy, wy] {
@@ -2909,12 +2918,14 @@ impl Simulation {
             emit_trooper_instances(t, self.time, &mut snap.opaque, &mut snap.additive);
         }
 
-        // 12. Active Glowing Blaster Bolts, Turbolasers, Plasma Mortars & Missiles
+        // 12. Active Glowing Blaster Bolts, Turbolasers, Plasma Mortars, Torpedoes & Missiles
         for proj in &self.world.projectiles {
             let rot = Quat::looking_to(proj.velocity.normalize_or_zero(), Vec3::Y);
             let is_mortar = proj.is_arc_mortar();
+            let is_torp = proj.kind == ProjectileKind::ProtonTorpedo;
             let (emissive, radius) = match proj.kind {
                 ProjectileKind::Turbolaser => (5.0, 85.0),
+                ProjectileKind::ProtonTorpedo => (4.4, 42.0),
                 ProjectileKind::FighterLaser => (4.6, 18.0),
                 ProjectileKind::Missile | ProjectileKind::TankShell => (4.6, 32.0),
                 ProjectileKind::WeaponShot { tier, .. } if is_mortar || tier >= 2 => (5.2, 24.0),
@@ -2937,6 +2948,20 @@ impl Simulation {
                 &pm,
                 false,
             );
+            if is_torp {
+                // Crisp cyan arming halo around glowing amber Proton Torpedo core
+                let hmat = [0.0, 1.0, 2.8, 3.0];
+                push_inst(
+                    &mut snap.additive,
+                    MeshId::ExplosionSphere,
+                    &proj.position,
+                    &rot,
+                    &[1.25, 1.25, 1.25],
+                    &[0.24, 0.88, 1.0, 0.48],
+                    &hmat,
+                    false,
+                );
+            }
             push_light(
                 &mut snap.lights,
                 &mut light_scores,
@@ -3767,7 +3792,12 @@ impl Simulation {
             hud.player_max_shield = ship.max_shield;
             hud.weapon_heat = ship.weapon_heat;
             hud.weapon_overheated = ship.overheated;
-            hud.ammo = i32::from(ship.missile_cooldown <= 0.0);
+            let fspec = vehicle_specs::fighter_class_spec(ship.class);
+            hud.ammo = if ship.missile_cooldown <= 0.0 {
+                i32::from(fspec.ordnance_salvo)
+            } else {
+                0
+            };
             hud.secondary_cooldown = ship.missile_cooldown;
             hud.speed = ship.speed;
             hud.altitude = ship.position.y;
@@ -3784,7 +3814,8 @@ impl Simulation {
                 .cruiser_hangar_containing(ship.position)
                 .is_some();
             hud.stamina = ship.boost;
-            hud.secondary_name = "CONCUSSION MISSILE";
+            hud.weapon_name = vehicle_specs::fighter_display_name(ship.class, ship.chassis_faction);
+            hud.secondary_name = fspec.ordnance_name;
             if ship.velocity.length_squared() > 25.0 {
                 let vel_dir = ship.velocity.normalize_or_zero();
                 hud.velocity_screen_pos =
@@ -3828,11 +3859,13 @@ impl Simulation {
             hud.is_boosting = tank.boosting;
             hud.camera_pitch_rad = tank.turret_pitch;
             hud.vertical_speed = tank.velocity.y;
+            let tspec = vehicle_specs::tank_spec(tank.chassis_faction);
             hud.stamina = tank.boost;
+            hud.weapon_name = tspec.name;
             hud.secondary_name = if self.ground_lock.is_locked() && tank.missile_cooldown <= 0.0 {
-                "GUIDED MISSILE"
+                "GUIDED"
             } else {
-                "CANNON"
+                tspec.cannon_short
             };
             if self.game_phase == GamePhase::Playing && player.alive {
                 if self.ground_lock.target.is_some() {
@@ -5532,7 +5565,6 @@ fn emit_hover_tank_instances(
     lights: &mut Vec<PointLight>,
     light_scores: &mut [f32; 32],
 ) {
-    const ONE3: [f32; 3] = [1.0, 1.0, 1.0];
     const MAT_TANK: [f32; 4] = [0.54, 0.38, 0.0, 2.0];
     const MAT_METAL: [f32; 4] = [0.64, 0.34, 0.0, 2.0];
     const TANK_TINTS: [[f32; 4]; 3] = [
@@ -5543,6 +5575,7 @@ fn emit_hover_tank_instances(
     const DARK_METAL: [f32; 4] = [0.24, 0.26, 0.30, 1.0];
     const GUN_METAL: [f32; 4] = [0.38, 0.41, 0.46, 1.0];
 
+    let tspec = vehicle_specs::tank_spec(tank.chassis_faction);
     let bob = (time * 2.6 + tank.id as f32).sin() * 0.14;
     let ripple = (time * 1.9 + tank.id as f32).sin() * 0.022;
     let hull_col = apply_hit_flash(TANK_TINTS[tank.chassis_faction as usize], tank.hit_flash);
@@ -5562,13 +5595,13 @@ fn emit_hover_tank_instances(
         clamp(tank.slope_roll + tank.visual_bank, -0.34, 0.34),
     );
 
-    // 1. Sloped Armored Repulsor Hull (`chassis_faction` tint)
+    // 1. Sloped Armored Repulsor Hull (`chassis_faction` tint & asymmetric scale)
     push_inst(
         opaque,
         MeshId::HoverTank,
         &tpos,
         &hull_rot,
-        &ONE3,
+        &tspec.hull_scale,
         &hull_col,
         &MAT_TANK,
         true,
@@ -5693,6 +5726,21 @@ fn emit_hover_tank_instances(
         1.0
     };
     let rep_mat = [0.0, 1.0, 2.4 * active_mul, 3.0];
+    if eye.distance_squared(tpos) < 320.0 * 320.0 {
+        vehicle_specs::emit_tank_class_attachments(
+            tank,
+            tpos,
+            hull_rot,
+            turret_rot,
+            cannon_rot,
+            recoil_kick,
+            time,
+            hull_col,
+            active_mul,
+            opaque,
+            additive,
+        );
+    }
     let rail_pos = turret_base + cannon_rot.mul_vec3(Vec3::new(0.0, 0.02, -3.75 + recoil_kick));
     push_inst(
         additive,
@@ -6482,7 +6530,7 @@ fn compute_infantry_target_info(
             consider(
                 tank.position + Vec3::new(0.0, 1.5, 0.0),
                 &tank.velocity,
-                vehicle_target_name(false, tank.faction),
+                vehicle_specs::tank_display_name(tank.chassis_faction),
                 tank.faction,
                 &[tank.health, tank.max_health, tank.shield, tank.max_shield],
                 300.0,
@@ -6499,7 +6547,7 @@ fn compute_infantry_target_info(
             consider(
                 ship.position,
                 &ship.velocity,
-                vehicle_target_name(true, ship.faction),
+                vehicle_specs::fighter_display_name(ship.class, ship.chassis_faction),
                 ship.faction,
                 &[ship.health, ship.max_health, ship.shield, ship.max_shield],
                 380.0,
@@ -7689,8 +7737,8 @@ mod tests {
         );
         let ti3 = h3
             .target_info
-            .expect("Shot 3 needs locked DOMINION INTERCEPTOR");
-        assert_eq!(ti3.name, "DOMINION INTERCEPTOR");
+            .expect("Shot 3 needs locked D-TIE INTERCEPTOR");
+        assert_eq!(ti3.name, "D-TIE INTERCEPTOR");
         assert!(
             (45.0..=70.0).contains(&h3.vertical_speed),
             "Shot 3 vertical speed should be ~+58 m/s, got {}",
@@ -7756,7 +7804,7 @@ mod tests {
         assert!(h7.show_telemetry);
         assert!(h7.in_ship);
         assert!(h7.velocity_screen_pos.is_some());
-        assert_eq!(h7.target_info.map(|t| t.name), Some("DOMINION HOVER TANK"));
+        assert_eq!(h7.target_info.map(|t| t.name), Some("D-9 IRONCLAD"));
         assert!(!h7.score_popups.is_empty());
     }
 
@@ -7945,10 +7993,21 @@ mod tests {
         inf_in.set_key(Key::F, true);
         inf_in.set_key(Key::Z, true);
         inf_in.set_key(Key::L, true);
-        let proj_before = sim.world.projectiles.len();
+        let p_proj_before = sim
+            .world
+            .projectiles
+            .iter()
+            .filter(|p| p.owner_is_player)
+            .count();
         sim.step(1.0 / 60.0, &inf_in);
+        let p_proj_after = sim
+            .world
+            .projectiles
+            .iter()
+            .filter(|p| p.owner_is_player)
+            .count();
         assert!(
-            sim.world.projectiles.len() > proj_before,
+            p_proj_after > p_proj_before,
             "clickless F should fire infantry blaster"
         );
         assert!(sim.ads_factor > 0.0, "Z should smoothly engage ADS");
@@ -8918,6 +8977,8 @@ mod tests {
             tank.health = tank.max_health; // 480
             tank.shield = tank.max_shield; // 180 -> 660 EHP
         }
+        let dom_ehp_before = sim.world.hover_tanks[dom_tank_idx].max_health
+            + sim.world.hover_tanks[dom_tank_idx].max_shield;
         let r_origin = tank_pos + Vec3::new(0.0, 1.4, -3.0);
         sim.world.spawn_projectile(Projectile {
             position: r_origin,
@@ -8936,7 +8997,7 @@ mod tests {
         });
         sim.step(1.0 / 60.0, &idle);
         let tank_after = &sim.world.hover_tanks[dom_tank_idx];
-        let tank_dmg_taken = 660.0 - (tank_after.health + tank_after.shield);
+        let tank_dmg_taken = dom_ehp_before - (tank_after.health + tank_after.shield);
         assert!(
             (tank_dmg_taken - 330.0).abs() < 1.0,
             "Heavy AT Rocket must deal 2.0x (330) anti-armor dmg to Hover Tank, got {tank_dmg_taken}"
@@ -8953,8 +9014,8 @@ mod tests {
             let ds = &mut sim.world.starfighters[dom_ship_idx];
             ds.alive = true;
             ds.position = ship_pos;
-            ds.health = ds.max_health; // 220
-            ds.shield = ds.max_shield; // 120 -> 340 EHP
+            ds.health = 240.0;
+            ds.shield = 120.0; // 360 EHP test bed so exact 2.0x (330) delta is observable
         }
         let rs_origin = ship_pos + Vec3::new(0.0, 0.0, -3.0);
         sim.world.spawn_projectile(Projectile {
@@ -8974,7 +9035,7 @@ mod tests {
         });
         sim.step(1.0 / 60.0, &idle);
         let ds_after = &sim.world.starfighters[dom_ship_idx];
-        let ship_dmg_taken = 340.0 - (ds_after.health + ds_after.shield);
+        let ship_dmg_taken = 360.0 - (ds_after.health + ds_after.shield);
         assert!(
             (ship_dmg_taken - 330.0).abs() < 1.0,
             "Heavy AT Rocket must deal 2.0x (330) anti-armor dmg to Starfighter, got {ship_dmg_taken}"
@@ -9546,7 +9607,7 @@ mod tests {
             sim.step(1.0 / 60.0, &idle);
             assert_eq!(
                 sim.interact_prompt.as_deref(),
-                Some("[E] BOARD STARFIGHTER"),
+                Some("[E] BOARD STRIKER"),
                 "parked friendly within 22m must show board prompt"
             );
             sim.step(1.0 / 60.0, &press_e);
@@ -9576,7 +9637,7 @@ mod tests {
             sim.step(1.0 / 60.0, &idle);
             assert_eq!(
                 sim.interact_prompt.as_deref(),
-                Some("[E] HIJACK ENEMY STARFIGHTER")
+                Some("[E] HIJACK ENEMY STRIKER")
             );
             sim.step(1.0 / 60.0, &press_e);
             assert_eq!(sim.world.player().in_ship_id, Some(ship_id));
@@ -9617,7 +9678,7 @@ mod tests {
             );
         }
 
-        // 2b. Hijack empty enemy ship parked inside IDS SOVEREIGN's open orbital hangar bay!
+        // 2b. Hijack empty enemy ship parked inside IDS SOVEREIGN's open orbital hangar bay (Dominion Interceptor!)
         {
             let mut sim = make_quiet_sim(603);
             let dom_hangar_idx = sim
@@ -9637,7 +9698,7 @@ mod tests {
             sim.step(1.0 / 60.0, &idle);
             assert_eq!(
                 sim.interact_prompt.as_deref(),
-                Some("[E] HIJACK ENEMY STARFIGHTER")
+                Some("[E] HIJACK ENEMY INTERCEPTOR")
             );
             sim.step(1.0 / 60.0, &press_e);
             assert_eq!(sim.world.player().in_ship_id, Some(ship_id));
@@ -9688,10 +9749,12 @@ mod tests {
                 s.velocity = s.rotation.forward() * 140.0;
                 s.visual_bank = 0.32;
             }
+            let expected_cmd = BoardingKind::CommandAlliedAi
+                .fighter_prompt(sim.world.starfighters[ally_idx].class);
             sim.step(1.0 / 60.0, &idle);
             assert_eq!(
                 sim.interact_prompt.as_deref(),
-                Some("[E] TAKE COMMAND OF ALLIED STARFIGHTER"),
+                Some(expected_cmd),
                 "allied AI ship at dist={dist} (aim={aim_at_ship}) must offer command takeover"
             );
             // Keep ship in range for the E press tick
@@ -9745,11 +9808,13 @@ mod tests {
                 }
             }
             sim.step(1.0 / 60.0, &idle);
-            assert_eq!(
-                sim.interact_prompt.as_deref(),
-                Some("[E] TRANSFER TO ALLIED STARFIGHTER"),
-                "empty friendly {} must offer remote transfer to allied AI fighter",
-                if in_hangar { "hangar" } else { "pad" }
+            assert!(
+                sim.interact_prompt
+                    .as_deref()
+                    .is_some_and(|p| p.starts_with("[E] TRANSFER TO ")),
+                "empty friendly {} must offer remote transfer to allied AI fighter, got {:?}",
+                if in_hangar { "hangar" } else { "pad" },
+                sim.interact_prompt
             );
             sim.step(1.0 / 60.0, &press_e);
             let boarded_id = sim.world.player().in_ship_id.expect(
@@ -10259,7 +10324,7 @@ mod tests {
             compute_infantry_target_info(&sim.world, cam_eye, cam_fwd, sim.world.player())
                 .expect("aiming at friendly tank must populate target_info");
         assert_eq!(tank_info.faction, Faction::Vanguard);
-        assert_eq!(tank_info.name, "VANGUARD HOVER TANK");
+        assert_eq!(tank_info.name, "M-4 VALKYRIE");
     }
 
     #[test]
@@ -10678,10 +10743,9 @@ mod tests {
 
             sim.world.player_mut().position = anchor + Vec3::new(9.0, 0.0, 0.0);
             sim.step(1.0 / 60.0, &idle);
-            assert_eq!(
-                sim.interact_prompt.as_deref(),
-                Some("[E] BOARD STARFIGHTER")
-            );
+            let exp_prompt =
+                BoardingKind::BoardParked.fighter_prompt(sim.world.starfighters[ship_idx].class);
+            assert_eq!(sim.interact_prompt.as_deref(), Some(exp_prompt));
         }
     }
 
@@ -10836,7 +10900,7 @@ mod tests {
         fire_cannon_in.set_key(Key::F, true);
         let (ev_c, _) = sim.step(1.0 / 60.0, &fire_cannon_in);
         assert!(ev_c.iter().any(|c| c.event == SoundEvent::HeavyFire));
-        assert!(sim.world.hover_tanks[tank_idx].fire_cooldown > 1.0);
+        assert!(sim.world.hover_tanks[tank_idx].fire_cooldown > 0.95);
         assert!(sim.world.hover_tanks[tank_idx].muzzle_flash_timer > 0.0);
         assert!(sim.world.hover_tanks[tank_idx].recoil_timer > 0.0);
         assert!(
@@ -10844,18 +10908,20 @@ mod tests {
                 .projectiles
                 .iter()
                 .any(|p| p.kind == ProjectileKind::TankShell && p.owner_is_player),
-            "Heavy Cannon must spawn player TankShell"
+            "Precision Cannon must spawn player TankShell"
         );
-        // Advance until TankShell strikes enemy Dominion Hover Tank -> deals 95 * 1.5 = 142.5 dmg!
+        let dom_ehp_before = sim.world.hover_tanks[dom_tank_idx].max_health
+            + sim.world.hover_tanks[dom_tank_idx].max_shield;
+        // Advance until TankShell strikes enemy D-9 IRONCLAD -> deals 85 * 1.5 = 127.5 dmg!
         for _ in 0..15 {
             sim.step(1.0 / 60.0, &idle);
         }
         let dom_ehp_after =
             sim.world.hover_tanks[dom_tank_idx].health + sim.world.hover_tanks[dom_tank_idx].shield;
-        let dmg_dealt = 660.0 - dom_ehp_after;
+        let dmg_dealt = dom_ehp_before - dom_ehp_after;
         assert!(
-            (dmg_dealt - 142.5).abs() < 4.0,
-            "Heavy Plasma Cannon must apply 1.5x anti-armor dmg (142.5), got {dmg_dealt}"
+            (dmg_dealt - 127.5).abs() < 4.0,
+            "M-4 Valkyrie Precision Cannon must apply 1.5x anti-armor dmg (127.5), got {dmg_dealt}"
         );
 
         // Fire Twin Rapid Coaxial Blasters via Q -> 2 bolts per burst + weapon_heat rises + BlasterFire!
@@ -16936,6 +17002,13 @@ mod tests {
                 "destroyed exterior turret must never fire again"
             );
         }
+        assert!(
+            !sim.world
+                .projectiles
+                .iter()
+                .any(|p| p.position.y > 2800.0 && p.faction == Faction::Dominion),
+            "destroyed exterior turret must never fire again"
+        );
     }
 
     #[test]

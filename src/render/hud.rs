@@ -2087,7 +2087,7 @@ fn draw_target_card(
     // [w, h, pad, name_y, hp_y, hp_h, sh_y, sh_h, dist_x, dist_y] for infantry (0) vs ship (1).
     const CFG: [[f32; 10]; 2] = [
         [292.0, 29.0, 8.0, 4.5, 16.0, 4.5, 22.0, 2.5, 284.0, 4.5],
-        [222.0, 42.0, 7.0, 5.0, 16.0, 4.5, 21.5, 3.0, 7.0, 29.0],
+        [278.0, 42.0, 7.0, 5.0, 16.0, 4.5, 21.5, 3.0, 7.0, 29.0],
     ];
     let (vw, vh) = (b.vw, b.vh);
     let (fcol, lcol, pat) = if ti.faction == player_faction {
@@ -2113,19 +2113,24 @@ fn draw_target_card(
     let cfg = &CFG[usize::from(is_ship)];
 
     let (x, y, style, bd) = if is_ship {
-        let place_left = tx > vw - 358.0 || (lx > tx + 6.0 && tx > 306.0);
+        let cw = cfg[0];
+        let place_left = tx > vw - (cw + 136.0) || (lx > tx + 6.0 && tx > cw + 84.0);
         let cx0 = clamp(
-            if place_left { tx - 252.0 } else { tx + 30.0 },
+            if place_left {
+                tx - (cw + 30.0)
+            } else {
+                tx + 30.0
+            },
             120.0,
-            vw - 360.0,
+            vw - (cw + 138.0),
         );
         let mut cy0 = clamp(ty - 21.0, 114.0, vh - 196.0);
         let (scx, scy) = (vw * 0.5, vh * 0.5);
-        if (cx0 + 111.0 - scx).abs() < 230.0 && (cy0 + 19.0 - scy).abs() < 45.0 {
+        if (cx0 + cw * 0.5 - scx).abs() < (cw * 0.5 + 119.0) && (cy0 + 19.0 - scy).abs() < 45.0 {
             cy0 = (scy - 68.0).max(114.0);
         }
         let (ex, tex) = if place_left {
-            (cx0 + 222.0, tx - 21.0)
+            (cx0 + cw, tx - 21.0)
         } else {
             (cx0, tx + 21.0)
         };
@@ -3008,9 +3013,17 @@ fn draw_status_cluster(b: &mut HudBuilder<'_>, hud: &HudState, accent: u32) {
         py + 8.0,
         accent,
         if hud.in_ship {
-            "STARFIGHTER"
+            if hud.weapon_name.is_empty() {
+                "STARFIGHTER"
+            } else {
+                hud.weapon_name
+            }
         } else if hud.in_tank {
-            "HOVER TANK"
+            if hud.weapon_name.is_empty() {
+                "HOVER TANK"
+            } else {
+                hud.weapon_name
+            }
         } else {
             hud.player_class.name()
         },
@@ -3109,7 +3122,11 @@ fn draw_status_cluster(b: &mut HudBuilder<'_>, hud: &HudState, accent: u32) {
             b.boost_col(hud),
             hud.boost,
             hud.ammo.max(0) as f32,
-            "MSL ~00",
+            if hud.secondary_name == "PROTON TORPEDO" {
+                "TRP ~00"
+            } else {
+                "MSL ~00"
+            },
         )
     } else if hud.in_tank {
         ("BST", b.boost_col(hud), hud.boost, -1.0, "~00%")
@@ -3175,7 +3192,11 @@ fn draw_status_cluster(b: &mut HudBuilder<'_>, hud: &HudState, accent: u32) {
                 px + 271.0,
                 ord_y + 3.5,
                 TEXT_MUTED,
-                "HEAVY",
+                if hud.secondary_name.is_empty() {
+                    "HEAVY"
+                } else {
+                    hud.secondary_name
+                },
                 S10 | ALIGN_RIGHT,
             );
         } else {
