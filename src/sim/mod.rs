@@ -1,6 +1,7 @@
 pub mod capture;
 pub mod combat;
 pub mod flight;
+pub mod shields;
 pub mod tank;
 pub mod vehicle_specs;
 pub mod weapons;
@@ -125,6 +126,7 @@ pub struct Simulation {
     pub game_phase: GamePhase,
     pub vanguard_tickets: i32,
     pub dominion_tickets: i32,
+    pub starting_tickets: i32,
     pub selected_class: InfantryClass,
     pub selected_weapon_variant: [WeaponVariant; 6],
     pub class_mastery: [u32; 6],
@@ -184,6 +186,8 @@ impl Simulation {
 
     pub fn new_with_overrides(seed: u64, map_overrides: MapOverrides) -> Self {
         let map = MapSpec::generate(seed, map_overrides);
+        let starting_tickets =
+            crate::world::roster_for_size(map.map_size, map.is_indoor()).starting_tickets;
         Self {
             world: World::from_map(map),
             ai: AiController::new(seed),
@@ -192,8 +196,9 @@ impl Simulation {
             time: 0.0,
             show_telemetry: false,
             game_phase: GamePhase::Title,
-            vanguard_tickets: INITIAL_TICKETS,
-            dominion_tickets: INITIAL_TICKETS,
+            vanguard_tickets: starting_tickets,
+            dominion_tickets: starting_tickets,
+            starting_tickets,
             selected_class: InfantryClass::Trooper,
             selected_weapon_variant: [WeaponVariant::PrimaryA; 6],
             class_mastery: [0; 6],
@@ -297,6 +302,7 @@ impl Simulation {
             symmetry: self.map_overrides.symmetry,
             building_density: self.map_overrides.building_density,
             map_size: self.map_overrides.map_size,
+            player_faction: self.map_overrides.player_faction,
             ..MapOverrides::default()
         };
         self.rebuild_map(seed, ovr, GamePhase::Playing);
@@ -318,7 +324,7 @@ impl Simulation {
             InfantryClass::Jet => {
                 self.unlocked_jet || self.player_score >= class.unlock_threshold()
             }
-            InfantryClass::Infiltrator => {
+            InfantryClass::Infiltrator | InfantryClass::Aegis => {
                 self.unlocked_infiltrator || self.player_score >= class.unlock_threshold()
             }
             _ => true,
@@ -327,9 +333,14 @@ impl Simulation {
 
     #[inline(never)]
     fn check_bonus_unlocks(&mut self, sounds: &mut Vec<AudioCue>) {
+        let p_fac = self.world.player().faction;
         if !self.unlocked_jet && self.player_score >= InfantryClass::Jet.unlock_threshold() {
             self.unlocked_jet = true;
-            self.control_alert_text = "JET UNLOCKED [5]";
+            self.control_alert_text = if p_fac == Faction::Dominion {
+                "SIEGE JET UNLOCKED [5]"
+            } else {
+                "JET COMMANDO UNLOCKED [5]"
+            };
             self.control_alert_timer = 3.2;
             AudioCue::push_ui_pitched(sounds, SoundEvent::CaptureComplete, 1.18);
         }
@@ -337,7 +348,11 @@ impl Simulation {
             && self.player_score >= InfantryClass::Infiltrator.unlock_threshold()
         {
             self.unlocked_infiltrator = true;
-            self.control_alert_text = "INFILTRATOR UNLOCKED [6]";
+            self.control_alert_text = if p_fac == Faction::Dominion {
+                "SHADOW INFILTRATOR UNLOCKED [6]"
+            } else {
+                "AEGIS WARDEN UNLOCKED [6]"
+            };
             self.control_alert_timer = 3.2;
             AudioCue::push_ui_pitched(sounds, SoundEvent::CaptureComplete, 1.32);
         }
@@ -345,17 +360,17 @@ impl Simulation {
 
     #[inline]
     pub fn active_weapon_variant(&self, class: InfantryClass) -> WeaponVariant {
-        self.selected_weapon_variant[class as usize]
+        self.selected_weapon_variant[class.slot_index()]
     }
 
     #[inline]
     pub fn active_weapon_tier(&self, class: InfantryClass) -> AwardTier {
-        AwardTier::from_mastery(self.class_mastery[class as usize])
+        AwardTier::from_mastery(self.class_mastery[class.slot_index()])
     }
 
     #[inline(never)]
     pub fn set_class_weapon(&mut self, class: InfantryClass, variant: WeaponVariant) {
-        let ci = class as usize;
+        let ci = class.slot_index();
         self.selected_weapon_variant[ci] = variant;
         let p = self.world.player_mut();
         if p.class == class {
@@ -369,7 +384,7 @@ impl Simulation {
 
     #[inline(never)]
     pub fn toggle_class_weapon(&mut self, class: InfantryClass) {
-        let next = self.selected_weapon_variant[class as usize].toggle();
+        let next = self.selected_weapon_variant[class.slot_index()].toggle();
         self.set_class_weapon(class, next);
     }
 
@@ -379,7 +394,7 @@ impl Simulation {
             return;
         }
         let delta = self.player_score - prev_score;
-        let ci = self.selected_class as usize;
+        let ci = self.selected_class.slot_index();
         let prev_tier = AwardTier::from_mastery(self.class_mastery[ci]);
         self.class_mastery[ci] = self.class_mastery[ci].saturating_add(delta);
         let new_tier = AwardTier::from_mastery(self.class_mastery[ci]);
@@ -403,8 +418,15 @@ impl Simulation {
     fn try_select_class(&mut self, new_class: InfantryClass, apply_live: bool) {
         if !self.is_class_unlocked(new_class) {
             self.control_alert_text = match new_class {
-                InfantryClass::Jet => "JET LOCKED // 400 PTS",
-                InfantryClass::Infiltrator => "INFILTRATOR LOCKED // 750 PTS",
+                InfantryClass::Jet => {
+                    if self.world.player().faction == Faction::Dominion {
+                        "SIEGE JET LOCKED // 400 PTS"
+                    } else {
+                        "JET COMMANDO LOCKED // 400 PTS"
+                    }
+                }
+                InfantryClass::Aegis => "AEGIS WARDEN LOCKED // 750 PTS",
+                InfantryClass::Infiltrator => "SHADOW INFILTRATOR LOCKED // 750 PTS",
                 _ => "",
             };
             self.control_alert_timer = 2.0;
@@ -412,7 +434,7 @@ impl Simulation {
         }
         self.selected_class = new_class;
         if apply_live && self.world.player().alive && !self.world.player().in_vehicle() {
-            let var = self.selected_weapon_variant[new_class as usize];
+            let var = self.selected_weapon_variant[new_class.slot_index()];
             let p = self.world.player_mut();
             p.apply_class(new_class);
             p.weapon_variant = var;
@@ -421,17 +443,19 @@ impl Simulation {
 
     #[inline(never)]
     fn cycle_unlocked_class(&mut self, step_dir: i32, apply_live: bool) {
-        let idx = InfantryClass::ALL
-            .iter()
-            .position(|&c| c == self.selected_class)
-            .unwrap_or(0) as i32;
-        let n = InfantryClass::ALL.len() as i32;
+        let faction = self.world.player().faction;
+        let idx = self.selected_class.slot_index() as i32;
+        let n = 6i32;
         for k in 1..=n {
-            let cand = InfantryClass::ALL[(idx + step_dir * k).rem_euclid(n) as usize];
+            let slot = (idx + step_dir * k).rem_euclid(n) as usize;
+            let cand = shields::class_for_slot(faction, slot);
             if self.is_class_unlocked(cand) {
                 self.selected_class = cand;
                 if apply_live && self.world.player().alive && !self.world.player().in_vehicle() {
-                    self.world.player_mut().apply_class(cand);
+                    let var = self.selected_weapon_variant[cand.slot_index()];
+                    let p = self.world.player_mut();
+                    p.apply_class(cand);
+                    p.weapon_variant = var;
                 }
                 break;
             }
@@ -652,7 +676,7 @@ impl Simulation {
         // Check score-driven unlocks and handle class selection keys 1..6
         self.sync_class_mastery(prev_score, &mut sounds);
         self.check_bonus_unlocks(&mut sounds);
-        if let Some(new_class) = read_class_hotkey(input) {
+        if let Some(new_class) = read_class_hotkey(input, self.world.player().faction) {
             self.try_select_class(new_class, true);
         }
 
@@ -671,9 +695,16 @@ impl Simulation {
                         symmetry: self.map_overrides.symmetry,
                         building_density: self.map_overrides.building_density,
                         map_size: self.map_overrides.map_size,
+                        player_faction: self.map_overrides.player_faction,
                         ..MapOverrides::default()
                     };
                     self.rebuild_map(next_seed, ovr, GamePhase::Title);
+                    return (sounds, self.build_engine_audio_state());
+                } else if input.just_pressed(Key::F) || gp.pressed(GamepadButton::Lb) {
+                    let mut ovr = self.map_overrides;
+                    ovr.player_faction =
+                        Some(crate::world::toggle_playable(self.world.map.player_faction));
+                    self.rebuild_map(self.world.seed, ovr, GamePhase::Title);
                     return (sounds, self.build_engine_audio_state());
                 } else if input.just_pressed(Key::B) || gp.pressed(GamepadButton::Y) {
                     let mut ovr = self.map_overrides;
@@ -840,7 +871,8 @@ impl Simulation {
                         self.set_class_weapon(self.selected_class, var);
                         AudioCue::push_ui(&mut sounds, SoundEvent::CaptureTick);
                     } else if let Some(cls_idx) = layout.hit_test_class(mp) {
-                        if let Some(&cls) = InfantryClass::ALL.get(cls_idx) {
+                        if cls_idx < 6 {
+                            let cls = shields::class_for_slot(self.world.player().faction, cls_idx);
                             self.try_select_class(cls, false);
                         }
                     } else if layout.hit_test_deploy(mp) && timer <= 0.0 {
@@ -925,7 +957,7 @@ impl Simulation {
                 // Transition to Respawn if player died this tick (default cursor to frontline CP!)
                 if !self.world.player().alive {
                     self.ground_lock.clear();
-                    self.vanguard_tickets = (self.vanguard_tickets - 1).max(0);
+                    self.deduct_player_ticket();
                     self.game_phase = GamePhase::Respawn;
                     self.map_expanded = false;
                     self.interact_prompt = None;
@@ -936,7 +968,7 @@ impl Simulation {
 
         // Step timed motorized Blast Doors (zero per-frame heap allocation) + spatial pneumatic cues
         if !self.world.arch.blast_doors.is_empty() {
-            let mut t_pos = [Vec3::ZERO; 48];
+            let mut t_pos = [Vec3::ZERO; 72];
             let mut t_n = 0usize;
             for t in &self.world.troopers {
                 if t.alive && !t.in_vehicle() && t_n < t_pos.len() {
@@ -1014,6 +1046,7 @@ impl Simulation {
 
         // Respawn destroyed parked pad starfighters after cooldown
         self.tick_parked_ship_respawns(dt);
+        shields::tick_dome_shields(&mut self.world, dt);
 
         // Step projectiles, collisions, explosions, subsystem destruction, and Conquest capture/bleed
         let prev_turrets_alive = [
@@ -1078,23 +1111,28 @@ impl Simulation {
         // If enemy fire destroyed the player's Hover Tank this tick, enter Respawn immediately
         if self.game_phase == GamePhase::Playing && handle_destroyed_player_tank(&mut self.world) {
             self.ground_lock.clear();
-            self.vanguard_tickets = (self.vanguard_tickets - 1).max(0);
+            self.deduct_player_ticket();
             self.game_phase = GamePhase::Respawn;
             self.map_expanded = false;
             self.interact_prompt = None;
             self.selected_spawn_cp = self.closest_friendly_cp_to_center();
         }
 
-        // Check Victory / Defeat transitions
+        // Check Victory / Defeat transitions relative to player's chosen faction
         if matches!(self.game_phase, GamePhase::Playing | GamePhase::Respawn) {
-            if self.dominion_tickets <= 0 {
+            let (my_tickets, enemy_tickets) = if self.world.player().faction == Faction::Dominion {
+                (self.dominion_tickets, self.vanguard_tickets)
+            } else {
+                (self.vanguard_tickets, self.dominion_tickets)
+            };
+            if enemy_tickets <= 0 {
                 self.game_phase = GamePhase::Victory;
                 self.map_expanded = false;
                 if !self.match_end_sound_played {
                     self.match_end_sound_played = true;
                     AudioCue::push_ui(&mut sounds, SoundEvent::Victory);
                 }
-            } else if self.vanguard_tickets <= 0 {
+            } else if my_tickets <= 0 {
                 self.game_phase = GamePhase::Defeat;
                 self.map_expanded = false;
                 if !self.match_end_sound_played {
@@ -1326,19 +1364,22 @@ impl Simulation {
             p.hit_flash = (p.hit_flash - dt).max(0.0);
             p.spawn_invuln_timer = (p.spawn_invuln_timer - dt).max(0.0);
             p.cloak_timer = (p.cloak_timer - dt).max(0.0);
+            shields::tick_riot_shield(p, dt);
             p.recoil_timer = (p.recoil_timer - dt).max(0.0);
             p.muzzle_flash_timer = (p.muzzle_flash_timer - dt).max(0.0);
             p.landing_squash = (p.landing_squash - dt * 4.5).max(0.0);
             p.last_loud_fire_timer = (p.last_loud_fire_timer - dt).max(0.0);
 
+            let p_prof = crate::world::FactionProfile::for_faction(p.faction);
             if p.shield_regen_delay > 0.0 {
                 p.shield_regen_delay -= dt;
             } else if p.shield < p.max_shield {
-                p.shield = (p.shield + 12.0 * dt).min(p.max_shield);
+                p.shield = (p.shield + p_prof.shield_regen_rate * dt).min(p.max_shield);
             }
 
-            let cool_rate =
-                if p.overheated { 0.34 } else { 0.45 } * weapons::tier_cool_mul(active_tier);
+            let cool_rate = if p.overheated { 0.34 } else { 0.45 }
+                * weapons::tier_cool_mul(active_tier)
+                * p_prof.heat_cool_mul;
             p.weapon_heat = (p.weapon_heat - cool_rate * dt).max(0.0);
             if p.overheated && p.weapon_heat <= 0.12 {
                 p.overheated = false;
@@ -1387,10 +1428,11 @@ impl Simulation {
             let air_jet_dashing = p.dodge_timer > 0.0 && !p.grounded && is_jet;
             is_dodging_now = p.dodge_timer > 0.0;
 
+            let (dash_base, dash_peak, _) = shields::jet_dash_params(p.faction);
             let (horiz_vel, accel_rate) = if air_jet_dashing {
                 p.dodge_timer = (p.dodge_timer - dt).max(0.0);
                 let u = clamp(1.0 - p.dodge_timer / 0.30, 0.0, 1.0);
-                let burst = 16.0 + 16.0 * (u * PI).sin();
+                let burst = dash_base + dash_peak * (u * PI).sin();
                 (p.dodge_dir * burst, 28.0)
             } else if p.dodge_timer > 0.0 {
                 p.dodge_timer = (p.dodge_timer - dt).max(0.0);
@@ -1492,6 +1534,9 @@ impl Simulation {
             if trig.fire_now {
                 fire_primary = true;
                 fire_charge = trig.charge_used;
+                if p.burst_shots_left == 0 {
+                    p.fire_cooldown *= p_prof.rof_cd_mul;
+                }
                 if p.cloak_timer > 0.0 {
                     ambush_shot = true;
                     p.cloak_timer = 0.0;
@@ -1569,7 +1614,11 @@ impl Simulation {
                     .is_some_and(|c| c.faction != p_fac)
             {
                 self.boarded_enemy_cruiser_alerted = true;
-                self.control_alert_text = "BOARDED IDS SOVEREIGN // SABOTAGE CORES";
+                self.control_alert_text = if p_fac == Faction::Dominion {
+                    "BOARDED VCS RESOLUTE // SABOTAGE CORES"
+                } else {
+                    "BOARDED IDS SOVEREIGN // SABOTAGE CORES"
+                };
                 self.control_alert_timer = 4.0;
                 AudioCue::push_ui_pitched(sounds, SoundEvent::CaptureComplete, 1.12);
             }
@@ -1763,6 +1812,17 @@ impl Simulation {
                     0.45,
                 );
                 AudioCue::push_ui(sounds, SoundEvent::CaptureTick);
+            } else if class == InfantryClass::Aegis {
+                let owner_id = self.world.player().id;
+                shields::deploy_dome_shield(&mut self.world, owner_id, faction, pos, true);
+                let tint = if faction == Faction::Dominion {
+                    [1.0, 0.28, 0.28, 0.85]
+                } else {
+                    [0.24, 0.88, 1.0, 0.85]
+                };
+                self.world
+                    .spawn_explosion(pos + Vec3::new(0.0, 1.0, 0.0), 4.6, tint, 0.42);
+                AudioCue::push_ui_pitched(sounds, SoundEvent::ShieldHit, 0.82);
             } else if class == InfantryClass::Infiltrator {
                 self.world.player_mut().cloak_timer = crate::world::MAX_CLOAK_DURATION;
                 self.world.spawn_explosion(
@@ -1792,7 +1852,21 @@ impl Simulation {
                 } else {
                     None
                 };
-                spawn_weapon_proj(&mut self.world, muzzle, vel, faction, spec, 1.0, homing);
+                let splash_mul = if class == InfantryClass::Jet {
+                    shields::jet_dash_params(faction).2
+                } else {
+                    1.0
+                };
+                spawn_weapon_proj_splash(
+                    &mut self.world,
+                    muzzle,
+                    vel,
+                    faction,
+                    spec,
+                    1.0,
+                    splash_mul,
+                    homing,
+                );
                 AudioCue::push_ui(sounds, spec.sound);
             }
         }
@@ -2060,10 +2134,20 @@ impl Simulation {
     }
 
     #[inline]
+    fn deduct_player_ticket(&mut self) {
+        if self.world.player().faction == Faction::Dominion {
+            self.dominion_tickets = (self.dominion_tickets - 1).max(0);
+        } else {
+            self.vanguard_tickets = (self.vanguard_tickets - 1).max(0);
+        }
+    }
+
+    #[inline]
     pub fn orbital_spawn_available(&self) -> bool {
+        let fi = crate::world::flagship_index(self.world.player().faction);
         self.world
             .capital_ships
-            .first()
+            .get(fi)
             .is_some_and(|c| c.hull > 0.0)
     }
 
@@ -2072,20 +2156,22 @@ impl Simulation {
         if id == ORBITAL_SPAWN_ID {
             self.orbital_spawn_available()
         } else {
+            let pf = self.world.player().faction;
             self.world
                 .command_posts
                 .get(id)
-                .is_some_and(|cp| cp.owner == Faction::Vanguard)
+                .is_some_and(|cp| cp.owner == pf)
         }
     }
 
     #[inline(never)]
     fn closest_friendly_cp_to_center(&self) -> usize {
+        let pf = self.world.player().faction;
         let hero = self.world.map.hero_focus_xz;
         let center = Vec3::new(hero.x, 0.0, hero.y);
         let mut best: Option<(usize, f32)> = None;
         for (i, cp) in self.world.command_posts.iter().enumerate() {
-            if cp.owner != Faction::Vanguard {
+            if cp.owner != pf {
                 continue;
             }
             let dx = cp.position.x - center.x;
@@ -2112,10 +2198,11 @@ impl Simulation {
     }
 
     fn cycle_spawn_cp(&mut self, dir: i32) {
+        let pf = self.world.player().faction;
         let mut owned = [0usize; MAX_CPS + 1];
         let mut count = 0usize;
         for (i, cp) in self.world.command_posts.iter().enumerate() {
-            if cp.owner == Faction::Vanguard && count < MAX_CPS {
+            if cp.owner == pf && count < MAX_CPS {
                 owned[count] = i;
                 count += 1;
             }
@@ -2138,8 +2225,10 @@ impl Simulation {
 
     fn respawn_player(&mut self) {
         self.ensure_valid_spawn_cp();
+        let pf = self.world.player().faction;
+        let fi = crate::world::flagship_index(pf);
         let (spawn, spawn_yaw, on_hangar) = if self.selected_spawn_cp == ORBITAL_SPAWN_ID
-            && let Some(ship) = self.world.capital_ships.first()
+            && let Some(ship) = self.world.capital_ships.get(fi)
             && ship.hull > 0.0
         {
             let pos = ship.local_to_world(Vec3::new(-10.5, ship.hangar_deck_local_y, 26.0));
@@ -2151,22 +2240,22 @@ impl Simulation {
             } else {
                 0.0
             };
-            (pos, yaw, Some(0usize))
+            (pos, yaw, Some(fi))
         } else {
-            let (pos, to_c) = self.world.frontline_spawn_for_cp(
-                self.selected_spawn_cp,
-                Faction::Vanguard,
-                self.time,
-            );
+            let (pos, to_c) =
+                self.world
+                    .frontline_spawn_for_cp(self.selected_spawn_cp, pf, self.time);
             let yaw = if to_c.length_squared() > 1e-4 {
                 (-to_c.x).atan2(-to_c.z)
+            } else if pf == Faction::Dominion {
+                0.0
             } else {
                 PI
             };
             (pos, yaw, None)
         };
         let class = self.selected_class;
-        let var = self.selected_weapon_variant[class as usize];
+        let var = self.selected_weapon_variant[class.slot_index()];
         let p = self.world.player_mut();
         p.alive = true;
         p.in_ship_id = None;
@@ -2915,6 +3004,14 @@ impl Simulation {
             );
         }
 
+        // 13b. Deployable Team Dome Shields (PRD 039, zero new shaders)
+        shields::emit_dome_shield_instances(
+            &self.world.dome_shields,
+            self.time,
+            &mut snap.opaque,
+            &mut snap.additive,
+        );
+
         // 14. Build Full HudState with normalized [0..1] world-to-screen projections & heading-rotated radar
         let view = Mat4::look_at_rh(snap.camera_eye, snap.camera_target, snap.camera_up);
         let proj = Mat4::perspective_rev_z(deg_to_rad(snap.camera_fov_deg), aspect, 0.25, 45_000.0);
@@ -3147,11 +3244,12 @@ impl Simulation {
             };
         }
 
-        // Cinematic Live Respawn Preview Camera orbiting the selected spawn CP or VCS RESOLUTE
+        // Cinematic Live Respawn Preview Camera orbiting the selected spawn CP or friendly Flagship
         if self.game_phase == GamePhase::Respawn {
             let a = self.time * 0.22;
+            let fi = crate::world::flagship_index(self.world.player().faction);
             if self.selected_spawn_cp == ORBITAL_SPAWN_ID
-                && let Some(ship) = self.world.capital_ships.first()
+                && let Some(ship) = self.world.capital_ships.get(fi)
             {
                 let c = ship.position;
                 return CameraOverride {
@@ -3413,7 +3511,8 @@ impl Simulation {
         let hud = &mut snap.hud;
         hud.vanguard_tickets = self.vanguard_tickets;
         hud.dominion_tickets = self.dominion_tickets;
-        hud.max_tickets = INITIAL_TICKETS;
+        hud.max_tickets = self.starting_tickets;
+        hud.player_faction = self.world.player().faction;
         hud.game_phase = self.game_phase;
         hud.first_person = self.first_person;
         hud.hit_marker = self.hit_marker;
@@ -3546,7 +3645,7 @@ impl Simulation {
                     && !t.in_vehicle()
                     && !(expanded_live && t.is_player)
                     && t.position.y < 1200.0
-                    && (t.faction == Faction::Vanguard || !t.is_cloaked())
+                    && (t.faction == self.world.player().faction || !t.is_cloaked())
                 {
                     hud.respawn_dots.push(RespawnMapDot {
                         map_pos: Self::project_world_to_map(t.position.x, t.position.z, ext),
@@ -3639,6 +3738,7 @@ impl Simulation {
 
         // Player / Ship HUD vitals & flight telemetry
         let player = self.world.player();
+        hud.player_faction = player.faction;
         hud.player_class = self.selected_class;
         hud.class_weapon_variants = self.selected_weapon_variant;
         hud.class_mastery = self.class_mastery;
@@ -3647,7 +3747,21 @@ impl Simulation {
         hud.weapon_variant = w_var;
         hud.weapon_name = w_spec.name;
         hud.weapon_tier = self.active_weapon_tier(self.selected_class);
-        hud.weapon_mastery_pts = self.class_mastery[self.selected_class as usize];
+        hud.weapon_mastery_pts = self.class_mastery[self.selected_class.slot_index()];
+        hud.riot_shield_hp = player.riot_shield_hp;
+        hud.riot_shield_max_hp = player.riot_shield_max_hp;
+        hud.riot_shield_active = shields::is_riot_shield_active(player);
+        if let Some(dome) = shields::active_player_dome(&self.world.dome_shields) {
+            hud.dome_shield_hp = dome.health;
+            hud.dome_shield_max_hp = dome.max_health;
+            hud.dome_shield_ttl = dome.ttl;
+            hud.dome_shield_max_ttl = dome.max_ttl;
+        } else {
+            hud.dome_shield_hp = 0.0;
+            hud.dome_shield_max_hp = 0.0;
+            hud.dome_shield_ttl = 0.0;
+            hud.dome_shield_max_ttl = 0.0;
+        }
         hud.weapon_charge_is_spool = w_spec.behavior == weapons::FireBehavior::SpoolRotary;
         hud.weapon_charge = if hud.weapon_charge_is_spool {
             player.spool_frac
@@ -3978,7 +4092,7 @@ impl Simulation {
                     view_proj,
                     &axes,
                     &anchor,
-                    Faction::Vanguard,
+                    player.faction,
                     OffscreenMarkerKind::NearestPad,
                     "STARFIGHTER PAD",
                     dist,
@@ -4047,7 +4161,12 @@ impl Simulation {
             if hud.player_max_shield > 0.0 && shield_frac < 0.15 && recently_damaged {
                 push_alert(alerts, "SHIELD LOW", AlertSeverity::Warning, 0.85);
             }
-            if hud.vanguard_ticket_bleed {
+            let my_bleed = if player.faction == Faction::Dominion {
+                hud.dominion_ticket_bleed
+            } else {
+                hud.vanguard_ticket_bleed
+            };
+            if my_bleed {
                 push_alert(alerts, "TICKET BLEED", AlertSeverity::Warning, 0.70);
             }
             if let Some(ship) = piloted_ship
@@ -4423,24 +4542,20 @@ fn step_cruiser_marines(
     listener_right: Vec3,
     sounds: &mut Vec<AudioCue>,
 ) {
-    const PATROL_PAIRS: [([f32; 3], [f32; 3]); 3] = [
-        ([-12.0, -15.5, -12.0], [12.0, -15.5, -12.0]),
-        ([0.0, -15.5, -40.0], [0.0, -15.5, -72.0]),
-        ([-9.0, -15.5, 96.0], [9.0, -15.5, 96.0]),
-    ];
+    let patrol_pairs = &crate::world::MARINE_PATROL_PAIRS;
     let count = world.troopers.len();
     for idx in 1..count {
         let Some(ci) = world.troopers[idx].cruiser_home else {
             continue;
         };
-        let slot = world.troopers[idx].target_cp % PATROL_PAIRS.len();
+        let slot = world.troopers[idx].target_cp % patrol_pairs.len();
         let ship_alive = world.capital_ships.get(ci).is_some_and(|c| c.hull > 0.0);
 
         if !world.troopers[idx].alive {
             world.troopers[idx].respawn_timer -= dt;
             if world.troopers[idx].respawn_timer <= 0.0 && ship_alive {
                 let spawn_pos =
-                    world.capital_ships[ci].local_to_world(Vec3::from_array(PATROL_PAIRS[slot].0));
+                    world.capital_ships[ci].local_to_world(Vec3::from_array(patrol_pairs[slot].0));
                 let cls = world.troopers[idx].class;
                 let t = &mut world.troopers[idx];
                 t.apply_class(cls);
@@ -4459,10 +4574,13 @@ fn step_cruiser_marines(
             t.fire_cooldown = (t.fire_cooldown - dt).max(0.0);
             t.hit_flash = (t.hit_flash - dt).max(0.0);
             t.spawn_invuln_timer = (t.spawn_invuln_timer - dt).max(0.0);
+            let m_regen =
+                crate::world::FactionProfile::for_faction(t.faction).shield_regen_rate * 0.65;
+            shields::tick_riot_shield(t, dt);
             if t.shield_regen_delay > 0.0 {
                 t.shield_regen_delay -= dt;
             } else if t.shield < t.max_shield {
-                t.shield = (t.shield + 8.0 * dt).min(t.max_shield);
+                t.shield = (t.shield + m_regen * dt).min(t.max_shield);
             }
             (
                 t.faction,
@@ -4497,7 +4615,7 @@ fn step_cruiser_marines(
             }
         }
 
-        let (p_a, p_b) = PATROL_PAIRS[slot];
+        let (p_a, p_b) = patrol_pairs[slot];
         let phase = 0.5 + 0.5 * (time * 0.42 + (idx as f32) * 1.7).sin();
         let patrol_local = Vec3::from_array(p_a).lerp(Vec3::from_array(p_b), phase);
         let patrol_world = world.capital_ships[ci].local_to_world(patrol_local);
@@ -4570,7 +4688,8 @@ fn step_cruiser_marines(
         }
 
         if want_fire && fire_cd <= 0.0 {
-            let (cd, dmg, kind, col) = if class == InfantryClass::Heavy {
+            let m_prof = crate::world::FactionProfile::for_faction(faction);
+            let (base_cd, base_dmg, kind, col) = if class == InfantryClass::Heavy {
                 (
                     0.22,
                     11.0,
@@ -4593,6 +4712,8 @@ fn step_cruiser_marines(
                     },
                 )
             };
+            let cd = base_cd * m_prof.rof_cd_mul;
+            let dmg = base_dmg * m_prof.damage_mul;
             world.troopers[idx].fire_cooldown = cd;
             let muzzle = mv.position + Vec3::new(0.0, 1.52, 0.0) + look_dir * 0.75;
             world.spawn_projectile(Projectile {
@@ -5167,13 +5288,14 @@ fn emit_cruiser_interior_instances(
 
 #[inline(never)]
 fn class_fire_params(class: InfantryClass) -> (f32, f32, f32) {
-    const TABLE: [(f32, f32, f32); 6] = [
+    const TABLE: [(f32, f32, f32); 7] = [
         (0.14, 0.072, 4.5),
         (0.095, 0.042, 5.5),
         (0.44, 0.20, 5.0),
         (0.36, 0.13, 3.5),
         (0.115, 0.055, 4.0),
         (0.082, 0.036, 8.0),
+        (0.115, 0.056, shields::DOME_SHIELD_COOLDOWN),
     ];
     TABLE[class as usize]
 }
@@ -5238,18 +5360,20 @@ const fn player_secondary_weapon(class: InfantryClass) -> Option<&'static Weapon
         InfantryClass::Heavy => Some(&SECONDARY_WEAPONS[1]),
         InfantryClass::Marksman => Some(&SECONDARY_WEAPONS[2]),
         InfantryClass::Jet => Some(&SECONDARY_WEAPONS[3]),
-        InfantryClass::Engineer | InfantryClass::Infiltrator => None,
+        InfantryClass::Engineer | InfantryClass::Infiltrator | InfantryClass::Aegis => None,
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 #[inline(never)]
-fn spawn_weapon_proj(
+fn spawn_weapon_proj_splash(
     world: &mut World,
     position: Vec3,
     velocity: Vec3,
     faction: Faction,
     s: &WeaponSpec,
     dmg_mul: f32,
+    splash_mul: f32,
     homing_target: Option<LockTarget>,
 ) {
     world.spawn_projectile(Projectile {
@@ -5260,7 +5384,7 @@ fn spawn_weapon_proj(
         kind: s.kind,
         owner_is_player: true,
         damage: s.dmg * dmg_mul,
-        splash_radius: s.splash,
+        splash_radius: s.splash * splash_mul,
         ttl: s.ttl,
         max_ttl: s.ttl,
         scale: Vec3::from_array(s.scale),
@@ -5707,23 +5831,25 @@ fn emit_hover_tank_instances(
 
 #[inline(never)]
 fn trooper_armor_color(faction: Faction, class: InfantryClass) -> [f32; 4] {
-    const COLORS: [[f32; 4]; 12] = [
+    const COLORS: [[f32; 4]; 14] = [
         [0.84, 0.92, 1.0, 1.0],
         [0.68, 0.84, 1.0, 1.0],
         [0.78, 0.90, 0.96, 1.0],
         [0.88, 0.86, 0.72, 1.0],
         [0.36, 0.88, 1.0, 1.0],
         [0.24, 0.30, 0.42, 1.0],
+        [0.44, 0.76, 0.98, 1.0],
         [0.70, 0.42, 0.44, 1.0],
         [0.62, 0.34, 0.36, 1.0],
         [0.54, 0.44, 0.48, 1.0],
         [0.64, 0.52, 0.42, 1.0],
         [0.94, 0.44, 0.24, 1.0],
         [0.28, 0.20, 0.26, 1.0],
+        [0.48, 0.22, 0.26, 1.0],
     ];
     match faction {
         Faction::Vanguard => COLORS[class as usize],
-        Faction::Dominion => COLORS[6 + class as usize],
+        Faction::Dominion => COLORS[7 + class as usize],
         Faction::Neutral => [0.82, 0.80, 0.74, 1.0],
     }
 }
@@ -5787,6 +5913,7 @@ fn emit_trooper_instances(
     let is_jet = t.class == InfantryClass::Jet;
     let scale_w = match t.class {
         InfantryClass::Heavy => 1.12,
+        InfantryClass::Aegis => 1.16,
         InfantryClass::Infiltrator => 0.93,
         _ => 1.0,
     };
@@ -5964,13 +6091,14 @@ fn emit_trooper_instances(
     }
 
     // 5. Blaster Rifle (anchored to torso with recoil kickback & muzzle pitch rise)
-    const RIFLE_SCALES: [[f32; 3]; 6] = [
+    const RIFLE_SCALES: [[f32; 3]; 7] = [
         ONE3,
         [1.22, 1.18, 1.15],
         [0.95, 0.95, 1.38],
         ONE3,
         [0.96, 0.96, 0.94],
         [0.88, 0.88, 0.86],
+        [1.04, 1.02, 1.06],
     ];
     let rifle_scale = RIFLE_SCALES[t.class as usize];
     let rifle_pos = torso_pos
@@ -5985,6 +6113,11 @@ fn emit_trooper_instances(
         &rifle_color,
         &rifle_mat,
         cast_shadow,
+    );
+
+    // 5b. Directional Forearm Riot Shield (PRD 039: Heavy, Cruiser Marines, Aegis Warden)
+    shields::emit_riot_shield_instance(
+        t, torso_pos, torso_rot, aim_rot, scale_w, rolling, cloaked, opaque, additive,
     );
 
     // 6. Crisp Additive Muzzle Flash Flare at barrel tip (`z = -0.76 * rifle_scale[2]`)
@@ -6103,22 +6236,23 @@ fn apply_hit_flash(base: [f32; 4], flash: f32) -> [f32; 4] {
     ]
 }
 
-fn read_class_hotkey(input: &InputState) -> Option<InfantryClass> {
-    if input.just_pressed(Key::Num1) {
-        Some(InfantryClass::Trooper)
+fn read_class_hotkey(input: &InputState, faction: Faction) -> Option<InfantryClass> {
+    let slot = if input.just_pressed(Key::Num1) {
+        0
     } else if input.just_pressed(Key::Num2) {
-        Some(InfantryClass::Heavy)
+        1
     } else if input.just_pressed(Key::Num3) {
-        Some(InfantryClass::Marksman)
+        2
     } else if input.just_pressed(Key::Num4) {
-        Some(InfantryClass::Engineer)
+        3
     } else if input.just_pressed(Key::Num5) {
-        Some(InfantryClass::Jet)
+        4
     } else if input.just_pressed(Key::Num6) {
-        Some(InfantryClass::Infiltrator)
+        5
     } else {
-        None
-    }
+        return None;
+    };
+    Some(shields::class_for_slot(faction, slot))
 }
 
 /// Computes signed clockwise bearing in radians (`0` = ahead, `+PI/2` = right, `+-PI` = behind, `-PI/2` = left).
@@ -6226,6 +6360,13 @@ const fn cp_short_label(cp_id: usize) -> &'static str {
 }
 
 pub(crate) fn trooper_target_name(faction: Faction, class: InfantryClass) -> &'static str {
+    if class == InfantryClass::Aegis {
+        return match faction {
+            Faction::Dominion => "DOMINION AEGIS WARDEN",
+            Faction::Vanguard => "VANGUARD AEGIS WARDEN",
+            Faction::Neutral => class.name(),
+        };
+    }
     const PACKED: &str = "DOMINION TROOPERDOMINION HEAVYDOMINION MARKSMANDOMINION ENGINEERDOMINION JETDOMINION INFILTRATORVANGUARD TROOPERVANGUARD HEAVYVANGUARD MARKSMANVANGUARD ENGINEERVANGUARD JETVANGUARD INFILTRATOR";
     const SPAN: [(u8, u8); 12] = [
         (0, 16),
@@ -6629,11 +6770,22 @@ mod tests {
             "expected 25-35 asteroids, got {}",
             sim.world.asteroids.len()
         );
-        // 1 player + 28 ground AI + 6 cruiser marine defenders = 35 troopers
-        assert_eq!(sim.world.troopers.len(), 35);
-        assert_eq!(sim.world.hover_tanks.len(), 4);
-        // 6 ground pad ships + 2 cruiser hangar ships + 12 AI starfighters = 20 starfighters
-        assert_eq!(sim.world.starfighters.len(), 20);
+        // Scaled Medium roster: 1 player + 2*18 ground AI + 2*5 cruiser marines = 47 troopers
+        let roster =
+            crate::world::roster_for_size(sim.world.map.map_size, sim.world.arch.is_indoor_base);
+        assert_eq!(
+            sim.world.troopers.len(),
+            1 + roster.ground_ai_per_side * 2 + roster.cruiser_marines_per_ship * 2
+        );
+        assert_eq!(
+            sim.world.hover_tanks.len(),
+            roster.hover_tanks_per_side() * 2
+        );
+        // 6 ground pad ships + 2 cruiser hangar ships + 2*8 AI starfighters = 24 starfighters
+        assert_eq!(
+            sim.world.starfighters.len(),
+            6 + 2 + roster.ai_fighters_per_side * 2
+        );
         // Verify fortifications grounded accurately
         assert!(sim.world.structures.len() >= 30);
     }
@@ -7020,7 +7172,7 @@ mod tests {
         restart.set_key(Key::R, true);
         sim.step(1.0 / 60.0, &restart);
         assert_eq!(sim.game_phase, GamePhase::Playing);
-        assert_eq!(sim.dominion_tickets, INITIAL_TICKETS);
+        assert_eq!(sim.dominion_tickets, sim.starting_tickets);
     }
 
     #[test]
@@ -7841,10 +7993,21 @@ mod tests {
         inf_in.set_key(Key::F, true);
         inf_in.set_key(Key::Z, true);
         inf_in.set_key(Key::L, true);
-        let proj_before = sim.world.projectiles.len();
+        let p_proj_before = sim
+            .world
+            .projectiles
+            .iter()
+            .filter(|p| p.owner_is_player)
+            .count();
         sim.step(1.0 / 60.0, &inf_in);
+        let p_proj_after = sim
+            .world
+            .projectiles
+            .iter()
+            .filter(|p| p.owner_is_player)
+            .count();
         assert!(
-            sim.world.projectiles.len() > proj_before,
+            p_proj_after > p_proj_before,
             "clickless F should fire infantry blaster"
         );
         assert!(sim.ads_factor > 0.0, "Z should smoothly engage ADS");
@@ -8276,8 +8439,8 @@ mod tests {
         let (_, eng_restart) = sim.step(1.0 / 60.0, &restart);
         assert_eq!(sim.game_phase, GamePhase::Playing);
         assert!(!eng_restart.muted);
-        assert_eq!(sim.vanguard_tickets, INITIAL_TICKETS);
-        assert_eq!(sim.dominion_tickets, INITIAL_TICKETS);
+        assert_eq!(sim.vanguard_tickets, sim.starting_tickets);
+        assert_eq!(sim.dominion_tickets, sim.starting_tickets);
         assert_eq!(sim.time, 0.0);
         assert_eq!(sim.world.seed, pre_restart_seed.wrapping_add(1));
         assert_eq!(sim.map_generation_rev, pre_restart_rev + 1);
@@ -8667,14 +8830,17 @@ mod tests {
         // 3. Marksman 1.6x headshot (>= 135 dmg) & +125 HEADSHOT kill popup vs Trooper 1.4x headshot
         let target_base = Vec3::new(0.0, sim.world.map.terrain_height(0.0, 0.0), 0.0);
         let idle = InputState::default();
-        {
+        let start_ehp = {
             let enemy = &mut sim.world.troopers[15];
             enemy.alive = true;
             enemy.faction = Faction::Dominion;
-            enemy.apply_class(InfantryClass::Heavy); // 150 HP + 65 Shield = 215 EHP
+            enemy.apply_class(InfantryClass::Heavy);
+            enemy.riot_shield_hp = 0.0; // lowered to verify raw sniper headshot damage
+            enemy.riot_shield_regen_delay = 10.0;
             enemy.spawn_invuln_timer = 0.0;
             enemy.position = target_base;
-        }
+            enemy.max_health + enemy.max_shield
+        };
         sim.world.projectiles.clear();
         let hs_pos = target_base + Vec3::new(0.0, 1.62, -2.0);
         sim.world.spawn_projectile(Projectile {
@@ -8694,7 +8860,7 @@ mod tests {
         });
         sim.step(1.0 / 60.0, &idle);
         let heavy_rem = sim.world.troopers[15].health + sim.world.troopers[15].shield;
-        let sniper_hs_dmg = 215.0 - heavy_rem;
+        let sniper_hs_dmg = start_ehp - heavy_rem;
         assert!(
             sniper_hs_dmg >= 135.5 && (sniper_hs_dmg - 136.0).abs() < 0.2,
             "Marksman 1.6x headshot should deal 136 dmg (>=135), got {sniper_hs_dmg}"
@@ -8758,14 +8924,15 @@ mod tests {
                 .ground_support_y(target_base.x - 6.0, target_base.z),
             target_base.z,
         );
-        {
+        let trooper_start_ehp = {
             let enemy = &mut sim.world.troopers[17];
             enemy.alive = true;
             enemy.faction = Faction::Dominion;
-            enemy.apply_class(InfantryClass::Trooper); // 100 + 40 = 140 EHP
+            enemy.apply_class(InfantryClass::Trooper);
             enemy.spawn_invuln_timer = 0.0;
             enemy.position = p17;
-        }
+            enemy.max_health + enemy.max_shield
+        };
         let t_hs = p17 + Vec3::new(0.0, 1.62, -2.0);
         sim.world.spawn_projectile(Projectile {
             position: t_hs,
@@ -8784,7 +8951,7 @@ mod tests {
         });
         sim.step(1.0 / 60.0, &idle);
         let trooper_hs_dmg =
-            140.0 - (sim.world.troopers[17].health + sim.world.troopers[17].shield);
+            trooper_start_ehp - (sim.world.troopers[17].health + sim.world.troopers[17].shield);
         assert!(
             (trooper_hs_dmg - 39.2).abs() < 0.2,
             "Trooper 1.4x headshot should deal 39.2 dmg, got {trooper_hs_dmg}"
@@ -10375,10 +10542,16 @@ mod tests {
         let mut press_e = InputState::default();
         press_e.set_key(Key::E, true);
 
-        // 1. World stages 4 Hover Tanks (1 patrolling AI + 1 parked per faction) clear of structures & pads across seeds
+        // 1. World stages MapSize-scaled Hover Tanks clear of structures & pads across seeds
         for seed in [42u64, 101, 202, 303, 404, 505] {
             let world = World::new(seed);
-            assert_eq!(world.hover_tanks.len(), 4, "seed {seed}: expected 4 tanks");
+            let roster =
+                crate::world::roster_for_size(world.map.map_size, world.arch.is_indoor_base);
+            assert_eq!(
+                world.hover_tanks.len(),
+                roster.hover_tanks_per_side() * 2,
+                "seed {seed}: expected scaled tank count"
+            );
             let parked: Vec<_> = world
                 .hover_tanks
                 .iter()
@@ -10389,8 +10562,16 @@ mod tests {
                 .iter()
                 .filter(|t| t.pilot == PilotKind::Ai)
                 .collect();
-            assert_eq!(parked.len(), 2, "seed {seed}: 2 parked tanks");
-            assert_eq!(ai.len(), 2, "seed {seed}: 2 AI tanks");
+            assert_eq!(
+                parked.len(),
+                roster.parked_tanks_per_side * 2,
+                "seed {seed}: expected scaled parked tanks"
+            );
+            assert_eq!(
+                ai.len(),
+                roster.ai_tanks_per_side * 2,
+                "seed {seed}: expected scaled AI tanks"
+            );
             for t in parked {
                 let g = Vec3::new(
                     t.position.x,
@@ -11668,8 +11849,8 @@ mod tests {
                 .hud
                 .combat_alerts
                 .iter()
-                .any(|a| a.text == "JET LOCKED // 400 PTS"),
-            "expected JET LOCKED alert, got {:?}",
+                .any(|a| a.text == "JET COMMANDO LOCKED // 400 PTS"),
+            "expected JET COMMANDO LOCKED alert, got {:?}",
             snap_l5.hud.combat_alerts
         );
 
@@ -11683,8 +11864,8 @@ mod tests {
                 .hud
                 .combat_alerts
                 .iter()
-                .any(|a| a.text == "INFILTRATOR LOCKED // 750 PTS"),
-            "expected INFILTRATOR LOCKED alert, got {:?}",
+                .any(|a| a.text == "AEGIS WARDEN LOCKED // 750 PTS"),
+            "expected AEGIS WARDEN LOCKED alert, got {:?}",
             snap_l6.hud.combat_alerts
         );
 
@@ -11796,7 +11977,7 @@ mod tests {
                 .hud
                 .combat_alerts
                 .iter()
-                .any(|a| a.text == "JET UNLOCKED [5]")
+                .any(|a| a.text == "JET COMMANDO UNLOCKED [5]")
         );
         // Must be strictly one-shot (no repeat audio on next tick)
         let (cues_401, _) = sim.step(1.0 / 60.0, &idle);
@@ -11811,7 +11992,7 @@ mod tests {
         assert_eq!(sim.selected_class, InfantryClass::Jet);
         assert_eq!(sim.world.player().class, InfantryClass::Jet);
 
-        // 5. Exact boundary transition 749 -> 750 fires one-shot INFILTRATOR UNLOCKED [6]
+        // 5. Exact boundary transition 749 -> 750 fires one-shot AEGIS WARDEN UNLOCKED [6]
         sim.player_score = 749;
         sim.step(1.0 / 60.0, &idle);
         assert!(!sim.unlocked_infiltrator);
@@ -11830,11 +12011,11 @@ mod tests {
                 .hud
                 .combat_alerts
                 .iter()
-                .any(|a| a.text == "INFILTRATOR UNLOCKED [6]")
+                .any(|a| a.text == "AEGIS WARDEN UNLOCKED [6]")
         );
         sim.step(1.0 / 60.0, &key6);
-        assert_eq!(sim.selected_class, InfantryClass::Infiltrator);
-        assert_eq!(sim.world.player().class, InfantryClass::Infiltrator);
+        assert_eq!(sim.selected_class, InfantryClass::Aegis);
+        assert_eq!(sim.world.player().class, InfantryClass::Aegis);
 
         // 6. Respawn click gating: locked card rejected, unlocked card selected
         sim.reset_match();
@@ -12413,6 +12594,7 @@ mod tests {
         );
 
         // Drop both sides below 115 tickets and cycle AI respawns -> each side fields 1..=2 bonus units
+        // (Vanguard: Jet + Aegis Warden, Dominion: Jet + Shadow Infiltrator).
         sim.vanguard_tickets = 100;
         sim.dominion_tickets = 100;
         let idle = InputState::default();
@@ -12430,7 +12612,7 @@ mod tests {
             .skip(1)
             .filter(|t| {
                 t.faction == Faction::Vanguard
-                    && matches!(t.class, InfantryClass::Jet | InfantryClass::Infiltrator)
+                    && matches!(t.class, InfantryClass::Jet | InfantryClass::Aegis)
             })
             .count();
         let dom_bonus = sim
@@ -12444,8 +12626,10 @@ mod tests {
             })
             .count();
         assert!(
-            (1..=2).contains(&van_bonus) && (1..=2).contains(&dom_bonus),
-            "escalated AI must field 1..=2 bonus classes per side, got van={van_bonus} dom={dom_bonus}"
+            (1..=crate::world::MAX_BONUS_AI_PER_SIDE).contains(&van_bonus)
+                && (1..=crate::world::MAX_BONUS_AI_PER_SIDE).contains(&dom_bonus),
+            "escalated AI must field 1..={} bonus classes per side, got van={van_bonus} dom={dom_bonus}",
+            crate::world::MAX_BONUS_AI_PER_SIDE
         );
     }
 
@@ -12701,10 +12885,16 @@ mod tests {
             .iter()
             .filter(|t| t.cruiser_home == Some(1) && t.faction == Faction::Dominion)
             .count();
-        assert_eq!(van_marines, 3, "VCS RESOLUTE must spawn 3 Marine Defenders");
+        let exp_marines =
+            crate::world::roster_for_size(sim.world.map.map_size, sim.world.arch.is_indoor_base)
+                .cruiser_marines_per_ship;
         assert_eq!(
-            dom_marines, 3,
-            "IDS SOVEREIGN must spawn 3 Marine Defenders"
+            van_marines, exp_marines,
+            "VCS RESOLUTE must spawn {exp_marines} Marine Defenders"
+        );
+        assert_eq!(
+            dom_marines, exp_marines,
+            "IDS SOVEREIGN must spawn {exp_marines} Marine Defenders"
         );
 
         // Isolate the Fore Corridor Dominion Marine Defender on IDS SOVEREIGN
@@ -12830,7 +13020,7 @@ mod tests {
         let snap_inside = sim.build_snapshot(&tel, 16.0 / 9.0);
         let inside_total = snap_inside.opaque.len() + snap_inside.additive.len();
         assert!(
-            inside_total > ground_total + 40 && inside_total < 1500,
+            inside_total > ground_total + 40 && inside_total < 1850,
             "interior instances must emit when boarded & stay well within GPU budget (ground={ground_total}, inside={inside_total})"
         );
         // Verify HUD subsystem waypoints anchor to internal cores!
@@ -14313,8 +14503,9 @@ mod tests {
             "[X] must board nearby Hover Tank"
         );
         let tyaw0 = sim.world.hover_tanks[tank_idx].turret_yaw;
-        let tproj0 = sim.world.projectiles.len();
+        sim.world.projectiles.clear();
         step_gp(&mut sim, &mut input, idle_gp);
+        let mut fired_tank_shot = false;
         for _ in 0..8 {
             step_gp(
                 &mut sim,
@@ -14328,15 +14519,15 @@ mod tests {
                     ..idle_gp
                 },
             );
+            if sim.world.projectiles.iter().any(|p| p.owner_is_player) {
+                fired_tank_shot = true;
+            }
         }
         assert!(
             (sim.world.hover_tanks[tank_idx].turret_yaw - tyaw0).abs() > 0.05,
             "Right Stick must rotate Hover Tank turret"
         );
-        assert!(
-            sim.world.projectiles.len() > tproj0,
-            "[RT]/[RB] must fire Hover Tank weapons"
-        );
+        assert!(fired_tank_shot, "[RT]/[RB] must fire Hover Tank weapons");
         step_gp(&mut sim, &mut input, idle_gp);
         step_gp(&mut sim, &mut input, GamepadSnapshot { x: true, ..idle_gp });
         assert!(
@@ -14559,7 +14750,7 @@ mod tests {
             sim.step(1.0 / 60.0, &fire_hold);
         }
         assert!(
-            !sim.world.projectiles.is_empty(),
+            sim.world.projectiles.iter().any(|p| p.owner_is_player),
             "Rotary Chaingun must fire rapid stream after spool completes"
         );
 
@@ -14717,6 +14908,8 @@ mod tests {
         emp_t.alive = true;
         emp_t.faction = Faction::Dominion;
         emp_t.apply_class(InfantryClass::Heavy);
+        emp_t.riot_shield_hp = 0.0; // lowered to verify raw Ion Disruptor shield drain & EMP stall
+        emp_t.riot_shield_regen_delay = 10.0;
         emp_t.spawn_invuln_timer = 0.0;
         emp_t.position = base + Vec3::new(0.0, 0.0, -5.0);
         emp_t.shield = 65.0;
@@ -15336,8 +15529,8 @@ mod tests {
         assert!(!sim.map_expanded);
         assert_eq!(sim.selected_spawn_cp, 0);
         assert_eq!(sim.player_score, 0);
-        assert_eq!(sim.vanguard_tickets, INITIAL_TICKETS);
-        assert_eq!(sim.dominion_tickets, INITIAL_TICKETS);
+        assert_eq!(sim.vanguard_tickets, sim.starting_tickets);
+        assert_eq!(sim.dominion_tickets, sim.starting_tickets);
         assert_eq!(sim.control_alert_timer, 0.0);
         assert_eq!(sim.world.seed, 731);
         assert_eq!(sim.world.map.biome, BiomeId::CryoTundra);
@@ -15564,8 +15757,8 @@ mod tests {
             assert_eq!(sim.world.map.map_size, preview_size);
             assert_eq!(sim.world.map.weather, preview_weather);
             assert_eq!(sim.world.map.indoor_layout, preview_layout);
-            assert_eq!(sim.vanguard_tickets, INITIAL_TICKETS);
-            assert_eq!(sim.dominion_tickets, INITIAL_TICKETS);
+            assert_eq!(sim.vanguard_tickets, sim.starting_tickets);
+            assert_eq!(sim.dominion_tickets, sim.starting_tickets);
             assert_eq!(sim.player_score, 0);
             assert_eq!(sim.time, 0.0);
 
@@ -15617,8 +15810,12 @@ mod tests {
                     best_d
                 );
             }
-            assert!(ground_ai_count >= 28);
-            assert_eq!(marine_count, 6);
+            let exp_roster = crate::world::roster_for_size(
+                sim.world.map.map_size,
+                sim.world.arch.is_indoor_base,
+            );
+            assert_eq!(ground_ai_count, exp_roster.ground_ai_per_side * 2);
+            assert_eq!(marine_count, exp_roster.cruiser_marines_per_ship * 2);
             // Verify every faction-owned starting CP received troopers (round-robin distribution)
             for (ci, cp) in sim.world.command_posts.iter().enumerate() {
                 if cp.owner != Faction::Neutral {
@@ -16797,6 +16994,13 @@ mod tests {
             sim.world.starfighters[0].position = t_pos + Vec3::new(0.0, 180.0, 0.0);
             sim.world.starfighters[0].velocity = Vec3::ZERO;
             sim.step(1.0 / 60.0, &idle);
+            assert!(
+                !sim.world
+                    .projectiles
+                    .iter()
+                    .any(|p| p.faction == Faction::Dominion && p.position.distance(t_pos) < 120.0),
+                "destroyed exterior turret must never fire again"
+            );
         }
         assert!(
             !sim.world
@@ -17119,6 +17323,664 @@ mod tests {
                     &snap_gauntlet,
                     &dir_path.join("cruiser_turrets_gauntlet.png"),
                 )
+                .unwrap();
+        }
+    }
+
+    #[test]
+    fn prd038_title_f_toggle_dominion_spawns_orbital_hangar_and_ticket_inversion() {
+        let mut sim = Simulation::new(42);
+        let tel = TelemetrySnapshot::default();
+        assert_eq!(sim.game_phase, GamePhase::Title);
+        assert_eq!(sim.world.player().faction, Faction::Vanguard);
+        let seed0 = sim.world.seed;
+        let van_spawn = sim.world.player().position;
+        let rev0 = sim.map_generation_rev;
+
+        // 1. Live Title [F] toggles Vanguard -> Dominion while staying on Title & preserving seed
+        let mut press_f = InputState::default();
+        press_f.set_key(Key::F, true);
+        sim.step(1.0 / 60.0, &press_f);
+        assert_eq!(sim.game_phase, GamePhase::Title);
+        assert_eq!(sim.world.seed, seed0);
+        assert_eq!(sim.map_generation_rev, rev0 + 1);
+        assert_eq!(sim.world.player().faction, Faction::Dominion);
+        assert_eq!(sim.map_overrides.player_faction, Some(Faction::Dominion));
+        let dom_home = sim.world.command_posts[sim.world.map.dominion_home_cp()].position;
+        let dom_spawn = sim.world.player().position;
+        assert!(
+            dom_spawn.distance(dom_home) < 42.0,
+            "Dominion player must spawn near Dominion Home CP (dist={})",
+            dom_spawn.distance(dom_home)
+        );
+        assert!(dom_spawn.distance(van_spawn) > 60.0);
+
+        // Title HUD reflects Dominion side
+        let snap_title = sim.build_snapshot(&tel, 16.0 / 9.0);
+        assert_eq!(snap_title.hud.player_faction, Faction::Dominion);
+
+        // 2. Xbox [LB] on Title toggles Dominion -> Vanguard
+        let mut lb_in = InputState::default();
+        lb_in
+            .gamepad
+            .update(&crate::platform::gamepad::GamepadSnapshot {
+                connected: true,
+                lb: true,
+                ..Default::default()
+            });
+        sim.step(1.0 / 60.0, &lb_in);
+        assert_eq!(sim.game_phase, GamePhase::Title);
+        assert_eq!(sim.world.player().faction, Faction::Vanguard);
+
+        // 3. Indoor mode with --faction dominion spawns inside Dominion side near Dominion Home CP
+        let dom_ind_ovr = MapOverrides {
+            building_density: Some(crate::terrain_math::BuildingDensity::Indoor),
+            player_faction: Some(Faction::Dominion),
+            ..MapOverrides::default()
+        };
+        let sim_ind = Simulation::new_with_overrides(77, dom_ind_ovr);
+        assert_eq!(sim_ind.world.player().faction, Faction::Dominion);
+        let dom_ind_home =
+            sim_ind.world.command_posts[sim_ind.world.map.dominion_home_cp()].position;
+        assert!(
+            sim_ind.world.player().position.distance(dom_ind_home) < 48.0,
+            "Dominion indoor spawn must sit near Dominion home hangar bay"
+        );
+
+        // 4. Dominion friendly-CP filtering & IDS SOVEREIGN orbital hangar spawn + preview camera
+        let dom_ovr = MapOverrides {
+            player_faction: Some(Faction::Dominion),
+            ..MapOverrides::default()
+        };
+        let mut dom_sim = Simulation::new_with_overrides(101, dom_ovr);
+        dom_sim.game_phase = GamePhase::Respawn;
+        for (i, cp) in dom_sim.world.command_posts.iter_mut().enumerate() {
+            cp.owner = if i == dom_sim.world.map.dominion_home_cp() {
+                Faction::Dominion
+            } else {
+                Faction::Vanguard
+            };
+        }
+        assert!(!dom_sim.is_valid_spawn_id(dom_sim.world.map.vanguard_home_cp()));
+        assert!(dom_sim.is_valid_spawn_id(dom_sim.world.map.dominion_home_cp()));
+        assert!(dom_sim.orbital_spawn_available());
+        dom_sim.selected_spawn_cp = ORBITAL_SPAWN_ID;
+        let cam_orb = dom_sim.compute_instant_camera();
+        let sov_pos = dom_sim.world.capital_ships[1].position;
+        assert!(
+            cam_orb.target.distance(sov_pos) < 12.0,
+            "Dominion orbital respawn preview camera must orbit IDS SOVEREIGN"
+        );
+        dom_sim.respawn_player();
+        assert_eq!(dom_sim.world.player().on_cruiser_hangar, Some(1));
+        assert!(
+            dom_sim.world.capital_ships[1].is_in_hangar(dom_sim.world.player().position),
+            "Dominion orbital respawn must land inside IDS SOVEREIGN hangar"
+        );
+
+        // 5. Boarding VCS RESOLUTE as Dominion fires enemy flagship boarding alert
+        dom_sim.game_phase = GamePhase::Playing;
+        let res_hangar = dom_sim.world.capital_ships[0].hangar_center_world();
+        {
+            let p = dom_sim.world.player_mut();
+            p.position = res_hangar;
+            p.velocity = Vec3::ZERO;
+            p.on_cruiser_hangar = Some(0);
+        }
+        dom_sim.boarded_enemy_cruiser_alerted = false;
+        let idle = InputState::default();
+        dom_sim.step(1.0 / 60.0, &idle);
+        assert_eq!(
+            dom_sim.control_alert_text,
+            "BOARDED VCS RESOLUTE // SABOTAGE CORES"
+        );
+
+        // 6. Ticket deduction & Victory/Defeat inversion for Dominion
+        let mut s_die = Simulation::new_with_overrides(42, dom_ovr);
+        s_die.game_phase = GamePhase::Playing;
+        let start_d = s_die.dominion_tickets;
+        let start_v = s_die.vanguard_tickets;
+        s_die.world.player_mut().alive = false;
+        s_die.step(1.0 / 60.0, &idle);
+        assert_eq!(s_die.dominion_tickets, start_d - 1);
+        assert_eq!(s_die.vanguard_tickets, start_v);
+        assert_eq!(s_die.game_phase, GamePhase::Respawn);
+
+        let mut s_win = Simulation::new_with_overrides(42, dom_ovr);
+        s_win.game_phase = GamePhase::Playing;
+        s_win.vanguard_tickets = 0;
+        s_win.dominion_tickets = 60;
+        s_win.step(1.0 / 60.0, &idle);
+        assert_eq!(s_win.game_phase, GamePhase::Victory);
+
+        let mut s_lose = Simulation::new_with_overrides(42, dom_ovr);
+        s_lose.game_phase = GamePhase::Playing;
+        s_lose.vanguard_tickets = 45;
+        s_lose.dominion_tickets = 0;
+        s_lose.step(1.0 / 60.0, &idle);
+        assert_eq!(s_lose.game_phase, GamePhase::Defeat);
+
+        // 7. Dominion ticket bleed alert triggers ONLY on dominion_ticket_bleed
+        let mut s_bleed = Simulation::new_with_overrides(42, dom_ovr);
+        s_bleed.game_phase = GamePhase::Playing;
+        for cp in &mut s_bleed.world.command_posts {
+            cp.owner = Faction::Vanguard;
+        }
+        let bleed_snap = s_bleed.build_snapshot(&tel, 16.0 / 9.0);
+        assert!(bleed_snap.hud.dominion_ticket_bleed);
+        assert!(
+            bleed_snap
+                .hud
+                .combat_alerts
+                .iter()
+                .any(|a| a.text == "TICKET BLEED"),
+            "Dominion must see TICKET BLEED when Vanguard holds majority"
+        );
+    }
+
+    #[test]
+    fn prd038_combat_doctrine_modifiers_damage_cooling_rof_and_hs_bonus() {
+        let spec = weapons::weapon_spec(InfantryClass::Trooper, WeaponVariant::PrimaryA);
+        let mut van_sim = Simulation::new(11);
+        let mut dom_sim = Simulation::new_with_overrides(
+            11,
+            MapOverrides {
+                player_faction: Some(Faction::Dominion),
+                ..MapOverrides::default()
+            },
+        );
+        van_sim.world.projectiles.clear();
+        dom_sim.world.projectiles.clear();
+        weapons::spawn_weapon_shots(
+            &mut van_sim.world,
+            spec,
+            AwardTier::Mk1,
+            Faction::Vanguard,
+            true,
+            Vec3::ZERO,
+            Vec3::NEG_Z,
+            Vec3::X,
+            1.0,
+            0.0,
+            false,
+            false,
+            0.0,
+            1,
+        );
+        weapons::spawn_weapon_shots(
+            &mut dom_sim.world,
+            spec,
+            AwardTier::Mk1,
+            Faction::Dominion,
+            true,
+            Vec3::ZERO,
+            Vec3::NEG_Z,
+            Vec3::X,
+            1.0,
+            0.0,
+            false,
+            false,
+            0.0,
+            1,
+        );
+        let v_dmg = van_sim.world.projectiles[0].damage;
+        let d_dmg = dom_sim.world.projectiles[0].damage;
+        assert!(
+            (d_dmg - v_dmg * 1.08).abs() < 1e-3,
+            "Dominion weapon damage must be 1.08x Vanguard ({d_dmg} vs {v_dmg})"
+        );
+
+        // Vanguard WeaponShot gets +0.05 precision headshot bonus; Dominion gets +0.00
+        let target_base = Vec3::new(0.0, van_sim.world.map.terrain_height(0.0, 0.0), 0.0);
+        for (sim, atk_fac, vic_fac, expected_mul) in [
+            (
+                &mut van_sim,
+                Faction::Vanguard,
+                Faction::Dominion,
+                1.45 + 0.05,
+            ),
+            (&mut dom_sim, Faction::Dominion, Faction::Vanguard, 1.45),
+        ] {
+            sim.game_phase = GamePhase::Playing;
+            for t in sim.world.troopers.iter_mut().skip(1) {
+                t.alive = false;
+                t.respawn_timer = 999.0;
+            }
+            let start_ehp = {
+                let v = &mut sim.world.troopers[1];
+                v.alive = true;
+                v.faction = vic_fac;
+                v.apply_class(InfantryClass::Heavy);
+                v.spawn_invuln_timer = 0.0;
+                v.position = target_base;
+                v.max_health + v.max_shield
+            };
+            let base_d = 40.0;
+            sim.world.projectiles.clear();
+            sim.world.spawn_projectile(Projectile {
+                position: target_base + Vec3::new(0.0, 1.62, -2.0),
+                origin: target_base + Vec3::new(0.0, 1.62, -2.0),
+                velocity: Vec3::new(0.0, 0.0, 500.0),
+                faction: atk_fac,
+                kind: ProjectileKind::WeaponShot {
+                    weapon_id: spec.id,
+                    tier: 0,
+                    bounces_left: 0,
+                    pierce_left: 0,
+                    flags: 0,
+                    last_hit_id: u8::MAX,
+                },
+                owner_is_player: true,
+                damage: base_d,
+                splash_radius: 0.0,
+                ttl: 1.0,
+                max_ttl: 1.0,
+                scale: Vec3::ONE,
+                color: [1.0, 1.0, 1.0, 1.0],
+                homing_target: None,
+            });
+            sim.step(1.0 / 60.0, &InputState::default());
+            let rem = sim.world.troopers[1].health + sim.world.troopers[1].shield;
+            let dealt = start_ehp - rem;
+            assert!(
+                (dealt - base_d * expected_mul).abs() < 0.2,
+                "{atk_fac:?} HS expected {}, got {dealt}",
+                base_d * expected_mul
+            );
+        }
+
+        // Cooling rate: Vanguard (1.12x) cools faster than Dominion (0.94x)
+        van_sim.world.player_mut().weapon_heat = 0.8;
+        dom_sim.world.player_mut().weapon_heat = 0.8;
+        van_sim.step(0.25, &InputState::default());
+        dom_sim.step(0.25, &InputState::default());
+        assert!(
+            van_sim.world.player().weapon_heat < dom_sim.world.player().weapon_heat,
+            "Vanguard heat must cool faster than Dominion"
+        );
+    }
+
+    #[test]
+    fn prd038_capture_faction_title_and_dominion_hud_when_env_set() {
+        let Ok(out_dir) = std::env::var("ORBITAL_CAPTURE_FACTION_DIR") else {
+            return;
+        };
+        let dir_path = std::path::Path::new(&out_dir);
+        std::fs::create_dir_all(dir_path).unwrap();
+        let mut renderer = crate::render::Renderer::new(1920, 1080, true).unwrap();
+        let tel = TelemetrySnapshot::default();
+
+        // Shot 1: Title screen toggled via [F] to SIDE: DOMINION on Large Mixed
+        let mut sim = Simulation::new_with_overrides(
+            42,
+            MapOverrides {
+                map_size: Some(crate::terrain_math::MapSize::Large),
+                building_density: Some(crate::terrain_math::BuildingDensity::Mixed),
+                ..MapOverrides::default()
+            },
+        );
+        let meshes = crate::procgen::build_all_meshes(&sim.world.map);
+        renderer.upload_meshes(&meshes);
+        let mut press_f = InputState::default();
+        press_f.set_key(Key::F, true);
+        sim.step(1.0 / 60.0, &press_f);
+        assert_eq!(sim.world.player().faction, Faction::Dominion);
+        let snap_title = sim.build_snapshot(&tel, 16.0 / 9.0);
+        renderer
+            .render_to_png(&snap_title, &dir_path.join("faction_title_toggle.png"))
+            .unwrap();
+
+        // Shot 2: Dominion Playing HUD showing crimson ally/enemy IFF inversion & combat
+        let mut enter = InputState::default();
+        enter.set_key(Key::Enter, true);
+        sim.step(1.0 / 60.0, &enter);
+        let idle = InputState::default();
+        for _ in 0..90 {
+            sim.step(1.0 / 60.0, &idle);
+        }
+        // Position player facing a Vanguard enemy and Dominion ally in clear view near center CP
+        let center_idx = sim.world.map.center_cp_idx();
+        let cp = sim.world.command_posts[center_idx].position;
+        let dom_home = sim.world.command_posts[sim.world.map.dominion_home_cp()].position;
+        let fwd = Vec3::new(cp.x - dom_home.x, 0.0, cp.z - dom_home.z).normalize_or_zero();
+        let right = Vec3::new(-fwd.z, 0.0, fwd.x);
+        let ppos = cp - fwd * 26.0;
+        let py = sim.world.ground_support_y(ppos.x, ppos.z);
+        let yaw = (-fwd.x).atan2(-fwd.z);
+        {
+            let p = sim.world.player_mut();
+            p.position = Vec3::new(ppos.x, py, ppos.z);
+            p.velocity = Vec3::ZERO;
+            p.grounded = true;
+            p.yaw = yaw;
+            p.legs_yaw = yaw;
+            p.pitch = 0.04;
+            p.health = 104.0;
+            p.shield = 26.0;
+        }
+        let fx = cp.x + fwd.x * 2.0;
+        let fz = cp.z + fwd.z * 2.0;
+        let fy = sim.world.ground_support_y(fx, fz);
+        if let Some(foe) = sim
+            .world
+            .troopers
+            .iter_mut()
+            .skip(1)
+            .find(|t| t.faction == Faction::Vanguard)
+        {
+            foe.alive = true;
+            foe.position = Vec3::new(fx, fy, fz);
+            foe.velocity = Vec3::ZERO;
+            foe.grounded = true;
+            foe.health = foe.max_health * 0.72;
+            foe.shield = 0.0;
+        }
+        let ax = ppos.x + fwd.x * 11.0 - right.x * 5.0;
+        let az = ppos.z + fwd.z * 11.0 - right.z * 5.0;
+        let ay = sim.world.ground_support_y(ax, az);
+        if let Some(ally) = sim
+            .world
+            .troopers
+            .iter_mut()
+            .skip(1)
+            .find(|t| t.faction == Faction::Dominion)
+        {
+            ally.alive = true;
+            ally.position = Vec3::new(ax, ay, az);
+            ally.velocity = Vec3::ZERO;
+            ally.grounded = true;
+        }
+        sim.cam_rig = CameraRig::default();
+        let snap_play = sim.build_snapshot(&tel, 16.0 / 9.0);
+        renderer
+            .render_to_png(&snap_play, &dir_path.join("dominion_playing_hud.png"))
+            .unwrap();
+    }
+
+    #[test]
+    fn prd039_ai_aegis_deploys_dome_on_contested_cp_and_captures_showcase() {
+        use crate::terrain_math::{BuildingDensity, MapOverrides};
+        let out_dir = std::env::var("ORBITAL_CAPTURE_DIR").ok();
+
+        // 1. Verify AI Aegis Warden deploys a Dome Shield on a contested Command Post
+        let mut sim = Simulation::new_with_overrides(
+            42,
+            MapOverrides {
+                building_density: Some(BuildingDensity::Indoor),
+                ..MapOverrides::default()
+            },
+        );
+        sim.game_phase = GamePhase::Playing;
+        let cp_idx = sim.world.map.center_cp_idx();
+        let cp_pos = sim.world.command_posts[cp_idx].position;
+        sim.world.command_posts[cp_idx].contested = true;
+        sim.world.dome_shields.clear();
+        for t in sim.world.troopers.iter_mut().skip(1) {
+            t.alive = false;
+            t.respawn_timer = 999.0;
+        }
+        {
+            let ai_t = &mut sim.world.troopers[1];
+            ai_t.faction = Faction::Vanguard;
+            ai_t.apply_class(InfantryClass::Aegis);
+            ai_t.alive = true;
+            ai_t.grounded = true;
+            ai_t.position = cp_pos + Vec3::new(1.5, 0.0, 0.0);
+            ai_t.secondary_cooldown = 0.0;
+        }
+        let idle = InputState::default();
+        sim.step(1.0 / 60.0, &idle);
+        assert!(
+            !sim.world.dome_shields.is_empty(),
+            "AI Aegis Warden must deploy a Dome Shield when contesting a Command Post"
+        );
+        assert!(sim.world.troopers[1].secondary_cooldown > 0.0);
+
+        // 2. Verify hotkey [6] maps to Aegis Warden for Vanguard & Infiltrator for Dominion
+        sim.player_score = 800;
+        sim.unlocked_jet = true;
+        sim.unlocked_infiltrator = true;
+        let mut k6 = InputState::default();
+        k6.set_key(Key::Num6, true);
+        sim.step(1.0 / 60.0, &k6);
+        assert_eq!(sim.selected_class, InfantryClass::Aegis);
+        assert_eq!(sim.world.player().class, InfantryClass::Aegis);
+        assert_eq!(
+            sim.world.player().riot_shield_max_hp,
+            shields::RIOT_SHIELD_HP_AEGIS
+        );
+        assert_eq!(
+            read_class_hotkey(&k6, Faction::Dominion),
+            Some(InfantryClass::Infiltrator)
+        );
+        assert_eq!(
+            read_class_hotkey(&k6, Faction::Vanguard),
+            Some(InfantryClass::Aegis)
+        );
+
+        let Some(dir) = out_dir else {
+            return;
+        };
+        let dir_path = std::path::Path::new(&dir);
+        let _ = std::fs::create_dir_all(dir_path);
+
+        // --- Shot 1: riot_shield_breach.png (Indoor corridor breach!) ---
+        {
+            let mut s1 = Simulation::new_with_overrides(
+                42,
+                MapOverrides {
+                    building_density: Some(BuildingDensity::Indoor),
+                    ..MapOverrides::default()
+                },
+            );
+            s1.game_phase = GamePhase::Playing;
+            s1.player_score = 820;
+            s1.unlocked_jet = true;
+            s1.unlocked_infiltrator = true;
+            s1.selected_class = InfantryClass::Aegis;
+            s1.world.dome_shields.clear();
+            for t in s1.world.troopers.iter_mut().skip(1) {
+                t.alive = false;
+                t.respawn_timer = 999.0;
+            }
+            let c_idx = s1.world.map.center_cp_idx();
+            let atrium = s1.world.command_posts[c_idx].position;
+            let floor_y = atrium.y;
+            // Frame cleanly down an unobstructed side lane beside the central CP beacon
+            let lane_x = atrium.x + 8.5;
+            let p_pos = Vec3::new(lane_x, floor_y, atrium.z + 5.2);
+            {
+                let p = s1.world.player_mut();
+                p.alive = true;
+                p.faction = Faction::Vanguard;
+                p.apply_class(InfantryClass::Aegis);
+                p.position = p_pos;
+                p.yaw = 0.0; // faces -Z toward Dominion Heavy
+                p.legs_yaw = 0.0;
+                p.pitch = 0.0;
+                p.aiming = true;
+                p.riot_shield_hp = 192.0;
+                p.riot_shield_flash = 0.72;
+            }
+            let e_pos = Vec3::new(lane_x, floor_y, atrium.z - 2.6);
+            {
+                let e = &mut s1.world.troopers[1];
+                e.alive = true;
+                e.faction = Faction::Dominion;
+                e.apply_class(InfantryClass::Heavy);
+                e.position = e_pos;
+                e.yaw = PI; // faces +Z toward player
+                e.legs_yaw = PI;
+                e.pitch = 0.0;
+                e.aiming = true;
+                e.riot_shield_hp = 152.0;
+                e.riot_shield_flash = 0.45;
+            }
+            // Incoming red blaster bolts & shield spark impact right in front of the Vanguard shield
+            for k in 0..3 {
+                let z = atrium.z - 0.6 + (k as f32) * 1.9;
+                s1.world.projectiles.push(Projectile {
+                    position: Vec3::new(lane_x + (k as f32 - 1.0) * 0.22, floor_y + 1.22, z),
+                    origin: e_pos + Vec3::new(0.0, 1.22, 0.0),
+                    velocity: Vec3::new(0.0, 0.0, 240.0),
+                    faction: Faction::Dominion,
+                    kind: ProjectileKind::InfantryBlaster,
+                    owner_is_player: false,
+                    damage: 20.0,
+                    splash_radius: 0.0,
+                    ttl: 1.0,
+                    max_ttl: 1.0,
+                    scale: Vec3::new(0.55, 0.55, 1.65),
+                    color: [1.0, 0.22, 0.20, 1.0],
+                    homing_target: None,
+                });
+            }
+            s1.world.spawn_explosion(
+                p_pos + Vec3::new(-0.14, 1.20, -0.68),
+                0.85,
+                [0.48, 0.94, 1.0, 1.0],
+                0.28,
+            );
+            let tel = TelemetrySnapshot {
+                fps: 120.0,
+                frame_ms: 8.3,
+                altitude_m: floor_y,
+                regime: AltitudeRegime::Ground,
+                player_pos: p_pos,
+                ..TelemetrySnapshot::default()
+            };
+            let cam_ov = CameraOverride {
+                eye: p_pos + Vec3::new(3.6, 1.95, 1.8),
+                target: Vec3::new(lane_x, floor_y + 1.15, atrium.z + 1.1),
+                up: Vec3::Y,
+                fov_deg: 62.0,
+                reentry_intensity: 0.0,
+                damage_flash: 0.0,
+                speed_factor: 0.0,
+            };
+            let snap = s1.build_snapshot_with_override(&tel, 16.0 / 9.0, Some(&cam_ov));
+            let meshes = crate::procgen::build_all_meshes(&s1.world.map);
+            let mut renderer = crate::render::Renderer::new(1920, 1080, true).unwrap();
+            renderer.upload_meshes(&meshes);
+            renderer
+                .render_to_png(&snap, &dir_path.join("riot_shield_breach.png"))
+                .unwrap();
+        }
+
+        // --- Shot 2: dome_shield_cp.png (Outdoor Command Post dome firefight!) ---
+        {
+            let mut s2 = Simulation::new(42);
+            s2.game_phase = GamePhase::Playing;
+            s2.player_score = 820;
+            s2.unlocked_jet = true;
+            s2.unlocked_infiltrator = true;
+            s2.selected_class = InfantryClass::Aegis;
+            let c_idx = s2.world.map.center_cp_idx();
+            let cp_pos = s2.world.command_posts[c_idx].position;
+            let dome_x = cp_pos.x + 8.5;
+            let dome_z = cp_pos.z + 4.5;
+            let gy = s2.world.map.terrain_height(dome_x, dome_z);
+            let dome_center = Vec3::new(dome_x, gy + 0.05, dome_z);
+            s2.world.command_posts[c_idx].contested = true;
+            s2.world.dome_shields.clear();
+            let pid = s2.world.player().id;
+            shields::deploy_dome_shield(&mut s2.world, pid, Faction::Vanguard, dome_center, true);
+            if let Some(d) = s2.world.dome_shields.first_mut() {
+                d.health = 290.0;
+                d.ttl = 8.4;
+                d.hit_flash = 0.08;
+            }
+            for t in s2.world.troopers.iter_mut().skip(1) {
+                t.alive = false;
+                t.respawn_timer = 999.0;
+            }
+            {
+                let p = s2.world.player_mut();
+                p.alive = true;
+                p.faction = Faction::Vanguard;
+                p.apply_class(InfantryClass::Aegis);
+                p.position = Vec3::new(dome_x - 1.3, gy, dome_z + 1.2);
+                p.yaw = -0.35;
+                p.legs_yaw = -0.35;
+                p.aiming = true;
+                p.riot_shield_hp = 225.0;
+            }
+            for (idx, off) in [
+                (1, Vec3::new(1.4, 0.0, 0.6)),
+                (2, Vec3::new(10.5, 0.0, -4.2)),
+                (3, Vec3::new(-9.8, 0.0, -4.6)),
+            ] {
+                let wx = dome_x + off.x;
+                let wz = dome_z + off.z;
+                let wy = s2.world.map.terrain_height(wx, wz);
+                let t = &mut s2.world.troopers[idx];
+                t.alive = true;
+                if idx == 1 {
+                    t.faction = Faction::Vanguard;
+                    t.apply_class(InfantryClass::Trooper);
+                    t.yaw = 0.25;
+                } else {
+                    t.faction = Faction::Dominion;
+                    t.apply_class(InfantryClass::Heavy);
+                    t.yaw = (-(dome_x - wx)).atan2(-(dome_z - wz));
+                }
+                t.legs_yaw = t.yaw;
+                t.position = Vec3::new(wx, wy, wz);
+            }
+            // Enemy red bolts streaking toward & sparking off the crisp cyan geodesic dome shell!
+            for (from_x, from_z, frac) in [
+                (10.5f32, -4.2f32, 0.36f32),
+                (-9.8, -4.6, 0.42),
+                (10.5, -4.2, 0.56),
+            ] {
+                let src = Vec3::new(dome_x + from_x, gy + 1.3, dome_z + from_z);
+                let to_d = (dome_center + Vec3::new(0.0, 1.4, 0.0) - src).normalize_or_zero();
+                let bp = src + to_d * (src.distance(dome_center) * frac);
+                s2.world.projectiles.push(Projectile {
+                    position: bp,
+                    origin: src,
+                    velocity: to_d * 235.0,
+                    faction: Faction::Dominion,
+                    kind: ProjectileKind::InfantryBlaster,
+                    owner_is_player: false,
+                    damage: 28.0,
+                    splash_radius: 0.0,
+                    ttl: 1.0,
+                    max_ttl: 1.0,
+                    scale: Vec3::new(0.75, 0.75, 2.0),
+                    color: [1.0, 0.24, 0.20, 1.0],
+                    homing_target: None,
+                });
+            }
+            s2.world.spawn_explosion(
+                dome_center + Vec3::new(4.7, 1.5, -1.9),
+                1.4,
+                [1.0, 0.56, 0.22, 1.0],
+                0.32,
+            );
+            let tel = TelemetrySnapshot {
+                fps: 120.0,
+                frame_ms: 8.3,
+                altitude_m: gy + 12.0,
+                regime: AltitudeRegime::Ground,
+                player_pos: s2.world.player().position,
+                ..TelemetrySnapshot::default()
+            };
+            let cam_ov = CameraOverride {
+                eye: dome_center + Vec3::new(2.0, 3.8, 12.4),
+                target: dome_center + Vec3::new(0.0, 1.6, 0.0),
+                up: Vec3::Y,
+                fov_deg: 60.0,
+                reentry_intensity: 0.0,
+                damage_flash: 0.0,
+                speed_factor: 0.0,
+            };
+            let snap = s2.build_snapshot_with_override(&tel, 16.0 / 9.0, Some(&cam_ov));
+            let meshes = crate::procgen::build_all_meshes(&s2.world.map);
+            let mut renderer = crate::render::Renderer::new(1920, 1080, true).unwrap();
+            renderer.upload_meshes(&meshes);
+            renderer
+                .render_to_png(&snap, &dir_path.join("dome_shield_cp.png"))
                 .unwrap();
         }
     }

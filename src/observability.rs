@@ -54,6 +54,7 @@ impl Config {
            --archetype <name>      Override terrain: canyon|caldera|ridges|archipelago|pass\n\
            --density <mode>        Override mode: outdoor|mixed|indoor (alias --building-density)\n\
            --map-size <size>       Override map scale: small|medium|large (alias --size)\n\
+           --faction <side>        Playable faction: vanguard|dominion (default: vanguard)\n\
            --indoor-base           Launch procedural Indoor Base mode (alias for --density indoor)\n\
            --indoor-layout <name>  Override indoor layout: auto|ring|twins|lanes|labyrinth|diagonal|hub\n\
            --cps <3..=9>           Override Command Post count (3 to 9, labeled A..I)\n\
@@ -211,6 +212,12 @@ fn parse_args_slice(args: &[String]) -> Result<Config, String> {
         cfg.map_overrides.symmetry = Some(
             SymmetryMode::from_cli(&val)
                 .ok_or_else(|| err_msg("invalid --symmetry value: ", &val))?,
+        );
+    }
+    if let Some(val) = opt_flag_value(&mut pargs, "--faction")? {
+        cfg.map_overrides.player_faction = Some(
+            crate::world::factions::parse_faction_cli(&val)
+                .ok_or_else(|| err_msg("invalid --faction value: ", &val))?,
         );
     }
     if let Some(val) = opt_flag_value(&mut pargs, "--width")? {

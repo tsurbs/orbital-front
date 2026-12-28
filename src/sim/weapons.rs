@@ -5,7 +5,7 @@ use crate::math::{Vec3, clamp, lerp};
 use crate::types::{AudioCue, AwardTier, Faction, InfantryClass, SoundEvent, WeaponVariant};
 use crate::world::{Projectile, ProjectileKind, World};
 
-pub const WEAPON_COUNT: usize = 12;
+pub const WEAPON_COUNT: usize = 14;
 
 /// `ProjectileKind::WeaponShot::flags` bitmask constants.
 pub const FLAG_AMBUSH: u8 = 1 << 0;
@@ -538,6 +538,82 @@ pub const WEAPON_SPECS: [WeaponSpec; WEAPON_COUNT] = [
         sound: SoundEvent::SniperFire,
         sound_pitch: 1.42,
     },
+    // 12: Aegis Primary A — AEGIS CARBINE
+    WeaponSpec {
+        id: 12,
+        class: InfantryClass::Aegis,
+        variant: WeaponVariant::PrimaryA,
+        name: "AEGIS CARBINE",
+        short_name: "AEGIS CARBINE",
+        mk2_alert: "WEAPON UPGRADED // MK II AEGIS CARBINE",
+        mk3_alert: "ELITE AWARD // MK III AEGIS CARBINE",
+        behavior: FireBehavior::Auto,
+        damage: 23.0,
+        speed: 268.0,
+        cooldown: 0.115,
+        heat: 0.056,
+        spread_hip: 0.015,
+        spread_ads: 0.005,
+        airborne_spread_mul: 1.0,
+        move_speed_mul: 1.0,
+        recoil_bloom: 0.18,
+        recoil_pitch: 0.012,
+        headshot_mul: 1.45,
+        shield_mul: 1.15,
+        armor_mul: 1.05,
+        falloff_start: 52.0,
+        falloff_end: 105.0,
+        falloff_min: 0.62,
+        gravity: 0.0,
+        splash_radius: 0.0,
+        ttl: 1.7,
+        emp_stall_sec: 0.0,
+        suppressed: false,
+        ambush_mul: 1.0,
+        scale: [0.68, 0.68, 1.52],
+        color_vanguard: [0.28, 0.90, 1.0, 1.0],
+        color_dominion: [1.0, 0.30, 0.24, 1.0],
+        sound: SoundEvent::BlasterFire,
+        sound_pitch: 1.08,
+    },
+    // 13: Aegis Primary B — BREACHER SHOT
+    WeaponSpec {
+        id: 13,
+        class: InfantryClass::Aegis,
+        variant: WeaponVariant::PrimaryB,
+        name: "BREACHER SHOT",
+        short_name: "BREACHER SHOT",
+        mk2_alert: "WEAPON UPGRADED // MK II BREACHER SHOT",
+        mk3_alert: "ELITE AWARD // MK III BREACHER SHOT",
+        behavior: FireBehavior::ScatterPellet,
+        damage: 17.5,
+        speed: 225.0,
+        cooldown: 0.58,
+        heat: 0.21,
+        spread_hip: 0.010,
+        spread_ads: 0.005,
+        airborne_spread_mul: 1.0,
+        move_speed_mul: 1.0,
+        recoil_bloom: 0.34,
+        recoil_pitch: 0.024,
+        headshot_mul: 1.40,
+        shield_mul: 1.10,
+        armor_mul: 1.15,
+        falloff_start: 28.0,
+        falloff_end: 58.0,
+        falloff_min: 0.34,
+        gravity: 0.0,
+        splash_radius: 0.0,
+        ttl: 1.2,
+        emp_stall_sec: 0.0,
+        suppressed: false,
+        ambush_mul: 1.0,
+        scale: [0.64, 0.64, 1.18],
+        color_vanguard: [0.30, 0.96, 1.0, 1.0],
+        color_dominion: [1.0, 0.34, 0.20, 1.0],
+        sound: SoundEvent::ScatterFire,
+        sound_pitch: 0.94,
+    },
 ];
 
 #[inline]
@@ -945,9 +1021,10 @@ pub fn spawn_weapon_shots(
     charge: f32,
     seed_bits: u32,
 ) -> AudioCue {
+    let profile = crate::world::factions::FactionProfile::for_faction(faction);
     let charged = spec.behavior == FireBehavior::ChargeRail && charge >= RAIL_PIERCE_CHARGE_MIN;
     let speed = effective_speed(spec, tier, charge);
-    let mut dmg = effective_damage_base(spec, tier, charge);
+    let mut dmg = effective_damage_base(spec, tier, charge) * profile.damage_mul;
     if ambush {
         dmg *= spec.ambush_mul;
     }
@@ -977,7 +1054,8 @@ pub fn spawn_weapon_shots(
         spec.spread_hip,
         spec.spread_ads,
         clamp(ads_factor, 0.0, 1.0),
-    ) * tier_spread_mul(tier);
+    ) * tier_spread_mul(tier)
+        * profile.spread_mul;
     let air_extra = if airborne {
         0.018 * spec.airborne_spread_mul
     } else {
@@ -999,7 +1077,7 @@ pub fn spawn_weapon_shots(
     for i in 0..count {
         let dir = if spec.behavior == FireBehavior::ScatterPellet {
             let (ox, oy) = scatter_pellet_offset(i);
-            let cone_mul = tier_spread_mul(tier);
+            let cone_mul = tier_spread_mul(tier) * profile.spread_mul;
             (aim + right_h * (ox * cone_mul) + up_aim * (oy * cone_mul)).normalize_or_zero()
         } else if spread > 1e-4 {
             let h = seed_bits
@@ -1050,10 +1128,14 @@ mod tests {
 
     #[test]
     fn all_twelve_weapon_specs_are_valid_distinct_and_pure_ascii() {
-        assert_eq!(WEAPON_SPECS.len(), 12);
+        assert_eq!(WEAPON_SPECS.len(), 14);
         for (idx, spec) in WEAPON_SPECS.iter().enumerate() {
             assert_eq!(spec.id as usize, idx);
-            let expected_class = InfantryClass::ALL[idx / 2];
+            let expected_class = if idx >= 12 {
+                InfantryClass::Aegis
+            } else {
+                InfantryClass::ALL[idx / 2]
+            };
             let expected_var = if idx % 2 == 0 {
                 WeaponVariant::PrimaryA
             } else {
@@ -1086,7 +1168,10 @@ mod tests {
         }
 
         // Every class's Primary A and Primary B must differ meaningfully
-        for cls in InfantryClass::ALL {
+        for cls in InfantryClass::ALL
+            .into_iter()
+            .chain(core::iter::once(InfantryClass::Aegis))
+        {
             let a = weapon_spec(cls, WeaponVariant::PrimaryA);
             let b = weapon_spec(cls, WeaponVariant::PrimaryB);
             assert_ne!(a.name, b.name);

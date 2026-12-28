@@ -523,6 +523,11 @@ pub struct Trooper {
     pub aiming: bool,
     pub jet_fuel: f32,
     pub cloak_timer: f32,
+    // Directional forearm riot shield state (PRD 039)
+    pub riot_shield_hp: f32,
+    pub riot_shield_max_hp: f32,
+    pub riot_shield_regen_delay: f32,
+    pub riot_shield_flash: f32,
     pub walk_phase: f32,
     pub hit_flash: f32,
     pub spawn_invuln_timer: f32,
@@ -572,6 +577,9 @@ impl Trooper {
         } else {
             0.0
         };
+        let profile = crate::world::factions::FactionProfile::for_faction(faction);
+        let max_health = class.max_health() * profile.hp_mul;
+        let max_shield = class.max_shield() * profile.shield_mul;
         Self {
             id,
             is_player,
@@ -595,11 +603,15 @@ impl Trooper {
             yaw: initial_yaw,
             pitch: 0.0,
             grounded: true,
-            health: class.max_health(),
-            max_health: class.max_health(),
-            shield: class.max_shield(),
-            max_shield: class.max_shield(),
+            health: max_health,
+            max_health,
+            shield: max_shield,
+            max_shield,
             shield_regen_delay: 0.0,
+            riot_shield_hp: crate::sim::shields::riot_shield_max_for(class, false),
+            riot_shield_max_hp: crate::sim::shields::riot_shield_max_for(class, false),
+            riot_shield_regen_delay: 0.0,
+            riot_shield_flash: 0.0,
             weapon_heat: 0.0,
             overheated: false,
             fire_cooldown: 0.0,
@@ -650,10 +662,12 @@ impl Trooper {
         if !self.is_player {
             self.weapon_variant = crate::sim::weapons::ai_variant_for_trooper(self.id, class);
         }
-        self.max_health = class.max_health();
-        self.max_shield = class.max_shield();
+        let profile = crate::world::factions::FactionProfile::for_faction(self.faction);
+        self.max_health = class.max_health() * profile.hp_mul;
+        self.max_shield = class.max_shield() * profile.shield_mul;
         self.health = self.max_health;
         self.shield = self.max_shield;
+        self.init_riot_shield();
         self.weapon_heat = 0.0;
         self.overheated = false;
         self.fire_cooldown = 0.0;
@@ -664,6 +678,17 @@ impl Trooper {
         self.ammo = MAX_SECONDARY_AMMO;
         self.resupply_timer = 0.0;
         self.cloak_timer = 0.0;
+    }
+
+    /// Initializes/refills the trooper's forearm riot shield for its current class and marine role.
+    #[inline]
+    pub fn init_riot_shield(&mut self) {
+        let max_hp =
+            crate::sim::shields::riot_shield_max_for(self.class, self.cruiser_home.is_some());
+        self.riot_shield_max_hp = max_hp;
+        self.riot_shield_hp = max_hp;
+        self.riot_shield_regen_delay = 0.0;
+        self.riot_shield_flash = 0.0;
     }
 
     #[inline]
@@ -713,6 +738,7 @@ impl Trooper {
             InfantryClass::Engineer => 13.2,
             InfantryClass::Jet => 12.8,
             InfantryClass::Infiltrator => 13.8,
+            InfantryClass::Aegis => 11.4,
         };
         let spec = crate::sim::weapons::weapon_spec(self.class, self.weapon_variant);
         let firing_mul =
@@ -725,7 +751,8 @@ impl Trooper {
         if self.aiming {
             speed * 0.62
         } else if self.sprinting {
-            speed * 1.48
+            let profile = crate::world::factions::FactionProfile::for_faction(self.faction);
+            speed * 1.48 * profile.sprint_mul
         } else {
             speed
         }
@@ -755,7 +782,11 @@ impl Trooper {
             return (false, false);
         }
         self.cloak_timer = 0.0;
-        self.shield_regen_delay = self.shield_regen_delay.max(3.2 + emp_stall_sec.max(0.0));
+        let base_delay =
+            crate::world::factions::FactionProfile::for_faction(self.faction).shield_regen_delay;
+        self.shield_regen_delay = self
+            .shield_regen_delay
+            .max(base_delay + emp_stall_sec.max(0.0));
         self.hit_flash = 0.22;
         let (shield_hit, killed) = if bypass_shield {
             self.health = (self.health - amount).max(0.0);
