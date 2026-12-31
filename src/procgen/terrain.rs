@@ -192,5 +192,12 @@ fn sample_terrain_vertex(map: &MapSpec, x: f32, z: f32) -> Vertex {
     g = lerp(g_raw, pole[1], apron_blend * 0.80);
     b = lerp(b_raw, pole[2], apron_blend * 0.80);
 
-    Vertex::new([x, y, z], n.to_array(), [w[3], w[1]], [r, g, b, 1.0])
+    let wet_uv = if let Some(liq_y) = map.liquid_level
+        && dist < 1280.0
+    {
+        (1.0 - smoothstep(-1.0, 2.8, y - liq_y)) * (1.0 - w[3] * 0.85)
+    } else {
+        0.0
+    };
+    Vertex::new([x, y, z], n.to_array(), [w[3], wet_uv], [r, g, b, 1.0])
 }

@@ -153,6 +153,8 @@ pub struct MetalRenderer {
 
     shadow_tex: MtlTexture,
     font_tex: MtlTexture,
+    noise_tex: MtlTexture,
+    detail_tex: MtlTexture,
     targets: RenderTargets,
 
     meshes: [Option<GpuMesh>; MeshId::COUNT],
@@ -205,6 +207,7 @@ impl MetalRenderer {
             )?;
 
             let font_tex = create_font_texture(&device)?;
+            let (noise_tex, detail_tex) = create_procedural_textures(&device)?;
             let targets = allocate_size_dependent_targets(&device, width, height)?;
 
             let s0 = create_frame_slot(&device, 4096, 2048)?;
@@ -225,6 +228,8 @@ impl MetalRenderer {
                 dss_rev_z_read,
                 shadow_tex,
                 font_tex,
+                noise_tex,
+                detail_tex,
                 targets,
                 meshes: core::array::from_fn(|_| None),
                 slots: [s0, s1, s2],
@@ -533,6 +538,8 @@ impl MetalRenderer {
                 enc.setDepthStencilState(Some(&self.dss_none));
                 unsafe {
                     enc.setFragmentBuffer_offset_atIndex(Some(&slot.uniform_buf), 0, 0);
+                    enc.setFragmentTexture_atIndex(Some(&self.noise_tex), 0);
+                    enc.setFragmentTexture_atIndex(Some(&self.detail_tex), 1);
                     enc.drawPrimitives_vertexStart_vertexCount(MTLPrimitiveType::Triangle, 0, 3);
                 }
                 draw_calls += 1;
@@ -546,6 +553,8 @@ impl MetalRenderer {
                         enc.setFragmentBuffer_offset_atIndex(Some(&slot.uniform_buf), 0, 0);
                         enc.setFragmentBuffer_offset_atIndex(Some(&slot.light_buf), 0, 1);
                         enc.setFragmentTexture_atIndex(Some(&self.shadow_tex), 0);
+                        enc.setFragmentTexture_atIndex(Some(&self.noise_tex), 1);
+                        enc.setFragmentTexture_atIndex(Some(&self.detail_tex), 2);
                     }
 
                     for batch in &self.opaque_batches {
@@ -568,6 +577,7 @@ impl MetalRenderer {
                     unsafe {
                         enc.setVertexBuffer_offset_atIndex(Some(&slot.uniform_buf), 0, 2);
                         enc.setFragmentBuffer_offset_atIndex(Some(&slot.uniform_buf), 0, 0);
+                        enc.setFragmentTexture_atIndex(Some(&self.noise_tex), 0);
                     }
 
                     for batch in &self.transparent_batches {
@@ -1243,6 +1253,231 @@ fn create_font_texture(device: &ProtocolObject<dyn MTLDevice>) -> Result<MtlText
         }
     }
     Ok(tex)
+}
+
+#[inline]
+fn p_hash(ix: i32, iy: i32, px: i32, py: i32, salt: u32) -> f32 {
+    let x = ix.rem_euclid(px) as u32;
+    let y = iy.rem_euclid(py) as u32;
+    let mut h = x
+        .wrapping_mul(0x9E37_79B9)
+        .wrapping_add(y.wrapping_mul(0x85EB_CA6B))
+        ^ salt;
+    h ^= h >> 16;
+    h = h.wrapping_mul(0x7FEB_352D);
+    h ^= h >> 15;
+    h = h.wrapping_mul(0x846C_A68B);
+    h ^= h >> 16;
+    (h & 0xFFFF) as f32 * (1.0 / 65535.0)
+}
+
+#[inline]
+fn p_val(u: f32, v: f32, fx: i32, fy: i32, salt: u32) -> f32 {
+    let x = u * fx as f32;
+    let y = v * fy as f32;
+    let ix = x.floor() as i32;
+    let iy = y.floor() as i32;
+    let tx = x - ix as f32;
+    let ty = y - iy as f32;
+    let sx = tx * tx * (3.0 - 2.0 * tx);
+    let sy = ty * ty * (3.0 - 2.0 * ty);
+    let a = p_hash(ix, iy, fx, fy, salt);
+    let b = p_hash(ix + 1, iy, fx, fy, salt);
+    let c = p_hash(ix, iy + 1, fx, fy, salt);
+    let d = p_hash(ix + 1, iy + 1, fx, fy, salt);
+    lerp(lerp(a, b, sx), lerp(c, d, sx), sy)
+}
+
+#[inline(never)]
+fn p_fbm(u: f32, v: f32, fx0: i32, fy0: i32, octs: u32, salt: u32) -> f32 {
+    let (mut sum, mut norm, mut amp, mut fx, mut fy) = (0.0f32, 0.0f32, 0.5f32, fx0, fy0);
+    for i in 0..octs {
+        sum += p_val(u, v, fx, fy, salt.wrapping_add(i.wrapping_mul(0x517C_C1B7))) * amp;
+        norm += amp;
+        fx *= 2;
+        fy *= 2;
+        amp *= 0.5;
+    }
+    sum / norm
+}
+
+#[inline(never)]
+fn p_voronoi(u: f32, v: f32, freq: i32, salt: u32) -> (f32, f32) {
+    let x = u * freq as f32;
+    let y = v * freq as f32;
+    let ix = x.floor() as i32;
+    let iy = y.floor() as i32;
+    let (mut f1, mut f2) = (9.0f32, 9.0f32);
+    for dy in -1..=1 {
+        for dx in -1..=1 {
+            let cx = ix + dx;
+            let cy = iy + dy;
+            let px = cx as f32 + 0.12 + 0.76 * p_hash(cx, cy, freq, freq, salt);
+            let py = cy as f32 + 0.12 + 0.76 * p_hash(cx, cy, freq, freq, salt ^ 0xA5A5_5A5A);
+            let d = ((px - x) * (px - x) + (py - y) * (py - y)).sqrt();
+            if d < f1 {
+                f2 = f1;
+                f1 = d;
+            } else if d < f2 {
+                f2 = d;
+            }
+        }
+    }
+    (clamp(f1, 0.0, 1.0), clamp((f2 - f1) * 2.2, 0.0, 1.0))
+}
+
+#[inline]
+fn to_u8(v: f32) -> u8 {
+    clamp(v * 255.0 + 0.5, 0.0, 255.0) as u8
+}
+
+/// Bakes two seamless tileable `256x256` mipmapped `RGBA8Unorm` procedural PBR textures:
+/// - `noise_tex`: `[R=fBm, G=Voronoi F1, B=high-freq grit, A=Voronoi edge cracks]`
+/// - `detail_tex`: `[RG=tangent micro-normal, B=cavity AO, A=anisotropic brushed/strata grain]`
+#[inline(never)]
+fn create_procedural_textures(
+    device: &ProtocolObject<dyn MTLDevice>,
+) -> Result<(MtlTexture, MtlTexture), String> {
+    const N: usize = 256;
+    let mut hmap = vec![0.0f32; N * N];
+    let mut nbuf = vec![0u8; N * N * 4];
+    let mut dbuf = vec![0u8; N * N * 4];
+
+    for y in 0..N {
+        let v = y as f32 / N as f32;
+        for x in 0..N {
+            let u = x as f32 / N as f32;
+            let fbm = p_fbm(u, v, 4, 4, 4, 0x1357_9BDF);
+            let (f1, edge) = p_voronoi(u, v, 8, 0x2468_ACE1);
+            let grit = p_fbm(u, v, 16, 16, 3, 0x9E37_79B9);
+            let idx = y * N + x;
+            hmap[idx] = fbm * 0.58 + grit * 0.30 + f1 * 0.12;
+            let o = idx * 4;
+            nbuf[o] = to_u8(fbm);
+            nbuf[o + 1] = to_u8(f1);
+            nbuf[o + 2] = to_u8(grit);
+            nbuf[o + 3] = to_u8(edge);
+        }
+    }
+
+    for y in 0..N {
+        let v = y as f32 / N as f32;
+        let ym = (y + N - 1) & (N - 1);
+        let yp = (y + 1) & (N - 1);
+        for x in 0..N {
+            let u = x as f32 / N as f32;
+            let xm = (x + N - 1) & (N - 1);
+            let xp = (x + 1) & (N - 1);
+            let hc = hmap[y * N + x];
+            let dx = (hmap[y * N + xp] - hmap[y * N + xm]) * 11.0;
+            let dy = (hmap[yp * N + x] - hmap[ym * N + x]) * 11.0;
+            let inv = 1.0 / (dx * dx + dy * dy + 1.0).sqrt();
+            let avg =
+                0.25 * (hmap[y * N + xm] + hmap[y * N + xp] + hmap[ym * N + x] + hmap[yp * N + x]);
+            let cav = clamp(0.5 + (hc - avg) * 9.5, 0.0, 1.0);
+            let grain = p_fbm(u, v, 4, 32, 3, 0xC2B2_AE35) * 0.70
+                + (nbuf[(y * N + x) * 4 + 2] as f32 / 255.0) * 0.30;
+            let o = (y * N + x) * 4;
+            dbuf[o] = to_u8(-dx * inv * 0.5 + 0.5);
+            dbuf[o + 1] = to_u8(-dy * inv * 0.5 + 0.5);
+            dbuf[o + 2] = to_u8(cav);
+            dbuf[o + 3] = to_u8(grain);
+        }
+    }
+
+    let upload_mipmapped = |mut cur: Vec<u8>, is_normal: bool| -> Result<MtlTexture, String> {
+        let desc = unsafe {
+            MTLTextureDescriptor::texture2DDescriptorWithPixelFormat_width_height_mipmapped(
+                MTLPixelFormat::RGBA8Unorm,
+                N,
+                N,
+                true,
+            )
+        };
+        desc.setUsage(MTLTextureUsage::ShaderRead);
+        desc.setStorageMode(MTLStorageMode::Shared);
+        let tex = device
+            .newTextureWithDescriptor(&desc)
+            .ok_or_else(|| "procedural texture alloc failed".to_string())?;
+        let mut sz = N;
+        let mut lvl = 0usize;
+        loop {
+            if let Some(src) = NonNull::new(cur.as_ptr() as *mut c_void) {
+                let region = MTLRegion {
+                    origin: MTLOrigin { x: 0, y: 0, z: 0 },
+                    size: MTLSize {
+                        width: sz,
+                        height: sz,
+                        depth: 1,
+                    },
+                };
+                unsafe {
+                    tex.replaceRegion_mipmapLevel_withBytes_bytesPerRow(region, lvl, src, sz * 4);
+                }
+            }
+            if sz == 1 {
+                break;
+            }
+            let nsz = sz / 2;
+            let mut nxt = vec![0u8; nsz * nsz * 4];
+            for y in 0..nsz {
+                for x in 0..nsz {
+                    let s0 = ((y * 2) * sz + x * 2) * 4;
+                    let s1 = s0 + 4;
+                    let s2 = s0 + sz * 4;
+                    let s3 = s2 + 4;
+                    let d = (y * nsz + x) * 4;
+                    if is_normal {
+                        let (mut nx, mut ny, mut nz) = (0.0f32, 0.0f32, 0.0f32);
+                        for si in [s0, s1, s2, s3] {
+                            let fx = cur[si] as f32 / 127.5 - 1.0;
+                            let fy = cur[si + 1] as f32 / 127.5 - 1.0;
+                            nx += fx;
+                            ny += fy;
+                            nz += (1.0 - fx * fx - fy * fy).max(0.05).sqrt();
+                        }
+                        let inv = 1.0 / (nx * nx + ny * ny + nz * nz).max(1e-4).sqrt();
+                        nxt[d] = to_u8(nx * inv * 0.5 + 0.5);
+                        nxt[d + 1] = to_u8(ny * inv * 0.5 + 0.5);
+                    } else {
+                        nxt[d] = ((cur[s0] as u16
+                            + cur[s1] as u16
+                            + cur[s2] as u16
+                            + cur[s3] as u16
+                            + 2)
+                            >> 2) as u8;
+                        nxt[d + 1] = ((cur[s0 + 1] as u16
+                            + cur[s1 + 1] as u16
+                            + cur[s2 + 1] as u16
+                            + cur[s3 + 1] as u16
+                            + 2)
+                            >> 2) as u8;
+                    }
+                    nxt[d + 2] = ((cur[s0 + 2] as u16
+                        + cur[s1 + 2] as u16
+                        + cur[s2 + 2] as u16
+                        + cur[s3 + 2] as u16
+                        + 2)
+                        >> 2) as u8;
+                    nxt[d + 3] = ((cur[s0 + 3] as u16
+                        + cur[s1 + 3] as u16
+                        + cur[s2 + 3] as u16
+                        + cur[s3 + 3] as u16
+                        + 2)
+                        >> 2) as u8;
+                }
+            }
+            cur = nxt;
+            sz = nsz;
+            lvl += 1;
+        }
+        Ok(tex)
+    };
+
+    Ok((
+        upload_mipmapped(nbuf, false)?,
+        upload_mipmapped(dbuf, true)?,
+    ))
 }
 
 fn new_buffer_with_length(device: &ProtocolObject<dyn MTLDevice>, len: usize) -> Option<MtlBuffer> {
