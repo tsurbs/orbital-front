@@ -156,6 +156,7 @@ pub struct Simulation {
     pub fire_bloom: f32,
     pub stamina: f32,
     pub ads_factor: f32,
+    recon_overcharge_timer: f32,
     pub cursor_locked: bool,
     pub gamepad_connected: bool,
     pub using_gamepad: bool,
@@ -232,6 +233,7 @@ impl Simulation {
             fire_bloom: 0.0,
             stamina: 1.0,
             ads_factor: 0.0,
+            recon_overcharge_timer: 0.0,
             cursor_locked: false,
             gamepad_connected: false,
             using_gamepad: false,
@@ -673,6 +675,7 @@ impl Simulation {
             p.weapon_variant = var;
         }
         if new_class != prev_class {
+            self.recon_overcharge_timer = 0.0;
             self.push_haptic(HapticCue::UiSelect);
         }
     }
@@ -1490,6 +1493,7 @@ impl Simulation {
                 let prev_proj_len = self.world.projectiles.len();
                 if let Some(ship_id) = self.world.player().in_ship_id {
                     self.ads_factor = lerp(self.ads_factor, 0.0, clamp(dt * 12.0, 0.0, 1.0));
+                    self.recon_overcharge_timer = (self.recon_overcharge_timer - dt).max(0.0);
                     self.stamina = (self.stamina + 0.34 * dt).min(1.0);
                     let ctrl = FlightControlParams {
                         mouse_delta: self.smooth_mouse_delta,
@@ -1517,6 +1521,7 @@ impl Simulation {
                     }
                 } else if let Some(tank_id) = self.world.player().in_tank_id {
                     self.ads_factor = lerp(self.ads_factor, 0.0, clamp(dt * 12.0, 0.0, 1.0));
+                    self.recon_overcharge_timer = (self.recon_overcharge_timer - dt).max(0.0);
                     self.stamina = (self.stamina + 0.34 * dt).min(1.0);
                     self.interact_prompt = None;
                     let ctrl = FlightControlParams {
@@ -1909,9 +1914,19 @@ impl Simulation {
         } else {
             self.smooth_mouse_delta.y
         };
-        let ads_scale = lerp(1.0, 0.58, self.ads_factor);
+        self.recon_overcharge_timer = (self.recon_overcharge_timer - dt).max(0.0);
+        let is_marksman = self.world.player().class == InfantryClass::Marksman;
+        let (ads_scale, gp_ads_scale) = if is_marksman {
+            let s = lerp(1.0, 0.34, self.ads_factor);
+            (s, s)
+        } else {
+            (
+                lerp(1.0, 0.58, self.ads_factor),
+                ads_sensitivity_scale(self.ads_factor),
+            )
+        };
         let sens = self.look_sensitivity * ads_scale;
-        let gp_sens = self.look_sensitivity * ads_sensitivity_scale(self.ads_factor);
+        let gp_sens = self.look_sensitivity * gp_ads_scale;
         let gp_pitch_sign = if self.invert_flight_pitch { -1.0 } else { 1.0 };
         let yaw_delta = -mdx * 0.0026 * sens * friction
             - kb_axis.x * 2.0 * sens * dt
@@ -2385,14 +2400,25 @@ impl Simulation {
         if fire_primary {
             let (faction, aim, right_h, muzzle, airborne) = {
                 let p = self.world.player();
-                let aim = p.aim_dir();
-                let right_h = p.right_horizontal();
-                let side_off = if active_spec.behavior == weapons::FireBehavior::TwinAlternating {
-                    0.28 * p.gun_side
+                let scoped_marksman = p.class == InfantryClass::Marksman && self.ads_factor > 0.65;
+                let aim = if scoped_marksman {
+                    let aim_pitch = clamp(p.pitch + self.cam_rig.recoil_pitch, -1.32, 1.32);
+                    Quat::from_euler_yxz(p.yaw, aim_pitch, 0.0).forward()
                 } else {
-                    0.24
+                    p.aim_dir()
                 };
-                let muzzle = p.eye_pos() + right_h * side_off + aim * 0.7;
+                let right_h = p.right_horizontal();
+                let muzzle = if scoped_marksman {
+                    p.eye_pos() + aim * 0.7
+                } else {
+                    let side_off = if active_spec.behavior == weapons::FireBehavior::TwinAlternating
+                    {
+                        0.28 * p.gun_side
+                    } else {
+                        0.24
+                    };
+                    p.eye_pos() + right_h * side_off + aim * 0.7
+                };
                 (p.faction, aim, right_h, muzzle, !p.grounded)
             };
             self.fire_bloom = (self.fire_bloom + active_spec.recoil_bloom).min(1.0);
@@ -2512,6 +2538,7 @@ impl Simulation {
                     pm.shield = pm.max_shield;
                     pm.weapon_heat = 0.0;
                     pm.overheated = false;
+                    self.recon_overcharge_timer = 4.5;
                 }
                 let vel = aim * spec.speed
                     + if class == InfantryClass::Trooper {
@@ -2966,6 +2993,7 @@ impl Simulation {
         p.resupply_timer = 0.0;
         self.stamina = 1.0;
         self.ads_factor = 0.0;
+        self.recon_overcharge_timer = 0.0;
         self.fire_bloom = 0.0;
         self.gamepad_sprint_latched = false;
         self.ground_lock.clear();
@@ -3762,7 +3790,8 @@ impl Simulation {
             if !t.alive || t.in_vehicle() {
                 continue;
             }
-            if t.is_player && self.first_person && cam_override.is_none() {
+            let scoped_hide_self = t.class == InfantryClass::Marksman && self.ads_factor > 0.55;
+            if t.is_player && (self.first_person || scoped_hide_self) && cam_override.is_none() {
                 continue;
             }
             emit_trooper_instances(t, self.time, &mut snap.opaque, &mut snap.additive);
@@ -4013,10 +4042,12 @@ impl Simulation {
             self.cam_rig.fov_deg = damp(self.cam_rig.fov_deg, want.fov_deg, 9.0, dt);
         } else {
             let p = self.world.player();
+            let scoped_eye = p.class == InfantryClass::Marksman && self.ads_factor > 0.45;
             let pivot = p.eye_pos() + p.right_horizontal() * 0.22;
             let pulling_in = !self.first_person
+                && !scoped_eye
                 && want.eye.distance_squared(pivot) < self.cam_rig.eye.distance_squared(pivot);
-            let (xz_r, y_r) = if self.first_person {
+            let (xz_r, y_r) = if self.first_person || scoped_eye {
                 (45.0, 36.0)
             } else if pulling_in {
                 (42.0, 32.0)
@@ -4026,7 +4057,7 @@ impl Simulation {
             self.cam_rig.eye.x = damp(self.cam_rig.eye.x, want.eye.x, xz_r, dt);
             self.cam_rig.eye.z = damp(self.cam_rig.eye.z, want.eye.z, xz_r, dt);
             self.cam_rig.eye.y = damp(self.cam_rig.eye.y, want.eye.y, y_r, dt);
-            if !self.first_person {
+            if !self.first_person && !scoped_eye {
                 let frac = self.world.raycast_camera_fraction(pivot, self.cam_rig.eye);
                 if frac < 0.999 {
                     self.cam_rig.eye = pivot.lerp(self.cam_rig.eye, frac);
@@ -4044,7 +4075,12 @@ impl Simulation {
             }
             self.cam_rig.target = want.target;
             self.cam_rig.up = Vec3::Y;
-            self.cam_rig.fov_deg = damp(self.cam_rig.fov_deg, want.fov_deg, 10.0, dt);
+            let fov_rate = if p.class == InfantryClass::Marksman {
+                12.0
+            } else {
+                10.0
+            };
+            self.cam_rig.fov_deg = damp(self.cam_rig.fov_deg, want.fov_deg, fov_rate, dt);
         }
 
         self.cam_rig.initialized = true;
@@ -4247,16 +4283,13 @@ impl Simulation {
             };
         }
 
-        // On foot (infantry 1st/3rd person)
+        // On foot (infantry 1st/3rd person + Marksman optical eye-height transition)
         let p = self.world.player();
         let aim_pitch = clamp(p.pitch + self.cam_rig.recoil_pitch, -1.32, 1.32);
         let aim = Quat::from_euler_yxz(p.yaw, aim_pitch, 0.0).forward();
         let right = p.right_horizontal();
-        let ads_fov = if p.class == InfantryClass::Marksman {
-            32.0
-        } else {
-            48.0
-        };
+        let is_marksman = p.class == InfantryClass::Marksman;
+        let ads_fov = if is_marksman { 24.0 } else { 48.0 };
         let move_fov = if p.sprinting {
             70.5
         } else if p.dodge_timer > 0.0 {
@@ -4264,9 +4297,15 @@ impl Simulation {
         } else {
             65.0
         };
+        let scope_cam_t = if is_marksman {
+            smoothstep(0.42, 0.78, self.ads_factor)
+        } else {
+            0.0
+        };
         let horiz_speed = Vec2::new(p.velocity.x, p.velocity.z).length();
         let (bob_x, bob_y) = if p.grounded && horiz_speed > 0.5 && p.dodge_timer <= 0.0 {
-            let amp = clamp(horiz_speed / 12.0, 0.0, 1.35) * (1.0 - self.ads_factor * 0.85);
+            let bob_damp = if is_marksman { 0.95 } else { 0.85 };
+            let amp = clamp(horiz_speed / 12.0, 0.0, 1.35) * (1.0 - self.ads_factor * bob_damp);
             (
                 p.walk_phase.cos() * 0.02 * amp,
                 (p.walk_phase * 2.0).sin().abs() * 0.035 * amp,
@@ -4275,9 +4314,11 @@ impl Simulation {
             (0.0, 0.0)
         };
         let dip = self.cam_rig.landing_dip;
+        let eye_1p =
+            p.eye_pos() + right * (bob_x * (1.0 - scope_cam_t)) + Vec3::new(0.0, bob_y - dip, 0.0);
+        let target_1p = eye_1p + aim * 240.0;
         let (eye, target) = if self.first_person {
-            let e = p.eye_pos() + right * bob_x + Vec3::new(0.0, bob_y - dip, 0.0);
-            (e, e + aim * 120.0)
+            (eye_1p, target_1p)
         } else {
             let pivot = p.eye_pos() + right * 0.22;
             let mut e = p.position + Vec3::new(0.0, 2.05 + bob_y - dip, 0.0)
@@ -4291,7 +4332,15 @@ impl Simulation {
                 e.y =
                     e.y.max(self.world.terrain.height(&self.world.map, e.x, e.z) + 0.65);
             }
-            (e, p.eye_pos() + aim * 90.0)
+            let target_3p = p.eye_pos() + aim * 90.0;
+            if scope_cam_t > 0.001 {
+                (
+                    e.lerp(eye_1p, scope_cam_t),
+                    target_3p.lerp(target_1p, scope_cam_t),
+                )
+            } else {
+                (e, target_3p)
+            }
         };
         CameraOverride {
             eye,
@@ -4780,6 +4829,17 @@ impl Simulation {
             hud.ads_factor = self.ads_factor;
             hud.secondary_name = self.selected_class.secondary_name();
             hud.can_switch_class = self.player_can_switch_class();
+            let marksman_scoped = self.game_phase == GamePhase::Playing
+                && player.alive
+                && player.class == InfantryClass::Marksman
+                && self.ads_factor > 0.35;
+            hud.recon_overcharge_active =
+                player.class == InfantryClass::Marksman && self.recon_overcharge_timer > 0.0;
+            hud.scope_range_m = if marksman_scoped {
+                compute_scope_range_m(&self.world, cam_eye, cam_fwd, player)
+            } else {
+                0.0
+            };
 
             if self.game_phase == GamePhase::Playing && player.alive {
                 if self.ground_lock.target.is_some() {
@@ -4800,8 +4860,13 @@ impl Simulation {
                         self.ground_lock.target,
                     );
                 } else {
-                    hud.target_info =
-                        compute_infantry_target_info(&self.world, cam_eye, cam_fwd, player);
+                    hud.target_info = compute_infantry_target_info_ex(
+                        &self.world,
+                        cam_eye,
+                        cam_fwd,
+                        player,
+                        marksman_scoped,
+                    );
                 }
             }
 
@@ -7572,11 +7637,140 @@ fn find_nearest_friendly_pad(world: &World, pos: Vec3, faction: Faction) -> Opti
     best
 }
 
+#[inline]
+fn ray_sphere_dist(origin: Vec3, dir: Vec3, center: Vec3, radius: f32, max_t: f32) -> Option<f32> {
+    let oc = center - origin;
+    let proj = oc.dot(dir);
+    if proj < 0.0 || proj > max_t + radius {
+        return None;
+    }
+    let d2 = oc.length_squared() - proj * proj;
+    let r2 = radius * radius;
+    if d2 > r2 {
+        return None;
+    }
+    let t = (proj - (r2 - d2).sqrt()).max(0.0);
+    (t > 0.5 && t <= max_t).then_some(t)
+}
+
+/// Zero-allocation optical rangefinder raycast (`0.0` = no target/surface within `600 m`).
+/// Checks enemy targets along the exact optical aim ray first, then solid world/terrain/cruiser
+/// geometry up to `best_t` so ridges and walls properly occlude distant targets.
+#[inline(never)]
+fn compute_scope_range_m(world: &World, origin: Vec3, dir: Vec3, player: &Trooper) -> f32 {
+    const MAX_RANGE: f32 = 600.0;
+    let mut best_t = MAX_RANGE;
+    let mut hit = false;
+
+    for t in &world.troopers {
+        if !t.alive || t.is_player || t.in_vehicle() || t.faction == Faction::Neutral {
+            continue;
+        }
+        if t.faction != player.faction && t.is_hidden_from_at(t.position.distance(player.position))
+        {
+            continue;
+        }
+        if let Some(d) = ray_sphere_dist(origin, dir, t.position + Vec3::Y * 0.95, 0.58, best_t) {
+            best_t = d;
+            hit = true;
+        }
+        if let Some(d) = ray_sphere_dist(origin, dir, t.position + Vec3::Y * 1.58, 0.36, best_t) {
+            best_t = d;
+            hit = true;
+        }
+    }
+    for tank in &world.hover_tanks {
+        if tank.alive
+            && tank.faction != Faction::Neutral
+            && Some(tank.id) != player.in_tank_id
+            && let Some(d) =
+                ray_sphere_dist(origin, dir, tank.position + Vec3::Y * 1.4, 3.2, best_t)
+        {
+            best_t = d;
+            hit = true;
+        }
+    }
+    for ship in &world.starfighters {
+        if ship.alive
+            && ship.faction != Faction::Neutral
+            && Some(ship.id) != player.in_ship_id
+            && let Some(d) = ray_sphere_dist(origin, dir, ship.position, 4.5, best_t)
+        {
+            best_t = d;
+            hit = true;
+        }
+    }
+    if let Some(ci) = player.on_cruiser_hangar
+        && let Some(cruiser) = world.capital_ships.get(ci)
+    {
+        for (si, sub) in cruiser.subsystems.iter().enumerate() {
+            if !sub.destroyed
+                && let Some(d) = ray_sphere_dist(
+                    origin,
+                    dir,
+                    cruiser.internal_subsystem_world_pos_idx(si),
+                    2.2,
+                    best_t,
+                )
+            {
+                best_t = d;
+                hit = true;
+            }
+        }
+        if let Some((d, _)) =
+            crate::physics::raycast_cruiser_interior(cruiser, origin, dir, best_t, 0.0, true)
+            && d > 0.5
+            && d <= best_t
+        {
+            best_t = d;
+            hit = true;
+        }
+    } else {
+        if let Some((hp, _)) = world.raycast_solid_hit(origin, origin + dir * best_t) {
+            let d = (hp - origin).length();
+            if d > 0.5 && d <= best_t {
+                best_t = d;
+                hit = true;
+            }
+        }
+        if let Some((d, _)) = world.terrain.raycast(&world.map, origin, dir, best_t, 0.0)
+            && d > 0.5
+            && d <= best_t
+        {
+            best_t = d;
+            hit = true;
+        }
+        for cruiser in &world.capital_ships {
+            if let Some((d, _)) =
+                crate::physics::raycast_cruiser_hull(cruiser, origin, dir, best_t, 0.0)
+                && d > 0.5
+                && d <= best_t
+            {
+                best_t = d;
+                hit = true;
+            }
+        }
+    }
+
+    if hit { best_t } else { 0.0 }
+}
+
 fn compute_infantry_target_info(
     world: &World,
     cam_eye: Vec3,
     cam_fwd: Vec3,
     player: &Trooper,
+) -> Option<TargetInfoHud> {
+    compute_infantry_target_info_ex(world, cam_eye, cam_fwd, player, false)
+}
+
+#[inline(never)]
+fn compute_infantry_target_info_ex(
+    world: &World,
+    cam_eye: Vec3,
+    cam_fwd: Vec3,
+    player: &Trooper,
+    scoped: bool,
 ) -> Option<TargetInfoHud> {
     let mut best: Option<(f32, TargetInfoHud)> = None;
     let mut consider = |pos: Vec3,
@@ -7594,6 +7788,19 @@ fn compute_infantry_target_info(
         let align = (delta / dist).dot(cam_fwd);
         if align <= min_align {
             return;
+        }
+        if scoped {
+            let dir = delta / dist;
+            if !world.has_line_of_sight(cam_eye, pos)
+                || (cam_eye.y < 1400.0
+                    && pos.y < 1400.0
+                    && world
+                        .terrain
+                        .raycast(&world.map, cam_eye, dir, (dist - 0.1).max(0.0), 0.0)
+                        .is_some())
+            {
+                return;
+            }
         }
         let enemy_bias = if faction != player.faction {
             0.045
@@ -7618,6 +7825,22 @@ fn compute_infantry_target_info(
         }
     };
 
+    let (trooper_dist, trooper_align) = if scoped {
+        (600.0, 0.996)
+    } else {
+        (220.0, 0.965)
+    };
+    let (tank_dist, tank_align) = if scoped {
+        (600.0, 0.993)
+    } else {
+        (300.0, 0.955)
+    };
+    let (ship_dist, ship_align) = if scoped {
+        (600.0, 0.993)
+    } else {
+        (380.0, 0.96)
+    };
+
     for t in &world.troopers {
         if t.alive
             && !t.is_player
@@ -7632,8 +7855,8 @@ fn compute_infantry_target_info(
                 trooper_target_name(t.faction, t.class),
                 t.faction,
                 &[t.health, t.max_health, t.shield, t.max_shield],
-                220.0,
-                0.965,
+                trooper_dist,
+                trooper_align,
             );
         }
     }
@@ -7645,8 +7868,8 @@ fn compute_infantry_target_info(
                 vehicle_specs::tank_display_name(tank.chassis_faction),
                 tank.faction,
                 &[tank.health, tank.max_health, tank.shield, tank.max_shield],
-                300.0,
-                0.955,
+                tank_dist,
+                tank_align,
             );
         }
     }
@@ -7662,8 +7885,8 @@ fn compute_infantry_target_info(
                 vehicle_specs::fighter_display_name(ship.class, ship.chassis_faction),
                 ship.faction,
                 &[ship.health, ship.max_health, ship.shield, ship.max_shield],
-                380.0,
-                0.96,
+                ship_dist,
+                ship_align,
             );
         }
     }
@@ -20867,5 +21090,324 @@ mod tests {
             assert_eq!(sim.death_info.killer_faction, Faction::Neutral);
             assert!(!sim.death_info.is_human_player);
         }
+    }
+
+    #[test]
+    fn prd054_marksman_telescopic_scope_fov_sensitivity_eye_hide_ballistics_and_rangefinder() {
+        use crate::terrain_math::{BiomeId, BuildingDensity, MapSize, WeatherKind};
+
+        let mut sim = Simulation::new_with_overrides(
+            42,
+            MapOverrides {
+                biome: Some(BiomeId::VerdantHigh),
+                building_density: Some(BuildingDensity::Outdoor),
+                map_size: Some(MapSize::Medium),
+                weather: Some(WeatherKind::Clear),
+                ..MapOverrides::default()
+            },
+        );
+        sim.game_phase = GamePhase::Playing;
+        sim.first_person = false;
+        sim.try_select_class(InfantryClass::Marksman, true);
+        sim.set_class_weapon(InfantryClass::Marksman, WeaponVariant::PrimaryB);
+
+        // Pick an open elevated vantage & clear ~95 m line of sight to an enemy Dominion trooper
+        let cp = sim.world.command_posts[sim.world.map.center_cp_idx()].position;
+        let mut pair = None;
+        for k in 0..36 {
+            let ang = (k as f32) * (TAU / 36.0);
+            let (sa, ca) = ang.sin_cos();
+            let px = cp.x + ca * 28.0;
+            let pz = cp.z + sa * 28.0;
+            let py = sim.world.ground_support_y(px, pz);
+            let ex = px + ca * 95.0;
+            let ez = pz + sa * 95.0;
+            let ey = sim.world.ground_support_y(ex, ez);
+            let p_cand = Vec3::new(px, py, pz);
+            let e_cand = Vec3::new(ex, ey, ez);
+            if sim
+                .world
+                .has_line_of_sight(p_cand + Vec3::Y * 1.62, e_cand + Vec3::Y * 1.1)
+            {
+                pair = Some((p_cand, e_cand));
+                break;
+            }
+        }
+        let (ppos, epos) = pair.expect("clear 95m sniper sightline on outdoor map");
+        let aim_delta = (epos + Vec3::Y * 1.1) - (ppos + Vec3::Y * 1.62);
+        let aim_dir = aim_delta.normalize();
+        let target_yaw = (-aim_dir.x).atan2(-aim_dir.z);
+        let target_pitch = aim_dir.y.asin();
+
+        for t in &mut sim.world.troopers {
+            if !t.is_player {
+                t.alive = false;
+            }
+        }
+        {
+            let p = sim.world.player_mut();
+            p.alive = true;
+            p.in_ship_id = None;
+            p.in_tank_id = None;
+            p.position = ppos;
+            p.velocity = Vec3::ZERO;
+            p.grounded = true;
+            p.yaw = target_yaw;
+            p.pitch = target_pitch;
+            p.spawn_invuln_timer = 10.0;
+        }
+        let foe_idx = sim
+            .world
+            .troopers
+            .iter()
+            .position(|t| !t.is_player && t.faction == Faction::Dominion)
+            .expect("enemy trooper slot");
+        {
+            let e = &mut sim.world.troopers[foe_idx];
+            e.alive = true;
+            e.in_ship_id = None;
+            e.in_tank_id = None;
+            e.apply_class(InfantryClass::Trooper);
+            e.position = epos;
+            e.velocity = Vec3::ZERO;
+            e.grounded = true;
+        }
+
+        let idle = InputState::default();
+        for _ in 0..10 {
+            sim.step(1.0 / 60.0, &idle);
+        }
+        // Reset exact aim after settle and measure hipfire snapshot & look sensitivity
+        {
+            let p = sim.world.player_mut();
+            p.position = ppos;
+            p.velocity = Vec3::ZERO;
+            p.yaw = target_yaw;
+            p.pitch = target_pitch;
+        }
+        let tel = TelemetrySnapshot::default();
+        let hip_snap = sim.build_snapshot(&tel, 16.0 / 9.0);
+        assert!(
+            hip_snap.camera_fov_deg > 60.0,
+            "hipfire FOV should be ~65 deg, got {}",
+            hip_snap.camera_fov_deg
+        );
+        assert_eq!(
+            hip_snap.hud.scope_range_m, 0.0,
+            "rangefinder must stay off at hipfire"
+        );
+        let hip_player_bodies = hip_snap
+            .opaque
+            .iter()
+            .filter(|i| {
+                i.mesh == MeshId::TrooperBody && (i.model.w_axis.truncate() - ppos).length() < 2.5
+            })
+            .count();
+        assert_eq!(
+            hip_player_bodies, 1,
+            "local 3P trooper body must be visible at hipfire"
+        );
+
+        let yaw_before_hip = sim.world.player().yaw;
+        let mut mouse_turn = InputState {
+            mouse_delta: Vec2::new(24.0, 0.0),
+            ..InputState::default()
+        };
+        sim.step(1.0 / 60.0, &mouse_turn);
+        let hip_yaw_step = (sim.world.player().yaw - yaw_before_hip).abs();
+        assert!(hip_yaw_step > 1e-4, "hipfire mouse turn must rotate yaw");
+
+        // Hold Zoom (Key::Z) to engage Marksman 3.0x telescopic scope
+        {
+            let p = sim.world.player_mut();
+            p.position = ppos;
+            p.velocity = Vec3::ZERO;
+            p.yaw = target_yaw;
+            p.pitch = target_pitch;
+            sim.world.troopers[foe_idx].position = epos;
+            sim.world.troopers[foe_idx].velocity = Vec3::ZERO;
+        }
+        let mut zoom_in = InputState::default();
+        zoom_in.set_key(Key::Z, true);
+        for _ in 0..55 {
+            sim.step(1.0 / 60.0, &zoom_in);
+            sim.world.troopers[foe_idx].position = epos;
+            sim.world.troopers[foe_idx].velocity = Vec3::ZERO;
+        }
+        assert!(
+            sim.ads_factor > 0.95,
+            "holding Z must ramp ads_factor near 1.0, got {}",
+            sim.ads_factor
+        );
+
+        let scoped_snap = sim.build_snapshot(&tel, 16.0 / 9.0);
+        assert!(
+            scoped_snap.camera_fov_deg < 28.0 && scoped_snap.camera_fov_deg > 20.0,
+            "Marksman scoped FOV must narrow to ~24 deg (<28), got {}",
+            scoped_snap.camera_fov_deg
+        );
+        let eye_err = (scoped_snap.camera_eye - sim.world.player().eye_pos()).length();
+        assert!(
+            eye_err < 0.25,
+            "Marksman scoped camera must move to eye-line, err={eye_err}"
+        );
+        let scoped_player_bodies = scoped_snap
+            .opaque
+            .iter()
+            .filter(|i| {
+                i.mesh == MeshId::TrooperBody
+                    && (i.model.w_axis.truncate() - sim.world.player().position).length() < 2.5
+            })
+            .count();
+        assert_eq!(
+            scoped_player_bodies, 0,
+            "local player trooper body must be hidden while scoped (ads_factor > 0.55)"
+        );
+        assert!(
+            scoped_snap.hud.scope_range_m.is_finite()
+                && scoped_snap.hud.scope_range_m > 1.0
+                && scoped_snap.hud.scope_range_m <= 105.0,
+            "live rangefinder must report finite target/terrain range ~95m, got {}",
+            scoped_snap.hud.scope_range_m
+        );
+
+        // Verify mouse sensitivity scales smoothly down (< 0.5x) at full scope zoom
+        sim.smooth_mouse_delta = Vec2::ZERO;
+        let yaw_before_scope = sim.world.player().yaw;
+        mouse_turn.set_key(Key::Z, true);
+        sim.step(1.0 / 60.0, &mouse_turn);
+        let scope_yaw_step = (sim.world.player().yaw - yaw_before_scope).abs();
+        let ratio = scope_yaw_step / hip_yaw_step.max(1e-6);
+        assert!(
+            ratio < 0.50 && ratio > 0.20,
+            "scoped sensitivity ratio must be ~0.34x (<0.5), got {ratio:.3} ({scope_yaw_step:.5} / {hip_yaw_step:.5})"
+        );
+
+        // Verify scoped shot originates cleanly along eye optical ray with pinpoint spread
+        sim.world.projectiles.clear();
+        {
+            let p = sim.world.player_mut();
+            p.yaw = target_yaw;
+            p.pitch = target_pitch;
+            p.fire_cooldown = 0.0;
+            p.weapon_heat = 0.0;
+            sim.cam_rig.recoil_pitch = 0.0;
+        }
+        let mut fire_scoped = InputState::default();
+        fire_scoped.set_key(Key::Z, true);
+        fire_scoped.set_mouse_left(true);
+        sim.step(1.0 / 60.0, &fire_scoped);
+        let proj = sim
+            .world
+            .projectiles
+            .iter()
+            .find(|pr| pr.owner_is_player)
+            .expect("scoped primary shot must spawn");
+        let expected_origin = sim.world.player().eye_pos() + aim_dir * 0.7;
+        assert!(
+            (proj.origin - expected_origin).length() < 0.12,
+            "scoped bolt must originate directly on optical eye ray (no 0.24m side offset), err={}",
+            (proj.origin - expected_origin).length()
+        );
+        let bolt_dir = proj.velocity.normalize_or_zero();
+        assert!(
+            bolt_dir.dot(aim_dir) > 0.99999,
+            "scoped Marksman shot must converge tightly along optical ray, dot={}",
+            bolt_dir.dot(aim_dir)
+        );
+
+        // Verify Recon Overcharge flag activates when pressing secondary [Q]
+        let mut overcharge_in = InputState::default();
+        overcharge_in.set_key(Key::Z, true);
+        overcharge_in.set_key(Key::Q, true);
+        sim.step(1.0 / 60.0, &overcharge_in);
+        let oc_snap = sim.build_snapshot(&tel, 16.0 / 9.0);
+        assert!(
+            oc_snap.hud.recon_overcharge_active,
+            "Marksman secondary [Q] must activate recon_overcharge_active on HUD"
+        );
+
+        // Verify aiming straight up into empty sky clears rangefinder to 0.0
+        sim.world.player_mut().pitch = 1.28;
+        sim.step(1.0 / 60.0, &zoom_in);
+        let sky_snap = sim.build_snapshot(&tel, 16.0 / 9.0);
+        assert_eq!(
+            sky_snap.hud.scope_range_m, 0.0,
+            "aiming at open sky (>600m) must report 0.0 rangefinder"
+        );
+    }
+
+    #[test]
+    fn prd054_non_marksman_and_vehicles_do_not_engage_sniper_scope() {
+        let mut sim = Simulation::new(42);
+        sim.game_phase = GamePhase::Playing;
+        sim.first_person = false;
+        sim.player_score = 1000;
+        sim.unlocked_jet = true;
+        sim.unlocked_infiltrator = true;
+
+        let mut zoom_in = InputState::default();
+        zoom_in.set_key(Key::Z, true);
+        zoom_in.set_mouse_right(true);
+        let tel = TelemetrySnapshot::default();
+
+        // 1. Every non-Marksman class keeps normal ADS FOV (> 42 deg), visible 3P body, rangefinder 0.0
+        for cls in [
+            InfantryClass::Trooper,
+            InfantryClass::Heavy,
+            InfantryClass::Engineer,
+            InfantryClass::Jet,
+            InfantryClass::Infiltrator,
+            InfantryClass::Aegis,
+        ] {
+            sim.world.player_mut().faction = if cls == InfantryClass::Infiltrator {
+                Faction::Dominion
+            } else {
+                Faction::Vanguard
+            };
+            sim.try_select_class(cls, true);
+            sim.world.player_mut().alive = true;
+            sim.world.player_mut().spawn_invuln_timer = 10.0;
+            for _ in 0..45 {
+                sim.step(1.0 / 60.0, &zoom_in);
+            }
+            let snap = sim.build_snapshot(&tel, 16.0 / 9.0);
+            assert!(
+                snap.camera_fov_deg > 42.0,
+                "{cls:?} must NOT narrow FOV to sniper scope (<28 deg), got {}",
+                snap.camera_fov_deg
+            );
+            assert_eq!(
+                snap.hud.scope_range_m, 0.0,
+                "{cls:?} must NOT enable sniper rangefinder"
+            );
+        }
+
+        // 2. Marksman inside Starfighter & HoverTank must NOT engage sniper scope
+        sim.world.player_mut().faction = Faction::Vanguard;
+        sim.try_select_class(InfantryClass::Marksman, true);
+        let ship_id = sim.world.starfighters[0].id;
+        sim.world.starfighters[0].alive = true;
+        sim.world.starfighters[0].pilot = PilotKind::Player;
+        sim.world.player_mut().in_ship_id = Some(ship_id);
+        for _ in 0..30 {
+            sim.step(1.0 / 60.0, &zoom_in);
+        }
+        let ship_snap = sim.build_snapshot(&tel, 16.0 / 9.0);
+        assert!(ship_snap.camera_fov_deg > 50.0);
+        assert_eq!(ship_snap.hud.scope_range_m, 0.0);
+
+        sim.world.starfighters[0].pilot = PilotKind::Parked;
+        sim.world.player_mut().in_ship_id = None;
+        let tank_id = sim.world.hover_tanks[0].id;
+        sim.world.hover_tanks[0].alive = true;
+        sim.world.hover_tanks[0].pilot = PilotKind::Player;
+        sim.world.player_mut().in_tank_id = Some(tank_id);
+        for _ in 0..30 {
+            sim.step(1.0 / 60.0, &zoom_in);
+        }
+        let tank_snap = sim.build_snapshot(&tel, 16.0 / 9.0);
+        assert!(tank_snap.camera_fov_deg > 50.0);
+        assert_eq!(tank_snap.hud.scope_range_m, 0.0);
     }
 }

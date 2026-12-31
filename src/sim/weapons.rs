@@ -264,7 +264,7 @@ pub const WEAPON_SPECS: [WeaponSpec; WEAPON_COUNT] = [
         cooldown: 0.56,
         heat: 0.26,
         spread_hip: 0.012,
-        spread_ads: 0.001,
+        spread_ads: 0.0006,
         airborne_spread_mul: 1.0,
         move_speed_mul: 1.0,
         recoil_bloom: 0.44,
@@ -302,7 +302,7 @@ pub const WEAPON_SPECS: [WeaponSpec; WEAPON_COUNT] = [
         cooldown: 0.24,
         heat: 0.14,
         spread_hip: 0.014,
-        spread_ads: 0.002,
+        spread_ads: 0.0008,
         airborne_spread_mul: 1.0,
         move_speed_mul: 1.0,
         recoil_bloom: 0.28,
@@ -1065,12 +1065,15 @@ pub fn spawn_weapon_shots(
     };
 
     let up_aim = right_h.cross(aim).normalize_or_zero();
-    let base_spread = lerp(
+    let mut base_spread = lerp(
         spec.spread_hip,
         spec.spread_ads,
         clamp(ads_factor, 0.0, 1.0),
     ) * tier_spread_mul(tier)
         * profile.spread_mul;
+    if spec.class == InfantryClass::Marksman && ads_factor > 0.65 {
+        base_spread = base_spread.min(0.0008);
+    }
     let air_extra = if airborne {
         0.018 * spec.airborne_spread_mul
     } else {

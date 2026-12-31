@@ -1772,6 +1772,10 @@ pub struct HudState {
     pub score_popups: Vec<ScorePopup>,
     pub stamina: f32,
     pub ads_factor: f32,
+    /// Live optical rangefinder distance in meters (`0.0` = no target/surface within 600 m).
+    pub scope_range_m: f32,
+    /// True while Marksman Recon Overcharge surge is active (PRD 054).
+    pub recon_overcharge_active: bool,
     pub fire_bloom: f32,
     pub can_switch_class: bool,
     pub nearest_pad_dist: Option<f32>,
@@ -1924,6 +1928,8 @@ impl Default for HudState {
             score_popups: Vec::new(),
             stamina: 1.0,
             ads_factor: 0.0,
+            scope_range_m: 0.0,
+            recon_overcharge_active: false,
             fire_bloom: 0.0,
             can_switch_class: false,
             nearest_pad_dist: None,
@@ -2546,6 +2552,8 @@ mod tests {
         let hud = HudState::default();
         assert_eq!(hud.stamina, 1.0);
         assert_eq!(hud.ads_factor, 0.0);
+        assert_eq!(hud.scope_range_m, 0.0);
+        assert!(!hud.recon_overcharge_active);
         assert_eq!(hud.fire_bloom, 0.0);
         assert!(!hud.vanguard_ticket_bleed);
         assert!(!hud.dominion_ticket_bleed);
