@@ -188,6 +188,7 @@ fn run_interactive_mode(
 ) -> Result<(), String> {
     let mut window = PlatformWindow::new("ORBITAL FRONT", config.width, config.height)?;
     renderer.attach_metal_layer(window.metal_layer());
+    sim.enable_native_controls_persistence();
     let mut haptics = HapticsEngine::new(!config.no_haptics, config.is_headless());
     let mut input = InputState {
         window_width: config.width,

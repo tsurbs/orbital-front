@@ -37,6 +37,68 @@ pub enum GamepadButton {
     Rt = 1 << 15,
 }
 
+impl GamepadButton {
+    pub const ALL: [Self; 16] = [
+        Self::A,
+        Self::B,
+        Self::X,
+        Self::Y,
+        Self::Lb,
+        Self::Rb,
+        Self::L3,
+        Self::R3,
+        Self::DpadUp,
+        Self::DpadDown,
+        Self::DpadLeft,
+        Self::DpadRight,
+        Self::Menu,
+        Self::View,
+        Self::Lt,
+        Self::Rt,
+    ];
+
+    /// Bindable controller buttons (`Menu` is reserved for Pause/Cancel so players cannot soft-lock).
+    pub const ALL_BINDABLE: [Self; 15] = [
+        Self::Rt,
+        Self::Lt,
+        Self::Rb,
+        Self::Lb,
+        Self::A,
+        Self::B,
+        Self::X,
+        Self::Y,
+        Self::L3,
+        Self::R3,
+        Self::View,
+        Self::DpadUp,
+        Self::DpadDown,
+        Self::DpadLeft,
+        Self::DpadRight,
+    ];
+
+    /// Pure uppercase ASCII (`32..=95`) HUD label for this controller button.
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::A => "A",
+            Self::B => "B",
+            Self::X => "X",
+            Self::Y => "Y",
+            Self::Lb => "LB",
+            Self::Rb => "RB",
+            Self::L3 => "L3",
+            Self::R3 => "R3",
+            Self::DpadUp => "DPAD UP",
+            Self::DpadDown => "DPAD DOWN",
+            Self::DpadLeft => "DPAD LEFT",
+            Self::DpadRight => "DPAD RIGHT",
+            Self::Menu => "MENU",
+            Self::View => "VIEW",
+            Self::Lt => "LT",
+            Self::Rt => "RT",
+        }
+    }
+}
+
 /// Raw hardware (or virtual test) Xbox controller snapshot polled once per frame.
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub struct GamepadSnapshot {
@@ -98,11 +160,11 @@ pub fn apply_radial_deadzone(x: f32, y: f32, deadzone: f32) -> Vec2 {
     Vec2::new(sx * scale, sy * scale)
 }
 
-/// Applies radial deadzone (`0.14`) followed by a monotonic non-linear precision aim curve
+/// Applies radial deadzone (`deadzone`) followed by a monotonic non-linear precision aim curve
 /// (`r_scaled.powf(2.15)`) with a smooth C1 outer-rim boost (`r_scaled > 0.92`) for snappy turns.
 #[inline(never)]
-pub fn apply_aim_response_curve(x: f32, y: f32) -> Vec2 {
-    let dz = apply_radial_deadzone(x, y, STICK_DEADZONE);
+pub fn apply_aim_response_curve_with_deadzone(x: f32, y: f32, deadzone: f32) -> Vec2 {
+    let dz = apply_radial_deadzone(x, y, deadzone);
     let r = dz.length();
     if r <= 1e-6 {
         return Vec2::ZERO;
@@ -113,6 +175,12 @@ pub fn apply_aim_response_curve(x: f32, y: f32) -> Vec2 {
         r_out *= 1.0 + AIM_BOOST_GAIN * boost_t * boost_t;
     }
     dz * (r_out / r)
+}
+
+/// Applies radial deadzone (`0.14`) followed by the precision aim response curve.
+#[inline]
+pub fn apply_aim_response_curve(x: f32, y: f32) -> Vec2 {
+    apply_aim_response_curve_with_deadzone(x, y, STICK_DEADZONE)
 }
 
 /// Returns the smooth gamepad ADS sensitivity multiplier (`1.0` hip-fire -> `0.55` full ADS).
@@ -138,6 +206,8 @@ pub fn update_trigger_hysteresis(value: f32, was_held: bool) -> bool {
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub struct GamepadState {
     pub connected: bool,
+    pub raw_move_stick: Vec2,
+    pub raw_look_stick: Vec2,
     pub move_stick: Vec2,
     pub look_stick: Vec2,
     pub lt: f32,
@@ -159,6 +229,8 @@ impl GamepadState {
             return false;
         }
         self.connected = true;
+        self.raw_move_stick = Vec2::new(sanitize_axis(snap.lx), sanitize_axis(snap.ly));
+        self.raw_look_stick = Vec2::new(sanitize_axis(snap.rx), sanitize_axis(snap.ry));
         self.move_stick = apply_radial_deadzone(snap.lx, snap.ly, STICK_DEADZONE);
         self.look_stick = apply_aim_response_curve(snap.rx, snap.ry);
         self.lt = sanitize_trigger(snap.lt);

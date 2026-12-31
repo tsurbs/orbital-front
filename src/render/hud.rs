@@ -5,6 +5,7 @@
 //! 720p logical coordinate space scaled uniformly by `s = clamp(height / 720, 0.75, 2.5)`
 //! with zero per-frame heap allocations.
 
+use crate::controls::{DEADZONE_MAX, DEADZONE_MIN, GameAction, SENS_MAX, SENS_MIN};
 use crate::math::{PI, TAU, Vec3, clamp, lerp, saturate, smoothstep};
 use crate::render::font::{GLYPH_ADVANCE, GLYPH_H, GLYPH_W, glyph_uv};
 use crate::terrain_math::{
@@ -964,7 +965,13 @@ pub fn build_hud_quads(
         draw_top_conquest_bar(&mut b, hud, accent);
     }
     match hud.game_phase {
-        GamePhase::Title => draw_title_overlay(&mut b, hud),
+        GamePhase::Title => {
+            if hud.controls_open {
+                draw_controls_overlay(&mut b, hud);
+            } else {
+                draw_title_overlay(&mut b, hud);
+            }
+        }
         GamePhase::Lobby => draw_lobby_overlay(&mut b, hud),
         GamePhase::Playing => {
             draw_world_markers(&mut b, hud, camera_eye);
@@ -1008,7 +1015,13 @@ pub fn build_hud_quads(
                 draw_expanded_map(&mut b, hud, accent);
             }
         }
-        GamePhase::Paused => draw_pause_overlay(&mut b, hud),
+        GamePhase::Paused => {
+            if hud.controls_open {
+                draw_controls_overlay(&mut b, hud);
+            } else {
+                draw_pause_overlay(&mut b, hud);
+            }
+        }
         GamePhase::Respawn => draw_respawn_overlay(&mut b, hud),
         GamePhase::Victory | GamePhase::Defeat => draw_endgame_overlay(&mut b, hud),
     }
@@ -3949,6 +3962,20 @@ fn draw_title_overlay(b: &mut HudBuilder<'_>, hud: &HudState) {
         tb_meta(BOX_PANEL, ALIGN_CENTER, 14),
     );
     b.rbox(cx - cta_w * 0.5, cta_y, cta_w, 40.0, cta_col, 5.0, 1.75);
+
+    // Bottom-right clickable [K] CONTROLS button (right-aligned with top-right [P] ONLINE)
+    let ctrl_rect = menu_layout::title_controls_rect(b.vw, b.vh);
+    draw_menu_button(
+        b,
+        ctrl_rect,
+        gp_str(hud, "[VIEW] CONTROLS", "[K] CONTROLS"),
+        0x0A20_38E6,
+        0x153D_66F4,
+        CYAN_ACCENT,
+        CYAN_ACCENT,
+        S12,
+        hud.hovered_menu_btn == Some(1),
+    );
 }
 
 /// Draws a crisp clickable holographic menu button with distinct hover highlight.
@@ -3999,22 +4026,26 @@ fn draw_pause_overlay(b: &mut HudBuilder<'_>, hud: &HudState) {
             -310.0,
             0.0,
             620.0,
-            322.0,
+            370.0,
             GLASS_DARK,
             CYAN_ACCENT,
             0,
             BOX_PANEL,
         ),
         op_rect(0, -180.0, 60.0, 360.0, 2.0, CYAN_ACCENT, 180, 1.0),
-        op_rect(0, -280.0, 276.0, 560.0, 1.0, GLASS_BORDER, 110, 0.0),
+        op_rect(0, -280.0, 324.0, 560.0, 1.0, GLASS_BORDER, 110, 0.0),
     ];
     b.run_ops(cx, py, 0, &OPS);
     b.txt(cx, py + 20.0, TEXT_WHITE, "PAUSED", S45 | ALIGN_CENTER);
 
-    const BTN_SPEC: [([&str; 2], [u32; 4]); 5] = [
+    const BTN_SPEC: [([&str; 2], [u32; 4]); 6] = [
         (
             ["[ESC / P] RESUME", "[MENU / A / B] RESUME"],
             [0x143D_6BE6, 0x1D58_96F2, CYAN_ACCENT, TEXT_WHITE],
+        ),
+        (
+            ["[K] CONTROLS", "[VIEW] CONTROLS"],
+            [0x0A24_3EE6, 0x1541_6CF2, CYAN_ACCENT, CYAN_ACCENT],
         ),
         (
             ["[H] HAPTICS: ON", "[LB] HAPTICS: ON"],
@@ -4037,12 +4068,13 @@ fn draw_pause_overlay(b: &mut HudBuilder<'_>, hud: &HudState) {
     let gp = usize::from(hud.using_gamepad);
     let rects = [
         layout.resume_btn,
+        layout.controls_btn,
         layout.haptics_btn,
         layout.restart_btn,
         layout.main_menu_btn,
     ];
-    let spec_idx = [0usize, if hud.haptics_enabled { 1 } else { 2 }, 3, 4];
-    for i in 0..4 {
+    let spec_idx = [0usize, 1, if hud.haptics_enabled { 2 } else { 3 }, 4, 5];
+    for i in 0..5 {
         let (lbls, c) = BTN_SPEC[spec_idx[i]];
         draw_menu_button(
             b,
@@ -4059,13 +4091,534 @@ fn draw_pause_overlay(b: &mut HudBuilder<'_>, hud: &HudState) {
 
     b.txt(
         cx,
-        py + 292.0,
+        py + 340.0,
         TEXT_MUTED,
         gp_str(
             hud,
-            "LS MOVE  RS AIM  RT FIRE  LT ADS  RB SEC  LB ROLL  A JUMP  X BOARD",
-            "WASD MOVE/FLY  F/LMB FIRE  Z/ALT ADS  Q/RMB MSL  E BOARD  [/] SENS  T INV",
+            "LS MOVE  RS AIM  RT FIRE  LT ADS  RB SEC  A JUMP  X BOARD  [VIEW] REMAP",
+            "WASD MOVE/FLY  F/LMB FIRE  Z/ALT ADS  Q/RMB MSL  E BOARD  [K] REMAP",
         ),
+        S10 | ALIGN_CENTER,
+    );
+}
+
+/// Interactive GPU Controls Remapping & Input Tuning Modal (PRD 055).
+/// Works identically across native macOS Metal and browser WebGL2 builds.
+#[inline(never)]
+fn draw_controls_overlay(b: &mut HudBuilder<'_>, hud: &HudState) {
+    use menu_layout::ControlsHit;
+
+    let layout = menu_layout::ControlsLayout::from_logical(b.vw, b.vh, b.s);
+    let m = layout.modal;
+    let hov = hud.controls_hovered;
+    let tab = hud.controls_tab.min(2);
+    let gp = hud.using_gamepad;
+
+    // Dim backdrop + crisp holographic modal panel
+    b.rect(0.0, 0.0, b.vw, b.vh, ca(DARK_PILL, 185), 0.0);
+    b.box_ui(m.x, m.y, m.w, m.h, GLASS_DARK, CYAN_ACCENT, BOX_PANEL);
+    b.rect(
+        m.x + 22.0,
+        m.y + 52.0,
+        m.w - 44.0,
+        1.5,
+        ca(CYAN_ACCENT, 165),
+        0.5,
+    );
+    b.rect(
+        m.x + 22.0,
+        m.y + 480.0,
+        m.w - 44.0,
+        1.0,
+        ca(GLASS_BORDER, 120),
+        0.0,
+    );
+
+    // Header title + controller connection / status notice badge
+    b.txt(
+        m.x + 22.0,
+        m.y + 18.0,
+        TEXT_WHITE,
+        "CONTROLS & BINDINGS",
+        S20,
+    );
+    if !hud.controls_notice.is_empty() {
+        b.set_str(hud.controls_notice);
+        b.text_box(
+            m.x + m.w - 22.0,
+            m.y + 17.0,
+            24.0,
+            18.0,
+            0x2B20_0AE6,
+            AMBER_ACCENT,
+            AMBER_ACCENT,
+            tb_meta(BOX_CHIP, ALIGN_RIGHT, 9),
+        );
+    } else if hud.gamepad_connected {
+        b.set_str("CONTROLLER CONNECTED");
+        b.text_box(
+            m.x + m.w - 22.0,
+            m.y + 17.0,
+            24.0,
+            18.0,
+            0x082A_20E6,
+            GREEN_ACCENT,
+            GREEN_ACCENT,
+            tb_meta(BOX_CHIP, ALIGN_RIGHT, 9),
+        );
+    } else {
+        b.set_str("KEYBOARD & MOUSE");
+        b.text_box(
+            m.x + m.w - 22.0,
+            m.y + 17.0,
+            24.0,
+            18.0,
+            0x0A1D_33E6,
+            ca(CYAN_ACCENT, 180),
+            TEXT_MUTED,
+            tb_meta(BOX_CHIP, ALIGN_RIGHT, 9),
+        );
+    }
+
+    // 3 Header Tabs: [1] CONTROLLER | [2] KEYBOARD & MOUSE | [3] TUNING
+    const TAB_LABELS: [&str; 3] = ["[1] CONTROLLER", "[2] KEYBOARD & MOUSE", "[3] TUNING"];
+    for (i, &label) in TAB_LABELS.iter().enumerate() {
+        let r = layout.tabs[i];
+        let active = tab == i as u8;
+        let is_hov = hov == Some(ControlsHit::Tab(i as u8).as_u8());
+        let (fill, hover_fill, bd, txt) = if active {
+            (0x1440_6EE8, 0x1A52_8BF4, CYAN_ACCENT, TEXT_WHITE)
+        } else {
+            (0x0713_24E0, 0x1027_45EC, GLASS_BORDER, TEXT_MUTED)
+        };
+        draw_menu_button(
+            b,
+            r,
+            label,
+            fill,
+            hover_fill,
+            bd,
+            txt,
+            S12,
+            is_hov || active,
+        );
+        if active {
+            b.rect(
+                r.x + 12.0,
+                r.y + r.h - 3.0,
+                r.w - 24.0,
+                2.5,
+                CYAN_ACCENT,
+                1.0,
+            );
+        }
+    }
+
+    if tab == 2 {
+        // Tab 3: Input Tuning (Look Sensitivity, Stick Deadzone, Invert Y)
+        let sel = hud.controls_selected_row;
+        let card0 = layout.tuning_cards[0];
+        let card1 = layout.tuning_cards[1];
+        let card2 = layout.tuning_cards[2];
+
+        // 1. Look Sensitivity (0.40..=2.50)
+        b.box_ui(
+            card0.x,
+            card0.y,
+            card0.w,
+            card0.h,
+            if sel == 0 { 0x0B20_38E6 } else { 0x0610_1EE0 },
+            if sel == 0 { CYAN_ACCENT } else { GLASS_BORDER },
+            BOX_PANEL,
+        );
+        b.txt(
+            card0.x + 18.0,
+            card0.y + 14.0,
+            TEXT_WHITE,
+            "LOOK SENSITIVITY",
+            S13,
+        );
+        b.t1(
+            card0.x + 18.0,
+            card0.y + 34.0,
+            TEXT_MUTED,
+            "MOUSE, TRACKPAD & RIGHT STICK AIM SPEED",
+        );
+        let sens_frac = clamp(
+            (hud.controls.look_sensitivity - SENS_MIN) / (SENS_MAX - SENS_MIN),
+            0.0,
+            1.0,
+        );
+        b.bar(
+            card0.x + 18.0,
+            card0.y + 52.0,
+            440.0,
+            6.0,
+            sens_frac,
+            CYAN_ACCENT,
+            0,
+        );
+        draw_menu_button(
+            b,
+            layout.sens_minus,
+            "-",
+            0x0B22_3CE6,
+            0x1540_6EF2,
+            CYAN_ACCENT,
+            TEXT_WHITE,
+            S15,
+            hov == Some(ControlsHit::SensMinus.as_u8()),
+        );
+        draw_menu_button(
+            b,
+            layout.sens_plus,
+            "+",
+            0x0B22_3CE6,
+            0x1540_6EF2,
+            CYAN_ACCENT,
+            TEXT_WHITE,
+            S15,
+            hov == Some(ControlsHit::SensPlus.as_u8()),
+        );
+        let sens_val_x = layout.sens_minus.x + layout.sens_minus.w + 6.0;
+        let sens_val_w = layout.sens_plus.x - sens_val_x - 6.0;
+        b.box_ui(
+            sens_val_x,
+            layout.sens_minus.y,
+            sens_val_w,
+            36.0,
+            DARK_PILL,
+            GLASS_BORDER,
+            BOX_CHIP,
+        );
+        b.buf.len = 0;
+        fmt_fixed_bytes(
+            &mut b.buf,
+            hud.controls.look_sensitivity,
+            2,
+            0,
+            false,
+            false,
+        );
+        b.buf.push(b'X');
+        b.flush(
+            sens_val_x + sens_val_w * 0.5,
+            layout.sens_minus.y + 13.0,
+            CYAN_ACCENT,
+            S13 | ALIGN_CENTER,
+        );
+
+        // 2. Stick Deadzone (0.05..=0.35)
+        b.box_ui(
+            card1.x,
+            card1.y,
+            card1.w,
+            card1.h,
+            if sel == 1 { 0x0B20_38E6 } else { 0x0610_1EE0 },
+            if sel == 1 { CYAN_ACCENT } else { GLASS_BORDER },
+            BOX_PANEL,
+        );
+        b.txt(
+            card1.x + 18.0,
+            card1.y + 14.0,
+            TEXT_WHITE,
+            "STICK DEADZONE",
+            S13,
+        );
+        b.t1(
+            card1.x + 18.0,
+            card1.y + 34.0,
+            TEXT_MUTED,
+            "CONTROLLER RADIAL INNER DEADZONE",
+        );
+        let dz_frac = clamp(
+            (hud.controls.deadzone - DEADZONE_MIN) / (DEADZONE_MAX - DEADZONE_MIN),
+            0.0,
+            1.0,
+        );
+        b.bar(
+            card1.x + 18.0,
+            card1.y + 52.0,
+            440.0,
+            6.0,
+            dz_frac,
+            AMBER_ACCENT,
+            0,
+        );
+        draw_menu_button(
+            b,
+            layout.deadzone_minus,
+            "-",
+            0x0B22_3CE6,
+            0x1540_6EF2,
+            CYAN_ACCENT,
+            TEXT_WHITE,
+            S15,
+            hov == Some(ControlsHit::DeadzoneMinus.as_u8()),
+        );
+        draw_menu_button(
+            b,
+            layout.deadzone_plus,
+            "+",
+            0x0B22_3CE6,
+            0x1540_6EF2,
+            CYAN_ACCENT,
+            TEXT_WHITE,
+            S15,
+            hov == Some(ControlsHit::DeadzonePlus.as_u8()),
+        );
+        let dz_val_x = layout.deadzone_minus.x + layout.deadzone_minus.w + 6.0;
+        let dz_val_w = layout.deadzone_plus.x - dz_val_x - 6.0;
+        b.box_ui(
+            dz_val_x,
+            layout.deadzone_minus.y,
+            dz_val_w,
+            36.0,
+            DARK_PILL,
+            GLASS_BORDER,
+            BOX_CHIP,
+        );
+        b.buf.len = 0;
+        fmt_fixed_bytes(
+            &mut b.buf,
+            (hud.controls.deadzone * 100.0).round(),
+            0,
+            0,
+            false,
+            false,
+        );
+        b.buf.push(b'%');
+        b.flush(
+            dz_val_x + dz_val_w * 0.5,
+            layout.deadzone_minus.y + 13.0,
+            AMBER_ACCENT,
+            S13 | ALIGN_CENTER,
+        );
+
+        // 3. Invert Y Toggle
+        b.box_ui(
+            card2.x,
+            card2.y,
+            card2.w,
+            card2.h,
+            if sel == 2 { 0x0B20_38E6 } else { 0x0610_1EE0 },
+            if sel == 2 { CYAN_ACCENT } else { GLASS_BORDER },
+            BOX_PANEL,
+        );
+        b.txt(
+            card2.x + 18.0,
+            card2.y + 18.0,
+            TEXT_WHITE,
+            "INVERT Y-AXIS",
+            S13,
+        );
+        b.t1(
+            card2.x + 18.0,
+            card2.y + 40.0,
+            TEXT_MUTED,
+            "INVERTS VERTICAL PITCH ON FOOT, TANK & FLIGHT",
+        );
+        let inv = hud.controls.invert_y;
+        draw_menu_button(
+            b,
+            layout.invert_toggle,
+            if inv { "INVERT Y: ON" } else { "INVERT Y: OFF" },
+            if inv { 0x0C30_26E6 } else { 0x1018_26E6 },
+            if inv { 0x144A_3AF2 } else { 0x1A26_3CF2 },
+            if inv { GREEN_ACCENT } else { GLASS_BORDER },
+            if inv { GREEN_ACCENT } else { TEXT_MUTED },
+            S12,
+            hov == Some(ControlsHit::InvertYToggle.as_u8()),
+        );
+
+        b.box_ui(
+            card2.x,
+            m.y + 404.0,
+            card2.w,
+            46.0,
+            0x050E_1CE0,
+            ca(GLASS_BORDER, 110),
+            BOX_CHIP,
+        );
+        b.txt(
+            m.x + m.w * 0.5,
+            m.y + 422.0,
+            TEXT_MUTED,
+            "[UP/DOWN] SELECT   [LEFT/RIGHT] ADJUST   [R] RESET   [ESC] BACK",
+            S10 | ALIGN_CENTER,
+        );
+    } else {
+        // Tab 0 (Controller) or Tab 1 (Keyboard & Mouse): 10 Remappable Action Rows
+        for (i, action) in GameAction::ALL.iter().copied().enumerate() {
+            let r = layout.action_rows[i];
+            let listening = hud.controls_listening == Some(i as u8);
+            let hovered = hov == Some(ControlsHit::Row(i as u8).as_u8());
+            let selected = hud.controls_selected_row == i as u8;
+            let row_bg = if listening {
+                0x3624_0AE8
+            } else if hovered || selected {
+                0x0F2B_48E6
+            } else if i % 2 == 0 {
+                0x0713_22C8
+            } else {
+                0x050E_1AA8
+            };
+            let row_bd = if listening {
+                b.pulse_col(AMBER_ACCENT, false)
+            } else if hovered || selected {
+                CYAN_ACCENT
+            } else {
+                ca(GLASS_BORDER, 95)
+            };
+            b.box_ui(r.x, r.y, r.w, r.h, row_bg, row_bd, BOX_CHIP);
+            if listening {
+                b.rbox(r.x, r.y, r.w, r.h, row_bd, 2.5, 1.75);
+            }
+
+            // Left accent indicator + Action name
+            if selected || hovered || listening {
+                b.rect(
+                    r.x + 3.0,
+                    r.y + 6.0,
+                    3.0,
+                    r.h - 12.0,
+                    if listening { AMBER_ACCENT } else { CYAN_ACCENT },
+                    1.0,
+                );
+            }
+            b.txt(
+                r.x + 16.0,
+                r.y + 11.0,
+                if listening {
+                    AMBER_ACCENT
+                } else if selected || hovered {
+                    TEXT_WHITE
+                } else {
+                    0xDCEB_F8F5
+                },
+                action.label(),
+                S12,
+            );
+
+            // Subtle trackpad fallback tag on KBM tab (e.g. ALT: F, ALT: Z / ALT)
+            let badge_w = 216.0;
+            let badge_x = r.x + r.w - badge_w - 8.0;
+            if tab == 1 && !listening {
+                let alt = hud.controls.kbm_fallback_hint(action);
+                if !alt.is_empty() {
+                    b.txt(
+                        badge_x - 14.0,
+                        r.y + 12.0,
+                        TEXT_MUTED,
+                        alt,
+                        S10 | ALIGN_RIGHT,
+                    );
+                }
+            }
+
+            // Right binding badge OR pulsing live listen prompt
+            let (badge_bg, badge_bd, badge_txt_col, badge_label) = if listening {
+                (
+                    0x472C_09F0,
+                    b.pulse_col(AMBER_ACCENT, false),
+                    TEXT_WHITE,
+                    if tab == 0 {
+                        "PRESS ANY BUTTON..."
+                    } else {
+                        "PRESS KEY / MOUSE..."
+                    },
+                )
+            } else {
+                let lbl = if tab == 0 {
+                    hud.controls.gamepad_label(action)
+                } else {
+                    hud.controls.kbm_label(action)
+                };
+                (
+                    if hovered || selected {
+                        0x1030_52EC
+                    } else {
+                        0x0718_2BE0
+                    },
+                    if hovered || selected {
+                        CYAN_ACCENT
+                    } else {
+                        ca(CYAN_ACCENT, 150)
+                    },
+                    if hovered || selected {
+                        TEXT_WHITE
+                    } else {
+                        CYAN_ACCENT
+                    },
+                    lbl,
+                )
+            };
+            b.box_ui(
+                badge_x,
+                r.y + 4.0,
+                badge_w,
+                r.h - 8.0,
+                badge_bg,
+                badge_bd,
+                BOX_CHIP,
+            );
+            b.txt(
+                badge_x + badge_w * 0.5,
+                r.y + 11.0,
+                badge_txt_col,
+                badge_label,
+                S12 | ALIGN_CENTER,
+            );
+        }
+    }
+
+    // Footer buttons & context hint
+    draw_menu_button(
+        b,
+        layout.reset_btn,
+        if gp {
+            "[Y] RESET DEFAULTS"
+        } else {
+            "[R] RESET DEFAULTS"
+        },
+        0x2B21_0DE0,
+        0x4433_12F0,
+        AMBER_ACCENT,
+        AMBER_ACCENT,
+        S12,
+        hov == Some(ControlsHit::ResetDefaults.as_u8()),
+    );
+    draw_menu_button(
+        b,
+        layout.back_btn,
+        if gp { "[B] BACK" } else { "[ESC] BACK" },
+        0x143D_6BE6,
+        0x1D58_96F2,
+        CYAN_ACCENT,
+        TEXT_WHITE,
+        S12,
+        hov == Some(ControlsHit::Back.as_u8()),
+    );
+
+    let hint = if hud.controls_listening.is_some() {
+        "PRESS INPUT TO BIND // [ESC] CANCEL"
+    } else if tab == 2 {
+        "[LEFT/RIGHT] ADJUST // AUTO-SAVED"
+    } else if gp {
+        "CLICK OR [A] TO REBIND // AUTO-SWAPS"
+    } else {
+        "CLICK OR [ENTER] TO REBIND // AUTO-SWAPS"
+    };
+    let hint_cx = (layout.reset_btn.x + layout.reset_btn.w + layout.back_btn.x) * 0.5;
+    b.txt(
+        hint_cx,
+        layout.reset_btn.y + 14.0,
+        if hud.controls_listening.is_some() {
+            AMBER_ACCENT
+        } else {
+            TEXT_MUTED
+        },
+        hint,
         S10 | ALIGN_CENTER,
     );
 }
@@ -4397,6 +4950,18 @@ fn draw_online_pause_overlay(b: &mut HudBuilder<'_>, hud: &HudState) {
 
     draw_menu_button(
         b,
+        layout.controls_btn,
+        gp_str(hud, "[VIEW] CONTROLS", "[K] CONTROLS"),
+        0x0A24_3EE6,
+        0x1541_6CF2,
+        CYAN_ACCENT,
+        CYAN_ACCENT,
+        S13,
+        hov == Some(menu_layout::OnlinePauseButton::Controls as u8),
+    );
+
+    draw_menu_button(
+        b,
         layout.haptics_btn,
         if hud.haptics_enabled {
             "[H] HAPTICS: ON"
@@ -4503,7 +5068,7 @@ fn draw_online_pause_overlay(b: &mut HudBuilder<'_>, hud: &HudState) {
         card.x + card.w * 0.5,
         card.y + card.h - 24.0,
         TEXT_MUTED,
-        "[ESC/P] RESUME   [F] SWITCH SIDE   [H] HAPTICS   [L] LEAVE   [B] RADIO",
+        "[ESC/P] RESUME   [F] SWITCH SIDE   [K] CONTROLS   [H] HAPTICS   [L] LEAVE",
         S10 | ALIGN_CENTER,
     );
 }
@@ -8659,6 +9224,177 @@ mod tests {
                 assert!(
                     !has_scope_mask(&quads, w, h),
                     "scope mask must be suppressed for ship={in_ship}/tank={in_tank}/map={map_exp}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn controls_overlay_layout_has_zero_overlap_and_pure_ascii_across_tabs_and_resolutions() {
+        use crate::controls::{ControlBindings, GameAction};
+
+        // Verify all static labels in Controls overlay are pure uppercase ASCII 32..=95
+        for lbl in [
+            "CONTROLS & BINDINGS",
+            "CONTROLLER CONNECTED",
+            "KEYBOARD & MOUSE",
+            "[1] CONTROLLER",
+            "[2] KEYBOARD & MOUSE",
+            "[3] TUNING",
+            "PRESS ANY BUTTON...",
+            "PRESS KEY / MOUSE...",
+            "LOOK SENSITIVITY",
+            "STICK DEADZONE",
+            "INVERT Y-AXIS",
+            "INVERT Y: ON",
+            "INVERT Y: OFF",
+            "[R] RESET DEFAULTS",
+            "[Y] RESET DEFAULTS",
+            "[ESC] BACK",
+            "[B] BACK",
+            "[K] CONTROLS",
+            "[VIEW] CONTROLS",
+        ] {
+            assert!(
+                lbl.bytes().all(|b| (32..=95).contains(&b)),
+                "controls label {lbl:?} must be pure uppercase ASCII 32..=95"
+            );
+        }
+
+        let rects_overlap = |a: menu_layout::UiRect, b: menu_layout::UiRect| {
+            a.x < b.x + b.w && a.x + a.w > b.x && a.y < b.y + b.h && a.y + a.h > b.y
+        };
+
+        for &(w, h) in &[
+            (1280.0f32, 720.0f32),
+            (1920.0, 1080.0),
+            (2560.0, 1440.0),
+            (2880.0, 1800.0),
+            (3024.0, 1964.0),
+        ] {
+            let cl = menu_layout::ControlsLayout::from_screen(w, h);
+            let s = cl.scale;
+            let mx0 = cl.modal.x * s;
+            let my0 = cl.modal.y * s;
+            let mx1 = (cl.modal.x + cl.modal.w) * s;
+            let my1 = (cl.modal.y + cl.modal.h) * s;
+
+            // Structural non-overlap across tabs, action rows, tuning controls, and footer buttons
+            for i in 0..3 {
+                for j in (i + 1)..3 {
+                    assert!(!rects_overlap(cl.tabs[i], cl.tabs[j]));
+                }
+                assert!(!rects_overlap(cl.tabs[i], cl.action_rows[0]));
+                assert!(!rects_overlap(cl.tabs[i], cl.tuning_cards[0]));
+            }
+            for i in 0..GameAction::COUNT {
+                for j in (i + 1)..GameAction::COUNT {
+                    assert!(!rects_overlap(cl.action_rows[i], cl.action_rows[j]));
+                }
+                assert!(!rects_overlap(cl.action_rows[i], cl.reset_btn));
+                assert!(!rects_overlap(cl.action_rows[i], cl.back_btn));
+            }
+            let tuning_btns = [
+                cl.sens_minus,
+                cl.sens_plus,
+                cl.deadzone_minus,
+                cl.deadzone_plus,
+                cl.invert_toggle,
+                cl.reset_btn,
+                cl.back_btn,
+            ];
+            for i in 0..tuning_btns.len() {
+                for j in (i + 1)..tuning_btns.len() {
+                    assert!(!rects_overlap(tuning_btns[i], tuning_btns[j]));
+                }
+            }
+
+            // Render Controller tab (normal + listen mode), KBM tab, and Tuning tab over Pause & Title
+            for (phase, tab, listening, gp) in [
+                (GamePhase::Paused, 0u8, None, true),
+                (GamePhase::Paused, 0u8, Some(GameAction::Fire as u8), true),
+                (GamePhase::Paused, 1u8, None, false),
+                (
+                    GamePhase::Title,
+                    1u8,
+                    Some(GameAction::ZoomAds as u8),
+                    false,
+                ),
+                (GamePhase::Paused, 2u8, None, false),
+            ] {
+                let hud = HudState {
+                    game_phase: phase,
+                    gamepad_connected: gp,
+                    using_gamepad: gp,
+                    controls: ControlBindings::defaults(),
+                    controls_open: true,
+                    controls_tab: tab,
+                    controls_selected_row: listening.unwrap_or(0),
+                    controls_listening: listening,
+                    controls_hovered: Some(menu_layout::ControlsHit::Tab(tab).as_u8()),
+                    controls_notice: if listening.is_some() {
+                        ""
+                    } else {
+                        "CONFLICT SWAPPED"
+                    },
+                    ..HudState::default()
+                };
+                let mut quads = Vec::new();
+                build_hud_quads(&hud, Vec3::ZERO, w, h, 2.5, &mut quads);
+                assert!(
+                    quads.len() > 200,
+                    "expected rich Controls overlay quads at {w}x{h} tab={tab}"
+                );
+
+                // Every modal glyph rendered after the full-screen dim backdrop sits strictly inside modal
+                let dim_idx = quads
+                    .iter()
+                    .rposition(|q| {
+                        q.params[0] == HUD_MODE_RECT
+                            && (q.rect[2] - w).abs() < 2.0
+                            && (q.rect[3] - h).abs() < 2.0
+                    })
+                    .expect("controls modal backdrop quad");
+                let mut modal_glyphs = 0usize;
+                for q in &quads[dim_idx..] {
+                    assert!(q.rect.iter().all(|v| v.is_finite()));
+                    assert!(q.color.iter().all(|v| v.is_finite()));
+                    assert!(q.params.iter().all(|v| v.is_finite()));
+                    if q.params[0] == HUD_MODE_GLYPH {
+                        modal_glyphs += 1;
+                        assert!(
+                            q.rect[0] >= mx0 + 4.0 * s && q.rect[0] + q.rect[2] <= mx1 - 4.0 * s,
+                            "controls glyph X {:?} overflowed modal [{mx0}..{mx1}] at {w}x{h} tab={tab}",
+                            q.rect
+                        );
+                        assert!(
+                            q.rect[1] >= my0 + 4.0 * s && q.rect[1] + q.rect[3] <= my1 - 4.0 * s,
+                            "controls glyph Y {:?} overflowed modal [{my0}..{my1}] at {w}x{h} tab={tab}",
+                            q.rect
+                        );
+                        // Verify footer hint glyphs strictly clear both Reset Defaults and Back buttons
+                        let fy0 = cl.reset_btn.y * s;
+                        let fy1 = (cl.reset_btn.y + cl.reset_btn.h) * s;
+                        let rx1 = (cl.reset_btn.x + cl.reset_btn.w) * s;
+                        let bx0 = cl.back_btn.x * s;
+                        if q.rect[1] >= fy0 && q.rect[1] + q.rect[3] <= fy1 {
+                            let gx0 = q.rect[0];
+                            let gx1 = q.rect[0] + q.rect[2];
+                            let in_reset =
+                                gx0 >= cl.reset_btn.x * s + 4.0 * s && gx1 <= rx1 - 4.0 * s;
+                            let in_back = gx0 >= bx0 + 4.0 * s
+                                && gx1 <= (cl.back_btn.x + cl.back_btn.w) * s - 4.0 * s;
+                            let in_center = gx0 >= rx1 + 8.0 * s && gx1 <= bx0 - 8.0 * s;
+                            assert!(
+                                in_reset || in_back || in_center,
+                                "footer glyph X [{gx0}..{gx1}] collided with Reset/Back buttons [{rx1}..{bx0}] at {w}x{h} tab={tab}"
+                            );
+                        }
+                    }
+                }
+                assert!(
+                    modal_glyphs >= 120,
+                    "expected controls modal glyphs >= 120 for tab={tab}, got {modal_glyphs}"
                 );
             }
         }

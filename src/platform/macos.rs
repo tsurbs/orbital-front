@@ -338,6 +338,18 @@ impl PlatformWindow {
                         input.set_mouse_right(false);
                         self.update_mouse_pos(&event, input);
                     }
+                    NSEventType::OtherMouseDown => {
+                        if event.buttonNumber() == 2 {
+                            input.set_mouse_middle(true);
+                        }
+                        self.update_mouse_pos(&event, input);
+                    }
+                    NSEventType::OtherMouseUp => {
+                        if event.buttonNumber() == 2 {
+                            input.set_mouse_middle(false);
+                        }
+                        self.update_mouse_pos(&event, input);
+                    }
                     NSEventType::MouseMoved
                     | NSEventType::LeftMouseDragged
                     | NSEventType::RightMouseDragged

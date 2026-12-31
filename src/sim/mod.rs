@@ -9,6 +9,10 @@ pub mod vehicle_specs;
 pub mod weapons;
 
 use crate::ai::AiController;
+use crate::controls::{
+    ControlBindings, GameAction, KeyOrMouse, first_pressed_gamepad_bindable,
+    first_pressed_kbm_bindable,
+};
 use crate::math::{
     FRAC_PI_2, Mat4, Mat4Ext, PI, Quat, QuatExt, Rng, TAU, Vec2, Vec3, Vec3Swizzles, clamp,
     deg_to_rad, lerp, smoothstep, world_to_screen,
@@ -187,6 +191,17 @@ pub struct Simulation {
     turret_rng: Rng,
     pub death_info: DeathAttribution,
     pub mp: multiplayer::MultiplayerSession,
+    // Mappable controls, live remapping overlay, and persistence state (PRD 055)
+    pub controls: ControlBindings,
+    pub controls_open: bool,
+    pub controls_tab: u8,
+    pub controls_selected_row: u8,
+    pub controls_listening: Option<GameAction>,
+    pub controls_hovered: Option<u8>,
+    controls_notice: &'static str,
+    controls_notice_timer: f32,
+    controls_persist_enabled: bool,
+    controls_dirty: bool,
 }
 
 impl Simulation {
@@ -264,6 +279,286 @@ impl Simulation {
             turret_rng: Rng::from_seed(seed ^ 0x5455_5252_4554_5331),
             death_info: DeathAttribution::default(),
             mp: multiplayer::MultiplayerSession::default(),
+            controls: ControlBindings::defaults(),
+            controls_open: false,
+            controls_tab: 0,
+            controls_selected_row: 0,
+            controls_listening: None,
+            controls_hovered: None,
+            controls_notice: "",
+            controls_notice_timer: 0.0,
+            controls_persist_enabled: false,
+            controls_dirty: false,
+        }
+    }
+
+    #[inline(never)]
+    fn sync_tuning_from_controls(&mut self) {
+        self.look_sensitivity = self.controls.look_sensitivity;
+        self.sens_step = (((self.look_sensitivity - 0.4) / 0.2).round() as i8).clamp(0, 9);
+        self.invert_flight_pitch = self.controls.invert_y;
+    }
+
+    #[inline(never)]
+    fn mark_controls_modified(&mut self) {
+        self.controls_dirty = true;
+        #[cfg(not(target_arch = "wasm32"))]
+        if self.controls_persist_enabled {
+            crate::controls::save_native_bindings(&self.controls);
+        }
+    }
+
+    /// Applies an externally loaded `ControlBindings` snapshot (e.g. WASM `localStorage`).
+    #[inline(never)]
+    pub fn set_controls(&mut self, bindings: ControlBindings) {
+        self.controls = bindings;
+        self.sync_tuning_from_controls();
+        self.controls_dirty = false;
+    }
+
+    /// Returns `true` once after any control binding or tuning change so WASM can persist it.
+    #[inline]
+    pub fn take_controls_dirty(&mut self) -> bool {
+        let was = self.controls_dirty;
+        self.controls_dirty = false;
+        was
+    }
+
+    /// Enables ~/.config/orbital-front/controls.cfg load & save for interactive desktop runs.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[inline(never)]
+    pub fn enable_native_controls_persistence(&mut self) {
+        if let Some(loaded) = crate::controls::load_native_bindings() {
+            self.controls = loaded;
+            self.sync_tuning_from_controls();
+        }
+        self.controls_persist_enabled = true;
+    }
+
+    #[inline(never)]
+    fn open_controls_overlay(&mut self) {
+        self.controls_open = true;
+        self.controls_listening = None;
+        self.controls_hovered = None;
+        self.controls_selected_row = 0;
+        self.controls_tab = if self.using_gamepad { 0 } else { 1 };
+        self.controls_notice = "";
+        self.controls_notice_timer = 0.0;
+        self.hovered_menu_btn = None;
+        self.controls.set_look_sensitivity(self.look_sensitivity);
+        self.controls.invert_y = self.invert_flight_pitch;
+    }
+
+    #[inline(never)]
+    fn step_controls_overlay(&mut self, dt: f32, input: &InputState, sounds: &mut Vec<AudioCue>) {
+        self.controls_notice_timer = (self.controls_notice_timer - dt).max(0.0);
+        let layout = menu_layout::ControlsLayout::from_screen(
+            input.window_width as f32,
+            input.window_height as f32,
+        );
+        let hovered = layout.hit_test(layout.to_logical(input.mouse_pos), self.controls_tab);
+        self.controls_hovered = hovered.map(menu_layout::ControlsHit::as_u8);
+        let gp = &input.gamepad;
+
+        // Live listen-to-rebind mode: capture next physical button/key or cancel on ESC/MENU.
+        if let Some(action) = self.controls_listening {
+            if input.just_pressed(Key::Escape) || gp.pressed(GamepadButton::Menu) {
+                self.controls_listening = None;
+                self.controls_notice = "REBIND CANCELLED";
+                self.controls_notice_timer = 1.6;
+                return;
+            }
+            if self.controls_tab == 0 {
+                if let Some(btn) = first_pressed_gamepad_bindable(input) {
+                    let swapped = self.controls.rebind_gamepad(action, btn);
+                    self.controls_listening = None;
+                    self.controls_notice = if swapped {
+                        "CONFLICT SWAPPED"
+                    } else {
+                        "BINDING UPDATED"
+                    };
+                    self.controls_notice_timer = 2.0;
+                    self.mark_controls_modified();
+                    AudioCue::push_ui(sounds, SoundEvent::CaptureTick);
+                    self.push_haptic(HapticCue::UiSelect);
+                }
+            } else if self.controls_tab == 1
+                && let Some(km) = first_pressed_kbm_bindable(input)
+            {
+                let swapped = self.controls.rebind_kbm(action, km);
+                self.controls_listening = None;
+                self.controls_notice = if swapped {
+                    "CONFLICT SWAPPED"
+                } else {
+                    "BINDING UPDATED"
+                };
+                self.controls_notice_timer = 2.0;
+                self.mark_controls_modified();
+                self.suppress_lmb_until_release = input.mouse_left_down;
+                AudioCue::push_ui(sounds, SoundEvent::CaptureTick);
+                self.push_haptic(HapticCue::UiSelect);
+            }
+            return;
+        }
+
+        // Close Controls overlay
+        if input.just_pressed(Key::Escape)
+            || input.just_pressed(Key::K)
+            || gp.pressed(GamepadButton::B)
+            || gp.pressed(GamepadButton::View)
+            || (input.mouse_left_pressed && hovered == Some(menu_layout::ControlsHit::Back))
+        {
+            self.controls_open = false;
+            self.controls_listening = None;
+            self.controls_hovered = None;
+            self.hovered_menu_btn = None;
+            self.suppress_lmb_until_release = input.mouse_left_down;
+            return;
+        }
+
+        // Tab selection ([1]/[2]/[3], LB/RB, or mouse click)
+        let mut next_tab = self.controls_tab;
+        if input.just_pressed(Key::Num1) {
+            next_tab = 0;
+        } else if input.just_pressed(Key::Num2) {
+            next_tab = 1;
+        } else if input.just_pressed(Key::Num3) {
+            next_tab = 2;
+        } else if gp.pressed(GamepadButton::Lb) {
+            next_tab = (self.controls_tab + 2) % 3;
+        } else if gp.pressed(GamepadButton::Rb) {
+            next_tab = (self.controls_tab + 1) % 3;
+        } else if input.mouse_left_pressed
+            && let Some(menu_layout::ControlsHit::Tab(t)) = hovered
+        {
+            next_tab = t;
+        }
+        if next_tab != self.controls_tab {
+            self.controls_tab = next_tab;
+            self.controls_selected_row = 0;
+            AudioCue::push_ui(sounds, SoundEvent::CaptureTick);
+            self.push_haptic(HapticCue::UiSelect);
+            return;
+        }
+
+        // Reset defaults ([R], controller [Y], or button click)
+        if input.just_pressed(Key::R)
+            || gp.pressed(GamepadButton::Y)
+            || (input.mouse_left_pressed
+                && hovered == Some(menu_layout::ControlsHit::ResetDefaults))
+        {
+            self.controls.reset_defaults();
+            self.sync_tuning_from_controls();
+            self.controls_notice = "RESET TO DEFAULTS";
+            self.controls_notice_timer = 2.0;
+            self.mark_controls_modified();
+            AudioCue::push_ui(sounds, SoundEvent::CaptureTick);
+            self.push_haptic(HapticCue::UiSelect);
+            return;
+        }
+
+        let row_count: u8 = if self.controls_tab == 2 {
+            3
+        } else {
+            GameAction::COUNT as u8
+        };
+        if input.just_pressed(Key::Up)
+            || input.just_pressed(Key::W)
+            || gp.pressed(GamepadButton::DpadUp)
+        {
+            self.controls_selected_row = (self.controls_selected_row + row_count - 1) % row_count;
+        } else if input.just_pressed(Key::Down)
+            || input.just_pressed(Key::S)
+            || gp.pressed(GamepadButton::DpadDown)
+        {
+            self.controls_selected_row = (self.controls_selected_row + 1) % row_count;
+        }
+
+        if self.controls_tab == 2 {
+            let mut changed = false;
+            let mut step_dir: i8 = 0;
+            if input.just_pressed(Key::Left)
+                || input.just_pressed(Key::A)
+                || gp.pressed(GamepadButton::DpadLeft)
+            {
+                step_dir = -1;
+            } else if input.just_pressed(Key::Right)
+                || input.just_pressed(Key::D)
+                || gp.pressed(GamepadButton::DpadRight)
+            {
+                step_dir = 1;
+            }
+
+            if input.mouse_left_pressed {
+                match hovered {
+                    Some(menu_layout::ControlsHit::SensMinus) => {
+                        self.controls_selected_row = 0;
+                        self.controls.adjust_sensitivity(-0.10);
+                        changed = true;
+                    }
+                    Some(menu_layout::ControlsHit::SensPlus) => {
+                        self.controls_selected_row = 0;
+                        self.controls.adjust_sensitivity(0.10);
+                        changed = true;
+                    }
+                    Some(menu_layout::ControlsHit::DeadzoneMinus) => {
+                        self.controls_selected_row = 1;
+                        self.controls.adjust_deadzone(-0.02);
+                        changed = true;
+                    }
+                    Some(menu_layout::ControlsHit::DeadzonePlus) => {
+                        self.controls_selected_row = 1;
+                        self.controls.adjust_deadzone(0.02);
+                        changed = true;
+                    }
+                    Some(menu_layout::ControlsHit::InvertYToggle) => {
+                        self.controls_selected_row = 2;
+                        self.controls.toggle_invert_y();
+                        changed = true;
+                    }
+                    _ => {}
+                }
+            } else if step_dir != 0 {
+                match self.controls_selected_row {
+                    0 => {
+                        self.controls.adjust_sensitivity(0.10 * (step_dir as f32));
+                        changed = true;
+                    }
+                    1 => {
+                        self.controls.adjust_deadzone(0.02 * (step_dir as f32));
+                        changed = true;
+                    }
+                    _ => {
+                        self.controls.toggle_invert_y();
+                        changed = true;
+                    }
+                }
+            } else if self.controls_selected_row == 2
+                && (input.just_pressed(Key::Enter) || gp.pressed(GamepadButton::A))
+            {
+                self.controls.toggle_invert_y();
+                changed = true;
+            }
+
+            if changed {
+                self.sync_tuning_from_controls();
+                self.controls_notice = "TUNING SAVED";
+                self.controls_notice_timer = 1.6;
+                self.mark_controls_modified();
+                AudioCue::push_ui(sounds, SoundEvent::CaptureTick);
+                self.push_haptic(HapticCue::UiSelect);
+            }
+        } else if input.mouse_left_pressed
+            && let Some(menu_layout::ControlsHit::Row(r)) = hovered
+        {
+            self.controls_selected_row = r;
+            self.controls_listening = GameAction::from_index(r as usize);
+            self.controls_notice = "";
+            self.controls_notice_timer = 0.0;
+        } else if input.just_pressed(Key::Enter) || gp.pressed(GamepadButton::A) {
+            self.controls_listening = GameAction::from_index(self.controls_selected_row as usize);
+            self.controls_notice = "";
+            self.controls_notice_timer = 0.0;
         }
     }
 
@@ -516,6 +811,11 @@ impl Simulation {
         let haptics_enabled = self.haptics_enabled;
         let gp_conn = self.gamepad_connected;
         let using_gp = self.using_gamepad;
+        let mut controls = self.controls;
+        controls.set_look_sensitivity(look_sens);
+        controls.invert_y = invert_pitch;
+        let controls_persist = self.controls_persist_enabled;
+        let controls_dirty = self.controls_dirty;
         let mp = core::mem::take(&mut self.mp);
         *self = Self::new_with_overrides(seed, overrides);
         self.mp = mp;
@@ -527,6 +827,9 @@ impl Simulation {
         self.haptics_enabled = haptics_enabled;
         self.gamepad_connected = gp_conn;
         self.using_gamepad = using_gp;
+        self.controls = controls;
+        self.controls_persist_enabled = controls_persist;
+        self.controls_dirty = controls_dirty;
         self.game_phase = phase;
     }
 
@@ -755,16 +1058,44 @@ impl Simulation {
         if input.just_pressed(Key::F3) {
             self.show_telemetry = !self.show_telemetry;
         }
+
+        // Modal Controls Remapping Overlay (active over Title or Pause, Solo or Online)
+        if self.controls_open && matches!(self.game_phase, GamePhase::Title | GamePhase::Paused) {
+            let mut ui_sounds = Vec::new();
+            let safe_dt = clamp(dt, 0.0001, 0.05);
+            if self.game_phase == GamePhase::Paused && self.mp.is_online_match() {
+                self.step_multiplayer_network(safe_dt, &mut ui_sounds);
+                self.mp
+                    .step_outbound(safe_dt, &self.world, GamePhase::Paused);
+            }
+            if matches!(self.game_phase, GamePhase::Title | GamePhase::Paused) {
+                self.step_controls_overlay(safe_dt, input, &mut ui_sounds);
+            } else {
+                self.controls_open = false;
+                self.controls_listening = None;
+            }
+            self.smooth_mouse_delta = Vec2::ZERO;
+            self.kb_look_ramp = 0.0;
+            return (ui_sounds, self.build_engine_audio_state());
+        } else if self.controls_open {
+            self.controls_open = false;
+            self.controls_listening = None;
+        }
+
         let sens_dir = i8::from(input.just_pressed(Key::BracketRight))
             - i8::from(input.just_pressed(Key::BracketLeft));
         if sens_dir != 0 {
             self.sens_step = (self.sens_step + sens_dir).clamp(0, 9);
             self.look_sensitivity = 0.4 + (self.sens_step as f32) * 0.2;
+            self.controls.set_look_sensitivity(self.look_sensitivity);
+            self.mark_controls_modified();
             self.control_alert_text = SENS_LABELS[self.sens_step as usize];
             self.control_alert_timer = 1.6;
         }
-        if input.just_pressed(Key::T) {
+        if input.just_pressed(Key::T) && !self.controls.kbm_uses(KeyOrMouse::Key(Key::T)) {
             self.invert_flight_pitch = !self.invert_flight_pitch;
+            self.controls.invert_y = self.invert_flight_pitch;
+            self.mark_controls_modified();
             self.control_alert_text = if self.invert_flight_pitch {
                 "FLIGHT PITCH INVERT ON"
             } else {
@@ -799,7 +1130,15 @@ impl Simulation {
                     );
                     let hovered = layout.hit_test(layout.to_logical(input.mouse_pos));
                     self.hovered_menu_btn = hovered.map(|b| b as u8);
-                    if input.just_pressed(Key::F)
+                    if input.just_pressed(Key::K)
+                        || gp.pressed(GamepadButton::View)
+                        || (input.mouse_left_pressed
+                            && hovered == Some(menu_layout::OnlinePauseButton::Controls))
+                    {
+                        self.open_controls_overlay();
+                        AudioCue::push_ui(&mut pause_sounds, SoundEvent::CaptureTick);
+                        self.push_haptic(HapticCue::UiSelect);
+                    } else if input.just_pressed(Key::F)
                         || gp.pressed(GamepadButton::X)
                         || (input.mouse_left_pressed
                             && hovered == Some(menu_layout::OnlinePauseButton::SwitchSide))
@@ -848,7 +1187,14 @@ impl Simulation {
                 );
                 let hovered = layout.hit_test(layout.to_logical(input.mouse_pos));
                 self.hovered_menu_btn = hovered.map(|b| b as u8);
-                if input.just_pressed(Key::H)
+                if input.just_pressed(Key::K)
+                    || gp.pressed(GamepadButton::View)
+                    || (input.mouse_left_pressed
+                        && hovered == Some(menu_layout::PauseButton::Controls))
+                {
+                    self.open_controls_overlay();
+                    self.push_haptic(HapticCue::UiSelect);
+                } else if input.just_pressed(Key::H)
                     || gp.pressed(GamepadButton::Lb)
                     || (input.mouse_left_pressed
                         && hovered == Some(menu_layout::PauseButton::Haptics))
@@ -900,13 +1246,14 @@ impl Simulation {
         let mut sounds: Vec<AudioCue> = Vec::with_capacity(8);
         self.step_multiplayer_network(dt, &mut sounds);
 
-        let on_foot_playing =
-            self.game_phase == GamePhase::Playing && !self.world.player().in_vehicle();
-        if input.just_pressed(Key::V)
-            || (self.game_phase == GamePhase::Playing
-                && (gp.pressed(GamepadButton::R3)
-                    || (on_foot_playing && gp.pressed(GamepadButton::DpadDown))))
-        {
+        let kb_cam_toggle =
+            !self.controls.kbm_uses(KeyOrMouse::Key(Key::V)) && input.just_pressed(Key::V);
+        let gp_cam_toggle = self.game_phase == GamePhase::Playing
+            && ((!self.controls.gamepad_uses(GamepadButton::DpadDown)
+                && gp.pressed(GamepadButton::DpadDown))
+                || (!self.controls.gamepad_uses(GamepadButton::R3)
+                    && gp.pressed(GamepadButton::R3)));
+        if kb_cam_toggle || gp_cam_toggle {
             self.first_person = !self.first_person;
         }
         if self.suppress_lmb_until_release {
@@ -1003,13 +1350,31 @@ impl Simulation {
                     input.window_height as f32,
                     input.mouse_pos,
                 );
-                self.hovered_menu_btn = if hover_online { Some(0) } else { None };
+                let hover_controls = menu_layout::hit_test_title_controls(
+                    input.window_width as f32,
+                    input.window_height as f32,
+                    input.mouse_pos,
+                );
+                self.hovered_menu_btn = if hover_online {
+                    Some(0)
+                } else if hover_controls {
+                    Some(1)
+                } else {
+                    None
+                };
                 if (input.just_pressed(Key::P) && !esc_key)
                     || (input.mouse_left_pressed && hover_online)
                 {
                     self.game_phase = GamePhase::Lobby;
                     self.hovered_menu_btn = None;
                     self.mp.enter_lobby();
+                    return (Vec::new(), self.build_engine_audio_state());
+                } else if input.just_pressed(Key::K)
+                    || gp.pressed(GamepadButton::View)
+                    || (input.mouse_left_pressed && hover_controls)
+                {
+                    self.open_controls_overlay();
+                    self.push_haptic(HapticCue::UiSelect);
                     return (Vec::new(), self.build_engine_audio_state());
                 } else if input.just_pressed(Key::N) || gp.pressed(GamepadButton::X) {
                     let next_seed = seed
@@ -1477,11 +1842,7 @@ impl Simulation {
                 }
             }
             GamePhase::Playing => {
-                if input.just_pressed(Key::M)
-                    || input.just_pressed(Key::Tab)
-                    || gp.pressed(GamepadButton::View)
-                    || gp.pressed(GamepadButton::DpadUp)
-                {
+                if self.controls.action_pressed(GameAction::MapToggle, input) {
                     self.map_expanded = !self.map_expanded;
                 }
                 if self.mp.is_online_match() && input.just_pressed(Key::B) {
@@ -1491,6 +1852,7 @@ impl Simulation {
                     AudioCue::push_ui_pitched(&mut sounds, SoundEvent::CaptureTick, 1.24);
                 }
                 let prev_proj_len = self.world.projectiles.len();
+                let invert_y = self.invert_flight_pitch || self.controls.invert_y;
                 if let Some(ship_id) = self.world.player().in_ship_id {
                     self.ads_factor = lerp(self.ads_factor, 0.0, clamp(dt * 12.0, 0.0, 1.0));
                     self.recon_overcharge_timer = (self.recon_overcharge_timer - dt).max(0.0);
@@ -1499,9 +1861,10 @@ impl Simulation {
                         mouse_delta: self.smooth_mouse_delta,
                         kb_axis,
                         look_sensitivity: self.look_sensitivity,
-                        invert_pitch: self.invert_flight_pitch,
+                        invert_pitch: invert_y,
                         has_precise_scroll: input.has_precise_scroll,
                         engineer_pilot: self.selected_class == InfantryClass::Engineer,
+                        controls: self.controls,
                     };
                     let mut ship_haptic = None;
                     self.interact_prompt = step_player_starfighter(
@@ -1528,9 +1891,10 @@ impl Simulation {
                         mouse_delta: self.smooth_mouse_delta,
                         kb_axis,
                         look_sensitivity: self.look_sensitivity,
-                        invert_pitch: false,
+                        invert_pitch: invert_y,
                         has_precise_scroll: input.has_precise_scroll,
                         engineer_pilot: self.selected_class == InfantryClass::Engineer,
+                        controls: self.controls,
                     };
                     let mut tank_haptic = None;
                     step_player_hover_tank(
@@ -1835,7 +2199,7 @@ impl Simulation {
         } else {
             None
         };
-        if input.interact_pressed() {
+        if self.controls.action_pressed(GameAction::Interact, input) {
             if pick_tank
                 && let Some(cand) = tank_cand
                 && try_board_hover_tank(&mut self.world, cand, sounds)
@@ -1898,7 +2262,8 @@ impl Simulation {
         }
 
         // Subtle direct-aim crosshair friction on foot (zero rotational nose-pull, PRD 032)
-        let gp_look = input.gamepad.look_stick;
+        let gp_move = self.controls.move_stick(input);
+        let gp_look = self.controls.look_stick(input);
         let friction = {
             let p = self.world.player();
             evaluate_infantry_friction(&self.world, p.eye_pos(), p.aim_dir(), p.faction)
@@ -1927,20 +2292,25 @@ impl Simulation {
         };
         let sens = self.look_sensitivity * ads_scale;
         let gp_sens = self.look_sensitivity * gp_ads_scale;
-        let gp_pitch_sign = if self.invert_flight_pitch { -1.0 } else { 1.0 };
+        let pitch_sign = if self.invert_flight_pitch || self.controls.invert_y {
+            -1.0
+        } else {
+            1.0
+        };
         let yaw_delta = -mdx * 0.0026 * sens * friction
             - kb_axis.x * 2.0 * sens * dt
             - gp_look.x * 2.45 * gp_sens * friction * dt;
-        let pitch_delta = -mdy * 0.0026 * sens * friction
+        let pitch_delta = (-mdy * 0.0026 * sens * friction
             + kb_axis.y * 1.6 * sens * dt
-            + gp_look.y * 1.85 * gp_sens * friction * gp_pitch_sign * dt;
+            + gp_look.y * 1.85 * gp_sens * friction * dt)
+            * pitch_sign;
 
         let kb_fwd = (if input.is_down(Key::W) { 1.0 } else { 0.0 })
             - (if input.is_down(Key::S) { 1.0 } else { 0.0 });
         let kb_right = (if input.is_down(Key::D) { 1.0 } else { 0.0 })
             - (if input.is_down(Key::A) { 1.0 } else { 0.0 });
-        let fwd_in = clamp(kb_fwd + input.gamepad.move_stick.y, -1.0, 1.0);
-        let right_in = clamp(kb_right + input.gamepad.move_stick.x, -1.0, 1.0);
+        let fwd_in = clamp(kb_fwd + gp_move.y, -1.0, 1.0);
+        let right_in = clamp(kb_right + gp_move.x, -1.0, 1.0);
 
         let mut fire_primary = false;
         let mut fire_charge = 0.0f32;
@@ -1953,31 +2323,27 @@ impl Simulation {
         let is_sprinting_now;
         let is_dodging_now;
         let is_aiming_now;
-        let wants_aim = input.secondary_aim_down();
-        let wants_fire = input.primary_fire_down();
-        let pressed_fire = input.primary_fire_pressed();
-        let jump_pressed =
-            input.just_pressed(Key::Space) || input.gamepad.pressed(GamepadButton::A);
-        let jump_down = input.is_down(Key::Space) || input.gamepad.down(GamepadButton::A);
-        let dodge_pressed = input.just_pressed(Key::C)
-            || input.gamepad.pressed(GamepadButton::Lb)
-            || input.gamepad.pressed(GamepadButton::B);
-        let secondary_pressed = input.just_pressed(Key::Q)
-            || input.just_pressed(Key::G)
-            || input.gamepad.pressed(GamepadButton::Rb);
+        let wants_aim = self.controls.action_down(GameAction::ZoomAds, input);
+        let wants_fire = self.controls.action_down(GameAction::Fire, input);
+        let pressed_fire = self.controls.action_pressed(GameAction::Fire, input);
+        let jump_pressed = self.controls.action_pressed(GameAction::JumpJet, input);
+        let jump_down = self.controls.action_down(GameAction::JumpJet, input);
+        let dodge_pressed = self.controls.action_pressed(GameAction::DodgeRoll, input);
+        let secondary_pressed = self.controls.action_pressed(GameAction::Secondary, input);
 
-        if input.gamepad.pressed(GamepadButton::L3) {
+        if self.controls.gamepad_pressed(GameAction::Sprint, input) {
             self.gamepad_sprint_latched = !self.gamepad_sprint_latched;
         }
         if fwd_in <= 0.1 || wants_aim || self.stamina <= 0.02 {
             self.gamepad_sprint_latched = false;
         }
-        let wants_sprint = input.is_down(Key::Shift)
-            || input.gamepad.down(GamepadButton::L3)
-            || self.gamepad_sprint_latched;
+        let wants_sprint =
+            self.controls.action_down(GameAction::Sprint, input) || self.gamepad_sprint_latched;
 
-        // Live Primary A/B weapon swap via [R] at friendly Command Post / Cruiser Hangar when cool
-        if input.just_pressed(Key::R) && self.player_can_switch_class() {
+        // Live Primary A/B weapon swap via mapped SwapWeapon ([R] / [Y]) at friendly CP / Hangar when cool
+        if self.controls.action_pressed(GameAction::SwapWeapon, input)
+            && self.player_can_switch_class()
+        {
             let can_swap = {
                 let p = self.world.player();
                 !p.overheated && p.weapon_heat <= 0.25
@@ -2389,7 +2755,7 @@ impl Simulation {
                 aim_dir,
                 fac,
                 LockMode::Infantry { cruiser_idx },
-                input.target_lock_pressed(),
+                self.controls.action_pressed(GameAction::TargetLock, input),
                 &mut self.ground_lock,
                 sounds,
             ) {
@@ -4478,11 +4844,29 @@ impl Simulation {
         hud.hovered_spawn_id = None;
         hud.hovered_menu_btn = if matches!(
             self.game_phase,
-            GamePhase::Paused | GamePhase::Respawn | GamePhase::Victory | GamePhase::Defeat
+            GamePhase::Title
+                | GamePhase::Paused
+                | GamePhase::Respawn
+                | GamePhase::Victory
+                | GamePhase::Defeat
         ) {
             self.hovered_menu_btn
         } else {
             None
+        };
+        hud.controls = self.controls;
+        hud.controls.set_look_sensitivity(self.look_sensitivity);
+        hud.controls.invert_y = self.invert_flight_pitch || self.controls.invert_y;
+        hud.controls_open =
+            self.controls_open && matches!(self.game_phase, GamePhase::Title | GamePhase::Paused);
+        hud.controls_tab = self.controls_tab;
+        hud.controls_selected_row = self.controls_selected_row;
+        hud.controls_listening = self.controls_listening.map(|a| a as u8);
+        hud.controls_hovered = self.controls_hovered;
+        hud.controls_notice = if self.controls_notice_timer > 0.0 {
+            self.controls_notice
+        } else {
+            ""
         };
         hud.orbital_spawn_available = false;
         hud.respawn_cp_count = self.world.command_posts.len().min(MAX_CPS);
@@ -15826,18 +16210,21 @@ mod tests {
             "Holding [A] airborne must engage jetpack"
         );
 
-        // Camera toggle (R3 / D-Pad Down), Expanded Map (View / D-Pad Up), Class cycle (D-Pad Right)
+        // Camera toggle (D-Pad Down), Expanded Map (View / D-Pad Up), Class cycle (D-Pad Right)
         step_gp(&mut sim, &mut input, idle_gp);
         let fp0 = sim.first_person;
         step_gp(
             &mut sim,
             &mut input,
             GamepadSnapshot {
-                r3: true,
+                dpad_down: true,
                 ..idle_gp
             },
         );
-        assert_ne!(sim.first_person, fp0, "[R3] must toggle 1P/3P camera");
+        assert_ne!(
+            sim.first_person, fp0,
+            "[D-Pad Down] must toggle 1P/3P camera"
+        );
         step_gp(&mut sim, &mut input, idle_gp);
         step_gp(
             &mut sim,
@@ -21409,5 +21796,187 @@ mod tests {
         let tank_snap = sim.build_snapshot(&tel, 16.0 / 9.0);
         assert!(tank_snap.camera_fov_deg > 50.0);
         assert_eq!(tank_snap.hud.scope_range_m, 0.0);
+    }
+
+    #[test]
+    fn controls_overlay_live_remapping_conflict_swap_tuning_and_gameplay_dispatch() {
+        use crate::controls::{ControlBindings, GameAction, KeyOrMouse};
+        use crate::platform::gamepad::GamepadSnapshot;
+
+        let dt = 1.0 / 60.0;
+        let mut sim = Simulation::new(42);
+        let mut inp = InputState::default();
+        assert_eq!(sim.game_phase, GamePhase::Title);
+        assert!(!sim.controls_open);
+
+        // 1. Open Controls from Title screen via [K], switch to Controller tab [1], rebind Fire -> RB (conflict swaps Secondary -> RT)
+        inp.set_key(Key::K, true);
+        sim.step(dt, &inp);
+        inp.begin_frame();
+        inp.set_key(Key::K, false);
+        assert!(sim.controls_open, "[K] on Title must open Controls overlay");
+        assert_eq!(sim.game_phase, GamePhase::Title);
+
+        inp.set_key(Key::Num1, true);
+        sim.step(dt, &inp);
+        inp.begin_frame();
+        inp.set_key(Key::Num1, false);
+        assert_eq!(sim.controls_tab, 0);
+
+        // Enter listen mode on row 0 (Fire) via Enter -> must NOT self-bind on same tick
+        inp.set_key(Key::Enter, true);
+        sim.step(dt, &inp);
+        inp.begin_frame();
+        inp.set_key(Key::Enter, false);
+        assert_eq!(sim.controls_listening, Some(GameAction::Fire));
+
+        // Press RB on controller -> binds Fire=RB and auto-swaps Secondary=RT!
+        let idle_gp = GamepadSnapshot {
+            connected: true,
+            ..GamepadSnapshot::default()
+        };
+        inp.apply_gamepad_snapshot(&GamepadSnapshot {
+            rb: true,
+            ..idle_gp
+        });
+        sim.step(dt, &inp);
+        inp.begin_frame();
+        inp.apply_gamepad_snapshot(&idle_gp);
+        assert_eq!(sim.controls_listening, None);
+        assert_eq!(
+            sim.controls.gamepad_binding(GameAction::Fire),
+            GamepadButton::Rb
+        );
+        assert_eq!(
+            sim.controls.gamepad_binding(GameAction::Secondary),
+            GamepadButton::Rt
+        );
+        assert!(
+            sim.take_controls_dirty(),
+            "rebinding must mark controls dirty"
+        );
+
+        // 2. Switch to KBM tab [2], click row 0 (Fire), cancel via Escape, then rebind Fire -> Key::H
+        inp.set_key(Key::Num2, true);
+        sim.step(dt, &inp);
+        inp.begin_frame();
+        inp.set_key(Key::Num2, false);
+        assert_eq!(sim.controls_tab, 1);
+
+        let cl = menu_layout::ControlsLayout::from_screen(1280.0, 720.0);
+        inp.mouse_pos = cl.action_rows[0].center() * cl.scale;
+        inp.set_mouse_left(true);
+        sim.step(dt, &inp);
+        inp.begin_frame();
+        inp.set_mouse_left(false);
+        assert_eq!(sim.controls_listening, Some(GameAction::Fire));
+
+        // Escape cancels listen mode cleanly without closing the overlay
+        inp.set_key(Key::Escape, true);
+        sim.step(dt, &inp);
+        inp.begin_frame();
+        inp.set_key(Key::Escape, false);
+        assert!(sim.controls_open);
+        assert_eq!(sim.controls_listening, None);
+        assert_eq!(
+            sim.controls.kbm_binding(GameAction::Fire),
+            KeyOrMouse::MouseLeft
+        );
+
+        // Re-enter listen on Fire and bind Key::H
+        inp.set_key(Key::Enter, true);
+        sim.step(dt, &inp);
+        inp.begin_frame();
+        inp.set_key(Key::Enter, false);
+        inp.set_key(Key::H, true);
+        sim.step(dt, &inp);
+        inp.begin_frame();
+        inp.set_key(Key::H, false);
+        assert_eq!(
+            sim.controls.kbm_binding(GameAction::Fire),
+            KeyOrMouse::Key(Key::H)
+        );
+
+        // 3. Switch to Tuning tab [3], click Sensitivity +, Deadzone +, Invert Y toggle
+        inp.set_key(Key::Num3, true);
+        sim.step(dt, &inp);
+        inp.begin_frame();
+        inp.set_key(Key::Num3, false);
+        assert_eq!(sim.controls_tab, 2);
+
+        for target in [cl.sens_plus, cl.deadzone_plus, cl.invert_toggle] {
+            inp.mouse_pos = target.center() * cl.scale;
+            inp.set_mouse_left(true);
+            sim.step(dt, &inp);
+            inp.begin_frame();
+            inp.set_mouse_left(false);
+        }
+        assert!((sim.controls.look_sensitivity - 1.10).abs() < 1e-4);
+        assert!((sim.look_sensitivity - 1.10).abs() < 1e-4);
+        assert!((sim.controls.deadzone - 0.16).abs() < 1e-4);
+        assert!(sim.controls.invert_y && sim.invert_flight_pitch);
+
+        // 4. Close via Escape -> returns to Title; deploy into Playing -> verify remapped Fire (Key::H & RB) fires!
+        inp.set_key(Key::Escape, true);
+        sim.step(dt, &inp);
+        inp.begin_frame();
+        inp.set_key(Key::Escape, false);
+        assert!(!sim.controls_open);
+        assert_eq!(sim.game_phase, GamePhase::Title);
+
+        sim.game_phase = GamePhase::Playing;
+        sim.world.player_mut().fire_cooldown = 0.0;
+        let p0 = sim.world.projectiles.len();
+        inp.set_key(Key::H, true);
+        sim.step(dt, &inp);
+        inp.begin_frame();
+        inp.set_key(Key::H, false);
+        assert!(
+            sim.world.projectiles.len() > p0,
+            "remapped Fire key [H] must fire primary weapon in Playing"
+        );
+
+        // Remapped controller Fire = RB fires, while RT now triggers Secondary instead of primary fire!
+        sim.world.player_mut().fire_cooldown = 0.0;
+        let p1 = sim.world.projectiles.len();
+        let ammo0 = sim.world.player().ammo;
+        inp.apply_gamepad_snapshot(&GamepadSnapshot {
+            rb: true,
+            ..idle_gp
+        });
+        sim.step(dt, &inp);
+        inp.begin_frame();
+        assert!(
+            sim.world.projectiles.len() > p1,
+            "remapped controller [RB] must fire primary weapon"
+        );
+        assert_eq!(sim.world.player().ammo, ammo0);
+
+        // Pull RT -> triggers swapped Secondary ability!
+        inp.apply_gamepad_snapshot(&GamepadSnapshot { rt: 0.9, ..idle_gp });
+        sim.step(dt, &inp);
+        inp.begin_frame();
+        inp.apply_gamepad_snapshot(&idle_gp);
+        assert_eq!(
+            sim.world.player().ammo,
+            ammo0 - 1,
+            "swapped controller [RT] must fire secondary ability"
+        );
+
+        // 5. Open Controls from Pause Menu via [K] and verify [R] Reset Defaults restores canonical bindings
+        sim.game_phase = GamePhase::Paused;
+        inp.set_key(Key::K, true);
+        sim.step(dt, &inp);
+        inp.begin_frame();
+        inp.set_key(Key::K, false);
+        assert!(sim.controls_open, "[K] in Pause must open Controls overlay");
+
+        inp.set_key(Key::R, true);
+        sim.step(dt, &inp);
+        inp.begin_frame();
+        inp.set_key(Key::R, false);
+        assert_eq!(sim.controls, ControlBindings::defaults());
+        assert!(!sim.invert_flight_pitch);
+        assert!((sim.look_sensitivity - 1.0).abs() < 1e-4);
     }
 }
