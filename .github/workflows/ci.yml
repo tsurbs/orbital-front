@@ -85,3 +85,10 @@ jobs:
           SIZE=$(stat -f%z "$WASM")
           GZIP_SIZE=$(gzip -c "$WASM" | wc -c | tr -d ' ')
           echo "WASM cdylib: $WASM ($SIZE bytes / $((SIZE / 1024)) KiB; gzipped: $GZIP_SIZE bytes / $((GZIP_SIZE / 1024)) KiB)"
+
+      - name: Verify static web JS syntax and bundle
+        run: |
+          if command -v node >/dev/null 2>&1; then
+            node --check web/app.js web/webgl2.js web/audio-worklet.js
+          fi
+          ./scripts/build_web.sh
