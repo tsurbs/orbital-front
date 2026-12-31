@@ -11,8 +11,8 @@ pub const AIM_CURVE_EXPONENT: f32 = 2.15;
 pub const AIM_BOOST_START: f32 = 0.92;
 pub const AIM_BOOST_GAIN: f32 = 0.35;
 pub const ADS_SENSITIVITY_SCALE: f32 = 0.55;
-pub const TRIGGER_PRESS_THRESHOLD: f32 = 0.25;
-pub const TRIGGER_RELEASE_THRESHOLD: f32 = 0.15;
+pub const TRIGGER_PRESS_THRESHOLD: f32 = 0.18;
+pub const TRIGGER_RELEASE_THRESHOLD: f32 = 0.10;
 const STICK_NAV_PRESS: f32 = 0.55;
 const STICK_NAV_RELEASE: f32 = 0.25;
 
@@ -121,7 +121,7 @@ pub fn ads_sensitivity_scale(ads_factor: f32) -> f32 {
     lerp(1.0, ADS_SENSITIVITY_SCALE, clamp(ads_factor, 0.0, 1.0))
 }
 
-/// Evaluates trigger digital-action hysteresis (`press > 0.25`, `release < 0.15`).
+/// Evaluates trigger digital-action hysteresis (`press > 0.18`, `release < 0.10`).
 #[inline]
 pub fn update_trigger_hysteresis(value: f32, was_held: bool) -> bool {
     if !value.is_finite() {
@@ -296,6 +296,18 @@ mod macos_gc {
                 let (lx, ly) = read_stick(&eg.leftThumbstick());
                 let (rx, ry) = read_stick(&eg.rightThumbstick());
                 let dpad = eg.dpad();
+                let lt_btn = eg.leftTrigger();
+                let rt_btn = eg.rightTrigger();
+                let lt = if is_pressed(&lt_btn) {
+                    lt_btn.value().max(1.0)
+                } else {
+                    lt_btn.value()
+                };
+                let rt = if is_pressed(&rt_btn) {
+                    rt_btn.value().max(1.0)
+                } else {
+                    rt_btn.value()
+                };
 
                 GamepadSnapshot {
                     connected: true,
@@ -303,8 +315,8 @@ mod macos_gc {
                     ly,
                     rx,
                     ry,
-                    lt: eg.leftTrigger().value(),
-                    rt: eg.rightTrigger().value(),
+                    lt,
+                    rt,
                     a: is_pressed(&eg.buttonA()),
                     b: is_pressed(&eg.buttonB()),
                     x: is_pressed(&eg.buttonX()),
@@ -444,10 +456,10 @@ mod tests {
 
     #[test]
     fn trigger_hysteresis_prevents_chatter_and_hot_plug_zeroes_state() {
-        assert!(!update_trigger_hysteresis(0.20, false));
-        assert!(update_trigger_hysteresis(0.30, false));
-        assert!(update_trigger_hysteresis(0.18, true));
-        assert!(!update_trigger_hysteresis(0.10, true));
+        assert!(!update_trigger_hysteresis(0.15, false));
+        assert!(update_trigger_hysteresis(0.20, false));
+        assert!(update_trigger_hysteresis(0.12, true));
+        assert!(!update_trigger_hysteresis(0.08, true));
         assert!(!update_trigger_hysteresis(f32::NAN, true));
 
         let mut gs = GamepadState::default();
@@ -457,7 +469,7 @@ mod tests {
             ly: -0.6,
             rx: 0.7,
             ry: 0.4,
-            lt: 0.30,
+            lt: 0.25,
             rt: 0.85,
             a: true,
             rb: true,
@@ -474,7 +486,7 @@ mod tests {
         // Holding across a second poll before clear_edges keeps pressed latch intact (120Hz safety)
         gs.update(&GamepadSnapshot {
             connected: true,
-            lt: 0.18,
+            lt: 0.12,
             rt: 0.85,
             a: true,
             ..GamepadSnapshot::default()
@@ -496,6 +508,70 @@ mod tests {
         assert!(!gs.down(GamepadButton::A));
         assert!(!gs.down(GamepadButton::Rt));
         assert!(!gs.down(GamepadButton::Lt));
+    }
+
+    #[test]
+    fn dpad_never_activates_primary_fire_while_right_trigger_does() {
+        let mut input = InputState::default();
+
+        for dpad_snap in [
+            GamepadSnapshot {
+                connected: true,
+                dpad_up: true,
+                ..GamepadSnapshot::default()
+            },
+            GamepadSnapshot {
+                connected: true,
+                dpad_down: true,
+                ..GamepadSnapshot::default()
+            },
+            GamepadSnapshot {
+                connected: true,
+                dpad_left: true,
+                ..GamepadSnapshot::default()
+            },
+            GamepadSnapshot {
+                connected: true,
+                dpad_right: true,
+                ..GamepadSnapshot::default()
+            },
+            GamepadSnapshot {
+                connected: true,
+                dpad_up: true,
+                dpad_down: true,
+                dpad_left: true,
+                dpad_right: true,
+                ..GamepadSnapshot::default()
+            },
+        ] {
+            input.apply_gamepad_snapshot(&dpad_snap);
+            assert!(
+                !input.gamepad.down(GamepadButton::Rt),
+                "D-pad must never activate GamepadButton::Rt"
+            );
+            assert!(
+                !input.primary_fire_down(),
+                "D-pad must never activate primary_fire_down()"
+            );
+        }
+
+        input.apply_gamepad_snapshot(&GamepadSnapshot {
+            connected: true,
+            rt: 0.20,
+            ..GamepadSnapshot::default()
+        });
+        assert!(input.gamepad.down(GamepadButton::Rt));
+        assert!(input.primary_fire_down());
+        assert!(input.primary_fire_pressed());
+
+        input.begin_frame();
+        input.apply_gamepad_snapshot(&GamepadSnapshot {
+            connected: true,
+            rt: 0.05,
+            ..GamepadSnapshot::default()
+        });
+        assert!(!input.gamepad.down(GamepadButton::Rt));
+        assert!(!input.primary_fire_down());
     }
 
     #[cfg(target_os = "macos")]

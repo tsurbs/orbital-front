@@ -127,6 +127,16 @@ const state = {
   lockSettleEvents: 0,
   pendingEscRelease: false,
   gamepadWasConnected: false,
+  gamepadBaselines: new Map(),
+  lastGamepad: {
+    connected: false,
+    id: '',
+    mapping: '',
+    profile: 'none',
+    lt: 0,
+    rt: 0,
+    mask: 0,
+  },
   lastError: null,
 };
 
@@ -810,6 +820,12 @@ function attachInputListeners() {
     }
   });
 
+  window.addEventListener('gamepaddisconnected', (ev) => {
+    if (ev && ev.gamepad) {
+      state.gamepadBaselines.delete(`${ev.gamepad.index}:${ev.gamepad.id || ''}`);
+    }
+  });
+
   if (typeof ResizeObserver === 'function') {
     const ro = new ResizeObserver(() => syncCanvasSize());
     ro.observe(canvas);
@@ -817,20 +833,447 @@ function attachInputListeners() {
   window.addEventListener('resize', () => syncCanvasSize());
 }
 
-function pollGamepad() {
-  if (!navigator.getGamepads || !state.exports) return;
-  const pads = navigator.getGamepads();
-  let gp = null;
-  if (pads) {
-    for (let i = 0; i < pads.length; ++i) {
-      if (pads[i] && pads[i].connected) {
-        gp = pads[i];
-        if (gp.mapping === 'standard') break;
+// ============================================================================
+// Multi-Profile Web Gamepad Mapper (Standard + Raw HID macOS/USB/BT)
+// ============================================================================
+function clampRange(v, lo, hi) {
+  if (!Number.isFinite(v)) return 0;
+  return v < lo ? lo : (v > hi ? hi : v);
+}
+
+function sanitizeGamepadAxis(v) {
+  return clampRange(v, -1, 1);
+}
+
+function readButtonPressed(btn) {
+  return Boolean(btn && (btn.pressed || (Number.isFinite(btn.value) && btn.value > 0.5)));
+}
+
+function readButtonTrigger(btn) {
+  if (!btn) return 0;
+  const val = Number.isFinite(btn.value) ? clampRange(btn.value, 0, 1) : 0;
+  return btn.pressed ? Math.max(val, 1) : val;
+}
+
+// Normalizes an analog trigger axis resting at -1.0 (pulled -> +1.0) into [0.0, 1.0].
+// Uses the captured resting baseline so uninitialized 0.0 axes never auto-fire at rest.
+function normNeg1To1(val, base) {
+  if (!Number.isFinite(val)) return 0;
+  const v = clampRange(val, -1, 1);
+  const b = Number.isFinite(base) ? clampRange(base, -1, 1) : -1;
+  if (b <= -0.5) {
+    return clampRange((v - b) / Math.max(1 - b, 0.001), 0, 1);
+  }
+  if (v <= -0.5) return 0;
+  const zeroFloor = Math.max(b, 0);
+  return clampRange((v - zeroFloor) / Math.max(1 - zeroFloor, 0.001), 0, 1);
+}
+
+// Decodes standard HID 8-way POV hat axis (axes[9] in [-1..+1], neutral > 1.05 or ~0.0).
+// Exact compass steps: 2*k/7 - 1 for k=0..7 (N, NE, E, SE, S, SW, W, NW).
+function decodePovHatAxis(val) {
+  if (!Number.isFinite(val) || val < -1.05 || val > 1.05 || Math.abs(val) < 0.04) {
+    return 0;
+  }
+  let bestIdx = -1;
+  let bestDist = 0.1;
+  for (let k = 0; k < 8; ++k) {
+    const target = (2 * k) / 7 - 1;
+    const dist = Math.abs(val - target);
+    if (dist < bestDist) {
+      bestDist = dist;
+      bestIdx = k;
+    }
+  }
+  let mask = 0;
+  if (bestIdx === 0 || bestIdx === 1 || bestIdx === 7) mask |= 1 << 8;  // DpadUp
+  if (bestIdx === 3 || bestIdx === 4 || bestIdx === 5) mask |= 1 << 9;  // DpadDown
+  if (bestIdx === 5 || bestIdx === 6 || bestIdx === 7) mask |= 1 << 10; // DpadLeft
+  if (bestIdx === 1 || bestIdx === 2 || bestIdx === 3) mask |= 1 << 11; // DpadRight
+  return mask;
+}
+
+function isDigitalHatVal(val) {
+  if (!Number.isFinite(val)) return false;
+  return Math.abs(val) < 0.05 || Math.abs(Math.abs(val) - 1) < 0.05;
+}
+
+function decodeDigitalHatAxes(axX, axY, baseX, baseY) {
+  const bx = Number.isFinite(baseX) ? baseX : 0;
+  const by = Number.isFinite(baseY) ? baseY : 0;
+  if (Math.abs(bx) >= 0.05 || Math.abs(by) >= 0.05) return null;
+  if (!isDigitalHatVal(axX) || !isDigitalHatVal(axY)) return null;
+  let mask = 0;
+  if (axY <= -0.5) mask |= 1 << 8;  // DpadUp
+  if (axY >= 0.5) mask |= 1 << 9;   // DpadDown
+  if (axX <= -0.5) mask |= 1 << 10; // DpadLeft
+  if (axX >= 0.5) mask |= 1 << 11;  // DpadRight
+  return mask;
+}
+
+function mapWebGamepad(gp, baselineAxes) {
+  const axes = gp && gp.axes ? gp.axes : [];
+  const btns = gp && gp.buttons ? gp.buttons : [];
+  const mapping = gp && gp.mapping ? String(gp.mapping) : '';
+  const id = gp && gp.id ? String(gp.id).toLowerCase() : '';
+  const hasBaseline = Array.isArray(baselineAxes) && baselineAxes.length > 0;
+  const baseAt = (idx) => {
+    if (hasBaseline && Number.isFinite(baselineAxes[idx])) return baselineAxes[idx];
+    return Number.isFinite(axes[idx]) ? axes[idx] : 0;
+  };
+  const pressed = (idx) => readButtonPressed(btns[idx]);
+
+  let profile = 'standard';
+  let lx = 0;
+  let ly = 0;
+  let rx = 0;
+  let ry = 0;
+  let lt = 0;
+  let rt = 0;
+  let mask = 0;
+  let triggerAxes = null;
+
+  const isXboxVendor =
+    id.includes('xbox') ||
+    id.includes('045e') ||
+    id.includes('xinput') ||
+    id.includes('8bitdo') ||
+    id.includes('microsoft');
+  const isSwitchVendor =
+    id.includes('057e') ||
+    id.includes('nintendo') ||
+    id.includes('pro controller');
+
+  if (mapping === 'standard') {
+    profile = 'standard';
+    lx = sanitizeGamepadAxis(axes[0]);
+    ly = -sanitizeGamepadAxis(axes[1]); // +1 = up, -1 = down
+    rx = sanitizeGamepadAxis(axes[2]);
+    ry = -sanitizeGamepadAxis(axes[3]); // +1 = up, -1 = down
+    lt = readButtonTrigger(btns[6]);
+    rt = readButtonTrigger(btns[7]);
+
+    // Safety fallback if standard-mapped device exposes analog triggers on axes[4]/axes[5]
+    // instead of (or with missing) buttons[6]/buttons[7].
+    const hasNegTriggerAxes =
+      axes.length >= 6 && baseAt(4) <= -0.85 && baseAt(5) <= -0.85;
+    if (btns.length < 8 || (lt === 0 && rt === 0 && hasNegTriggerAxes)) {
+      if (axes.length >= 6) {
+        lt = Math.max(lt, normNeg1To1(axes[4], hasBaseline ? baselineAxes[4] : -1));
+        rt = Math.max(rt, normNeg1To1(axes[5], hasBaseline ? baselineAxes[5] : -1));
+        if (hasNegTriggerAxes) {
+          triggerAxes = [4, 5];
+        }
+      }
+    }
+
+    if (pressed(0)) mask |= 1 << 0;  // A
+    if (pressed(1)) mask |= 1 << 1;  // B
+    if (pressed(2)) mask |= 1 << 2;  // X
+    if (pressed(3)) mask |= 1 << 3;  // Y
+    if (pressed(4)) mask |= 1 << 4;  // LB
+    if (pressed(5)) mask |= 1 << 5;  // RB
+    if (pressed(10)) mask |= 1 << 6; // L3
+    if (pressed(11)) mask |= 1 << 7; // R3
+    if (pressed(12)) mask |= 1 << 8; // DpadUp
+    if (pressed(13)) mask |= 1 << 9; // DpadDown
+    if (pressed(14)) mask |= 1 << 10; // DpadLeft
+    if (pressed(15)) mask |= 1 << 11; // DpadRight
+    if (pressed(9)) mask |= 1 << 12; // Menu / Start
+    if (pressed(8)) mask |= 1 << 13; // View / Back
+  } else if (
+    !isXboxVendor &&
+    !isSwitchVendor &&
+    axes.length >= 6 &&
+    btns.length >= 12 &&
+    (id.includes('054c') ||
+      id.includes('dualsense') ||
+      id.includes('dualshock') ||
+      id.includes('playstation') ||
+      id.includes('wireless controller'))
+  ) {
+    // Raw HID DualShock 4 / DualSense
+    profile = 'raw-playstation';
+    triggerAxes = [3, 4];
+    lx = sanitizeGamepadAxis(axes[0]);
+    ly = -sanitizeGamepadAxis(axes[1]);
+    rx = sanitizeGamepadAxis(axes[2]);
+    ry = -sanitizeGamepadAxis(axes[5] ?? axes[3]);
+    lt = Math.max(
+      normNeg1To1(axes[3], hasBaseline ? baselineAxes[3] : -1),
+      btns[6] && btns[6].pressed ? 1 : 0,
+    );
+    rt = Math.max(
+      normNeg1To1(axes[4], hasBaseline ? baselineAxes[4] : -1),
+      btns[7] && btns[7].pressed ? 1 : 0,
+    );
+
+    if (pressed(1)) mask |= 1 << 0;  // A (Cross)
+    if (pressed(2)) mask |= 1 << 1;  // B (Circle)
+    if (pressed(0)) mask |= 1 << 2;  // X (Square)
+    if (pressed(3)) mask |= 1 << 3;  // Y (Triangle)
+    if (pressed(4)) mask |= 1 << 4;  // LB (L1)
+    if (pressed(5)) mask |= 1 << 5;  // RB (R1)
+    if (pressed(10)) mask |= 1 << 6; // L3
+    if (pressed(11)) mask |= 1 << 7; // R3
+    if (pressed(9)) mask |= 1 << 12; // Menu (Options)
+    if (pressed(8)) mask |= 1 << 13; // View (Share/Create)
+
+    if (axes.length >= 10) {
+      mask |= decodePovHatAxis(axes[9]);
+    } else if (btns.length >= 18) {
+      if (pressed(14)) mask |= 1 << 8;  // DpadUp
+      if (pressed(15)) mask |= 1 << 9;  // DpadDown
+      if (pressed(16)) mask |= 1 << 10; // DpadLeft
+      if (pressed(17)) mask |= 1 << 11; // DpadRight
+    }
+  } else if (isSwitchVendor) {
+    // Raw HID Nintendo Switch Pro / Joy-Con (digital ZL/ZR triggers)
+    profile = 'raw-switch';
+    lx = sanitizeGamepadAxis(axes[0]);
+    ly = -sanitizeGamepadAxis(axes[1]);
+    rx = sanitizeGamepadAxis(axes[2]);
+    ry = -sanitizeGamepadAxis(axes[3]);
+    lt = readButtonTrigger(btns[6]);
+    rt = readButtonTrigger(btns[7]);
+
+    if (pressed(1)) mask |= 1 << 0;  // A
+    if (pressed(0)) mask |= 1 << 1;  // B
+    if (pressed(3)) mask |= 1 << 2;  // X
+    if (pressed(2)) mask |= 1 << 3;  // Y
+    if (pressed(4)) mask |= 1 << 4;  // LB
+    if (pressed(5)) mask |= 1 << 5;  // RB
+    if (pressed(10)) mask |= 1 << 6; // L3
+    if (pressed(11)) mask |= 1 << 7; // R3
+    if (pressed(9)) mask |= 1 << 12; // Menu (+)
+    if (pressed(8)) mask |= 1 << 13; // View (-)
+
+    if (axes.length >= 10) {
+      mask |= decodePovHatAxis(axes[9]);
+    } else if (btns.length >= 16) {
+      if (pressed(12)) mask |= 1 << 8;
+      if (pressed(13)) mask |= 1 << 9;
+      if (pressed(14)) mask |= 1 << 10;
+      if (pressed(15)) mask |= 1 << 11;
+    }
+  } else {
+    // Raw HID Xbox / XInput / 8BitDo / Generic
+    const isXpad25 = axes.length >= 6 && baseAt(2) <= -0.85 && baseAt(5) <= -0.85;
+    const isXbox45 =
+      !isXpad25 &&
+      axes.length >= 6 &&
+      (baseAt(4) <= -0.85 || baseAt(5) <= -0.85 || isXboxVendor);
+
+    if (isXpad25) {
+      profile = 'raw-xpad-2-5';
+      triggerAxes = [2, 5];
+      lx = sanitizeGamepadAxis(axes[0]);
+      ly = -sanitizeGamepadAxis(axes[1]);
+      lt = normNeg1To1(axes[2], hasBaseline ? baselineAxes[2] : -1);
+      rx = sanitizeGamepadAxis(axes[3]);
+      ry = -sanitizeGamepadAxis(axes[4]);
+      rt = normNeg1To1(axes[5], hasBaseline ? baselineAxes[5] : -1);
+    } else if (isXbox45) {
+      profile = 'raw-xbox-4-5';
+      triggerAxes = [4, 5];
+      lx = sanitizeGamepadAxis(axes[0]);
+      ly = -sanitizeGamepadAxis(axes[1]);
+      rx = sanitizeGamepadAxis(axes[2]);
+      ry = -sanitizeGamepadAxis(axes[3]);
+      lt = normNeg1To1(axes[4], hasBaseline ? baselineAxes[4] : -1);
+      rt = normNeg1To1(axes[5], hasBaseline ? baselineAxes[5] : -1);
+    } else {
+      profile = 'raw-generic';
+      lx = sanitizeGamepadAxis(axes[0]);
+      ly = -sanitizeGamepadAxis(axes[1]);
+      rx = sanitizeGamepadAxis(axes[2]);
+      ry = -sanitizeGamepadAxis(axes[3]);
+      lt = readButtonTrigger(btns[6]);
+      rt = readButtonTrigger(btns[7]);
+    }
+
+    if (pressed(0)) mask |= 1 << 0; // A
+    if (pressed(1)) mask |= 1 << 1; // B
+    if (pressed(2)) mask |= 1 << 2; // X
+    if (pressed(3)) mask |= 1 << 3; // Y
+    if (pressed(4)) mask |= 1 << 4; // LB
+    if (pressed(5)) mask |= 1 << 5; // RB
+
+    // Never map btns[6]/btns[7] to lt/rt when trigger axes are detected.
+    if (isXpad25) {
+      if (pressed(6)) mask |= 1 << 13; // View / Back
+      if (pressed(7)) mask |= 1 << 12; // Menu / Start
+      if (btns.length >= 11) {
+        if (pressed(9)) mask |= 1 << 6;  // L3
+        if (pressed(10)) mask |= 1 << 7; // R3
+      } else {
+        if (pressed(8)) mask |= 1 << 6;
+        if (pressed(9)) mask |= 1 << 7;
+      }
+    } else if (isXbox45 && btns.length <= 11) {
+      if (pressed(6)) mask |= 1 << 13; // View / Back
+      if (pressed(7)) mask |= 1 << 12; // Menu / Start
+      if (btns.length === 11) {
+        if (pressed(9)) mask |= 1 << 6;
+        if (pressed(10)) mask |= 1 << 7;
+      } else {
+        if (pressed(8)) mask |= 1 << 6;
+        if (pressed(9)) mask |= 1 << 7;
+      }
+    } else {
+      if (pressed(10)) mask |= 1 << 6; // L3
+      if (pressed(11)) mask |= 1 << 7; // R3
+      if (pressed(9)) mask |= 1 << 12; // Menu / Start
+      if (pressed(8)) mask |= 1 << 13; // View / Back
+    }
+
+    // D-pad decoding: POV hat axis (axes[9]), digital hat axes (axes[6]/axes[7] when length === 8),
+    // single-axis POV hat (axes[6] when length === 7 and resting > 1.05), or button fallbacks.
+    let hatHandled = false;
+    if (axes.length >= 10) {
+      mask |= decodePovHatAxis(axes[9]);
+      hatHandled = true;
+    } else if (axes.length === 8) {
+      const digitalMask = decodeDigitalHatAxes(
+        axes[6],
+        axes[7],
+        hasBaseline ? baselineAxes[6] : 0,
+        hasBaseline ? baselineAxes[7] : 0,
+      );
+      if (digitalMask !== null) {
+        mask |= digitalMask;
+        hatHandled = true;
+      }
+    } else if (
+      axes.length === 7 &&
+      ((hasBaseline && Math.abs(baselineAxes[6]) > 1.05) || Math.abs(axes[6]) > 1.05)
+    ) {
+      mask |= decodePovHatAxis(axes[6]);
+      hatHandled = true;
+    }
+
+    if (!hatHandled) {
+      if (btns.length >= 16) {
+        if (pressed(12)) mask |= 1 << 8;  // DpadUp
+        if (pressed(13)) mask |= 1 << 9;  // DpadDown
+        if (pressed(14)) mask |= 1 << 10; // DpadLeft
+        if (pressed(15)) mask |= 1 << 11; // DpadRight
+      } else if (btns.length >= 15) {
+        if (pressed(11)) mask |= 1 << 8;  // DpadUp
+        if (pressed(12)) mask |= 1 << 9;  // DpadDown
+        if (pressed(13)) mask |= 1 << 10; // DpadLeft
+        if (pressed(14)) mask |= 1 << 11; // DpadRight
       }
     }
   }
 
+  return {
+    profile,
+    lx,
+    ly,
+    rx,
+    ry,
+    lt: clampRange(lt, 0, 1),
+    rt: clampRange(rt, 0, 1),
+    mask: mask >>> 0,
+    triggerAxes,
+  };
+}
+
+function getOrUpdateGamepadBaseline(gp) {
+  const key = `${gp.index}:${gp.id || ''}`;
+  const axes = gp.axes || [];
+  let baseline = state.gamepadBaselines.get(key);
+  if (!baseline || baseline.length !== axes.length) {
+    baseline = Array.from(axes, (v) => (Number.isFinite(v) ? v : 0));
+    state.gamepadBaselines.set(key, baseline);
+    return baseline;
+  }
+
+  // Upgrade all-zero initial snapshots once the first idle HID report settles resting -1.0 triggers.
+  const allNearZero = baseline.every((v) => Math.abs(v) < 0.05);
+  if (allNearZero && axes.length >= 6) {
+    const btns = gp.buttons || [];
+    let anyPressed = false;
+    for (let i = 0; i < btns.length; ++i) {
+      if (readButtonPressed(btns[i])) {
+        anyPressed = true;
+        break;
+      }
+    }
+    const leftStickCentered =
+      Math.abs(axes[0] || 0) < 0.15 && Math.abs(axes[1] || 0) < 0.15;
+    if (!anyPressed && leftStickCentered) {
+      const pair45 =
+        axes[4] <= -0.85 &&
+        axes[5] <= -0.85 &&
+        Math.abs(axes[2] || 0) < 0.15 &&
+        Math.abs(axes[3] || 0) < 0.15;
+      const pair25 =
+        axes[2] <= -0.85 &&
+        axes[5] <= -0.85 &&
+        Math.abs(axes[3] || 0) < 0.15 &&
+        Math.abs(axes[4] || 0) < 0.15;
+      const pair34 =
+        axes[3] <= -0.85 &&
+        axes[4] <= -0.85 &&
+        Math.abs(axes[2] || 0) < 0.15 &&
+        Math.abs(axes[5] || 0) < 0.15;
+      if (pair45 || pair25 || pair34) {
+        for (let i = 0; i < axes.length; ++i) {
+          baseline[i] = Number.isFinite(axes[i]) ? axes[i] : 0;
+        }
+      }
+    }
+  }
+  return baseline;
+}
+
+function selectActiveGamepad(pads) {
+  let gp = null;
+  const activeKeys = new Set();
+  if (pads) {
+    for (let i = 0; i < pads.length; ++i) {
+      const pad = pads[i];
+      if (pad && pad.connected) {
+        activeKeys.add(`${pad.index}:${pad.id || ''}`);
+        if (!gp) gp = pad;
+        if (pad.mapping === 'standard' && gp.mapping !== 'standard') {
+          gp = pad;
+        }
+      }
+    }
+  }
+  return { gp, activeKeys };
+}
+
+function pollGamepad() {
+  if (!state.exports) return;
+  const getGamepads =
+    typeof navigator.getGamepads === 'function'
+      ? () => navigator.getGamepads()
+      : (typeof navigator.webkitGetGamepads === 'function'
+          ? () => navigator.webkitGetGamepads()
+          : null);
+  if (!getGamepads) return;
+  const { gp, activeKeys } = selectActiveGamepad(getGamepads());
+
+  for (const key of state.gamepadBaselines.keys()) {
+    if (!activeKeys.has(key)) {
+      state.gamepadBaselines.delete(key);
+    }
+  }
+
   if (!gp) {
+    state.lastGamepad = {
+      connected: false,
+      id: '',
+      mapping: '',
+      profile: 'none',
+      lt: 0,
+      rt: 0,
+      mask: 0,
+    };
     if (state.gamepadWasConnected) {
       state.gamepadWasConnected = false;
       state.exports.of_gamepad(0, 0, 0, 0, 0, 0, 0, 0);
@@ -839,34 +1282,38 @@ function pollGamepad() {
   }
 
   state.gamepadWasConnected = true;
-  const axes = gp.axes || [];
-  const btns = gp.buttons || [];
-  const pressed = (idx) => Boolean(btns[idx] && (btns[idx].pressed || btns[idx].value > 0.5));
+  const baseline = getOrUpdateGamepadBaseline(gp);
+  const mapped = mapWebGamepad(gp, baseline);
 
-  const lx = axes[0] || 0;
-  const ly = -(axes[1] || 0); // +1 = up, -1 = down
-  const rx = axes[2] || 0;
-  const ry = -(axes[3] || 0); // +1 = up, -1 = down
-  const lt = btns[6] ? (btns[6].value || 0) : 0;
-  const rt = btns[7] ? (btns[7].value || 0) : 0;
+  // Learn resting -1.0 baseline on known trigger axes if they started uninitialized at 0.0.
+  if (mapped.triggerAxes && gp.axes) {
+    for (const idx of mapped.triggerAxes) {
+      if (baseline[idx] > -0.5 && Number.isFinite(gp.axes[idx]) && gp.axes[idx] <= -0.85) {
+        baseline[idx] = gp.axes[idx];
+      }
+    }
+  }
 
-  let mask = 0;
-  if (pressed(0)) mask |= 1 << 0;  // A
-  if (pressed(1)) mask |= 1 << 1;  // B
-  if (pressed(2)) mask |= 1 << 2;  // X
-  if (pressed(3)) mask |= 1 << 3;  // Y
-  if (pressed(4)) mask |= 1 << 4;  // LB
-  if (pressed(5)) mask |= 1 << 5;  // RB
-  if (pressed(10)) mask |= 1 << 6; // L3
-  if (pressed(11)) mask |= 1 << 7; // R3
-  if (pressed(12)) mask |= 1 << 8; // DpadUp
-  if (pressed(13)) mask |= 1 << 9; // DpadDown
-  if (pressed(14)) mask |= 1 << 10; // DpadLeft
-  if (pressed(15)) mask |= 1 << 11; // DpadRight
-  if (pressed(9)) mask |= 1 << 12; // Menu / Start
-  if (pressed(8)) mask |= 1 << 13; // View / Back
+  state.lastGamepad = {
+    connected: true,
+    id: gp.id || '',
+    mapping: gp.mapping || '',
+    profile: mapped.profile,
+    lt: mapped.lt,
+    rt: mapped.rt,
+    mask: mapped.mask,
+  };
 
-  state.exports.of_gamepad(1, lx, ly, rx, ry, lt, rt, mask >>> 0);
+  state.exports.of_gamepad(
+    1,
+    mapped.lx,
+    mapped.ly,
+    mapped.rx,
+    mapped.ry,
+    mapped.lt,
+    mapped.rt,
+    mapped.mask,
+  );
 }
 
 // ============================================================================
@@ -980,6 +1427,7 @@ window.__orbitalFront = {
       audioState: audio.ctx ? audio.ctx.state : 'uninitialized',
       audioMode: audio.mode,
       audioMuted: audio.muted,
+      gamepad: { ...state.lastGamepad },
       wasmMemoryBytes: state.memory ? state.memory.buffer.byteLength : 0,
       lastError: state.lastError,
     };
