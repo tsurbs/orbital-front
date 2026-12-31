@@ -1277,6 +1277,54 @@ pub enum ProjectileKind {
     },
 }
 
+/// 1-byte shooter origin tag carried on every `Projectile` for exact killer attribution (PRD 049).
+#[repr(u8)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ProjectileSource {
+    #[default]
+    Inferred = 0,
+    InfantryTrooper = 1,
+    InfantryHeavy = 2,
+    InfantryMarksman = 3,
+    InfantryEngineer = 4,
+    InfantryJet = 5,
+    InfantryInfiltrator = 6,
+    InfantryAegis = 7,
+    CruiserMarine = 8,
+    HoverTank = 9,
+    StarfighterInterceptor = 10,
+    StarfighterStriker = 11,
+    StarfighterBomber = 12,
+    CruiserTurretHeavy = 13,
+    CruiserTurretPointDef = 14,
+    CruiserBroadside = 15,
+    SelfPlayer = 16,
+}
+
+impl ProjectileSource {
+    #[inline]
+    pub const fn from_infantry_class(class: InfantryClass) -> Self {
+        match class {
+            InfantryClass::Trooper => Self::InfantryTrooper,
+            InfantryClass::Heavy => Self::InfantryHeavy,
+            InfantryClass::Marksman => Self::InfantryMarksman,
+            InfantryClass::Engineer => Self::InfantryEngineer,
+            InfantryClass::Jet => Self::InfantryJet,
+            InfantryClass::Infiltrator => Self::InfantryInfiltrator,
+            InfantryClass::Aegis => Self::InfantryAegis,
+        }
+    }
+
+    #[inline]
+    pub const fn from_fighter_class(class: FighterClass) -> Self {
+        match class {
+            FighterClass::Interceptor => Self::StarfighterInterceptor,
+            FighterClass::Striker => Self::StarfighterStriker,
+            FighterClass::Bomber => Self::StarfighterBomber,
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct Projectile {
     pub position: Vec3,
@@ -1285,6 +1333,7 @@ pub struct Projectile {
     pub faction: Faction,
     pub kind: ProjectileKind,
     pub owner_is_player: bool,
+    pub source: ProjectileSource,
     pub damage: f32,
     pub splash_radius: f32,
     pub ttl: f32,

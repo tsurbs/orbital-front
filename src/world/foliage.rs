@@ -2881,6 +2881,7 @@ mod tests {
             faction: Faction::Vanguard,
             kind: ProjectileKind::InfantryBlaster,
             owner_is_player: false,
+            source: crate::world::ProjectileSource::Inferred,
             damage: 35.0,
             splash_radius: 0.0,
             ttl: 1.0,
@@ -2901,6 +2902,7 @@ mod tests {
             faction: Faction::Vanguard,
             kind: ProjectileKind::Grenade,
             owner_is_player: false,
+            source: crate::world::ProjectileSource::Inferred,
             damage: 80.0,
             splash_radius: 7.0,
             ttl: 2.0,
@@ -2915,6 +2917,7 @@ mod tests {
         let (mut hm, mut km, mut df) = (0.0, 0.0, 0.0);
         let (mut kf, mut ds, mut sp, mut snd) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
         let mut pending_haptic = None;
+        let mut death_info = crate::types::DeathAttribution::default();
         let mut mstate = MatchState {
             vanguard_tickets: &mut vt,
             dominion_tickets: &mut dt_t,
@@ -2932,6 +2935,7 @@ mod tests {
             listener_right: Vec3::X,
             sounds: &mut snd,
             pending_haptic: &mut pending_haptic,
+            death_info: &mut death_info,
         };
         let mut grenade_banked = false;
         let mut bolt_blocked = false;

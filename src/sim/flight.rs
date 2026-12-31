@@ -4,10 +4,12 @@ use crate::math::{
 use crate::platform::HapticCue;
 use crate::platform::gamepad::GamepadButton;
 use crate::terrain_math::ORBIT_CEILING_Y;
-use crate::types::{AudioCue, Faction, InputState, Key, SoundEvent, SubsystemKind, TargetInfoHud};
+use crate::types::{
+    AudioCue, DeathAttribution, Faction, InputState, Key, SoundEvent, SubsystemKind, TargetInfoHud,
+};
 use crate::world::{
     BoardingCandidate, BoardingKind, LockTarget, PilotKind, Projectile, ProjectileKind,
-    Starfighter, World,
+    ProjectileSource, Starfighter, World,
 };
 
 /// Compact damped scalar interpolation (fits in 4 float regs, avoids inline clamp+lerp bloat).
@@ -204,6 +206,49 @@ pub fn disembark_starfighter(
     true
 }
 
+/// If the player's currently piloted Starfighter has been destroyed, returns it cleanly to its
+/// respawn pool and kills the player into Respawn (preserving existing killer attribution or
+/// defaulting to `FLIGHT HAZARD / TERRAIN IMPACT`). Returns `true` if handled.
+#[inline(never)]
+pub fn handle_destroyed_player_starfighter(
+    world: &mut World,
+    death_info: &mut DeathAttribution,
+) -> bool {
+    let Some(ship_id) = world.player().in_ship_id else {
+        return false;
+    };
+    let ship_idx = world.starfighters.iter().position(|s| s.id == ship_id);
+    let alive = ship_idx.is_some_and(|i| world.starfighters[i].alive);
+    if alive {
+        return false;
+    }
+    if let Some(i) = ship_idx {
+        let s = &mut world.starfighters[i];
+        s.pilot = if s.home_pad.is_some() || s.home_cruiser.is_some() || s.home_indoor_bay.is_some()
+        {
+            PilotKind::Parked
+        } else {
+            PilotKind::Ai
+        };
+    }
+    if !death_info.active {
+        *death_info = DeathAttribution::new(
+            "FLIGHT HAZARD",
+            "TERRAIN IMPACT",
+            Faction::Neutral,
+            false,
+            false,
+        );
+    }
+    let player = world.player_mut();
+    player.in_ship_id = None;
+    player.alive = false;
+    player.health = 0.0;
+    player.shield = 0.0;
+    player.respawn_timer = 3.5;
+    true
+}
+
 /// Steps continuous space-to-ground starfighter flight physics, weapons, and missile lock.
 #[allow(clippy::too_many_arguments)]
 #[inline(never)]
@@ -217,29 +262,15 @@ pub fn step_player_starfighter(
     reentry_sound_cooldown: &mut f32,
     fire_bloom: &mut f32,
     pending_haptic: &mut Option<HapticCue>,
+    death_info: &mut DeathAttribution,
 ) -> Option<String> {
+    if handle_destroyed_player_starfighter(world, death_info) {
+        return None;
+    }
     let Some(ship_idx) = world.starfighters.iter().position(|s| s.id == ship_id) else {
         world.player_mut().in_ship_id = None;
         return None;
     };
-
-    if !world.starfighters[ship_idx].alive {
-        // Ship destroyed while player piloting -> kill player cleanly & return ship to its respawn pool
-        let s = &mut world.starfighters[ship_idx];
-        s.pilot = if s.home_pad.is_some() || s.home_cruiser.is_some() || s.home_indoor_bay.is_some()
-        {
-            PilotKind::Parked
-        } else {
-            PilotKind::Ai
-        };
-        let player = world.player_mut();
-        player.in_ship_id = None;
-        player.alive = false;
-        player.health = 0.0;
-        player.shield = 0.0;
-        player.respawn_timer = 3.5;
-        return None;
-    }
 
     // Check disembark/landing availability
     let (can_land, hangar_opt, indoor_bay_opt, ground_y) = {
@@ -549,6 +580,7 @@ pub fn step_player_starfighter(
         ORBIT_CEILING_Y,
     );
 
+    let mut crash_pos: Option<Vec3> = None;
     {
         let ship = &mut world.starfighters[ship_idx];
         ship.position = mv.position;
@@ -561,7 +593,7 @@ pub fn step_player_starfighter(
             let dmg = crate::physics::starfighter_impact_damage(mv.max_impact_speed);
             if dmg > 0.0 && ship.scrape_cooldown <= 0.0 {
                 let prev_shield = ship.shield;
-                let (shield_hit, _) = ship.take_damage(dmg);
+                let (shield_hit, killed) = ship.take_damage(dmg);
                 ship.scrape_cooldown = 0.35;
                 if prev_shield > 0.0 && ship.shield <= 0.0 {
                     HapticCue::merge_pending(pending_haptic, HapticCue::ShieldBreak);
@@ -570,12 +602,15 @@ pub fn step_player_starfighter(
                 }
                 AudioCue::push_ui(
                     sounds,
-                    if shield_hit {
+                    if shield_hit && !killed {
                         SoundEvent::ShieldHit
                     } else {
                         SoundEvent::Explosion
                     },
                 );
+                if killed {
+                    crash_pos = Some(ship.position);
+                }
             }
         }
 
@@ -592,6 +627,20 @@ pub fn step_player_starfighter(
             AudioCue::push_ui(sounds, SoundEvent::ReentryWhoosh);
             *reentry_sound_cooldown = 1.6;
         }
+    }
+
+    if let Some(cpos) = crash_pos {
+        const CRASH_ORANGE: [f32; 4] = [1.0, 0.52, 0.14, 1.0];
+        world.spawn_explosion(cpos, 18.0, CRASH_ORANGE, 0.95);
+        *death_info = DeathAttribution::new(
+            "FLIGHT HAZARD",
+            "TERRAIN IMPACT",
+            Faction::Neutral,
+            false,
+            false,
+        );
+        handle_destroyed_player_starfighter(world, death_info);
+        return None;
     }
 
     // Keep player's position synced to piloted starfighter
@@ -747,6 +796,7 @@ fn spawn_ship_proj(
         faction,
         kind,
         owner_is_player: true,
+        source: ProjectileSource::SelfPlayer,
         damage,
         splash_radius,
         ttl,

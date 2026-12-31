@@ -18,16 +18,17 @@ use crate::platform::gamepad::{GamepadButton, ads_sensitivity_scale};
 use crate::terrain_math::{MAX_CORRIDORS, MAX_CPS, MapOverrides, MapSpec};
 use crate::types::{
     ActiveCaptureHud, AlertSeverity, AltitudeRegime, AudioCue, AwardTier, BlastDoorHud,
-    CapitalShipHud, CaptureShot, CombatAlert, CommandPostHud, DamageIndicator, EngineAudioState,
-    Faction, FloorplanRect, GamePhase, IffMarker, InfantryClass, InputState, Key, KillFeedEntry,
-    MeshId, MinimapBox, ORBITAL_SPAWN_ID, OffscreenMarker, OffscreenMarkerKind, PointLight,
-    RadarBlip, RadarBlipKind, RenderInstance, RespawnMapDot, SceneSnapshot, ScorePopup, SoundEvent,
-    SubsystemHud, TargetInfoHud, TelemetrySnapshot, WeaponVariant, menu_layout, respawn_layout,
+    CapitalShipHud, CaptureShot, CombatAlert, CommandPostHud, DamageIndicator, DeathAttribution,
+    EngineAudioState, Faction, FloorplanRect, GamePhase, IffMarker, InfantryClass, InputState, Key,
+    KillFeedEntry, MeshId, MinimapBox, ORBITAL_SPAWN_ID, OffscreenMarker, OffscreenMarkerKind,
+    PointLight, RadarBlip, RadarBlipKind, RenderInstance, RespawnMapDot, SceneSnapshot, ScorePopup,
+    SoundEvent, SubsystemHud, TargetInfoHud, TelemetrySnapshot, WeaponVariant, menu_layout,
+    respawn_layout,
 };
 use crate::world::{
     BlastDoorState, BoardingKind, EXTERIOR_TURRET_COUNT, ExteriorTurretKind, HoverTank, LockTarget,
     MAX_SECONDARY_AMMO, PLANET_CENTER, PLANET_RADIUS, PilotKind, Projectile, ProjectileKind,
-    Trooper, World, push_explosion,
+    ProjectileSource, Trooper, World, push_explosion,
 };
 
 use combat::{
@@ -39,8 +40,8 @@ use cruiser_ops::step_capital_ship_dynamics;
 use flight::{
     FlightControlParams, LockMode, TargetLockState, build_target_info,
     compute_locked_target_info_for, compute_target_screen_pips_for, damp, damp_vec3,
-    evaluate_infantry_friction, locked_target_pos, step_manual_target_lock,
-    step_player_starfighter, try_board_starfighter,
+    evaluate_infantry_friction, handle_destroyed_player_starfighter, locked_target_pos,
+    step_manual_target_lock, step_player_starfighter, try_board_starfighter,
 };
 use tank::{handle_destroyed_player_tank, step_player_hover_tank, try_board_hover_tank};
 
@@ -183,6 +184,7 @@ pub struct Simulation {
     match_end_sound_played: bool,
     suppress_lmb_until_release: bool,
     turret_rng: Rng,
+    pub death_info: DeathAttribution,
     pub mp: multiplayer::MultiplayerSession,
 }
 
@@ -258,6 +260,7 @@ impl Simulation {
             match_end_sound_played: false,
             suppress_lmb_until_release: false,
             turret_rng: Rng::from_seed(seed ^ 0x5455_5252_4554_5331),
+            death_info: DeathAttribution::default(),
             mp: multiplayer::MultiplayerSession::default(),
         }
     }
@@ -321,6 +324,7 @@ impl Simulation {
                 listener_right,
                 sounds,
                 pending_haptic: &mut mp_haptic,
+                death_info: &mut self.death_info,
             };
             self.mp.step_inbound(dt, &mut hooks);
         }
@@ -1110,9 +1114,10 @@ impl Simulation {
                     p.respawn_timer = (p.respawn_timer - dt).max(0.0);
                     p.respawn_timer
                 };
-                let layout = respawn_layout::RespawnLayout::from_screen(
+                let layout = respawn_layout::RespawnLayout::from_screen_for(
                     input.window_width as f32,
                     input.window_height as f32,
+                    self.death_info.active,
                 );
                 let cp_pos = self.compute_respawn_cp_map_pos();
                 let cp_count = self.world.command_posts.len().min(MAX_CPS);
@@ -1240,6 +1245,7 @@ impl Simulation {
                         &mut self.reentry_sound_cooldown,
                         &mut self.fire_bloom,
                         &mut ship_haptic,
+                        &mut self.death_info,
                     );
                     if let Some(cue) = ship_haptic {
                         self.push_haptic(cue);
@@ -1268,6 +1274,7 @@ impl Simulation {
                         &mut self.fire_bloom,
                         &mut self.cam_rig.recoil_pitch,
                         &mut tank_haptic,
+                        &mut self.death_info,
                     );
                     if let Some(cue) = tank_haptic {
                         self.push_haptic(cue);
@@ -1421,6 +1428,7 @@ impl Simulation {
                 listener_right,
                 sounds: &mut sounds,
                 pending_haptic: &mut match_haptic,
+                death_info: &mut self.death_info,
             };
             step_projectiles_and_explosions(dt, &mut self.world, &mut match_state);
             let c_alert = step_capital_ship_dynamics(
@@ -1453,10 +1461,17 @@ impl Simulation {
             self.control_alert_timer = ca.duration;
         }
 
-        // If enemy fire destroyed the player's Hover Tank this tick, enter Respawn immediately
-        if self.game_phase == GamePhase::Playing && handle_destroyed_player_tank(&mut self.world) {
+        // If enemy fire destroyed the player (on foot, in Hover Tank, or in Starfighter) this tick,
+        // enter Respawn immediately with exact killer attribution!
+        let player_died_this_tick = self.game_phase == GamePhase::Playing
+            && (handle_destroyed_player_tank(&mut self.world, &mut self.death_info)
+                || handle_destroyed_player_starfighter(&mut self.world, &mut self.death_info)
+                || !self.world.player().alive);
+        if player_died_this_tick {
             self.ground_lock.clear();
-            self.deduct_player_ticket();
+            if !online_match {
+                self.deduct_player_ticket();
+            }
             self.game_phase = GamePhase::Respawn;
             self.map_expanded = false;
             self.interact_prompt = None;
@@ -1939,6 +1954,7 @@ impl Simulation {
             self.push_haptic(HapticCue::WeaponOverheat);
         }
         let mut hard_landing = false;
+        let mut fall_dmg = 0.0f32;
         {
             let p = self.world.player_mut();
             p.position = mv.position;
@@ -1950,6 +1966,9 @@ impl Simulation {
                     p.landing_squash = p.landing_squash.max(landing_impact);
                     if pre_land_vy <= -11.0 {
                         hard_landing = true;
+                    }
+                    if pre_land_vy < -24.0 {
+                        fall_dmg = (-pre_land_vy - 24.0) * 6.0;
                     }
                 }
                 p.grounded = true;
@@ -1964,7 +1983,25 @@ impl Simulation {
             }
             update_trooper_legs_yaw(p, dt);
         }
-        if hard_landing {
+        if fall_dmg > 0.0 {
+            let prev_shield = self.world.player().shield;
+            let (shield_hit, killed) = self.world.player_mut().take_damage(fall_dmg);
+            let shield_broke = prev_shield > 0.0 && self.world.player().shield <= 0.0;
+            self.damage_flash = self.damage_flash.max(0.42);
+            if shield_hit {
+                AudioCue::push_ui(sounds, SoundEvent::ShieldHit);
+            }
+            if shield_broke {
+                self.push_haptic(HapticCue::ShieldBreak);
+            } else if fall_dmg >= 24.0 {
+                self.push_haptic(HapticCue::HeavyDamage);
+            }
+            if killed {
+                self.world.player_mut().respawn_timer = 3.5;
+                self.death_info =
+                    DeathAttribution::new("HAZARD", "FALL IMPACT", Faction::Neutral, false, false);
+            }
+        } else if hard_landing {
             self.push_haptic(HapticCue::HardLanding);
         }
 
@@ -2012,6 +2049,13 @@ impl Simulation {
                 }
                 if killed {
                     self.world.player_mut().respawn_timer = 3.5;
+                    self.death_info = DeathAttribution::new(
+                        "HAZARD",
+                        "LAVA POOL",
+                        Faction::Neutral,
+                        false,
+                        false,
+                    );
                 }
             }
         }
@@ -2664,6 +2708,7 @@ impl Simulation {
         self.damage_sources.clear();
         self.orbit_achieved_timer = 0.0;
         self.prev_altitude_regime = AltitudeRegime::from_altitude(spawn.y);
+        self.death_info.clear();
         self.game_phase = GamePhase::Playing;
         self.push_haptic(HapticCue::UiSelect);
         if self.mp.is_online_match() {
@@ -4080,6 +4125,7 @@ impl Simulation {
         hud.interact_prompt = self.interact_prompt.clone();
         hud.show_telemetry = self.show_telemetry;
         hud.haptics_enabled = self.haptics_enabled;
+        hud.death_info = self.death_info;
         hud.telemetry_snapshot = *telemetry;
         hud.camera_yaw_rad = fwd_xz.x.atan2(-fwd_xz.z);
         hud.fire_bloom = self.fire_bloom;
@@ -5298,6 +5344,7 @@ fn step_cruiser_marines(
                 faction,
                 kind,
                 owner_is_player: false,
+                source: ProjectileSource::CruiserMarine,
                 damage: dmg,
                 splash_radius: 0.0,
                 ttl: 1.2,
@@ -6182,6 +6229,7 @@ fn spawn_weapon_proj_splash(
         faction,
         kind: s.kind,
         owner_is_player: true,
+        source: ProjectileSource::SelfPlayer,
         damage: s.dmg * dmg_mul,
         splash_radius: s.splash * splash_mul,
         ttl: s.ttl,
@@ -7751,6 +7799,7 @@ mod tests {
                 faction: Faction::Vanguard,
                 kind: ProjectileKind::Missile,
                 owner_is_player: true,
+                source: ProjectileSource::Inferred,
                 damage: 140.0,
                 splash_radius: 10.0,
                 ttl: 1.0,
@@ -8115,6 +8164,7 @@ mod tests {
             faction: Faction::Dominion,
             kind: ProjectileKind::InfantryBlaster,
             owner_is_player: false,
+            source: ProjectileSource::Inferred,
             damage: 15.0,
             splash_radius: 0.0,
             ttl: 1.0,
@@ -8173,6 +8223,7 @@ mod tests {
             faction: Faction::Vanguard,
             kind: ProjectileKind::SniperBolt,
             owner_is_player: true,
+            source: ProjectileSource::Inferred,
             damage: 300.0,
             splash_radius: 0.0,
             ttl: 1.0,
@@ -8191,6 +8242,7 @@ mod tests {
             faction: Faction::Vanguard,
             kind: ProjectileKind::FighterLaser,
             owner_is_player: true,
+            source: ProjectileSource::Inferred,
             damage: 60.0,
             splash_radius: 0.0,
             ttl: 1.0,
@@ -8206,6 +8258,7 @@ mod tests {
             faction: Faction::Vanguard,
             kind: ProjectileKind::Missile,
             owner_is_player: true,
+            source: ProjectileSource::Inferred,
             damage: 680.0,
             splash_radius: 5.0,
             ttl: 1.0,
@@ -9649,6 +9702,7 @@ mod tests {
             faction: Faction::Vanguard,
             kind: ProjectileKind::SniperBolt,
             owner_is_player: true,
+            source: ProjectileSource::Inferred,
             damage: 85.0,
             splash_radius: 0.0,
             ttl: 1.0,
@@ -9691,6 +9745,7 @@ mod tests {
             faction: Faction::Vanguard,
             kind: ProjectileKind::SniperBolt,
             owner_is_player: true,
+            source: ProjectileSource::Inferred,
             damage: 85.0,
             splash_radius: 0.0,
             ttl: 1.0,
@@ -9740,6 +9795,7 @@ mod tests {
             faction: Faction::Vanguard,
             kind: ProjectileKind::InfantryBlaster,
             owner_is_player: true,
+            source: ProjectileSource::Inferred,
             damage: 28.0,
             splash_radius: 0.0,
             ttl: 1.0,
@@ -9786,6 +9842,7 @@ mod tests {
             faction: Faction::Vanguard,
             kind: ProjectileKind::Rocket,
             owner_is_player: true,
+            source: ProjectileSource::Inferred,
             damage: 165.0,
             splash_radius: 11.0,
             ttl: 1.0,
@@ -9824,6 +9881,7 @@ mod tests {
             faction: Faction::Vanguard,
             kind: ProjectileKind::Rocket,
             owner_is_player: true,
+            source: ProjectileSource::Inferred,
             damage: 165.0,
             splash_radius: 11.0,
             ttl: 1.0,
@@ -9950,6 +10008,7 @@ mod tests {
             faction: Faction::Vanguard,
             kind: ProjectileKind::Missile,
             owner_is_player: true,
+            source: ProjectileSource::Inferred,
             damage: 180.0,
             splash_radius: 16.0,
             ttl: 1.0,
@@ -10877,6 +10936,7 @@ mod tests {
                 faction: Faction::Dominion,
                 kind: ProjectileKind::TankShell,
                 owner_is_player: false,
+                source: ProjectileSource::Inferred,
                 damage: 65.0,
                 splash_radius: 6.5,
                 ttl: 2.0,
@@ -10942,6 +11002,7 @@ mod tests {
                 faction: Faction::Dominion,
                 kind: ProjectileKind::TankShell,
                 owner_is_player: false,
+                source: ProjectileSource::Inferred,
                 damage: 65.0,
                 splash_radius: 6.5,
                 ttl: 2.0,
@@ -10981,6 +11042,7 @@ mod tests {
                 faction: Faction::Dominion,
                 kind: ProjectileKind::TankShell,
                 owner_is_player: false,
+                source: ProjectileSource::Inferred,
                 damage: 65.0,
                 splash_radius: 6.5,
                 ttl: 2.0,
@@ -11014,6 +11076,7 @@ mod tests {
                 faction: Faction::Dominion,
                 kind: ProjectileKind::TankShell,
                 owner_is_player: false,
+                source: ProjectileSource::Inferred,
                 damage: 65.0,
                 splash_radius: 6.5,
                 ttl: 2.0,
@@ -11790,6 +11853,7 @@ mod tests {
             faction: Faction::Dominion,
             kind: ProjectileKind::TankShell,
             owner_is_player: false,
+            source: ProjectileSource::Inferred,
             damage: 40.0,
             splash_radius: 0.0,
             ttl: 1.0,
@@ -11877,6 +11941,7 @@ mod tests {
             faction: Faction::Dominion,
             kind: ProjectileKind::TankShell,
             owner_is_player: false,
+            source: ProjectileSource::Inferred,
             damage: 95.0,
             splash_radius: 0.0,
             ttl: 1.0,
@@ -12255,6 +12320,7 @@ mod tests {
             faction: Faction::Vanguard,
             kind: ProjectileKind::Rocket,
             owner_is_player: true,
+            source: ProjectileSource::Inferred,
             damage: 120.0,
             splash_radius: 9.0,
             ttl: 2.0,
@@ -12315,6 +12381,7 @@ mod tests {
             faction: Faction::Vanguard,
             kind: ProjectileKind::InfantryBlaster,
             owner_is_player: true,
+            source: ProjectileSource::Inferred,
             damage: 40.0,
             splash_radius: 0.0,
             ttl: 1.0,
@@ -12339,6 +12406,7 @@ mod tests {
             faction: Faction::Vanguard,
             kind: ProjectileKind::Grenade,
             owner_is_player: true,
+            source: ProjectileSource::Inferred,
             damage: 90.0,
             splash_radius: 8.0,
             ttl: 1.4,
@@ -12718,6 +12786,7 @@ mod tests {
             faction: Faction::Vanguard,
             kind: ProjectileKind::InfantryBlaster,
             owner_is_player: true,
+            source: ProjectileSource::Inferred,
             damage: 50.0,
             splash_radius: 0.0,
             ttl: 1.0,
@@ -12745,6 +12814,7 @@ mod tests {
             faction: Faction::Vanguard,
             kind: ProjectileKind::SniperBolt,
             owner_is_player: true,
+            source: ProjectileSource::Inferred,
             damage: 100.0,
             splash_radius: 0.0,
             ttl: 1.0,
@@ -13027,6 +13097,7 @@ mod tests {
             faction: Faction::Vanguard,
             kind: ProjectileKind::EmpRocket,
             owner_is_player: true,
+            source: ProjectileSource::Inferred,
             damage: 125.0,
             splash_radius: 8.5,
             ttl: 3.0,
@@ -13370,6 +13441,7 @@ mod tests {
             faction: Faction::Vanguard,
             kind: ProjectileKind::SuppressedBolt,
             owner_is_player: true,
+            source: ProjectileSource::Inferred,
             damage: 21.0,
             splash_radius: 0.0,
             ttl: 1.5,
@@ -13487,6 +13559,7 @@ mod tests {
             faction: Faction::Vanguard,
             kind: ProjectileKind::InfantryBlaster,
             owner_is_player: true,
+            source: ProjectileSource::Inferred,
             damage: 40.0,
             splash_radius: 0.0,
             ttl: 1.0,
@@ -13521,6 +13594,7 @@ mod tests {
             faction: Faction::Vanguard,
             kind: ProjectileKind::InfantryBlaster,
             owner_is_player: true,
+            source: ProjectileSource::Inferred,
             damage: 100.0,
             splash_radius: 0.0,
             ttl: 1.0,
@@ -13548,6 +13622,7 @@ mod tests {
             faction: Faction::Vanguard,
             kind: ProjectileKind::SuppressedBolt,
             owner_is_player: true,
+            source: ProjectileSource::Inferred,
             damage: 100.0,
             splash_radius: 0.0,
             ttl: 1.0,
@@ -13573,6 +13648,7 @@ mod tests {
             faction: Faction::Vanguard,
             kind: ProjectileKind::EmpRocket,
             owner_is_player: true,
+            source: ProjectileSource::Inferred,
             damage: 100.0,
             splash_radius: 0.0,
             ttl: 1.0,
@@ -13599,6 +13675,7 @@ mod tests {
             faction: Faction::Vanguard,
             kind: ProjectileKind::InfantryBlaster,
             owner_is_player: true,
+            source: ProjectileSource::Inferred,
             damage: 50.0,
             splash_radius: 0.0,
             ttl: 1.0,
@@ -15613,6 +15690,7 @@ mod tests {
                 last_hit_id: u8::MAX,
             },
             owner_is_player: true,
+            source: ProjectileSource::Inferred,
             damage: 68.0,
             splash_radius: 4.5,
             ttl: 2.0,
@@ -15680,6 +15758,7 @@ mod tests {
                 last_hit_id: u8::MAX,
             },
             owner_is_player: true,
+            source: ProjectileSource::Inferred,
             damage: 110.0,
             splash_radius: 0.0,
             ttl: 2.0,
@@ -15754,6 +15833,7 @@ mod tests {
                 last_hit_id: u8::MAX,
             },
             owner_is_player: true,
+            source: ProjectileSource::Inferred,
             damage: 20.0,
             splash_radius: 0.0,
             ttl: 1.5,
@@ -15810,6 +15890,7 @@ mod tests {
                     last_hit_id: u8::MAX,
                 },
                 owner_is_player: true,
+                source: ProjectileSource::Inferred,
                 damage: 50.0,
                 splash_radius: 0.0,
                 ttl: 1.5,
@@ -16063,6 +16144,7 @@ mod tests {
                     last_hit_id: u8::MAX,
                 },
                 owner_is_player: true,
+                source: ProjectileSource::Inferred,
                 damage: 19.0,
                 splash_radius: 0.0,
                 ttl: 1.5,
@@ -17805,6 +17887,7 @@ mod tests {
                 faction: Faction::Vanguard,
                 kind: ProjectileKind::FighterLaser,
                 owner_is_player: true,
+                source: ProjectileSource::Inferred,
                 damage: 34.0,
                 splash_radius: 0.0,
                 ttl: 1.0,
@@ -17898,6 +17981,7 @@ mod tests {
             faction: Faction::Vanguard,
             kind: ProjectileKind::InfantryBlaster,
             owner_is_player: true,
+            source: ProjectileSource::Inferred,
             damage: 40.0,
             splash_radius: 0.0,
             ttl: 1.0,
@@ -18125,6 +18209,7 @@ mod tests {
                         ProjectileKind::FighterLaser
                     },
                     owner_is_player: false,
+                    source: ProjectileSource::Inferred,
                     damage: 28.0,
                     splash_radius: 7.0,
                     ttl: 2.0,
@@ -18770,6 +18855,7 @@ mod tests {
                 },
                 kind: ProjectileKind::Turbolaser,
                 owner_is_player: false,
+                source: ProjectileSource::Inferred,
                 damage: 22.0,
                 splash_radius: 12.0,
                 ttl: 2.0,
@@ -19115,6 +19201,7 @@ mod tests {
                     last_hit_id: u8::MAX,
                 },
                 owner_is_player: true,
+                source: ProjectileSource::Inferred,
                 damage: base_d,
                 splash_radius: 0.0,
                 ttl: 1.0,
@@ -19370,6 +19457,7 @@ mod tests {
                     faction: Faction::Dominion,
                     kind: ProjectileKind::InfantryBlaster,
                     owner_is_player: false,
+                    source: ProjectileSource::Inferred,
                     damage: 20.0,
                     splash_radius: 0.0,
                     ttl: 1.0,
@@ -19487,6 +19575,7 @@ mod tests {
                     faction: Faction::Dominion,
                     kind: ProjectileKind::InfantryBlaster,
                     owner_is_player: false,
+                    source: ProjectileSource::Inferred,
                     damage: 28.0,
                     splash_radius: 0.0,
                     ttl: 1.0,
@@ -20004,6 +20093,7 @@ mod tests {
                 faction: Faction::Vanguard,
                 kind: ProjectileKind::InfantryBlaster,
                 owner_is_player: true,
+                source: ProjectileSource::Inferred,
                 damage: 20.0,
                 splash_radius: 0.0,
                 ttl: 1.0,
@@ -20025,6 +20115,7 @@ mod tests {
                 faction: Faction::Vanguard,
                 kind: ProjectileKind::InfantryBlaster,
                 owner_is_player: true,
+                source: ProjectileSource::Inferred,
                 damage: 50.0,
                 splash_radius: 0.0,
                 ttl: 1.0,
@@ -20056,6 +20147,7 @@ mod tests {
                 faction: Faction::Dominion,
                 kind: ProjectileKind::InfantryBlaster,
                 owner_is_player: false,
+                source: ProjectileSource::Inferred,
                 damage: 30.0,
                 splash_radius: 0.0,
                 ttl: 1.0,
@@ -20079,6 +20171,7 @@ mod tests {
                 faction: Faction::Dominion,
                 kind: ProjectileKind::InfantryBlaster,
                 owner_is_player: false,
+                source: ProjectileSource::Inferred,
                 damage: 28.0,
                 splash_radius: 0.0,
                 ttl: 1.0,
@@ -20098,6 +20191,7 @@ mod tests {
                 faction: Faction::Dominion,
                 kind: ProjectileKind::InfantryBlaster,
                 owner_is_player: false,
+                source: ProjectileSource::Inferred,
                 damage: 12.0,
                 splash_radius: 0.0,
                 ttl: 1.0,
@@ -20199,6 +20293,314 @@ mod tests {
             sim.world.command_posts[cp_idx].capture_progress = 0.998;
             sim.step(1.0 / 60.0, &InputState::default());
             assert_eq!(sim.take_haptic(), None);
+        }
+    }
+
+    #[test]
+    fn single_player_death_attribution_covers_all_combat_vehicle_and_hazard_paths_and_clears_cleanly()
+     {
+        use crate::terrain_math::{BiomeId, BuildingDensity, MapSize, WeatherKind};
+
+        let make_quiet_sim = |ovr: MapOverrides| {
+            let mut sim = Simulation::new_with_overrides(42, ovr);
+            sim.game_phase = GamePhase::Playing;
+            for t in sim.world.troopers.iter_mut().skip(1) {
+                t.alive = false;
+                t.respawn_timer = 999.0;
+            }
+            for s in &mut sim.world.starfighters {
+                if s.pilot == PilotKind::Ai {
+                    s.alive = false;
+                    s.respawn_timer = 999.0;
+                }
+            }
+            for k in &mut sim.world.hover_tanks {
+                if k.pilot == PilotKind::Ai {
+                    k.alive = false;
+                    k.respawn_timer = 999.0;
+                }
+            }
+            sim.world.projectiles.clear();
+            {
+                let p = sim.world.player_mut();
+                p.spawn_invuln_timer = 0.0;
+                p.shield = 0.0;
+                p.health = 20.0;
+                p.riot_shield_hp = 0.0;
+            }
+            sim
+        };
+        let idle = InputState::default();
+
+        // 1. Enemy Trooper primary weapon shot -> DOMINION TROOPER / PULSE RIFLE
+        {
+            let mut sim = make_quiet_sim(MapOverrides::default());
+            let chest = sim.world.player().position + Vec3::new(0.0, 1.05, 0.0);
+            sim.world.spawn_projectile(Projectile {
+                position: chest + Vec3::new(0.0, 0.0, 1.0),
+                origin: chest + Vec3::new(0.0, 0.0, 1.0),
+                velocity: Vec3::new(0.0, 0.0, -240.0),
+                faction: Faction::Dominion,
+                kind: ProjectileKind::WeaponShot {
+                    weapon_id: 0,
+                    tier: 0,
+                    bounces_left: 0,
+                    pierce_left: 0,
+                    flags: 0,
+                    last_hit_id: u8::MAX,
+                },
+                owner_is_player: false,
+                source: ProjectileSource::InfantryTrooper,
+                damage: 80.0,
+                splash_radius: 0.0,
+                ttl: 2.0,
+                max_ttl: 2.0,
+                scale: Vec3::splat(0.4),
+                color: [1.0, 0.26, 0.24, 1.0],
+                homing_target: None,
+            });
+            sim.step(1.0 / 60.0, &idle);
+            assert_eq!(sim.game_phase, GamePhase::Respawn);
+            assert!(sim.death_info.active);
+            assert_eq!(sim.death_info.killer_str(), "DOMINION TROOPER");
+            assert_eq!(sim.death_info.cause_str(), "PULSE RIFLE");
+            assert_eq!(sim.death_info.killer_faction, Faction::Dominion);
+            assert!(!sim.death_info.is_human_player);
+            assert!(!sim.death_info.headshot);
+
+            // HudState carries exact death_info; deploying clears it back to inactive
+            let snap = sim.build_snapshot(&TelemetrySnapshot::default(), 16.0 / 9.0);
+            assert_eq!(snap.hud.death_info, sim.death_info);
+
+            sim.world.player_mut().respawn_timer = 0.0;
+            let mut enter = InputState::default();
+            enter.set_key(Key::Enter, true);
+            sim.step(1.0 / 60.0, &enter);
+            assert_eq!(sim.game_phase, GamePhase::Playing);
+            assert!(!sim.death_info.active);
+        }
+
+        // 2. Enemy Marksman headshot -> DOMINION MARKSMAN / LONGSHOT RIFLE / headshot=true
+        {
+            let mut sim = make_quiet_sim(MapOverrides::default());
+            let head = sim.world.player().position + Vec3::new(0.0, 1.62, 0.0);
+            sim.world.spawn_projectile(Projectile {
+                position: head + Vec3::new(0.0, 0.0, 1.0),
+                origin: head + Vec3::new(0.0, 0.0, 1.0),
+                velocity: Vec3::new(0.0, 0.0, -320.0),
+                faction: Faction::Dominion,
+                kind: ProjectileKind::SniperBolt,
+                owner_is_player: false,
+                source: ProjectileSource::InfantryMarksman,
+                damage: 85.0,
+                splash_radius: 0.0,
+                ttl: 2.0,
+                max_ttl: 2.0,
+                scale: Vec3::splat(0.4),
+                color: [1.0, 0.3, 0.2, 1.0],
+                homing_target: None,
+            });
+            sim.step(1.0 / 60.0, &idle);
+            assert_eq!(sim.game_phase, GamePhase::Respawn);
+            assert_eq!(sim.death_info.killer_str(), "DOMINION MARKSMAN");
+            assert_eq!(sim.death_info.cause_str(), "LONGSHOT RIFLE");
+            assert_eq!(sim.death_info.killer_faction, Faction::Dominion);
+            assert!(sim.death_info.headshot);
+            assert!(!sim.death_info.is_human_player);
+
+            // reset_match clears death_info cleanly
+            sim.reset_match();
+            assert!(!sim.death_info.active);
+        }
+
+        // 3. Enemy Hover Tank shell killing player inside their own Hover Tank -> DOMINION HOVER TANK / MAIN CANNON
+        {
+            let mut sim = make_quiet_sim(MapOverrides::default());
+            let tank_idx = sim
+                .world
+                .hover_tanks
+                .iter()
+                .position(|k| k.alive && k.faction == Faction::Vanguard)
+                .expect("expected Vanguard tank");
+            let tank_id = sim.world.hover_tanks[tank_idx].id;
+            let tpos = sim.world.hover_tanks[tank_idx].position;
+            sim.world.hover_tanks[tank_idx].pilot = PilotKind::Player;
+            sim.world.hover_tanks[tank_idx].shield = 0.0;
+            sim.world.hover_tanks[tank_idx].health = 20.0;
+            sim.world.player_mut().in_tank_id = Some(tank_id);
+            sim.world.spawn_projectile(Projectile {
+                position: tpos + Vec3::new(0.0, 1.4, 2.0),
+                origin: tpos + Vec3::new(0.0, 1.4, 2.0),
+                velocity: Vec3::new(0.0, 0.0, -240.0),
+                faction: Faction::Dominion,
+                kind: ProjectileKind::TankShell,
+                owner_is_player: false,
+                source: ProjectileSource::HoverTank,
+                damage: 140.0,
+                splash_radius: 5.0,
+                ttl: 2.0,
+                max_ttl: 2.0,
+                scale: Vec3::splat(1.2),
+                color: [1.0, 0.3, 0.2, 1.0],
+                homing_target: None,
+            });
+            sim.step(1.0 / 60.0, &idle);
+            assert_eq!(sim.game_phase, GamePhase::Respawn);
+            assert_eq!(sim.death_info.killer_str(), "DOMINION HOVER TANK");
+            assert_eq!(sim.death_info.cause_str(), "MAIN CANNON");
+            assert_eq!(sim.death_info.killer_faction, Faction::Dominion);
+
+            // return_to_title clears death_info cleanly
+            sim.return_to_title();
+            assert!(!sim.death_info.active);
+        }
+
+        // 4. Enemy Starfighter laser killing player piloting a Starfighter -> DOMINION STARFIGHTER / LASER CANNONS
+        {
+            let mut sim = make_quiet_sim(MapOverrides::default());
+            let ship_idx = sim
+                .world
+                .starfighters
+                .iter()
+                .position(|s| s.alive && s.faction == Faction::Vanguard)
+                .expect("expected Vanguard fighter");
+            let ship_id = sim.world.starfighters[ship_idx].id;
+            let spos = Vec3::new(0.0, 2200.0, 0.0);
+            {
+                let s = &mut sim.world.starfighters[ship_idx];
+                s.pilot = PilotKind::Player;
+                s.position = spos;
+                s.velocity = Vec3::ZERO;
+                s.shield = 0.0;
+                s.health = 15.0;
+            }
+            sim.world.player_mut().in_ship_id = Some(ship_id);
+            sim.world.spawn_projectile(Projectile {
+                position: spos + Vec3::new(0.0, 0.0, 3.0),
+                origin: spos + Vec3::new(0.0, 0.0, 3.0),
+                velocity: Vec3::new(0.0, 0.0, -400.0),
+                faction: Faction::Dominion,
+                kind: ProjectileKind::FighterLaser,
+                owner_is_player: false,
+                source: ProjectileSource::StarfighterStriker,
+                damage: 80.0,
+                splash_radius: 0.0,
+                ttl: 2.0,
+                max_ttl: 2.0,
+                scale: Vec3::splat(1.0),
+                color: [1.0, 0.3, 0.2, 1.0],
+                homing_target: None,
+            });
+            sim.step(1.0 / 60.0, &idle);
+            assert_eq!(sim.game_phase, GamePhase::Respawn);
+            assert_eq!(sim.death_info.killer_str(), "DOMINION STARFIGHTER");
+            assert_eq!(sim.death_info.cause_str(), "LASER CANNONS");
+            assert_eq!(sim.death_info.killer_faction, Faction::Dominion);
+        }
+
+        // 5. Enemy Cruiser Auto-Turret killing player Starfighter -> IDS SOVEREIGN / TURBOLASER TURRET
+        {
+            let mut sim = make_quiet_sim(MapOverrides::default());
+            let ship_idx = sim
+                .world
+                .starfighters
+                .iter()
+                .position(|s| s.alive && s.faction == Faction::Vanguard)
+                .expect("expected Vanguard fighter");
+            let ship_id = sim.world.starfighters[ship_idx].id;
+            let spos = Vec3::new(0.0, 2600.0, 0.0);
+            {
+                let s = &mut sim.world.starfighters[ship_idx];
+                s.pilot = PilotKind::Player;
+                s.position = spos;
+                s.velocity = Vec3::ZERO;
+                s.shield = 0.0;
+                s.health = 15.0;
+            }
+            sim.world.player_mut().in_ship_id = Some(ship_id);
+            sim.world.spawn_projectile(Projectile {
+                position: spos + Vec3::new(0.0, 0.0, 3.0),
+                origin: spos + Vec3::new(0.0, 0.0, 3.0),
+                velocity: Vec3::new(0.0, 0.0, -440.0),
+                faction: Faction::Dominion,
+                kind: ProjectileKind::Turbolaser,
+                owner_is_player: false,
+                source: ProjectileSource::CruiserTurretHeavy,
+                damage: 80.0,
+                splash_radius: 7.0,
+                ttl: 2.0,
+                max_ttl: 2.0,
+                scale: Vec3::splat(3.0),
+                color: [1.0, 0.3, 0.2, 1.0],
+                homing_target: None,
+            });
+            sim.step(1.0 / 60.0, &idle);
+            assert_eq!(sim.game_phase, GamePhase::Respawn);
+            assert_eq!(sim.death_info.killer_str(), "IDS SOVEREIGN");
+            assert_eq!(sim.death_info.cause_str(), "TURBOLASER TURRET");
+            assert_eq!(sim.death_info.killer_faction, Faction::Dominion);
+        }
+
+        // 6. Lethal Fall Impact -> HAZARD / FALL IMPACT / Neutral
+        {
+            let mut sim = make_quiet_sim(MapOverrides::default());
+            let p_pos = sim.world.player().position;
+            let gy = sim.world.ground_support_y(p_pos.x, p_pos.z);
+            {
+                let p = sim.world.player_mut();
+                p.position = Vec3::new(p_pos.x, gy + 0.10, p_pos.z);
+                p.velocity = Vec3::new(0.0, -48.0, 0.0);
+                p.grounded = false;
+                p.shield = 0.0;
+                p.health = 25.0;
+            }
+            sim.step(1.0 / 60.0, &idle);
+            assert_eq!(sim.game_phase, GamePhase::Respawn);
+            assert_eq!(sim.death_info.killer_str(), "HAZARD");
+            assert_eq!(sim.death_info.cause_str(), "FALL IMPACT");
+            assert_eq!(sim.death_info.killer_faction, Faction::Neutral);
+            assert!(!sim.death_info.is_human_player);
+        }
+
+        // 7. Molten Lava Pool -> HAZARD / LAVA POOL / Neutral
+        {
+            let ovr = MapOverrides {
+                biome: Some(BiomeId::VolcanicAsh),
+                building_density: Some(BuildingDensity::Mixed),
+                map_size: Some(MapSize::Medium),
+                weather: Some(WeatherKind::Clear),
+                ..MapOverrides::default()
+            };
+            let mut sim = make_quiet_sim(ovr);
+            let lava_y = sim.world.map.liquid_level.expect("volcanic lava level");
+            let mut lava_xz = None;
+            'scan: for xi in -16..=16 {
+                for zi in -16..=16 {
+                    let x = xi as f32 * 18.0;
+                    let z = zi as f32 * 18.0;
+                    if sim.world.map.terrain_height(x, z) < lava_y - 1.0
+                        && !sim.world.arch.overlaps_footprint(x, z, 2.0)
+                    {
+                        lava_xz = Some((x, z));
+                        break 'scan;
+                    }
+                }
+            }
+            let (lx, lz) = lava_xz.expect("expected volcanic lava pool cell");
+            let ly = sim.world.map.terrain_height(lx, lz);
+            {
+                let p = sim.world.player_mut();
+                p.position = Vec3::new(lx, ly, lz);
+                p.velocity = Vec3::ZERO;
+                p.shield = 0.0;
+                p.health = 0.2;
+            }
+            sim.step(1.0 / 60.0, &idle);
+            assert_eq!(sim.game_phase, GamePhase::Respawn);
+            assert_eq!(sim.death_info.killer_str(), "HAZARD");
+            assert_eq!(sim.death_info.cause_str(), "LAVA POOL");
+            assert_eq!(sim.death_info.killer_faction, Faction::Neutral);
+            assert!(!sim.death_info.is_human_player);
         }
     }
 }

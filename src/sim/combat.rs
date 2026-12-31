@@ -4,10 +4,12 @@ use crate::sim::weapons::{
     FLAG_AMBUSH, FLAG_MK3_AERIAL_SURGE, FLAG_MK3_PHANTOM_RESET, FLAG_MK3_RAPID_VENT,
     FLAG_MK3_SPARK_SPLASH, FLAG_SHIELD_BYPASS_HS,
 };
-use crate::types::{AudioCue, Faction, KillFeedEntry, ScorePopup, SoundEvent};
+use crate::types::{
+    AudioCue, DeathAttribution, Faction, InfantryClass, KillFeedEntry, ScorePopup, SoundEvent,
+};
 use crate::world::{
     EXTERIOR_TURRET_COUNT, EXTERIOR_TURRET_HIT_RADIUS, ExteriorTurretKind, PilotKind, Projectile,
-    ProjectileKind, World, push_explosion as push_exp,
+    ProjectileKind, ProjectileSource, World, push_explosion as push_exp,
 };
 
 use super::flight::locked_target_pos;
@@ -98,6 +100,190 @@ pub struct MatchState<'a> {
     pub listener_right: Vec3,
     pub sounds: &'a mut Vec<AudioCue>,
     pub pending_haptic: &'a mut Option<HapticCue>,
+    pub death_info: &'a mut DeathAttribution,
+}
+
+/// Derives zero-alloc killer attribution (name, weapon/ordnance cause, faction, headshot)
+/// from any lethal `Projectile` (PRD 049).
+#[inline(never)]
+pub fn death_attribution_from_projectile(proj: &Projectile, headshot: bool) -> DeathAttribution {
+    let cause_for_kind = |kind: ProjectileKind| -> &'static str {
+        match kind {
+            ProjectileKind::WeaponShot { weapon_id, .. } => {
+                crate::sim::weapons::spec_by_id(weapon_id).name
+            }
+            ProjectileKind::InfantryBlaster => "BLASTER FIRE",
+            ProjectileKind::HeavyBolt => "HEAVY BLASTER",
+            ProjectileKind::SniperBolt => "LONGSHOT RIFLE",
+            ProjectileKind::ScatterPellet => "ARC SCATTERGUN",
+            ProjectileKind::SuppressedBolt => "SUPPRESSED SMG",
+            ProjectileKind::Grenade => "THERMAL FRAG",
+            ProjectileKind::Rocket => "AV ROCKET",
+            ProjectileKind::EmpRocket => "EMP ROCKET",
+            ProjectileKind::FighterLaser => "LASER CANNONS",
+            ProjectileKind::Missile => "CONCUSSION MISSILE",
+            ProjectileKind::ProtonTorpedo => "PROTON TORPEDO",
+            ProjectileKind::TankShell => "MAIN CANNON",
+            ProjectileKind::Turbolaser => "TURBOLASER TURRET",
+        }
+    };
+
+    if proj.source == ProjectileSource::SelfPlayer || proj.owner_is_player {
+        return DeathAttribution::new(
+            "SELF",
+            cause_for_kind(proj.kind),
+            Faction::Neutral,
+            headshot,
+            false,
+        );
+    }
+
+    let fac = proj.faction;
+    match proj.source {
+        ProjectileSource::CruiserTurretHeavy => DeathAttribution::new(
+            crate::world::flagship_name(fac),
+            "TURBOLASER TURRET",
+            fac,
+            false,
+            false,
+        ),
+        ProjectileSource::CruiserTurretPointDef => DeathAttribution::new(
+            crate::world::flagship_name(fac),
+            "POINT DEFENSE TURRET",
+            fac,
+            false,
+            false,
+        ),
+        ProjectileSource::CruiserBroadside => DeathAttribution::new(
+            crate::world::flagship_name(fac),
+            "HEAVY TURBOLASER",
+            fac,
+            false,
+            false,
+        ),
+        ProjectileSource::CruiserMarine => {
+            let cause = if proj.kind == ProjectileKind::HeavyBolt {
+                "HEAVY BLASTER"
+            } else {
+                "BLASTER RIFLE"
+            };
+            DeathAttribution::from_parts(
+                &[crate::world::flagship_name(fac), " MARINE"],
+                &[cause],
+                fac,
+                headshot,
+                false,
+            )
+        }
+        ProjectileSource::HoverTank => {
+            let cause = match proj.kind {
+                ProjectileKind::TankShell => "MAIN CANNON",
+                ProjectileKind::Missile => "GUIDED MISSILE",
+                _ => "COAXIAL BLASTER",
+            };
+            DeathAttribution::from_parts(&[fac.name(), " HOVER TANK"], &[cause], fac, false, false)
+        }
+        ProjectileSource::StarfighterInterceptor => DeathAttribution::from_parts(
+            &[fac.name(), " INTERCEPTOR"],
+            &[cause_for_kind(proj.kind)],
+            fac,
+            false,
+            false,
+        ),
+        ProjectileSource::StarfighterStriker => DeathAttribution::from_parts(
+            &[fac.name(), " STARFIGHTER"],
+            &[cause_for_kind(proj.kind)],
+            fac,
+            false,
+            false,
+        ),
+        ProjectileSource::StarfighterBomber => DeathAttribution::from_parts(
+            &[fac.name(), " BOMBER"],
+            &[cause_for_kind(proj.kind)],
+            fac,
+            false,
+            false,
+        ),
+        ProjectileSource::InfantryTrooper
+        | ProjectileSource::InfantryHeavy
+        | ProjectileSource::InfantryMarksman
+        | ProjectileSource::InfantryEngineer
+        | ProjectileSource::InfantryJet
+        | ProjectileSource::InfantryInfiltrator
+        | ProjectileSource::InfantryAegis => {
+            let class = match proj.source {
+                ProjectileSource::InfantryTrooper => InfantryClass::Trooper,
+                ProjectileSource::InfantryHeavy => InfantryClass::Heavy,
+                ProjectileSource::InfantryMarksman => InfantryClass::Marksman,
+                ProjectileSource::InfantryEngineer => InfantryClass::Engineer,
+                ProjectileSource::InfantryJet => InfantryClass::Jet,
+                ProjectileSource::InfantryInfiltrator => InfantryClass::Infiltrator,
+                _ => InfantryClass::Aegis,
+            };
+            let cls_name = crate::sim::shields::class_display_name(fac, class);
+            DeathAttribution::from_parts(
+                &[fac.name(), " ", cls_name],
+                &[cause_for_kind(proj.kind)],
+                fac,
+                headshot,
+                false,
+            )
+        }
+        ProjectileSource::Inferred | ProjectileSource::SelfPlayer => match proj.kind {
+            ProjectileKind::Turbolaser => DeathAttribution::new(
+                crate::world::flagship_name(fac),
+                "TURBOLASER TURRET",
+                fac,
+                false,
+                false,
+            ),
+            ProjectileKind::TankShell => DeathAttribution::from_parts(
+                &[fac.name(), " HOVER TANK"],
+                &["MAIN CANNON"],
+                fac,
+                false,
+                false,
+            ),
+            ProjectileKind::FighterLaser
+            | ProjectileKind::Missile
+            | ProjectileKind::ProtonTorpedo => DeathAttribution::from_parts(
+                &[fac.name(), " STARFIGHTER"],
+                &[cause_for_kind(proj.kind)],
+                fac,
+                false,
+                false,
+            ),
+            ProjectileKind::WeaponShot { weapon_id, .. } => {
+                let spec = crate::sim::weapons::spec_by_id(weapon_id);
+                let cls_name = crate::sim::shields::class_display_name(fac, spec.class);
+                DeathAttribution::from_parts(
+                    &[fac.name(), " ", cls_name],
+                    &[spec.name],
+                    fac,
+                    headshot,
+                    false,
+                )
+            }
+            _ => {
+                let class = match proj.kind {
+                    ProjectileKind::SniperBolt => InfantryClass::Marksman,
+                    ProjectileKind::HeavyBolt | ProjectileKind::Rocket => InfantryClass::Heavy,
+                    ProjectileKind::ScatterPellet => InfantryClass::Engineer,
+                    ProjectileKind::SuppressedBolt => InfantryClass::Infiltrator,
+                    ProjectileKind::EmpRocket => InfantryClass::Jet,
+                    _ => InfantryClass::Trooper,
+                };
+                let cls_name = crate::sim::shields::class_display_name(fac, class);
+                DeathAttribution::from_parts(
+                    &[fac.name(), " ", cls_name],
+                    &[cause_for_kind(proj.kind)],
+                    fac,
+                    headshot,
+                    false,
+                )
+            }
+        },
+    }
 }
 
 impl MatchState<'_> {
@@ -658,6 +844,9 @@ pub fn step_projectiles_and_explosions(dt: f32, world: &mut World, state: &mut M
                 }
 
                 if killed {
+                    if is_player_ship {
+                        *state.death_info = death_attribution_from_projectile(&proj, false);
+                    }
                     push_exp(&mut world.explosions, &ship_pos, 18.0, &ORANGE, 0.95);
                     state.push_spatial_sound(SoundEvent::Explosion, ship_pos, 65.0, 480.0);
                     state.penalize_faction(victim_fac, 2);
@@ -734,6 +923,9 @@ pub fn step_projectiles_and_explosions(dt: f32, world: &mut World, state: &mut M
                     );
                 }
                 if killed {
+                    if is_player_tank {
+                        *state.death_info = death_attribution_from_projectile(&proj, false);
+                    }
                     on_tank_destroyed(
                         &mut world.explosions,
                         center,
@@ -911,6 +1103,9 @@ pub fn step_projectiles_and_explosions(dt: f32, world: &mut World, state: &mut M
                 }
 
                 if killed {
+                    if is_player_victim {
+                        *state.death_info = death_attribution_from_projectile(&proj, headshot);
+                    }
                     push_exp(
                         &mut world.explosions,
                         &hit_pt,
@@ -1389,6 +1584,9 @@ fn detonate_splash(
                         dmg,
                         proj,
                     );
+                    if killed {
+                        *state.death_info = death_attribution_from_projectile(proj, false);
+                    }
                 }
                 if by_player {
                     best_hit(
@@ -1439,6 +1637,9 @@ fn detonate_splash(
                     splash_dmg,
                     proj,
                 );
+                if killed {
+                    *state.death_info = death_attribution_from_projectile(proj, false);
+                }
             }
             if by_player {
                 best_hit(
@@ -1458,6 +1659,16 @@ fn detonate_splash(
                         state,
                     );
                 }
+            } else if killed && is_player_tank {
+                on_tank_destroyed(
+                    &mut world.explosions,
+                    tank_pos,
+                    victim_fac,
+                    attacker_faction,
+                    false,
+                    true,
+                    state,
+                );
             }
         }
     }
@@ -1962,6 +2173,7 @@ pub fn step_cruiser_exterior_turrets(
                             faction: ship_fac,
                             kind: ProjectileKind::Turbolaser,
                             owner_is_player: false,
+                            source: ProjectileSource::CruiserTurretHeavy,
                             damage: 28.0,
                             splash_radius: 7.0,
                             ttl: 2.4,
@@ -2007,6 +2219,7 @@ pub fn step_cruiser_exterior_turrets(
                             faction: ship_fac,
                             kind: ProjectileKind::FighterLaser,
                             owner_is_player: false,
+                            source: ProjectileSource::CruiserTurretPointDef,
                             damage: 14.0,
                             splash_radius: 0.0,
                             ttl: 1.2,
@@ -2098,6 +2311,7 @@ mod tests {
             faction: Faction::Vanguard,
             kind,
             owner_is_player: true,
+            source: ProjectileSource::SelfPlayer,
             damage,
             splash_radius: if matches!(kind, ProjectileKind::Grenade | ProjectileKind::Rocket) {
                 7.0

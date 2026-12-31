@@ -21,11 +21,13 @@ use crate::terrain_math::{
     BiomeId, BuildingDensity, MapArchetype, MapOverrides, MapSize, WeatherKind,
 };
 use crate::types::{
-    AudioCue, Faction, GamePhase, HudState, InfantryClass, KillFeedEntry, LobbyHudState,
-    LobbyRoomRow, MeshId, MpRosterRow, PointLight, RadarBlip, RadarBlipKind, RemoteNametag,
-    RenderInstance, RespawnMapDot, ScorePopup, SoundEvent,
+    AudioCue, DeathAttribution, Faction, GamePhase, HudState, InfantryClass, KillFeedEntry,
+    LobbyHudState, LobbyRoomRow, MeshId, MpRosterRow, PointLight, RadarBlip, RadarBlipKind,
+    RemoteNametag, RenderInstance, RespawnMapDot, ScorePopup, SoundEvent,
 };
-use crate::world::{HoverTank, PilotKind, Projectile, ProjectileKind, Trooper, World};
+use crate::world::{
+    HoverTank, PilotKind, Projectile, ProjectileKind, ProjectileSource, Trooper, World,
+};
 
 /// Render delay behind newest snapshot for butter-smooth 20 Hz interpolation (`80 ms`).
 pub const INTERP_DELAY_SEC: f32 = 0.080;
@@ -184,6 +186,7 @@ pub struct RemotePlayerInterp {
     pub muzzle_flash: f32,
     pub hit_flash: f32,
     pub last_seen_sec: f32,
+    pub last_weapon_kind: Option<u8>,
     samples: [RemoteSnapSample; SNAP_RING_LEN],
     sample_count: u8,
     write_idx: u8,
@@ -210,6 +213,7 @@ impl RemotePlayerInterp {
             muzzle_flash: 0.0,
             hit_flash: 0.0,
             last_seen_sec: recv_time,
+            last_weapon_kind: None,
             samples: [RemoteSnapSample::default(); SNAP_RING_LEN],
             sample_count: 0,
             write_idx: 0,
@@ -393,6 +397,28 @@ pub struct MpSimHooks<'a> {
     pub listener_right: Vec3,
     pub sounds: &'a mut Vec<AudioCue>,
     pub pending_haptic: &'a mut Option<HapticCue>,
+    pub death_info: &'a mut DeathAttribution,
+}
+
+#[inline(never)]
+fn remote_killer_cause_parts(remote: &RemotePlayerInterp, now_sec: f32) -> [&'static str; 3] {
+    let pose = remote.sample_pose(now_sec);
+    let fac = remote.faction;
+    let unit = match pose.vehicle_kind {
+        VEHICLE_STARFIGHTER => "STARFIGHTER",
+        VEHICLE_HOVER_TANK => "HOVER TANK",
+        _ => {
+            if remote.last_weapon_kind == Some(3) {
+                return ["LONGSHOT RIFLE", "", ""];
+            }
+            crate::sim::shields::class_display_name(fac, remote.class)
+        }
+    };
+    if fac == Faction::Neutral {
+        [unit, "", ""]
+    } else {
+        [fac.name(), " ", unit]
+    }
 }
 
 /// Resolves default uppercase ASCII callsign from `$USER` or fallback `PILOT-XXXX`.
@@ -898,6 +924,7 @@ impl MultiplayerSession {
                 }
                 if let Some(r) = self.remotes.iter_mut().find(|r| r.player_id == shooter_id) {
                     r.muzzle_flash = 0.08;
+                    r.last_weapon_kind = Some(weapon_kind);
                 }
                 let fac = wire_to_faction(faction);
                 let orig = Vec3::from_array(origin);
@@ -941,6 +968,7 @@ impl MultiplayerSession {
                     faction: fac,
                     kind,
                     owner_is_player: false,
+                    source: ProjectileSource::Inferred,
                     damage: 0.0,
                     splash_radius: 0.0,
                     ttl: 2.2,
@@ -1029,6 +1057,26 @@ impl MultiplayerSession {
                     }
                     if killed && hooks.world.player().alive {
                         const DEATH_ORANGE: [f32; 4] = [1.0, 0.52, 0.14, 1.0];
+                        *hooks.death_info = if let Some(att) =
+                            self.remotes.iter().find(|r| r.player_id == attacker_id)
+                        {
+                            let cause = remote_killer_cause_parts(att, self.mp_time);
+                            DeathAttribution::from_fixed_killer(
+                                &att.callsign,
+                                &cause,
+                                att.faction,
+                                headshot,
+                                true,
+                            )
+                        } else {
+                            DeathAttribution::new(
+                                "ENEMY PLAYER",
+                                "BLASTER FIRE",
+                                hooks.world.player().faction.enemy(),
+                                headshot,
+                                true,
+                            )
+                        };
                         let (ship_id, tank_id) = {
                             let p = hooks.world.player_mut();
                             p.alive = false;
@@ -1083,6 +1131,7 @@ impl MultiplayerSession {
             ServerMsg::KillEvent {
                 killer_id,
                 killer_name,
+                victim_id,
                 victim_name,
                 killer_faction,
                 headshot,
@@ -1095,6 +1144,41 @@ impl MultiplayerSession {
                     push_mp_feed(hooks.kill_feed, &[&k_str, " [HS] ", &v_str], k_fac);
                 } else {
                     push_mp_feed(hooks.kill_feed, &[&k_str, " -> ", &v_str], k_fac);
+                }
+                if victim_id == self.local_player_id {
+                    if let Some(att) = self.remotes.iter().find(|r| r.player_id == killer_id) {
+                        let cause = remote_killer_cause_parts(att, self.mp_time);
+                        *hooks.death_info = DeathAttribution::from_fixed_killer(
+                            &killer_name,
+                            &cause,
+                            k_fac,
+                            headshot,
+                            true,
+                        );
+                    } else if hooks.death_info.active && hooks.death_info.is_human_player {
+                        let prev_cause = hooks.death_info.cause_label;
+                        let prev_cause_len = hooks.death_info.cause_len;
+                        let mut updated = DeathAttribution::from_fixed_killer(
+                            &killer_name,
+                            &["BLASTER FIRE"],
+                            k_fac,
+                            headshot,
+                            true,
+                        );
+                        if prev_cause_len > 0 {
+                            updated.cause_label = prev_cause;
+                            updated.cause_len = prev_cause_len;
+                        }
+                        *hooks.death_info = updated;
+                    } else {
+                        *hooks.death_info = DeathAttribution::from_fixed_killer(
+                            &killer_name,
+                            &["BLASTER FIRE"],
+                            k_fac,
+                            headshot,
+                            true,
+                        );
+                    }
                 }
                 if killer_id == self.local_player_id {
                     *hooks.player_kills = hooks.player_kills.saturating_add(1);
@@ -1837,6 +1921,7 @@ mod tests {
             faction: Faction::Vanguard,
             kind: ProjectileKind::InfantryBlaster,
             owner_is_player: true,
+            source: ProjectileSource::SelfPlayer,
             damage: 30.0,
             splash_radius: 0.0,
             ttl: 2.0,
@@ -1927,6 +2012,7 @@ mod tests {
                 listener_right: Vec3::X,
                 sounds: &mut sounds,
                 pending_haptic: &mut haptic,
+                death_info: &mut sim.death_info,
             };
             sim.mp.handle_server_msg(
                 ServerMsg::Welcome {
@@ -1991,6 +2077,7 @@ mod tests {
                 listener_right: Vec3::X,
                 sounds: &mut sounds,
                 pending_haptic: &mut haptic,
+                death_info: &mut sim.death_info,
             };
             let mut cps = [CpSnap::default(); MAX_CPS];
             cps[0] = CpSnap {
@@ -2078,6 +2165,7 @@ mod tests {
                 listener_right: Vec3::X,
                 sounds: &mut sounds,
                 pending_haptic: &mut haptic,
+                death_info: &mut sim.death_info,
             };
             sim.mp.handle_server_msg(
                 ServerMsg::WorldSnapshot {
@@ -2133,6 +2221,7 @@ mod tests {
                     listener_right: Vec3::X,
                     sounds: &mut sounds,
                     pending_haptic: &mut haptic,
+                    death_info: &mut sim.death_info,
                 };
                 sim.mp.handle_server_msg(
                     ServerMsg::HitConfirm {
@@ -2432,5 +2521,140 @@ mod tests {
         renderer
             .render_to_png(&s4, &out_dir.join("04_mp_pause_scoreboard.png"))
             .expect("render 04");
+    }
+
+    #[test]
+    fn multiplayer_death_attribution_captures_callsign_vehicle_headshot_and_kill_event_enrichment()
+    {
+        use crate::sim::Simulation;
+
+        let mut sim = Simulation::new(42);
+        sim.game_phase = GamePhase::Playing;
+        sim.mp.active = true;
+        sim.mp.joined = true;
+        sim.mp.local_player_id = 1;
+        sim.mp.mp_time = 4.0;
+        sim.world.player_mut().alive = true;
+
+        let mut baron = make_snap(5, [40.0, 120.0, -30.0], [0.0, 0.0, -80.0], 0.0);
+        baron.callsign = encode_ascii_fixed("RED_BARON");
+        baron.faction = FACTION_DOMINION;
+        baron.vehicle_kind = VEHICLE_STARFIGHTER;
+        sim.mp.remotes = vec![RemotePlayerInterp::from_snap(&baron, 3.92)];
+
+        {
+            let mut sounds = Vec::new();
+            let mut haptic = None;
+            let mut hooks = MpSimHooks {
+                world: &mut sim.world,
+                game_phase: &mut sim.game_phase,
+                vanguard_tickets: &mut sim.vanguard_tickets,
+                dominion_tickets: &mut sim.dominion_tickets,
+                player_kills: &mut sim.player_kills,
+                player_score: &mut sim.player_score,
+                hit_marker: &mut sim.hit_marker,
+                kill_marker: &mut sim.kill_marker,
+                damage_flash: &mut sim.damage_flash,
+                kill_feed: &mut sim.kill_feed,
+                damage_sources: &mut sim.damage_sources,
+                score_popups: &mut sim.score_popups,
+                listener_pos: Vec3::ZERO,
+                listener_right: Vec3::X,
+                sounds: &mut sounds,
+                pending_haptic: &mut haptic,
+                death_info: &mut sim.death_info,
+            };
+            sim.mp.handle_server_msg(
+                ServerMsg::HitConfirm {
+                    attacker_id: 5,
+                    victim_id: 1,
+                    new_hp: 0,
+                    new_shield: 0,
+                    killed: true,
+                    headshot: true,
+                },
+                &mut hooks,
+            );
+            sim.mp.handle_server_msg(
+                ServerMsg::KillEvent {
+                    killer_id: 5,
+                    killer_name: encode_ascii_fixed("RED_BARON"),
+                    victim_id: 1,
+                    victim_name: encode_ascii_fixed("ORBITAL_ACE"),
+                    killer_faction: FACTION_DOMINION,
+                    victim_faction: FACTION_VANGUARD,
+                    headshot: true,
+                },
+                &mut hooks,
+            );
+        }
+
+        assert_eq!(sim.game_phase, GamePhase::Respawn);
+        assert!(sim.death_info.active);
+        assert_eq!(sim.death_info.killer_str(), "RED_BARON");
+        assert_eq!(sim.death_info.cause_str(), "DOMINION STARFIGHTER");
+        assert_eq!(sim.death_info.killer_faction, Faction::Dominion);
+        assert!(sim.death_info.is_human_player);
+        assert!(sim.death_info.headshot);
+
+        // Enrichment case: HitConfirm arrives when attacker isn't in `remotes` yet -> fallback,
+        // then KillEvent arrives immediately after and enriches with authoritative callsign & headshot!
+        sim.death_info.clear();
+        sim.mp.remotes.clear();
+        sim.game_phase = GamePhase::Playing;
+        sim.world.player_mut().alive = true;
+        {
+            let mut sounds = Vec::new();
+            let mut haptic = None;
+            let mut hooks = MpSimHooks {
+                world: &mut sim.world,
+                game_phase: &mut sim.game_phase,
+                vanguard_tickets: &mut sim.vanguard_tickets,
+                dominion_tickets: &mut sim.dominion_tickets,
+                player_kills: &mut sim.player_kills,
+                player_score: &mut sim.player_score,
+                hit_marker: &mut sim.hit_marker,
+                kill_marker: &mut sim.kill_marker,
+                damage_flash: &mut sim.damage_flash,
+                kill_feed: &mut sim.kill_feed,
+                damage_sources: &mut sim.damage_sources,
+                score_popups: &mut sim.score_popups,
+                listener_pos: Vec3::ZERO,
+                listener_right: Vec3::X,
+                sounds: &mut sounds,
+                pending_haptic: &mut haptic,
+                death_info: &mut sim.death_info,
+            };
+            sim.mp.handle_server_msg(
+                ServerMsg::HitConfirm {
+                    attacker_id: 9,
+                    victim_id: 1,
+                    new_hp: 0,
+                    new_shield: 0,
+                    killed: true,
+                    headshot: false,
+                },
+                &mut hooks,
+            );
+            assert_eq!(hooks.death_info.killer_str(), "ENEMY PLAYER");
+            assert!(hooks.death_info.is_human_player);
+
+            sim.mp.handle_server_msg(
+                ServerMsg::KillEvent {
+                    killer_id: 9,
+                    killer_name: encode_ascii_fixed("IRON_VEX"),
+                    victim_id: 1,
+                    victim_name: encode_ascii_fixed("ORBITAL_ACE"),
+                    killer_faction: FACTION_DOMINION,
+                    victim_faction: FACTION_VANGUARD,
+                    headshot: true,
+                },
+                &mut hooks,
+            );
+        }
+        assert_eq!(sim.death_info.killer_str(), "IRON_VEX");
+        assert_eq!(sim.death_info.killer_faction, Faction::Dominion);
+        assert!(sim.death_info.is_human_player);
+        assert!(sim.death_info.headshot);
     }
 }

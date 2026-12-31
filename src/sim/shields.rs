@@ -671,6 +671,7 @@ mod tests {
             faction,
             kind,
             owner_is_player,
+            source: crate::world::ProjectileSource::Inferred,
             damage,
             splash_radius: 0.0,
             ttl: 2.0,
@@ -814,6 +815,7 @@ mod tests {
         let mut popups: Vec<ScorePopup> = Vec::new();
         let mut sounds = Vec::new();
         let mut pending_haptic = None;
+        let mut death_info = crate::types::DeathAttribution::default();
         let mut state = MatchState {
             vanguard_tickets: &mut vt,
             dominion_tickets: &mut dt_t,
@@ -831,6 +833,7 @@ mod tests {
             listener_right: Vec3::X,
             sounds: &mut sounds,
             pending_haptic: &mut pending_haptic,
+            death_info: &mut death_info,
         };
 
         // 1. Friendly Dominion bolt fired inside -> passes cleanly out!

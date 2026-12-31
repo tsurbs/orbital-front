@@ -1,9 +1,10 @@
 use crate::math::{PI, Quat, QuatExt, TAU, Vec3, Vec3Swizzles, clamp};
 use crate::platform::HapticCue;
 use crate::platform::gamepad::GamepadButton;
-use crate::types::{AudioCue, Faction, InputState, Key, SoundEvent};
+use crate::types::{AudioCue, DeathAttribution, Faction, InputState, Key, SoundEvent};
 use crate::world::{
-    LockTarget, PilotKind, Projectile, ProjectileKind, TankBoardingCandidate, World,
+    LockTarget, PilotKind, Projectile, ProjectileKind, ProjectileSource, TankBoardingCandidate,
+    World,
 };
 
 use super::flight::{
@@ -143,7 +144,7 @@ pub fn disembark_hover_tank(world: &mut World, tank_id: u32, sounds: &mut Vec<Au
 /// respawn pool (`Parked` for home-base tanks, `Ai` for former-AI lane tanks) and kills the
 /// player cleanly into Respawn. Returns `true` if handled.
 #[inline(never)]
-pub fn handle_destroyed_player_tank(world: &mut World) -> bool {
+pub fn handle_destroyed_player_tank(world: &mut World, death_info: &mut DeathAttribution) -> bool {
     let Some(tank_id) = world.player().in_tank_id else {
         return false;
     };
@@ -161,6 +162,15 @@ pub fn handle_destroyed_player_tank(world: &mut World) -> bool {
         };
         t.velocity = Vec3::ZERO;
         t.boosting = false;
+    }
+    if !death_info.active {
+        *death_info = DeathAttribution::new(
+            "HAZARD",
+            "VEHICLE DESTROYED",
+            Faction::Neutral,
+            false,
+            false,
+        );
     }
     let player = world.player_mut();
     player.in_tank_id = None;
@@ -186,8 +196,9 @@ pub fn step_player_hover_tank(
     fire_bloom: &mut f32,
     recoil_pitch: &mut f32,
     pending_haptic: &mut Option<HapticCue>,
+    death_info: &mut DeathAttribution,
 ) {
-    if handle_destroyed_player_tank(world) {
+    if handle_destroyed_player_tank(world, death_info) {
         ground_lock.clear();
         return;
     }
@@ -531,6 +542,7 @@ fn spawn_tank_proj(
         faction,
         kind,
         owner_is_player: true,
+        source: ProjectileSource::SelfPlayer,
         damage,
         splash_radius,
         ttl,

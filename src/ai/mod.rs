@@ -5,7 +5,8 @@ use crate::physics::{
 use crate::terrain_math::MAX_CPS;
 use crate::types::{AudioCue, Faction, InfantryClass, MeshId};
 use crate::world::{
-    FighterAiRole, InfantryAiState, LockTarget, PilotKind, Projectile, ProjectileKind, World,
+    FighterAiRole, InfantryAiState, LockTarget, PilotKind, Projectile, ProjectileKind,
+    ProjectileSource, World,
 };
 
 #[cfg(test)]
@@ -1106,6 +1107,7 @@ impl AiController {
                         &vel,
                         faction,
                         kind,
+                        ProjectileSource::from_infantry_class(class),
                         damage,
                         splash,
                         ttl,
@@ -1637,6 +1639,7 @@ impl AiController {
                         &(fire_dir * ai_shell_spd),
                         faction,
                         ProjectileKind::TankShell,
+                        ProjectileSource::HoverTank,
                         tspec.cannon_damage * 0.72,
                         tspec.cannon_splash,
                         (dist / ai_shell_spd + 0.8).min(3.0),
@@ -2024,6 +2027,8 @@ impl AiController {
                     let wing_x = 3.6 * fstats.hull_scale[0];
                     let ai_bolt_spd = fstats.laser_speed * 0.85;
                     let ai_bolt_dmg = fstats.laser_dmg * 0.54;
+                    let fighter_src =
+                        ProjectileSource::from_fighter_class(world.starfighters[idx].class);
                     for &wing in &[-wing_x, wing_x] {
                         let muzzle = new_pos + right * wing + new_fwd * 4.5;
                         let bolt_dir = (aim_pt - muzzle).normalize_or_zero();
@@ -2034,6 +2039,7 @@ impl AiController {
                             &vel,
                             faction,
                             ProjectileKind::FighterLaser,
+                            fighter_src,
                             ai_bolt_dmg,
                             1.5,
                             1.85,
@@ -2067,6 +2073,7 @@ impl AiController {
                                     &mvel,
                                     faction,
                                     ProjectileKind::ProtonTorpedo,
+                                    fighter_src,
                                     fstats.ordnance_dmg * 0.35,
                                     fstats.ordnance_splash,
                                     5.2,
@@ -2086,6 +2093,7 @@ impl AiController {
                                 &mvel,
                                 faction,
                                 ProjectileKind::Missile,
+                                fighter_src,
                                 55.0,
                                 10.0,
                                 4.0,
@@ -2704,6 +2712,7 @@ fn push_ai_proj(
     velocity: &Vec3,
     faction: Faction,
     kind: ProjectileKind,
+    source: ProjectileSource,
     damage: f32,
     splash_radius: f32,
     ttl: f32,
@@ -2719,6 +2728,7 @@ fn push_ai_proj(
         faction,
         kind,
         owner_is_player: false,
+        source,
         damage,
         splash_radius,
         ttl,

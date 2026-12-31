@@ -10,7 +10,7 @@ use crate::platform::HapticCue;
 use crate::types::{AudioCue, Faction, SoundEvent};
 use crate::world::{
     CapitalShip, EXTERIOR_TURRET_COUNT, ExteriorTurretKind, FighterAiRole, PilotKind, Projectile,
-    ProjectileKind, Starfighter, World, push_explosion,
+    ProjectileKind, ProjectileSource, Starfighter, World, push_explosion,
 };
 
 use super::combat::{MatchState, spatialize_cue};
@@ -582,6 +582,7 @@ pub fn step_capital_ship_dynamics(
                     faction: ship_fac,
                     kind: ProjectileKind::Turbolaser,
                     owner_is_player: false,
+                    source: ProjectileSource::CruiserBroadside,
                     damage: 22.0,
                     splash_radius: 12.0,
                     ttl: 3.2,

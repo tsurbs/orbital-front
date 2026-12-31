@@ -4617,8 +4617,130 @@ fn draw_expanded_map(b: &mut HudBuilder<'_>, hud: &HudState, accent: u32) {
 }
 
 #[inline(never)]
+fn draw_death_attribution_card(
+    b: &mut HudBuilder<'_>,
+    kc: respawn_layout::UiRect,
+    di: &crate::types::DeathAttribution,
+) {
+    const ELITE_GOLD: u32 = 0xFFD2_4DFA;
+    const KILL_BG_DOM: u32 = 0x2B09_0CE8;
+    const KILL_BG_VAN: u32 = 0x081F_38E8;
+    const KILL_BG_HAZ: u32 = 0x291B_06E8;
+
+    let (bg, accent, label_col) = match di.killer_faction {
+        Faction::Dominion => (KILL_BG_DOM, DOMINION_RED, DOMINION_LABEL),
+        Faction::Vanguard => (KILL_BG_VAN, CYAN_ACCENT, VANGUARD_LABEL),
+        Faction::Neutral => (KILL_BG_HAZ, AMBER_ACCENT, AMBER_ACCENT),
+    };
+
+    b.box_ui(kc.x, kc.y, kc.w, kc.h, bg, accent, BOX_PANEL);
+    b.rect(kc.x + 2.0, kc.y + 3.0, 4.5, kc.h - 6.0, accent, 1.0);
+    b.rect(
+        kc.x + kc.w - 5.0,
+        kc.y + 6.0,
+        2.0,
+        kc.h - 12.0,
+        ca(accent, 145),
+        1.0,
+    );
+
+    let em_x = kc.x + 21.0;
+    let em_y = kc.y + kc.h * 0.5;
+    b.diamond(em_x, em_y, 8.0, accent, 0.72, false);
+    b.diamond(
+        em_x,
+        em_y,
+        3.5,
+        if di.headshot {
+            b.pulse_col(AMBER_ACCENT, false)
+        } else {
+            TEXT_WHITE
+        },
+        0.0,
+        false,
+    );
+
+    let mut badge_right = kc.x + kc.w - 14.0;
+    let pill_h = 22.0;
+    let pill_y = kc.y + (kc.h - pill_h) * 0.5;
+    if di.headshot {
+        b.set_str("[HEADSHOT]");
+        let bd = b.pulse_col(AMBER_ACCENT, false);
+        let pw = b.text_box(
+            badge_right,
+            pill_y,
+            pill_h,
+            14.0,
+            0x440D_0BEB,
+            bd,
+            AMBER_ACCENT,
+            tb_meta(BOX_CHIP, ALIGN_RIGHT, 8),
+        );
+        badge_right -= pw + 8.0;
+    }
+    if di.is_human_player {
+        b.set_str("[PLAYER]");
+        let pw = b.text_box(
+            badge_right,
+            pill_y,
+            pill_h,
+            14.0,
+            0x0C24_3EEB,
+            CYAN_ACCENT,
+            ELITE_GOLD,
+            tb_meta(BOX_CHIP, ALIGN_RIGHT, 8),
+        );
+        badge_right -= pw + 8.0;
+    }
+
+    let text_x = kc.x + 38.0;
+    let killer_bytes = if di.killer_len > 0 {
+        di.killer_bytes()
+    } else {
+        b"UNKNOWN"
+    };
+    let avail_w = (badge_right - text_x - 10.0).max(120.0);
+    let total_chars = 14 + killer_bytes.len();
+    let use_s15 = b.measure_n(total_chars, 1.5) <= avail_w;
+    let (head_sa, head_scale, head_y) = if use_s15 {
+        (S15, 1.5, kc.y + 7.0)
+    } else {
+        (S13, 1.375, kc.y + 9.0)
+    };
+    b.txt(text_x, head_y, label_col, "ELIMINATED BY ", head_sa);
+    let snapped = snap_text_scale(head_scale * b.s) / b.s;
+    let prefix_adv = 14.0 * GLYPH_ADVANCE * snapped;
+    b.buf.len = 0;
+    b.buf.push_bytes(killer_bytes);
+    b.flush(text_x + prefix_adv, head_y, TEXT_WHITE, head_sa);
+
+    let cause_bytes = if di.cause_len > 0 {
+        di.cause_bytes()
+    } else {
+        b"COMBAT DAMAGE"
+    };
+    let prefix = if di.killer_faction == Faction::Neutral {
+        "CAUSE // "
+    } else {
+        "WEAPON // "
+    };
+    let sub_snapped = snap_text_scale(b.s) / b.s;
+    let sub_y = kc.y + 30.0;
+    b.t1(text_x, sub_y, TEXT_MUTED, prefix);
+    b.buf.len = 0;
+    b.buf.push_bytes(cause_bytes);
+    b.flush(
+        text_x + (prefix.len() as f32) * GLYPH_ADVANCE * sub_snapped,
+        sub_y,
+        label_col,
+        S10,
+    );
+}
+
+#[inline(never)]
 fn draw_respawn_overlay(b: &mut HudBuilder<'_>, hud: &HudState) {
-    let layout = respawn_layout::RespawnLayout::from_logical(b.vw, b.vh, b.s);
+    let layout =
+        respawn_layout::RespawnLayout::from_logical_for(b.vw, b.vh, b.s, hud.death_info.active);
     let m = layout.modal;
 
     // Translucent backdrop keeping live preview battle clearly visible behind the map modal
@@ -4644,6 +4766,10 @@ fn draw_respawn_overlay(b: &mut HudBuilder<'_>, hud: &HudState) {
         1.0,
         ca(CYAN_ACCENT, 85),
     );
+
+    if let Some(kc) = layout.killer_card {
+        draw_death_attribution_card(b, kc, &hud.death_info);
+    }
 
     // -------------------------------------------------------------------------
     // Left Column: Interactive Holographic Tactical Battlefield Map
@@ -7022,6 +7148,156 @@ mod tests {
         );
         for q in &quads {
             assert!(q.rect.iter().all(|v| v.is_finite()));
+        }
+    }
+
+    #[test]
+    fn respawn_overlay_killer_attribution_card_has_zero_overlap_and_pure_ascii() {
+        use crate::types::DeathAttribution;
+
+        let cases = [
+            DeathAttribution::new(
+                "RED_BARON",
+                "DOMINION STARFIGHTER",
+                Faction::Dominion,
+                true,
+                true,
+            ),
+            DeathAttribution::new(
+                "DOMINION MARKSMAN",
+                "LONGSHOT RIFLE",
+                Faction::Dominion,
+                false,
+                false,
+            ),
+            DeathAttribution::new(
+                "VANGUARD HOVER TANK",
+                "MAIN CANNON",
+                Faction::Vanguard,
+                false,
+                false,
+            ),
+            DeathAttribution::new("HAZARD", "FALL IMPACT", Faction::Neutral, false, false),
+            DeathAttribution::new(
+                "ABCDEFGHIJKLMNOPQRSTUVWXYZ012345",
+                "EXPERIMENTAL PLASMA CANNON O",
+                Faction::Dominion,
+                true,
+                true,
+            ),
+        ];
+
+        for di in cases {
+            assert!(di.killer_bytes().iter().all(|b| (32..=95).contains(b)));
+            assert!(di.cause_bytes().iter().all(|b| (32..=95).contains(b)));
+
+            let mut hud = HudState {
+                game_phase: GamePhase::Respawn,
+                respawn_timer: 1.8,
+                selected_spawn_cp: 0,
+                orbital_spawn_available: true,
+                death_info: di,
+                ..HudState::default()
+            };
+            hud.command_posts.push(CommandPostHud {
+                id: 0,
+                name: "VANGUARD FORWARD BASE",
+                world_pos: Vec3::ZERO,
+                screen_pos: None,
+                owner: Faction::Vanguard,
+                capture_progress: 1.0,
+                contested: false,
+            });
+
+            for &(w, h) in &[
+                (1280.0f32, 720.0f32),
+                (1920.0, 1080.0),
+                (2560.0, 1440.0),
+                (3024.0, 1964.0),
+            ] {
+                let layout = respawn_layout::RespawnLayout::from_screen_for(w, h, true);
+                let s = layout.scale;
+                let kc = layout.killer_card.expect("killer card rect");
+                let mut quads = Vec::new();
+                build_hud_quads(&hud, Vec3::ZERO, w, h, 2.0, &mut quads);
+                assert!(quads.len() > 300 && quads.len() < 2200);
+
+                let mx0 = layout.modal.x * s;
+                let my0 = layout.modal.y * s;
+                let mx1 = (layout.modal.x + layout.modal.w) * s;
+                let my1 = (layout.modal.y + layout.modal.h) * s;
+                let kc_x0 = kc.x * s;
+                let kc_y0 = kc.y * s;
+                let kc_x1 = (kc.x + kc.w) * s;
+                let kc_y1 = (kc.y + kc.h) * s;
+
+                // Locate right-side badge pill rects inside killer card
+                let badge_rects: Vec<[f32; 4]> = quads
+                    .iter()
+                    .filter(|q| {
+                        q.params[0] == HUD_MODE_RECT
+                            && q.params[2] <= 0.01
+                            && q.rect[0] > kc_x0 + kc.w * 0.5 * s
+                            && q.rect[1] >= kc_y0
+                            && q.rect[1] + q.rect[3] <= kc_y1
+                            && q.rect[3] >= 18.0 * s
+                            && q.rect[3] <= 26.0 * s
+                            && q.rect[2] >= 40.0 * s
+                    })
+                    .map(|q| q.rect)
+                    .collect();
+                let expected_badges = usize::from(di.is_human_player) + usize::from(di.headshot);
+                assert_eq!(
+                    badge_rects.len(),
+                    expected_badges,
+                    "expected {expected_badges} right-side badge pills for {} at {w}x{h}",
+                    di.killer_str()
+                );
+                let badge_min_x = badge_rects.iter().map(|r| r[0]).fold(kc_x1, f32::min);
+
+                // Every modal glyph stays inside modal; every killer-card left-text glyph clears badges!
+                let mut card_glyphs = 0usize;
+                for q in &quads {
+                    assert!(q.rect.iter().all(|v| v.is_finite()));
+                    assert!(q.color.iter().all(|v| v.is_finite()));
+                    assert!(q.params.iter().all(|v| v.is_finite()));
+                    if q.params[0] == HUD_MODE_GLYPH && q.rect[1] >= my0 - 1.0 {
+                        assert!(
+                            q.rect[0] >= mx0 + 4.0 * s && q.rect[0] + q.rect[2] <= mx1 - 4.0 * s,
+                            "modal glyph X {:?} overflowed [{mx0}..{mx1}] at {w}x{h}",
+                            q.rect
+                        );
+                        assert!(
+                            q.rect[1] + q.rect[3] <= my1 - 4.0 * s,
+                            "modal glyph Y {:?} overflowed bottom {my1} at {w}x{h}",
+                            q.rect
+                        );
+                        if q.rect[1] >= kc_y0 - 0.5 && q.rect[1] + q.rect[3] <= kc_y1 + 0.5 {
+                            card_glyphs += 1;
+                            assert!(
+                                q.rect[0] >= kc_x0 && q.rect[0] + q.rect[2] <= kc_x1,
+                                "killer card glyph {:?} overflowed card X at {w}x{h}",
+                                q.rect
+                            );
+                            let in_badge = badge_rects.iter().any(|br| {
+                                q.rect[0] >= br[0] && q.rect[0] + q.rect[2] <= br[0] + br[2]
+                            });
+                            if !in_badge {
+                                assert!(
+                                    q.rect[0] + q.rect[2] <= badge_min_x - 2.0 * s,
+                                    "killer text glyph {:?} collided with badge edge {badge_min_x} for {} at {w}x{h}",
+                                    q.rect,
+                                    di.killer_str()
+                                );
+                            }
+                        }
+                    }
+                }
+                assert!(
+                    card_glyphs >= 28,
+                    "expected >= 28 glyphs inside killer card, got {card_glyphs}"
+                );
+            }
         }
     }
 }
