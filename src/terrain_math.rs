@@ -530,10 +530,10 @@ impl MapSize {
         Self::ALL[((self as usize) + 1) % Self::ALL.len()]
     }
 
-    /// Playable outdoor radius multiplier (`0.70x` Small, `1.00x` Medium, `1.38x` Large).
+    /// Playable outdoor radius multiplier (`0.66x` Small, `1.00x` Medium, `1.48x` Large).
     #[inline]
     pub const fn outdoor_scale(self) -> f32 {
-        const SCALES: [f32; 3] = [0.70, 1.00, 1.38];
+        const SCALES: [f32; 3] = [0.66, 1.00, 1.48];
         SCALES[self as usize]
     }
 
@@ -541,9 +541,9 @@ impl MapSize {
     #[inline]
     pub const fn default_cp_range(self) -> (usize, usize) {
         match self {
-            Self::Small => (3, 5),
-            Self::Medium => (4, 7),
-            Self::Large => (6, 9),
+            Self::Small => (3, 4),
+            Self::Medium => (4, 6),
+            Self::Large => (5, 8),
         }
     }
 
@@ -1214,7 +1214,7 @@ impl MapSpec {
         let corridor_count: usize;
         let hero_focus_xz: Vec2;
         let scale = map_size.outdoor_scale();
-        let home_dist = rng_obj.range_f32(355.0, 415.0) * scale;
+        let home_dist = rng_obj.range_f32(148.0, 170.0) * scale;
 
         if is_indoor {
             let fp = crate::world::floorplan::Floorplan::generate_with_size(
@@ -1255,7 +1255,7 @@ impl MapSpec {
             // Max walkable slope threshold: tan(22 deg) ~= 0.404
             const MAX_SLOPE_GRAD: f32 = 0.404;
             let slope_grad = |wx: f32, wz: f32| -> f32 {
-                let eps = 12.0;
+                let eps = 8.0;
                 let dx = (raw_h(wx + eps, wz) - raw_h(wx - eps, wz)) / (2.0 * eps);
                 let dz = (raw_h(wx, wz + eps) - raw_h(wx, wz - eps)) / (2.0 * eps);
                 (dx * dx + dz * dz).sqrt()
@@ -1264,7 +1264,7 @@ impl MapSpec {
                 let hc = raw_h(wx, wz);
                 let mut hmin = hc;
                 let mut hmax = hc;
-                for &(dx, dz) in &[(-22.0f32, 0.0f32), (22.0, 0.0), (0.0, -22.0), (0.0, 22.0)] {
+                for &(dx, dz) in &[(-14.0f32, 0.0f32), (14.0, 0.0), (0.0, -14.0), (0.0, 14.0)] {
                     let h = raw_h(wx + dx, wz + dz);
                     hmin = hmin.min(h);
                     hmax = hmax.max(h);
@@ -1275,15 +1275,17 @@ impl MapSpec {
             let mut uvs = [Vec2::ZERO; MAX_CPS];
 
             // 1. Score opposite perimeter terrain pockets for maximally separated Home Bases
+            let home_min_r = 142.0 * scale;
+            let home_max_r = (176.0 * scale).min(256.0);
             let pick_home_uv = |sign_v: f32, rng: &mut Rng| -> Vec2 {
-                let mut best = Vec2::new(0.0, sign_v * home_dist);
+                let mut best = Vec2::new(0.0, sign_v * home_dist.clamp(home_min_r, home_max_r));
                 let mut best_score = f32::NEG_INFINITY;
                 for iu in -2..=2i32 {
-                    for &rm in &[0.95f32, 1.00, 1.04] {
-                        let u = (iu as f32) * 30.0 * scale + rng.range_f32(-8.0, 8.0) * scale;
+                    for &rm in &[0.96f32, 1.00, 1.03] {
+                        let u = (iu as f32) * 14.0 * scale + rng.range_f32(-4.0, 4.0) * scale;
                         let v = sign_v * home_dist * rm;
                         let len = (u * u + v * v).sqrt();
-                        if len < 342.0 * scale || len > 426.0 * scale {
+                        if len < home_min_r || len > home_max_r {
                             continue;
                         }
                         let w = to_world(u, v);
@@ -1318,31 +1320,31 @@ impl MapSpec {
                 MapArchetype::CanyonCitadel | MapArchetype::MountainPass => 0.62,
             };
             let avoid_center = rng_obj.next_bool(avoid_center_prob);
-            let center_excl_r = if avoid_center { 105.0 * scale } else { 0.0 };
+            let center_excl_r = if avoid_center { 46.0 * scale } else { 0.0 };
 
-            let base_sep = if cp_count >= 8 {
-                160.0
-            } else if cp_count >= 6 {
-                182.0
+            let base_sep = if cp_count >= 7 {
+                86.0
+            } else if cp_count >= 5 {
+                96.0
             } else {
-                220.0
+                112.0
             };
-            let min_sep = (base_sep * scale).max(108.0);
-            let max_r = (home_dist * 0.96).min(560.0);
+            let min_sep = (base_sep * scale).max(70.0);
+            let max_r = (home_dist * 0.92).min(248.0);
             let mut rem = cp_count - 2;
 
             // Odd CP count under Rotational180: only anchor origin on non-avoid_center maps;
-            // otherwise pick an equidistant off-center neutral midline overlook (`v == 0, |u| >= 115*scale`)
+            // otherwise pick an equidistant off-center neutral midline overlook (`v == 0, |u| >= 50*scale`)
             // preserving fair Vanguard/Dominion travel distance with ZERO middle CP!
             if rem % 2 == 1 && symmetry == SymmetryMode::Rotational180 {
                 if !avoid_center {
                     uvs[placed] = Vec2::ZERO;
                 } else {
                     let side = if rng_obj.next_bool(0.5) { 1.0f32 } else { -1.0 };
-                    let mut best_mid = Vec2::new(side * 165.0 * scale, 0.0);
+                    let mut best_mid = Vec2::new(side * 72.0 * scale, 0.0);
                     let mut best_sc = f32::NEG_INFINITY;
                     for step in 0..7usize {
-                        let u_mag = (115.0 + (step as f32) * 26.0) * scale;
+                        let u_mag = (50.0 + (step as f32) * 12.0) * scale;
                         if u_mag > max_r * 0.88 {
                             continue;
                         }
@@ -1355,7 +1357,7 @@ impl MapSpec {
                         let g = slope_grad(w.x, w.y);
                         let fp = flatness_penalty(w.x, w.y);
                         let cliff_pen = if g > MAX_SLOPE_GRAD { 220.0 } else { 0.0 };
-                        let sc = min_d.min(320.0 * scale) - fp * 2.2 - g * 55.0 - cliff_pen
+                        let sc = min_d.min(150.0 * scale) - fp * 2.2 - g * 55.0 - cliff_pen
                             + rng_obj.range_f32(-8.0, 8.0);
                         if sc > best_sc {
                             best_sc = sc;
@@ -1380,9 +1382,9 @@ impl MapSpec {
                     for iu in -4..=4i32 {
                         for iv in -4..=4i32 {
                             let u =
-                                (iu as f32) * 86.0 * scale + rng_obj.range_f32(-12.0, 12.0) * scale;
+                                (iu as f32) * 38.0 * scale + rng_obj.range_f32(-6.0, 6.0) * scale;
                             let v =
-                                (iv as f32) * 80.0 * scale + rng_obj.range_f32(-12.0, 12.0) * scale;
+                                (iv as f32) * 36.0 * scale + rng_obj.range_f32(-6.0, 6.0) * scale;
                             let cand = Vec2::new(u, v);
                             let r_c = cand.length();
                             if r_c > max_r || (strict_slope && r_c < center_excl_r) {
@@ -1424,7 +1426,7 @@ impl MapSpec {
                             }
                             let flat_pen = flatness_penalty(w.x, w.y);
                             let hc = raw_h(w.x, w.y);
-                            let edge_margin = (max_r - r_c).clamp(0.0, 90.0 * scale);
+                            let edge_margin = (max_r - r_c).clamp(0.0, 42.0 * scale);
                             let ridge_pref = match archetype {
                                 MapArchetype::CalderaBasin => (58.0 - hc).abs() * -0.16,
                                 MapArchetype::TwinRidges | MapArchetype::MountainPass => {
@@ -1433,7 +1435,7 @@ impl MapSpec {
                                 MapArchetype::Archipelago => (hc - 22.0).clamp(0.0, 34.0) * 0.28,
                                 MapArchetype::CanyonCitadel => (42.0 - hc).abs() * -0.10,
                             };
-                            let score = min_d.min(340.0 * scale) - flat_pen * 2.2 - g * 42.0
+                            let score = min_d.min(160.0 * scale) - flat_pen * 2.2 - g * 42.0
                                 + edge_margin * 0.22
                                 + ridge_pref
                                 + rng_obj.range_f32(-10.0, 10.0);
@@ -1462,11 +1464,11 @@ impl MapSpec {
                     }
                 } else {
                     // Maximally separated ring fallback so CPs NEVER bunch together
-                    let mut fb_uv = Vec2::new(220.0 * scale, 0.0);
+                    let mut fb_uv = Vec2::new(96.0 * scale, 0.0);
                     let mut fb_d = f32::NEG_INFINITY;
                     for k in 0..24usize {
                         let ang = (k as f32) * (TAU / 24.0);
-                        for &rm in &[0.62f32, 0.78] {
+                        for &rm in &[0.58f32, 0.78] {
                             let cand = Vec2::new(ang.cos(), ang.sin()) * (max_r * rm);
                             let mut md = f32::INFINITY;
                             for &p in &uvs[..placed] {
@@ -1509,14 +1511,14 @@ impl MapSpec {
             ownership_regime.assign(cp_count, &mut rng_obj, &mut factions);
 
             let r_scale = scale.clamp(0.84, 1.08);
-            let field_r = (if cp_count >= 8 {
-                35.0
-            } else if cp_count >= 6 {
-                40.0
+            let field_r = (if cp_count >= 7 {
+                23.5
+            } else if cp_count >= 5 {
+                25.0
             } else {
-                45.0
+                26.5
             }) * r_scale;
-            let home_r = 50.0 * r_scale;
+            let home_r = 27.5 * r_scale;
             let cp_min_h = liquid_level.map_or(18.0, |ly| ly + 3.8);
             for i in 0..cp_count {
                 let uv = ordered_uv[i];
@@ -1557,54 +1559,61 @@ impl MapSpec {
                     best_c = i;
                 }
             }
+            if best_c != 0 && best_c != cp_count - 1 {
+                command_posts[best_c].flat_radius =
+                    command_posts[best_c].flat_radius.max(27.5 * r_scale);
+            }
             hero_focus_xz = Vec2::new(command_posts[best_c].x, command_posts[best_c].z);
 
             // 2. Place 6 dedicated Starfighter Landing Pads tucked safely beside Home & Flank CPs
-            //    with guaranteed clearance from ALL cp_count CPs and from each other!
+            //    with guaranteed clearance from ALL cp_count CPs, compounds, and each other!
             let dom_id = cp_count - 1;
             let flank_a = if cp_count >= 4 { 1 } else { 0 };
             let flank_b = if cp_count >= 4 { cp_count - 2 } else { dom_id };
             let pad_specs: [(usize, f32, Vec2); 6] = [
-                (0, 23.0, Vec2::new(-56.0, -40.0)),
-                (0, 23.0, Vec2::new(56.0, -40.0)),
-                (flank_a, 21.0, Vec2::new(-54.0, -34.0)),
-                (flank_b, 21.0, Vec2::new(54.0, 34.0)),
-                (dom_id, 23.0, Vec2::new(-56.0, 40.0)),
-                (dom_id, 23.0, Vec2::new(56.0, 40.0)),
+                (0, 18.0, Vec2::new(-38.0, -34.0)),
+                (0, 18.0, Vec2::new(38.0, -34.0)),
+                (flank_a, 16.5, Vec2::new(-40.0, -28.0)),
+                (flank_b, 16.5, Vec2::new(40.0, 28.0)),
+                (dom_id, 18.0, Vec2::new(-38.0, 34.0)),
+                (dom_id, 18.0, Vec2::new(38.0, 34.0)),
             ];
             let pad_r_scale = scale.clamp(0.86, 1.08);
             for (i, &(owner_cp, radius, base_off)) in pad_specs.iter().enumerate() {
                 let owner_uv = ordered_uv[owner_cp];
+                let out_dir = owner_uv.normalize_or_zero();
                 let mut chosen_w = to_world(
                     owner_uv.x + base_off.x * pad_r_scale,
                     owner_uv.y + base_off.y * pad_r_scale,
                 );
                 let mut found = false;
                 let base_ang = base_off.y.atan2(base_off.x);
-                for k in 0..16 {
-                    let a = base_ang + (k as f32) * (TAU / 16.0);
-                    let r = (66.0 + ((k % 2) as f32) * 8.0) * pad_r_scale;
-                    let cand_uv = owner_uv + Vec2::new(a.cos() * r, a.sin() * r);
-                    let cw = to_world(cand_uv.x, cand_uv.y);
-                    let clear_cps = (0..cp_count).all(|ci| {
-                        let d = Vec2::new(cw.x - command_posts[ci].x, cw.y - command_posts[ci].z)
-                            .length();
-                        d >= radius + 22.0
-                    });
-                    let clear_pads = (0..i).all(|pi| {
-                        let d = Vec2::new(cw.x - landing_pads[pi].x, cw.y - landing_pads[pi].z)
-                            .length();
-                        d >= radius + landing_pads[pi].radius + 14.0
-                    });
-                    if clear_cps && clear_pads {
-                        chosen_w = cw;
-                        found = true;
-                        break;
+                'pad_search: for &r_base in &[50.0f32, 56.0, 62.0, 46.0] {
+                    let r = r_base * pad_r_scale;
+                    for k in 0..16 {
+                        let a = base_ang + (k as f32) * (TAU / 16.0);
+                        let cand_uv = owner_uv + Vec2::new(a.cos() * r, a.sin() * r);
+                        let cw = to_world(cand_uv.x, cand_uv.y);
+                        let clear_cps = (0..cp_count).all(|ci| {
+                            let d =
+                                Vec2::new(cw.x - command_posts[ci].x, cw.y - command_posts[ci].z)
+                                    .length();
+                            d >= radius + command_posts[ci].flat_radius.max(20.0) + 4.0
+                        });
+                        let clear_pads = (0..i).all(|pi| {
+                            let d = Vec2::new(cw.x - landing_pads[pi].x, cw.y - landing_pads[pi].z)
+                                .length();
+                            d >= radius + landing_pads[pi].radius + 11.0
+                        });
+                        if clear_cps && clear_pads {
+                            chosen_w = cw;
+                            found = true;
+                            break 'pad_search;
+                        }
                     }
                 }
                 if !found {
-                    let out_dir = Vec2::new(owner_uv.x, owner_uv.y).normalize_or_zero();
-                    let fallback = owner_uv + base_off * pad_r_scale + out_dir * 16.0;
+                    let fallback = owner_uv + base_off * pad_r_scale + out_dir * 20.0;
                     chosen_w = to_world(fallback.x, fallback.y);
                 }
                 let to_center = Vec2::new(-chosen_w.x, -chosen_w.y).normalize_or_zero();
@@ -1625,7 +1634,7 @@ impl MapSpec {
             //    followed by Prim MST + flanking cross-loops scaled cleanly with MapSize!)
             let mut cn = 0usize;
             let mut adj = [[false; MAX_CPS]; MAX_CPS];
-            let cw_mul = scale.clamp(0.88, 1.14);
+            let cw_mul = scale.clamp(0.88, 1.12);
             let add_corr = |corridors: &mut [CorridorSpec; MAX_CORRIDORS],
                             cn: &mut usize,
                             adj: &mut [[bool; MAX_CPS]; MAX_CPS],
@@ -1658,15 +1667,15 @@ impl MapSpec {
             } else {
                 cp_count / 2
             };
-            add_corr(&mut corridors, &mut cn, &mut adj, 0, mid_cp, 34.0, 50.0);
+            add_corr(&mut corridors, &mut cn, &mut adj, 0, mid_cp, 18.0, 26.0);
             add_corr(
                 &mut corridors,
                 &mut cn,
                 &mut adj,
                 mid_cp,
                 dom_id,
-                34.0,
-                50.0,
+                18.0,
+                26.0,
             );
 
             // Prim-style spanning connectivity ensuring 100% of CPs are linked cleanly
@@ -1696,14 +1705,14 @@ impl MapSpec {
                 }
                 if let Some((a, b, _)) = best_pair {
                     in_tree[b] = true;
-                    add_corr(&mut corridors, &mut cn, &mut adj, a, b, 26.0, 40.0);
+                    add_corr(&mut corridors, &mut cn, &mut adj, a, b, 14.5, 22.0);
                 } else {
                     break;
                 }
             }
             // Add up to 4 shortest non-tree cross-edges for redundant flanking loops
             let target_corrs = (cp_count + 3).min(MAX_CORRIDORS);
-            let max_cross_d = 480.0 * scale.max(0.80);
+            let max_cross_d = 250.0 * scale.max(0.75);
             while cn < target_corrs {
                 let mut best_pair: Option<(usize, usize, f32)> = None;
                 for i in 0..cp_count {
@@ -1722,7 +1731,7 @@ impl MapSpec {
                     }
                 }
                 if let Some((a, b, _)) = best_pair {
-                    add_corr(&mut corridors, &mut cn, &mut adj, a, b, 24.0, 38.0);
+                    add_corr(&mut corridors, &mut cn, &mut adj, a, b, 13.5, 20.0);
                 } else {
                     break;
                 }
@@ -1738,8 +1747,8 @@ impl MapSpec {
                     let ca = command_posts[ia];
                     let cb = command_posts[ib];
                     let d = Vec2::new(ca.x - cb.x, ca.z - cb.z).length();
-                    let ramp_len = (d - ca.flat_radius - cb.flat_radius).max(40.0);
-                    let max_dh = ramp_len * 0.145;
+                    let ramp_len = (d - ca.flat_radius - cb.flat_radius).max(22.0);
+                    let max_dh = ramp_len * 0.14;
                     let dh = cb.target_height - ca.target_height;
                     if dh.abs() > max_dh {
                         let excess = (dh.abs() - max_dh) * 0.55 * dh.signum();
@@ -1747,13 +1756,14 @@ impl MapSpec {
                         command_posts[ib].target_height -= excess;
                     }
                 }
+                let pair_relax_r = 185.0 * scale.max(0.8);
                 for i in 0..cp_count {
                     for j in (i + 1)..cp_count {
                         let ci = command_posts[i];
                         let cj = command_posts[j];
                         let d = Vec2::new(ci.x - cj.x, ci.z - cj.z).length();
-                        if d < 350.0 {
-                            let max_dh = ((d - 75.0).max(45.0) * 0.11).min(20.0);
+                        if d < pair_relax_r {
+                            let max_dh = ((d - 42.0).max(22.0) * 0.11).min(14.0);
                             let dh = cj.target_height - ci.target_height;
                             if dh.abs() > max_dh {
                                 let excess = (dh.abs() - max_dh) * 0.55 * dh.signum();
@@ -1770,7 +1780,7 @@ impl MapSpec {
                         let len_sq = ab.length_squared().max(1.0);
                         let t = clamp((pp - corr.a).dot(ab) / len_sq, 0.0, 1.0);
                         let d_seg = (pp - (corr.a + ab * t)).length();
-                        if d_seg < pad.radius + 32.0 {
+                        if d_seg < pad.radius + 20.0 {
                             let corr_h = lerp(
                                 command_posts[corr.cp_a as usize].target_height,
                                 command_posts[corr.cp_b as usize].target_height,
@@ -1778,8 +1788,8 @@ impl MapSpec {
                             );
                             let owner = pad.owner_cp;
                             let dh = command_posts[owner].target_height - corr_h;
-                            if dh.abs() > 7.5 {
-                                let shift = (dh.abs() - 7.5) * 0.60 * dh.signum();
+                            if dh.abs() > 6.5 {
+                                let shift = (dh.abs() - 6.5) * 0.60 * dh.signum();
                                 command_posts[owner].target_height -= shift;
                                 command_posts[corr.cp_a as usize].target_height += shift * 0.25;
                                 command_posts[corr.cp_b as usize].target_height += shift * 0.25;
@@ -1813,17 +1823,17 @@ impl MapSpec {
             let dir = (c.b - c.a).normalize_or_zero();
             let perp = Vec2::new(-dir.y, dir.x);
             [
-                c.a.lerp(c.b, 0.28) - perp * 6.0,
-                c.a.lerp(c.b, 0.50) + perp * 6.0,
-                c.a.lerp(c.b, 0.72) - perp * 5.0,
-                c.a.lerp(c.b, 0.52) - perp * 7.5,
+                c.a.lerp(c.b, 0.31) - perp * 4.2,
+                c.a.lerp(c.b, 0.50) + perp * 4.2,
+                c.a.lerp(c.b, 0.69) - perp * 3.8,
+                c.a.lerp(c.b, 0.52) - perp * 5.0,
             ]
         } else {
             [
-                to_world(-7.0, -home_dist * 0.70),
-                to_world(7.0, -home_dist * 0.50),
-                to_world(-6.0, -home_dist * 0.28),
-                to_world(-9.0, -home_dist * 0.48),
+                to_world(-5.0, -home_dist * 0.69),
+                to_world(5.0, -home_dist * 0.50),
+                to_world(-4.5, -home_dist * 0.31),
+                to_world(-6.0, -home_dist * 0.48),
             ]
         };
         let dom_lane = if corridor_count >= 2 {
@@ -1831,17 +1841,17 @@ impl MapSpec {
             let dir = (c.b - c.a).normalize_or_zero();
             let perp = Vec2::new(-dir.y, dir.x);
             [
-                c.b.lerp(c.a, 0.28) + perp * 6.0,
-                c.b.lerp(c.a, 0.50) - perp * 6.0,
-                c.b.lerp(c.a, 0.72) + perp * 5.0,
-                c.b.lerp(c.a, 0.52) + perp * 7.5,
+                c.b.lerp(c.a, 0.31) + perp * 4.2,
+                c.b.lerp(c.a, 0.50) - perp * 4.2,
+                c.b.lerp(c.a, 0.69) + perp * 3.8,
+                c.b.lerp(c.a, 0.52) + perp * 5.0,
             ]
         } else {
             [
-                to_world(7.0, home_dist * 0.70),
-                to_world(-7.0, home_dist * 0.50),
-                to_world(6.0, home_dist * 0.28),
-                to_world(9.0, home_dist * 0.48),
+                to_world(5.0, home_dist * 0.69),
+                to_world(-5.0, home_dist * 0.50),
+                to_world(4.5, home_dist * 0.31),
+                to_world(6.0, home_dist * 0.48),
             ]
         };
         let tank_lanes = [van_lane, dom_lane];
@@ -2027,14 +2037,14 @@ impl MapSpec {
             return bh;
         }
 
-        let scale = self.map_size.outdoor_scale();
+        let scale = map_size_feat_scale(self.map_size.outdoor_scale());
         // 1. Macro Archetype Silhouette (pre-CP raw terrain heightfield scaled to MapSize)
         let mut h = raw_outdoor_height(
             self.archetype,
             &self.noise,
             self.cos_axis,
             self.sin_axis,
-            scale,
+            self.map_size.outdoor_scale(),
             x,
             z,
         );
@@ -2042,14 +2052,14 @@ impl MapSpec {
             let base_sea = self.liquid_level.map_or(17.0, |ly| ly - 5.2) + fbm * 4.5;
             for cp in self.cps() {
                 let d = ((x - cp.x).powi(2) + (z - cp.z).powi(2)).sqrt();
-                let island = 1.0 - smoothstep(cp.flat_radius + 8.0, cp.flat_radius + 115.0, d);
+                let island = 1.0 - smoothstep(cp.flat_radius + 6.0, cp.flat_radius + 54.0, d);
                 h = h.max(lerp(base_sea, cp.target_height, island));
             }
         }
 
         // 2. Carve guaranteed walkable & drivable corridors connecting all adjacent Command Posts
         let p = Vec2::new(x, z);
-        let inv_s = 1.0 / scale.max(0.5);
+        let inv_s = 1.0 / scale.max(0.25);
         let u_loc = (x * self.cos_axis - z * self.sin_axis) * inv_s;
         let v_loc = (x * self.sin_axis + z * self.cos_axis) * inv_s;
         let river_m = river_carve_mask(
@@ -2092,11 +2102,12 @@ impl MapSpec {
             }
         }
 
-        // 3. Dramatic outer mountain ring framing the MapSize-scaled battlefield
-        let ring_in0 = 680.0 * scale.clamp(0.75, 1.26);
-        let ring_in1 = 980.0 * scale.clamp(0.80, 1.20);
-        let ring_out0 = 1550.0 * scale.clamp(0.92, 1.08);
-        let ring_out1 = 2350.0 * scale.clamp(0.95, 1.05);
+        // 3. Dramatic outer mountain ring framing the compact MapSize-scaled battlefield
+        let map_s = self.map_size.outdoor_scale();
+        let ring_in0 = 420.0 * map_s.clamp(0.75, 1.38);
+        let ring_in1 = 660.0 * map_s.clamp(0.78, 1.35);
+        let ring_out0 = 1040.0 * map_s.clamp(0.88, 1.25);
+        let ring_out1 = 1660.0 * map_s.clamp(0.92, 1.15);
         let outer_ring = smoothstep(ring_in0, ring_in1, dist_center)
             * (1.0 - smoothstep(ring_out0, ring_out1, dist_center));
         let mountain_peaks = self.noise.outer_ring_amp
@@ -2105,7 +2116,7 @@ impl MapSpec {
         h += outer_ring * mountain_peaks;
 
         // 4. Smooth planetary curvature dropoff across the far outer apron
-        let curve_r = 1350.0 * scale.clamp(1.0, 1.08);
+        let curve_r = 1350.0 * map_s.clamp(1.0, 1.08);
         if dist_center > curve_r {
             let over = dist_center - curve_r;
             h -= (over * over) * 0.000038;
@@ -2116,7 +2127,7 @@ impl MapSpec {
             let dx = x - cp.x;
             let dz = z - cp.z;
             let d = (dx * dx + dz * dz).sqrt();
-            let blend = 1.0 - smoothstep(cp.flat_radius, cp.flat_radius + 44.0, d);
+            let blend = 1.0 - smoothstep(cp.flat_radius, cp.flat_radius + 22.0, d);
             if blend > 0.0 {
                 h = lerp(h, cp.target_height, blend);
             }
@@ -2127,7 +2138,7 @@ impl MapSpec {
             let dx = x - pad.x;
             let dz = z - pad.z;
             let d = (dx * dx + dz * dz).sqrt();
-            let blend = 1.0 - smoothstep(pad.radius, pad.radius + 22.0, d);
+            let blend = 1.0 - smoothstep(pad.radius, pad.radius + 14.0, d);
             if blend > 0.0 {
                 h = lerp(h, pad.target_height, blend);
             }
@@ -2217,7 +2228,7 @@ fn river_carve_mask(
     if noise.liquid_kind == LiquidKind::None || archetype == MapArchetype::Archipelago {
         return 0.0;
     }
-    let outer_fade = 1.0 - smoothstep(580.0, 740.0, dist_center);
+    let outer_fade = 1.0 - smoothstep(680.0, 880.0, dist_center);
     if outer_fade <= 0.001 {
         return 0.0;
     }
@@ -2227,8 +2238,8 @@ fn river_carve_mask(
             // Flooded organic caldera basin moat + winding magma/water fissure channels
             let warp = perlin2d(x * 0.0028, z * 0.0028, rs) * 62.0;
             let rw = dist_center + warp;
-            let ring_in = smoothstep(55.0, 105.0, rw);
-            let ring_out = 1.0 - smoothstep(185.0, 255.0, rw);
+            let ring_in = smoothstep(50.0, 95.0, rw);
+            let ring_out = 1.0 - smoothstep(250.0, 345.0, rw);
             let channel = 1.0
                 - smoothstep(
                     22.0,
@@ -2254,6 +2265,11 @@ fn river_carve_mask(
     }
 }
 
+#[inline]
+fn map_size_feat_scale(outdoor_scale: f32) -> f32 {
+    outdoor_scale * 0.72
+}
+
 #[inline(never)]
 fn raw_outdoor_height(
     archetype: MapArchetype,
@@ -2264,7 +2280,8 @@ fn raw_outdoor_height(
     x: f32,
     z: f32,
 ) -> f32 {
-    let inv_s = 1.0 / scale.max(0.5);
+    let feat_s = map_size_feat_scale(scale);
+    let inv_s = 1.0 / feat_s.max(0.25);
     let dist_center = (x * x + z * z).sqrt() * inv_s;
     let u = (x * cos_axis - z * sin_axis) * inv_s;
     let v = (x * sin_axis + z * cos_axis) * inv_s;
@@ -2274,16 +2291,16 @@ fn raw_outdoor_height(
     let mut h = match archetype {
         MapArchetype::CanyonCitadel => {
             let vc = u - (v * noise.meander_freq).sin() * noise.meander_amp;
-            let wall = smoothstep(95.0, 320.0, vc.abs());
+            let wall = smoothstep(125.0, 330.0, vc.abs());
             let mesa =
-                42.0 + noise.wall_boost + 32.0 * ridge + 14.0 * ((v * 0.0052).cos() * 0.5 + 0.5);
+                48.0 + noise.wall_boost + 38.0 * ridge + 14.0 * ((v * 0.0052).cos() * 0.5 + 0.5);
             let mut bh = 22.0 + fbm * noise.fbm_amp + ridge * noise.ridge_amp;
             bh += wall * mesa;
             lerp(bh, 56.0, 1.0 - smoothstep(54.0, 145.0, dist_center))
         }
         MapArchetype::CalderaBasin => {
-            let rim = smoothstep(160.0, 340.0, dist_center)
-                * (1.0 - smoothstep(520.0, 760.0, dist_center));
+            let rim = smoothstep(235.0, 395.0, dist_center)
+                * (1.0 - smoothstep(560.0, 790.0, dist_center));
             let rim_h = 54.0 + noise.wall_boost + 42.0 * ridge;
             let basin_damp = lerp(0.36, 1.0, smoothstep(110.0, 300.0, dist_center));
             22.0 + fbm * noise.fbm_amp * basin_damp
@@ -2413,17 +2430,17 @@ mod tests {
             );
             let home_dist = c_van.length();
             assert!(
-                (340.0..=430.0).contains(&home_dist),
-                "seed {seed}: home distance {home_dist}m outside 340..430m"
+                (140.0..=180.0).contains(&home_dist),
+                "seed {seed}: home distance {home_dist}m outside 140..180m"
             );
 
-            // 2. Minimum inter-CP separation scaled cleanly across 3..=9 CPs
+            // 2. Minimum inter-CP separation scaled cleanly across compact 3..=8 CPs
             for i in 0..n {
                 for j in (i + 1)..n {
                     let pi = Vec2::new(map.command_posts[i].x, map.command_posts[i].z);
                     let pj = Vec2::new(map.command_posts[j].x, map.command_posts[j].z);
                     assert!(
-                        (pi - pj).length() >= 135.0,
+                        (pi - pj).length() >= 68.0,
                         "seed {seed} ({n} CPs): CPs {i} & {j} too close ({:.1}m)",
                         (pi - pj).length()
                     );
@@ -2486,8 +2503,8 @@ mod tests {
             assert!(map.terrain_height(4800.0, 0.0) < -100.0);
         }
         assert!(
-            min_cps == 4 && max_cps == 7,
-            "100 Medium outdoor seeds must span Medium 4..=7 CP range, got {min_cps}..={max_cps}"
+            min_cps == 4 && max_cps == 6,
+            "100 Medium outdoor seeds must span Medium 4..=6 CP range, got {min_cps}..={max_cps}"
         );
         assert!(
             min_blank <= 1 && max_blank >= 4,
@@ -2545,11 +2562,12 @@ mod tests {
             avg_home[si] /= SEEDS as f32;
         }
         assert!(
-            avg_home[0] < avg_home[1] * 0.78 && avg_home[2] > avg_home[1] * 1.28,
+            avg_home[0] < avg_home[1] * 0.78 && avg_home[2] > avg_home[1] * 1.32,
             "Outdoor playable radius must scale Small < Medium < Large, got {avg_home:?}"
         );
         assert_eq!(min_cps[0], 3);
-        assert_eq!(max_cps[2], 9);
+        assert_eq!(max_cps[0], 4);
+        assert_eq!(max_cps[2], 8);
 
         // 2. Verify across 24 seeds: varied battle axes (N/S, E/W, NW/SE, NE/SW),
         //    non-center-dominated layouts (zero CP near (0,0) on many seeds!), and varied blank starts!
@@ -2572,7 +2590,7 @@ mod tests {
             let has_center_cp = map
                 .cps()
                 .iter()
-                .any(|cp| (cp.x * cp.x + cp.z * cp.z).sqrt() < 85.0);
+                .any(|cp| (cp.x * cp.x + cp.z * cp.z).sqrt() < 42.0);
             if !has_center_cp {
                 no_center_cp_count += 1;
             }
@@ -2656,7 +2674,7 @@ mod tests {
                     if sym == SymmetryMode::Rotational180 {
                         let d_home = c0.length();
                         assert!(
-                            (340.0..=430.0).contains(&d_home),
+                            (140.0..=180.0).contains(&d_home),
                             "{arch:?} home dist {d_home}m"
                         );
                         assert!((c0 + c_dom).length() < 0.5);
@@ -2669,13 +2687,13 @@ mod tests {
                         "{arch:?}/{sym:?} cruiser sep {orb_sep}m"
                     );
 
-                    // Home->Pad < 95m, zero pad overlap with any CP plinth (r=15m) or other pad
+                    // Home->Pad < 75m, zero pad overlap with any CP plinth (r=15m) or other pad
                     for (i, pad) in map.landing_pads.iter().enumerate() {
                         let pp = Vec2::new(pad.x, pad.z);
                         let owner = map.command_posts[pad.owner_cp];
                         let d_owner = (pp - Vec2::new(owner.x, owner.z)).length();
                         assert!(
-                            d_owner < 95.0,
+                            d_owner < 75.0,
                             "{arch:?}/{sym:?} pad {i} too far from owner CP: {d_owner}m"
                         );
                         for cp in map.cps() {
@@ -2787,5 +2805,47 @@ mod tests {
         assert_eq!(BuildingDensity::from_cli_str(""), None);
         assert_eq!(BuildingDensity::from_cli_str("megacity"), None);
         assert_eq!(MapSize::from_cli_str("colossal"), None);
+    }
+
+    #[test]
+    fn compact_map_spans_and_cp_counts_match_prd043() {
+        let targets: [(MapSize, f32, f32, usize, usize); 3] = [
+            (MapSize::Small, 180.0, 240.0, 3, 4),
+            (MapSize::Medium, 280.0, 360.0, 4, 6),
+            (MapSize::Large, 420.0, 520.0, 5, 8),
+        ];
+        for (sz, min_span, max_span, min_cp, max_cp) in targets {
+            for k in 0..32u64 {
+                let seed = 42 + k * 7919 + (sz as u64) * 31;
+                let map = MapSpec::generate(
+                    seed,
+                    MapOverrides {
+                        map_size: Some(sz),
+                        ..MapOverrides::default()
+                    },
+                );
+                assert!(
+                    (min_cp..=max_cp).contains(&map.cp_count),
+                    "{sz:?} seed {seed}: cp_count {} outside {min_cp}..={max_cp}",
+                    map.cp_count
+                );
+                let mut span = 0.0f32;
+                let cps = map.cps();
+                for i in 0..cps.len() {
+                    for j in (i + 1)..cps.len() {
+                        let d =
+                            ((cps[i].x - cps[j].x).powi(2) + (cps[i].z - cps[j].z).powi(2)).sqrt();
+                        span = span.max(d);
+                    }
+                }
+                assert!(
+                    (min_span..=max_span).contains(&span),
+                    "{sz:?} seed {seed}: CP span {span:.1}m outside {min_span}..={max_span}m"
+                );
+                // Space / orbit altitudes remain completely untouched
+                assert!((map.orbital.vanguard_pos.y - CRUISER_ALTITUDE_Y).abs() < 200.0);
+                assert!((map.orbital.dominion_pos.y - CRUISER_ALTITUDE_Y).abs() < 200.0);
+            }
+        }
     }
 }
