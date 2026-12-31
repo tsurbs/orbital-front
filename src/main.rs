@@ -3,6 +3,7 @@
 pub mod ai;
 pub mod audio;
 pub mod math;
+pub mod net;
 pub mod observability;
 pub mod physics;
 pub mod platform;
