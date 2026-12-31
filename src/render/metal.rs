@@ -35,12 +35,18 @@ use objc2_metal::{
 use objc2_quartz_core::{CAMetalDrawable, CAMetalLayer};
 
 use crate::math::{Mat4, Mat4Ext, Vec3, clamp, deg_to_rad, lerp, smoothstep};
+use crate::procgen::grass::{GRASS_MESH_COUNT, build_grass_meshes};
 use crate::render::RenderStats;
 use crate::render::font::{ATLAS_HEIGHT, ATLAS_WIDTH, build_font_atlas};
+use crate::render::grass::{
+    CHUNK_COUNT, GRASS_MAX_ALTITUDE, GrassDrawSlice, GrassField, GrassInstance, MAX_PER_CHUNK,
+    MAX_TOTAL_INSTANCES,
+};
 use crate::render::hud::{HudQuad, build_hud_quads};
 use crate::render::png::write_bgra_png;
 use crate::render::shaders::SHADER_SOURCE;
 use crate::types::{MeshData, MeshId, PointLight, RenderInstance, SceneSnapshot, Vertex};
+use crate::world::World;
 
 const SHADOW_MAP_SIZE: usize = 2048;
 const MAX_POINT_LIGHTS: usize = 32;
@@ -72,6 +78,8 @@ struct FrameUniforms {
     biome_pole: [f32; 4],
     biome_ocean: [f32; 4],
     weather_params: [f32; 4],
+    wind_params: [f32; 4],
+    grass_pushers: [[f32; 4]; 4],
 }
 
 type MtlDevice = Retained<ProtocolObject<dyn MTLDevice>>;
@@ -95,6 +103,8 @@ struct FrameSlot {
     light_buf: MtlBuffer,
     instance_buf: MtlBuffer,
     instance_cap: usize,
+    grass_buf: MtlBuffer,
+    grass_synced_gen: [u64; CHUNK_COUNT],
     hud_buf: MtlBuffer,
     hud_cap: usize,
     in_flight_cmd: Option<MtlCommandBuffer>,
@@ -159,10 +169,13 @@ pub struct MetalRenderer {
     targets: RenderTargets,
 
     meshes: [Option<GpuMesh>; MeshId::COUNT],
+    grass_meshes: [Option<GpuMesh>; GRASS_MESH_COUNT],
     slots: [FrameSlot; RING_SLOTS],
     frame_index: usize,
 
     // Reusable per-frame CPU scratch buffers (zero steady-state heap allocations)
+    grass_field: GrassField,
+    grass_draws: Vec<GrassDrawSlice>,
     opaque_buckets: [Vec<GpuInstance>; MeshId::COUNT],
     shadow_buckets: [Vec<GpuInstance>; MeshId::COUNT],
     additive_buckets: [Vec<GpuInstance>; MeshId::COUNT],
@@ -211,6 +224,18 @@ impl MetalRenderer {
             let (noise_tex, detail_tex, ground_tex) = create_procedural_textures(&device)?;
             let targets = allocate_size_dependent_targets(&device, width, height)?;
 
+            let grass_raw = build_grass_meshes();
+            let grass_meshes = core::array::from_fn(|i| {
+                let data = &grass_raw[i];
+                let v_buf = new_buffer_with_bytes(&device, bytemuck::cast_slice(&data.vertices))?;
+                let i_buf = new_buffer_with_bytes(&device, bytemuck::cast_slice(&data.indices))?;
+                Some(GpuMesh {
+                    vertex_buf: v_buf,
+                    index_buf: i_buf,
+                    index_count: data.indices.len(),
+                })
+            });
+
             let s0 = create_frame_slot(&device, 4096, 2048)?;
             let s1 = create_frame_slot(&device, 4096, 2048)?;
             let s2 = create_frame_slot(&device, 4096, 2048)?;
@@ -234,8 +259,11 @@ impl MetalRenderer {
                 ground_tex,
                 targets,
                 meshes: core::array::from_fn(|_| None),
+                grass_meshes,
                 slots: [s0, s1, s2],
                 frame_index: 0,
+                grass_field: GrassField::new(),
+                grass_draws: Vec::with_capacity(CHUNK_COUNT * 2),
                 opaque_buckets: core::array::from_fn(|_| Vec::new()),
                 shadow_buckets: core::array::from_fn(|_| Vec::new()),
                 additive_buckets: core::array::from_fn(|_| Vec::new()),
@@ -274,6 +302,10 @@ impl MetalRenderer {
                 }
             }
         });
+    }
+
+    pub fn update_grass(&mut self, world: &World, camera_eye: Vec3, camera_altitude: f32) {
+        self.grass_field.update(world, camera_eye, camera_altitude);
     }
 
     pub fn attach_metal_layer(&mut self, layer: Retained<CAMetalLayer>) {
@@ -474,10 +506,30 @@ impl MetalRenderer {
             biome_pole: snapshot.biome_uniforms[2],
             biome_ocean: snapshot.biome_uniforms[3],
             weather_params: snapshot.weather_params,
+            wind_params: snapshot.wind_params,
+            grass_pushers: snapshot.grass_pushers,
         };
 
         // 2. Partition instances into shadow, opaque, sorted transparent (CloudPuff/ShieldDome), & additive.
-        let total_instances = self.prepare_instance_batches(snapshot, eye, shadow_fade > 0.01);
+        let mut total_instances = self.prepare_instance_batches(snapshot, eye, shadow_fade > 0.01);
+
+        // 2b. Frustum- and distance-cull active outdoor grass chunks (zero heap allocations).
+        if self.grass_field.is_active() && snapshot.camera_altitude <= GRASS_MAX_ALTITUDE {
+            self.grass_field.collect_visible_draws(
+                eye,
+                cam_fwd,
+                cam_right,
+                cam_up,
+                tan_half_fov,
+                aspect,
+                &mut self.grass_draws,
+            );
+            for d in &self.grass_draws {
+                total_instances += d.count as u32;
+            }
+        } else {
+            self.grass_draws.clear();
+        }
 
         // 3. Generate GPU-instanced 2D HUD quads.
         build_hud_quads(
@@ -546,8 +598,8 @@ impl MetalRenderer {
                 }
                 draw_calls += 1;
 
-                // 2b: Instanced PBR Opaque Pass
-                if !self.opaque_batches.is_empty() {
+                // 2b: Instanced PBR Opaque Pass + GPU-Instanced Outdoor Grass/Ground Cover
+                if !self.opaque_batches.is_empty() || !self.grass_draws.is_empty() {
                     enc.setRenderPipelineState(&self.pipelines.opaque);
                     enc.setDepthStencilState(Some(&self.dss_rev_z_write));
                     unsafe {
@@ -569,6 +621,44 @@ impl MetalRenderer {
                                 batch.start,
                                 batch.count,
                             );
+                        }
+                    }
+
+                    if !self.grass_draws.is_empty() {
+                        for mesh_idx in 0..GRASS_MESH_COUNT {
+                            let Some(mesh) = &self.grass_meshes[mesh_idx] else {
+                                continue;
+                            };
+                            let mut bound = false;
+                            for draw in &self.grass_draws {
+                                if draw.mesh_idx != mesh_idx || draw.count == 0 {
+                                    continue;
+                                }
+                                unsafe {
+                                    if !bound {
+                                        enc.setVertexBuffer_offset_atIndex(
+                                            Some(&mesh.vertex_buf),
+                                            0,
+                                            0,
+                                        );
+                                        bound = true;
+                                    }
+                                    enc.setVertexBuffer_offset_atIndex(
+                                        Some(&slot.grass_buf),
+                                        draw.start * size_of::<GrassInstance>(),
+                                        1,
+                                    );
+                                    enc.drawIndexedPrimitives_indexCount_indexType_indexBuffer_indexBufferOffset_instanceCount(
+                                        MTLPrimitiveType::Triangle,
+                                        mesh.index_count,
+                                        MTLIndexType::UInt32,
+                                        &mesh.index_buf,
+                                        0,
+                                        draw.count,
+                                    );
+                                }
+                                draw_calls += 1;
+                            }
                         }
                     }
                 }
@@ -886,6 +976,30 @@ impl MetalRenderer {
             &slot.hud_buf,
             bytemuck::cast_slice(&self.hud_quads[..hud_count]),
         );
+
+        // Incremental dirty-chunk sync for outdoor grass (0 bytes copied on steady-state frames!)
+        if self.grass_field.is_active() {
+            let chunk_bytes = MAX_PER_CHUNK * size_of::<GrassInstance>();
+            let dst_base = slot.grass_buf.contents().as_ptr().cast::<u8>();
+            let chunks = self.grass_field.chunks();
+            for (ci, meta) in chunks.iter().enumerate() {
+                if meta.generation != slot.grass_synced_gen[ci] {
+                    let count = meta.total_count as usize;
+                    if count > 0 {
+                        let slice = &self.grass_field.chunk_slice(ci)[..count];
+                        let bytes: &[u8] = bytemuck::cast_slice(slice);
+                        unsafe {
+                            core::ptr::copy_nonoverlapping(
+                                bytes.as_ptr(),
+                                dst_base.add(ci * chunk_bytes),
+                                bytes.len(),
+                            );
+                        }
+                    }
+                    slot.grass_synced_gen[ci] = meta.generation;
+                }
+            }
+        }
     }
 }
 
@@ -1637,12 +1751,17 @@ fn create_frame_slot(
         .ok_or_else(err)?;
     let instance_buf =
         new_buffer_with_length(device, instance_cap * size_of::<GpuInstance>()).ok_or_else(err)?;
+    let grass_buf =
+        new_buffer_with_length(device, MAX_TOTAL_INSTANCES * size_of::<GrassInstance>())
+            .ok_or_else(err)?;
     let hud_buf = new_buffer_with_length(device, hud_cap * size_of::<HudQuad>()).ok_or_else(err)?;
     Ok(FrameSlot {
         uniform_buf,
         light_buf,
         instance_buf,
         instance_cap,
+        grass_buf,
+        grass_synced_gen: [0; CHUNK_COUNT],
         hud_buf,
         hud_cap,
         in_flight_cmd: None,
@@ -1749,7 +1868,8 @@ fn draw_mesh_batch(
 const _: () = {
     assert!(size_of::<Vertex>() == 48);
     assert!(size_of::<GpuInstance>() == 96);
-    assert!(size_of::<FrameUniforms>() == 336);
+    assert!(size_of::<GrassInstance>() == 96);
+    assert!(size_of::<FrameUniforms>() == 416);
     assert!(size_of::<PointLight>() == 32);
     assert!(size_of::<HudQuad>() == 64);
 };

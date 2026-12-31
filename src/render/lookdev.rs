@@ -116,6 +116,7 @@ fn render_outdoor_biome(out: &std::path::Path, w: u32, h: u32, key: &str, biome:
     for (name, c) in shots {
         let snap = sim.build_snapshot_with_override(&tel, aspect, Some(&c));
         let p = out.join(format!("{key}_{name}.png"));
+        renderer.update_grass(&sim.world, snap.camera_eye, snap.camera_altitude);
         renderer.render_to_png(&snap, &p).expect("png");
         eprintln!("[lookdev] {}", p.display());
     }
@@ -133,6 +134,11 @@ fn render_indoor(out: &std::path::Path, w: u32, h: u32) {
     let shots = sim.build_capture_tour(w as f32 / h as f32);
     if let Some(shot) = shots.get(1) {
         let p = out.join("indoor.png");
+        renderer.update_grass(
+            &sim.world,
+            shot.snapshot.camera_eye,
+            shot.snapshot.camera_altitude,
+        );
         renderer.render_to_png(&shot.snapshot, &p).expect("png");
         eprintln!("[lookdev] {}", p.display());
     }
@@ -163,4 +169,59 @@ fn lookdev_capture() {
     if only.is_empty() || only.contains("indoor") {
         render_indoor(&dir, w, h);
     }
+}
+
+#[test]
+#[ignore = "opt-in eye-height grass FPS benchmark"]
+fn grass_eye_height_bench() {
+    let overrides = MapOverrides {
+        biome: Some(BiomeId::VerdantHigh),
+        building_density: Some(BuildingDensity::Mixed),
+        map_size: Some(MapSize::Medium),
+        weather: Some(WeatherKind::Clear),
+        ..MapOverrides::default()
+    };
+    let mut sim = Simulation::new_with_overrides(42, overrides);
+    let mut renderer = Renderer::new(1280, 720, true).expect("renderer");
+    renderer.upload_meshes(&crate::procgen::build_all_meshes(&sim.world.map));
+    sim.game_phase = GamePhase::Playing;
+    let idle = InputState::default();
+    let (g, dir) = pick_open_ground(&sim);
+    let d3 = Vec3::new(dir.x, 0.0, dir.y);
+    let eye = g + Vec3::Y * 1.7;
+    let tgt = g + d3 * 40.0;
+    let c = cam(
+        eye,
+        Vec3::new(
+            tgt.x,
+            sim.world.terrain.height(&sim.world.map, tgt.x, tgt.z) + 1.0,
+            tgt.z,
+        ),
+        70.0,
+    );
+    let tel = TelemetrySnapshot::default();
+    // Warmup 10 frames
+    for _ in 0..10 {
+        let snap = sim.build_snapshot_with_override(&tel, 1280.0 / 720.0, Some(&c));
+        renderer.update_grass(&sim.world, snap.camera_eye, snap.camera_altitude);
+        let _ = renderer.render_frame(&snap);
+    }
+    let t0 = std::time::Instant::now();
+    let mut max_inst = 0u32;
+    let mut sum_dc = 0u32;
+    for _ in 0..120 {
+        let _ = sim.step(1.0 / 60.0, &idle);
+        let snap = sim.build_snapshot_with_override(&tel, 1280.0 / 720.0, Some(&c));
+        renderer.update_grass(&sim.world, snap.camera_eye, snap.camera_altitude);
+        let st = renderer.render_frame(&snap);
+        max_inst = max_inst.max(st.instances);
+        sum_dc += st.draw_calls;
+    }
+    let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
+    let avg_ms = elapsed_ms / 120.0;
+    let fps = 1000.0 / avg_ms;
+    eprintln!(
+        "[eye-bench] 1280x720 highland dense meadow: avg_ms={avg_ms:.3} avg_fps={fps:.1} max_instances={max_inst} avg_draw_calls={:.1}",
+        sum_dc as f64 / 120.0
+    );
 }

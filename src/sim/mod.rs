@@ -2334,6 +2334,62 @@ impl Simulation {
         }
     }
 
+    fn collect_grass_pushers(&self, cam_eye: Vec3) -> [[f32; 4]; 4] {
+        let mut out = [[0.0f32; 4]; 4];
+        if self.world.arch.is_indoor_base || cam_eye.y > crate::render::grass::GRASS_MAX_ALTITUDE {
+            return out;
+        }
+        let mut count = 0usize;
+        let player = self.world.player();
+        if player.alive {
+            if let Some(tid) = player.in_tank_id {
+                if let Some(tank) = self.world.tank_by_id(tid) {
+                    out[count] = [tank.position.x, tank.position.y, tank.position.z, 3.6];
+                    count += 1;
+                }
+            } else if player.in_ship_id.is_none() {
+                out[count] = [
+                    player.position.x,
+                    player.position.y,
+                    player.position.z,
+                    1.65,
+                ];
+                count += 1;
+            }
+        }
+        // Up to 3 closest alive hover tanks within 90 m of the camera
+        let mut best_d2 = [90.0f32 * 90.0; 4];
+        for tank in &self.world.hover_tanks {
+            if !tank.alive {
+                continue;
+            }
+            if player.in_tank_id == Some(tank.id) {
+                continue;
+            }
+            let d2 = tank.position.distance_squared(cam_eye);
+            if d2 >= 90.0 * 90.0 {
+                continue;
+            }
+            if count < 4 {
+                out[count] = [tank.position.x, tank.position.y, tank.position.z, 3.6];
+                best_d2[count] = d2;
+                count += 1;
+            } else {
+                let mut worst_i = 1usize;
+                for i in 2..4 {
+                    if best_d2[i] > best_d2[worst_i] {
+                        worst_i = i;
+                    }
+                }
+                if d2 < best_d2[worst_i] {
+                    out[worst_i] = [tank.position.x, tank.position.y, tank.position.z, 3.6];
+                    best_d2[worst_i] = d2;
+                }
+            }
+        }
+        out
+    }
+
     pub fn build_snapshot(&self, telemetry: &TelemetrySnapshot, aspect: f32) -> SceneSnapshot {
         self.build_snapshot_with_override(telemetry, aspect, None)
     }
@@ -2364,6 +2420,13 @@ impl Simulation {
             } else {
                 self.world.weather.shader_params(cam.eye.y)
             },
+            wind_params: [
+                self.world.weather.wind_dir.x,
+                self.world.weather.wind_dir.y,
+                self.world.weather.wind_speed,
+                crate::render::grass::GRASS_FADE_END,
+            ],
+            grass_pushers: self.collect_grass_pushers(cam.eye),
             opaque: Vec::with_capacity(440 + self.world.arch.visuals.len()),
             additive: Vec::with_capacity(240),
             lights: Vec::with_capacity(32),
