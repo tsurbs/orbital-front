@@ -89,6 +89,8 @@ jobs:
       - name: Verify static web JS syntax and bundle
         run: |
           if command -v node >/dev/null 2>&1; then
-            node --check web/app.js web/webgl2.js web/audio-worklet.js
+            for f in web/app.js web/webgl2.js web/audio-worklet.js; do
+              node --check "$f"
+            done
           fi
           ./scripts/build_web.sh
