@@ -1,6 +1,7 @@
 /target/
 /server/target/
 /web/wasm/target/
+/dist-web/
 /.worktrees/
 .DS_Store
 captures/

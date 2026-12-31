@@ -1,0 +1,93 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-and-release:
+    runs-on: macos-15
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain (native + wasm32)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+
+      - name: Build native macOS arm64 release binary
+        run: cargo build --release
+
+      - name: Verify native binary budget & zero flt2dec symbols
+        run: |
+          BIN="target/release/orbital-front"
+          SIZE=$(stat -f%z "$BIN")
+          FLT2DEC=$(nm -gU "$BIN" 2>/dev/null | grep -c flt2dec || true)
+          echo "Release binary: $BIN ($SIZE bytes; exported flt2dec: $FLT2DEC)"
+          if [ "$FLT2DEC" -ne 0 ]; then
+            echo "::error::Unexpected flt2dec symbols in release binary ($FLT2DEC)"
+            exit 1
+          fi
+          if [ "$SIZE" -gt 1114112 ]; then
+            echo "::error::Release binary exceeded 1088 KiB budget ($SIZE bytes)"
+            exit 1
+          fi
+
+      - name: Ad-hoc codesign macOS arm64 binary
+        run: |
+          codesign --force --sign - target/release/orbital-front
+          codesign --verify --verbose target/release/orbital-front
+
+      - name: Build static web bundle (dist-web)
+        run: ./scripts/build_web.sh
+
+      - name: Package release artifacts and SHA256SUMS.txt
+        run: |
+          rm -rf release-assets release-stage
+          mkdir -p release-assets release-stage/orbital-front-macos-arm64
+
+          cp target/release/orbital-front release-assets/orbital-front-macos-arm64
+          chmod +x release-assets/orbital-front-macos-arm64
+
+          cp target/release/orbital-front release-stage/orbital-front-macos-arm64/orbital-front
+          cp README.md release-stage/orbital-front-macos-arm64/README.md
+          tar -czf release-assets/orbital-front-macos-arm64.tar.gz -C release-stage orbital-front-macos-arm64
+          (cd release-stage && zip -rq ../release-assets/orbital-front-macos-arm64.zip orbital-front-macos-arm64)
+
+          tar -czf release-assets/orbital-front-web-static.tar.gz -C dist-web .
+
+          (
+            cd release-assets
+            shasum -a 256 \
+              orbital-front-macos-arm64 \
+              orbital-front-macos-arm64.tar.gz \
+              orbital-front-macos-arm64.zip \
+              orbital-front-web-static.tar.gz > SHA256SUMS.txt
+            cat SHA256SUMS.txt
+          )
+
+      - name: Upload workflow build artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: orbital-front-release-assets
+          path: release-assets/
+
+      - name: Publish GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          TAG="${GITHUB_REF_NAME}"
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" release-assets/* --clobber
+          else
+            gh release create "$TAG" release-assets/* \
+              --title "ORBITAL FRONT $TAG" \
+              --generate-notes
+          fi
