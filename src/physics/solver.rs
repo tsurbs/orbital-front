@@ -119,6 +119,17 @@ fn find_infantry_contact(
                 take(c);
             }
         }
+        // Solid battlefield & indoor dressing artifacts (crates, barriers, wrecks, consoles)
+        let mid_inf = Vec3::new(base.x, base.y + height * 0.5, base.z);
+        for col in &world.dressing.colliders {
+            let max_r = col.bound_radius + radius + height * 0.5;
+            if mid_inf.distance_squared(col.bound_center) > max_r * max_r {
+                continue;
+            }
+            if let Some(c) = col.obb.capsule_contact(base, height, radius) {
+                take(c);
+            }
+        }
         // Dynamic Hover Tanks (both parked & moving)
         for (ti, tank) in world.hover_tanks.iter().enumerate() {
             if !tank.alive || Some(ti) == ignore_tank {
@@ -445,6 +456,16 @@ fn find_tank_contact(
                 take(ct, None);
             }
         }
+        // Solid battlefield artifacts (crates, barriers, wrecks, containers)
+        for col in &world.dressing.colliders {
+            let max_r = col.bound_radius + r;
+            if probe.distance_squared(col.bound_center) > max_r * max_r {
+                continue;
+            }
+            if let Some(ct) = col.obb.sphere_contact(probe, r) {
+                take(ct, None);
+            }
+        }
         // Parked / low-hovering Starfighters
         for ship in &world.starfighters {
             if !ship.alive || probe.distance_squared(ship.position) > (9.5 + r).powi(2) {
@@ -725,6 +746,15 @@ fn find_starfighter_contact(
                 take(ct, None);
             }
         }
+        for col in &world.dressing.colliders {
+            let max_r = col.bound_radius + radius;
+            if pos.distance_squared(col.bound_center) > max_r * max_r {
+                continue;
+            }
+            if let Some(ct) = col.obb.sphere_contact(pos, radius) {
+                take(ct, None);
+            }
+        }
         for tank in &world.hover_tanks {
             if !tank.alive || pos.distance_squared(tank.position) > (8.5 + radius).powi(2) {
                 continue;
@@ -813,6 +843,22 @@ fn swept_starfighter_guard(
         for obs in &world.natural_obstacles {
             if let Some((t, n)) =
                 raycast_natural_obstacle(obs, origin, dir, best_t, radius * 0.65, true)
+                && t < best_t
+            {
+                best_t = t;
+                best_n = n;
+                hit = true;
+            }
+        }
+        for col in &world.dressing.colliders {
+            let oc = col.bound_center - origin;
+            let proj = clamp(oc.dot(dir), 0.0, best_t);
+            let closest = origin + dir * proj;
+            let cr = col.bound_radius + radius;
+            if closest.distance_squared(col.bound_center) > cr * cr {
+                continue;
+            }
+            if let Some((t, n)) = col.obb.swept_sphere(origin, dir, best_t, radius * 0.65)
                 && t < best_t
             {
                 best_t = t;
@@ -1114,6 +1160,17 @@ pub fn raycast_camera_fraction(world: &World, pivot: Vec3, desired_eye: Vec3) ->
                 hit = true;
             }
         }
+        for col in &world.dressing.colliders {
+            if !col.blocks_los {
+                continue;
+            }
+            if let Some((t, _)) = col.obb.ray_intersect(pivot, dir, best_t)
+                && t < best_t
+            {
+                best_t = t;
+                hit = true;
+            }
+        }
     }
 
     // 2. Orbital regime: Capital Cruiser carved interior (when inside) OR composite hull + Asteroids
@@ -1176,6 +1233,17 @@ pub fn resolve_static_capsule(world: &World, pos: Vec3, radius: f32, height: f32
         }
         for obs in &world.natural_obstacles {
             if let Some(c) = natural_obstacle_capsule_contact(obs, out, height, radius)
+                && best.is_none_or(|b| c.depth > b.depth)
+            {
+                best = Some(c);
+            }
+        }
+        for col in &world.dressing.colliders {
+            let max_r = col.bound_radius + radius + height;
+            if out.distance_squared(col.bound_center) > max_r * max_r {
+                continue;
+            }
+            if let Some(c) = col.obb.capsule_contact(out, height, radius)
                 && best.is_none_or(|b| c.depth > b.depth)
             {
                 best = Some(c);
@@ -1322,7 +1390,7 @@ pub fn probe_ground_obstacle(
         }
     }
 
-    // 2b. Procedural Outdoor Natural Obstacles (Tree Trunks & Rock Formations)
+    // 2b. Procedural Outdoor Natural Obstacles (Tree Trunks, Logs, Stumps & Rock Formations)
     if origin.y < 1400.0 {
         for obs in &world.natural_obstacles {
             let br = obs.bound_radius + inflate_r;
@@ -1337,6 +1405,25 @@ pub fn probe_ground_obstacle(
             }
             if let Some((t, wn)) =
                 probe_natural_obstacle_padded(obs, origin, dir, best_t, inflate_r, pad_y)
+            {
+                record_hit(dir, t, wn, &mut best_t, &mut best_n, &mut hit);
+            }
+        }
+        // 2c. Solid Battlefield & Indoor Dressing Colliders (crates, barriers, wrecks, consoles)
+        for col in &world.dressing.colliders {
+            let br = col.bound_radius + inflate_r;
+            if col.bound_center.x + br < rx_min
+                || col.bound_center.x - br > rx_max
+                || col.bound_center.z + br < rz_min
+                || col.bound_center.z - br > rz_max
+                || origin.y - pad_y > col.bound_center.y + col.bound_radius
+                || origin.y + pad_y < col.bound_center.y - col.bound_radius
+            {
+                continue;
+            }
+            if let Some((t, wn)) = col
+                .obb
+                .ray_intersect_padded(origin, dir, best_t, inflate_r, pad_y)
             {
                 record_hit(dir, t, wn, &mut best_t, &mut best_n, &mut hit);
             }

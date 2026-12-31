@@ -736,8 +736,10 @@ pub fn natural_obstacle_capsule_contact(
         return None;
     }
     match obs.kind {
-        NaturalObstacleKind::Tree => trunk_capsule_contact(obs, base, height, radius),
-        NaturalObstacleKind::RockFormation => {
+        NaturalObstacleKind::Tree | NaturalObstacleKind::TreeStump => {
+            trunk_capsule_contact(obs, base, height, radius)
+        }
+        NaturalObstacleKind::RockFormation | NaturalObstacleKind::FallenLog => {
             let mut best: Option<Contact> = None;
             for obb in obs.rock_colliders() {
                 if let Some(c) = obb.capsule_contact(base, height, radius)
@@ -765,7 +767,7 @@ pub fn natural_obstacle_sphere_contact(
         return None;
     }
     match obs.kind {
-        NaturalObstacleKind::Tree => {
+        NaturalObstacleKind::Tree | NaturalObstacleKind::TreeStump => {
             let mut best = trunk_sphere_contact(obs, center, radius);
             if include_canopy
                 && obs.canopy_radius > 0.1
@@ -777,7 +779,7 @@ pub fn natural_obstacle_sphere_contact(
             }
             best
         }
-        NaturalObstacleKind::RockFormation => {
+        NaturalObstacleKind::RockFormation | NaturalObstacleKind::FallenLog => {
             let mut best: Option<Contact> = None;
             for obb in obs.rock_colliders() {
                 if let Some(c) = obb.sphere_contact(center, radius)
@@ -811,7 +813,7 @@ pub fn raycast_natural_obstacle(
     }
 
     match obs.kind {
-        NaturalObstacleKind::Tree => {
+        NaturalObstacleKind::Tree | NaturalObstacleKind::TreeStump => {
             let mut best_t = max_t;
             let mut best_n = Vec3::Y;
             let mut hit = false;
@@ -846,7 +848,7 @@ pub fn raycast_natural_obstacle(
             }
             hit.then_some((best_t, best_n))
         }
-        NaturalObstacleKind::RockFormation => {
+        NaturalObstacleKind::RockFormation | NaturalObstacleKind::FallenLog => {
             let mut best_t = max_t;
             let mut best_n = Vec3::Y;
             let mut hit = false;
@@ -880,7 +882,7 @@ pub fn probe_natural_obstacle_padded(
     pad_y: f32,
 ) -> Option<(f32, Vec3)> {
     match obs.kind {
-        NaturalObstacleKind::Tree => ray_vertical_cylinder(
+        NaturalObstacleKind::Tree | NaturalObstacleKind::TreeStump => ray_vertical_cylinder(
             obs.position.x,
             obs.position.z,
             obs.position.y - 1.2 - pad_y,
@@ -890,7 +892,7 @@ pub fn probe_natural_obstacle_padded(
             dir,
             max_t,
         ),
-        NaturalObstacleKind::RockFormation => {
+        NaturalObstacleKind::RockFormation | NaturalObstacleKind::FallenLog => {
             let mut best_t = max_t;
             let mut best_n = Vec3::Y;
             let mut hit = false;

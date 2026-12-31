@@ -1,5 +1,6 @@
 pub mod architecture;
 pub mod cover;
+pub mod dressing;
 pub mod entities;
 pub mod factions;
 pub mod floorplan;
@@ -18,6 +19,7 @@ pub use architecture::{
     HangarBaySpec, NavGraph, NavNode,
 };
 pub use cover::{SIGHTLINE_EYE_H, SIGHTLINE_MAX_M, SightlineStats, route_sightline_stats};
+pub use dressing::{ArtifactKind, DressingArtifact, DressingCollider, DressingWorld};
 pub use entities::*;
 pub use factions::{
     DOMINION_PROFILE, FactionProfile, MARINE_PATROL_PAIRS, MARINE_SLOTS, MAX_BONUS_AI_PER_SIDE,
@@ -25,7 +27,7 @@ pub use factions::{
     flagship_index, flagship_name, parse_faction_cli, roster_for_size, sanitize_playable,
     toggle_playable,
 };
-pub use foliage::{NaturalObstacle, NaturalObstacleKind};
+pub use foliage::{FoliageBush, NaturalObstacle, NaturalObstacleKind, VisualCullMeta};
 pub use outpost::{OutpostMeta, OutpostRampSpec};
 pub use weather::WeatherState;
 
@@ -44,7 +46,10 @@ pub struct World {
     pub weather: WeatherState,
     pub structures: Vec<StructureProp>,
     pub natural_obstacles: Vec<NaturalObstacle>,
+    pub foliage_bushes: Vec<FoliageBush>,
     pub natural_visuals: Vec<RenderInstance>,
+    pub natural_visual_meta: Vec<VisualCullMeta>,
+    pub dressing: DressingWorld,
     pub clouds: Vec<CloudBank>,
     pub asteroids: Vec<AsteroidProp>,
     pub capital_ships: Vec<CapitalShip>,
@@ -113,8 +118,13 @@ impl World {
         } else {
             build_fortifications(&map, &command_posts, &arch, &mut rng_props)
         };
-        let (natural_obstacles, natural_visuals) =
-            foliage::generate_natural_obstacles(&map, &arch, &structures);
+        let nat = foliage::generate_natural_obstacles(&map, &arch, &structures);
+        let natural_obstacles = nat.obstacles;
+        let foliage_bushes = nat.bushes;
+        let natural_visuals = nat.visuals;
+        let natural_visual_meta = nat.visual_meta;
+        let dressing =
+            DressingWorld::generate(&map, &command_posts, &arch, &structures, &natural_obstacles);
         let clouds = build_cloud_deck(&map, &mut rng_props);
         let capital_ships = vec![
             CapitalShip::new(
@@ -144,7 +154,10 @@ impl World {
             weather,
             structures,
             natural_obstacles,
+            foliage_bushes,
             natural_visuals,
+            natural_visual_meta,
+            dressing,
             clouds,
             asteroids,
             capital_ships,
@@ -661,6 +674,14 @@ impl World {
                 return true;
             }
         }
+        for col in &self.dressing.colliders {
+            let max_r = col.bound_radius + pad + height * 0.5;
+            if pos.distance_squared(col.bound_center) <= max_r * max_r
+                && col.obb.capsule_contact(pos, height, pad).is_some()
+            {
+                return true;
+            }
+        }
         self.arch.overlaps_solid(pos, pad, height)
     }
 
@@ -970,6 +991,45 @@ impl World {
                     return false;
                 }
             }
+            for col in &self.dressing.colliders {
+                if !col.blocks_los {
+                    continue;
+                }
+                let oc = col.bound_center - a;
+                let proj = clamp(oc.dot(dir), 0.0, dist);
+                let closest = a + dir * proj;
+                let cr = col.bound_radius + 0.25;
+                if closest.distance_squared(col.bound_center) > cr * cr {
+                    continue;
+                }
+                if let Some((t, _)) = col.obb.ray_intersect(a, dir, dist - 0.05)
+                    && t < dist - 0.05
+                {
+                    return false;
+                }
+            }
+            for bush in &self.foliage_bushes {
+                if !bush.blocks_los {
+                    continue;
+                }
+                let ctr = Vec3::new(
+                    bush.position.x,
+                    bush.position.y + bush.height * 0.48,
+                    bush.position.z,
+                );
+                let r = bush.radius * 0.82;
+                let r2 = r * r;
+                if a.distance_squared(ctr) > r2 && b.distance_squared(ctr) > r2 {
+                    let oc = ctr - a;
+                    let proj = oc.dot(dir);
+                    if proj > 0.0 && proj < dist - 0.05 {
+                        let closest = a + dir * proj;
+                        if closest.distance_squared(ctr) < r2 {
+                            return false;
+                        }
+                    }
+                }
+            }
         }
 
         if a.y > 2800.0 && b.y > 2800.0 {
@@ -1050,6 +1110,22 @@ impl World {
                 continue;
             }
             if let Some((t, n)) = physics::raycast_natural_obstacle(obs, a, dir, best_t, 0.0, false)
+                && t <= best_t
+            {
+                best_t = t;
+                best_n = n;
+                hit = true;
+            }
+        }
+        for col in &self.dressing.colliders {
+            let oc = col.bound_center - a;
+            let proj = clamp(oc.dot(dir), 0.0, best_t);
+            let closest = a + dir * proj;
+            let cr = col.bound_radius + 0.25;
+            if closest.distance_squared(col.bound_center) > cr * cr {
+                continue;
+            }
+            if let Some((t, n)) = col.obb.ray_intersect(a, dir, best_t)
                 && t <= best_t
             {
                 best_t = t;
