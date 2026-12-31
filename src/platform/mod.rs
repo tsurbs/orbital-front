@@ -1,8 +1,10 @@
 pub mod gamepad;
+pub mod haptics;
 
 #[cfg(target_os = "macos")]
 mod macos;
 
+pub use haptics::{HapticCue, HapticPattern, HapticPriority, HapticsEngine, HapticsThrottle};
 #[cfg(target_os = "macos")]
 pub use macos::PlatformWindow;
 

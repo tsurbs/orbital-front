@@ -1,6 +1,7 @@
 use crate::math::{
     Mat4, PI, Quat, QuatExt, TAU, Vec2, Vec3, clamp, lerp, smoothstep, world_to_screen,
 };
+use crate::platform::HapticCue;
 use crate::platform::gamepad::GamepadButton;
 use crate::terrain_math::ORBIT_CEILING_Y;
 use crate::types::{AudioCue, Faction, InputState, Key, SoundEvent, SubsystemKind, TargetInfoHud};
@@ -215,6 +216,7 @@ pub fn step_player_starfighter(
     sounds: &mut Vec<AudioCue>,
     reentry_sound_cooldown: &mut f32,
     fire_bloom: &mut f32,
+    pending_haptic: &mut Option<HapticCue>,
 ) -> Option<String> {
     let Some(ship_idx) = world.starfighters.iter().position(|s| s.id == ship_id) else {
         world.player_mut().in_ship_id = None;
@@ -256,7 +258,9 @@ pub fn step_player_starfighter(
     });
 
     if can_land && input.interact_pressed() {
-        disembark_starfighter(world, ship_id, hangar_opt, sounds);
+        if disembark_starfighter(world, ship_id, hangar_opt, sounds) {
+            HapticCue::merge_pending(pending_haptic, HapticCue::VehicleBoard);
+        }
         return None;
     }
 
@@ -520,6 +524,7 @@ pub fn step_player_starfighter(
             ship.weapon_heat = (ship.weapon_heat + stats.laser_heat).min(1.0);
             if ship.weapon_heat >= 0.99 {
                 ship.overheated = true;
+                HapticCue::merge_pending(pending_haptic, HapticCue::WeaponOverheat);
             }
         }
 
@@ -555,8 +560,14 @@ pub fn step_player_starfighter(
             }
             let dmg = crate::physics::starfighter_impact_damage(mv.max_impact_speed);
             if dmg > 0.0 && ship.scrape_cooldown <= 0.0 {
+                let prev_shield = ship.shield;
                 let (shield_hit, _) = ship.take_damage(dmg);
                 ship.scrape_cooldown = 0.35;
+                if prev_shield > 0.0 && ship.shield <= 0.0 {
+                    HapticCue::merge_pending(pending_haptic, HapticCue::ShieldBreak);
+                } else if dmg >= 24.0 {
+                    HapticCue::merge_pending(pending_haptic, HapticCue::HeavyDamage);
+                }
                 AudioCue::push_ui(
                     sounds,
                     if shield_hit {
@@ -607,7 +618,7 @@ pub fn step_player_starfighter(
             lock_tone_played: s.lock_tone_played,
         }
     };
-    step_manual_target_lock(
+    if step_manual_target_lock(
         dt,
         world,
         ship_pos,
@@ -617,7 +628,9 @@ pub fn step_player_starfighter(
         input.target_lock_pressed(),
         &mut lock_state,
         sounds,
-    );
+    ) {
+        HapticCue::merge_pending(pending_haptic, HapticCue::TargetLock);
+    }
     {
         let s = &mut world.starfighters[ship_idx];
         s.locked_target = lock_state.target;
@@ -706,6 +719,7 @@ pub fn step_player_starfighter(
             );
         }
         AudioCue::push_ui(sounds, SoundEvent::MissileLaunch);
+        HapticCue::merge_pending(pending_haptic, HapticCue::HeavyShot);
     }
 
     prompt
@@ -845,24 +859,22 @@ fn lock_target_los(world: &World, origin: Vec3, t_pos: Vec3, target: LockTarget)
 }
 
 #[inline(never)]
-fn valid_hostile_lock_pos(
+fn resolve_lock_target(
     world: &World,
     target: LockTarget,
-    player_fac: Faction,
-    origin: Vec3,
-) -> Option<Vec3> {
+    hostile: Option<(Faction, Vec3)>,
+) -> Option<(Vec3, Vec3)> {
+    let ok_fac = |f: Faction| hostile.is_none_or(|(pf, _)| f != pf && f != Faction::Neutral);
     match target {
         LockTarget::Starfighter(id) => world
             .fighter_by_id(id)
-            .filter(|s| s.alive && s.faction != player_fac && s.faction != Faction::Neutral)
-            .map(|s| s.position),
+            .filter(|s| s.alive && ok_fac(s.faction))
+            .map(|s| (s.position, s.velocity)),
         LockTarget::HoverTank(id) => world
             .hover_tanks
             .iter()
-            .find(|t| {
-                t.id == id && t.alive && t.faction != player_fac && t.faction != Faction::Neutral
-            })
-            .map(|t| t.position + Vec3::new(0.0, 1.5, 0.0)),
+            .find(|t| t.id == id && t.alive && ok_fac(t.faction))
+            .map(|t| (t.position + Vec3::new(0.0, 1.5, 0.0), t.velocity)),
         LockTarget::Trooper(id) => world
             .troopers
             .iter()
@@ -871,46 +883,35 @@ fn valid_hostile_lock_pos(
                     && t.alive
                     && !t.is_player
                     && !t.in_vehicle()
-                    && t.faction != player_fac
-                    && t.faction != Faction::Neutral
-                    && !t.is_hidden_from_at(t.position.distance(origin))
+                    && ok_fac(t.faction)
+                    && hostile.is_none_or(|(_, o)| !t.is_hidden_from_at(t.position.distance(o)))
             })
-            .map(|t| t.position + Vec3::new(0.0, 1.15, 0.0)),
+            .map(|t| (t.position + Vec3::new(0.0, 1.15, 0.0), t.velocity)),
         LockTarget::CruiserSubsystem(ci, si) => world.capital_ships.get(ci).and_then(|c| {
-            (c.faction != player_fac)
-                .then(|| {
-                    c.subsystems
-                        .get(si)
-                        .filter(|s| !s.destroyed)
-                        .map(|_| c.subsystem_world_pos(si))
-                })
-                .flatten()
+            (hostile.is_none_or(|(pf, _)| c.faction != pf)
+                && c.subsystems.get(si).is_some_and(|s| !s.destroyed))
+            .then(|| (c.subsystem_world_pos(si), Vec3::ZERO))
         }),
         LockTarget::CruiserInternalSubsystem(ci, si) => world.capital_ships.get(ci).and_then(|c| {
-            (c.faction != player_fac)
-                .then(|| {
-                    c.subsystems
-                        .get(si)
-                        .filter(|s| !s.destroyed)
-                        .map(|_| c.internal_subsystem_world_pos_idx(si))
-                })
-                .flatten()
+            (hostile.is_none_or(|(pf, _)| c.faction != pf)
+                && c.subsystems.get(si).is_some_and(|s| !s.destroyed))
+            .then(|| (c.internal_subsystem_world_pos_idx(si), Vec3::ZERO))
         }),
         LockTarget::CruiserTurret(ci, ti) => world.capital_ships.get(ci).and_then(|c| {
-            (c.faction != player_fac)
-                .then(|| {
-                    c.turrets
-                        .get(ti)
-                        .filter(|t| !t.destroyed)
-                        .map(|_| c.turret_world_pos(ti) + c.turret_world_normal(ti) * 1.6)
-                })
-                .flatten()
+            (hostile.is_none_or(|(pf, _)| c.faction != pf)
+                && c.turrets.get(ti).is_some_and(|t| !t.destroyed))
+            .then(|| {
+                (
+                    c.turret_world_pos(ti) + c.turret_world_normal(ti) * 1.6,
+                    Vec3::ZERO,
+                )
+            })
         }),
         LockTarget::CruiserHull(ci) => world
             .capital_ships
             .get(ci)
-            .filter(|c| c.faction != player_fac && c.hull > 0.0)
-            .map(|c| c.position),
+            .filter(|c| c.hull > 0.0 && hostile.is_none_or(|(pf, _)| c.faction != pf))
+            .map(|c| (c.position, Vec3::ZERO)),
     }
 }
 
@@ -923,7 +924,7 @@ fn handle_manual_lock_press(
     mode: LockMode,
     state: &mut TargetLockState,
     sounds: &mut Vec<AudioCue>,
-) {
+) -> bool {
     let (designate_cos, _, _, max_range, check_los) = mode.params();
     let mut cands = [(0.0f32, 0.0f32, LockTarget::CruiserHull(0)); 48];
     let mut count = 0usize;
@@ -958,39 +959,77 @@ fn handle_manual_lock_press(
         }
     };
 
-    match mode {
-        LockMode::Starfighter { ship_idx } => {
-            for (i, other) in world.starfighters.iter().enumerate() {
-                if i != ship_idx
-                    && other.alive
-                    && other.faction != fac
-                    && other.faction != Faction::Neutral
-                {
-                    push_cand(other.position, 15.0, LockTarget::Starfighter(other.id));
-                }
+    let (is_fighter, skip_ship, skip_tank, cruiser_idx, sf_min, tk_min, tr_min) = match mode {
+        LockMode::Starfighter { ship_idx } => (true, Some(ship_idx), None, None, 15.0, 15.0, 0.0),
+        LockMode::HoverTank { tank_idx } => (false, None, Some(tank_idx), None, 8.0, 4.0, 2.0),
+        LockMode::Infantry { cruiser_idx } => (false, None, None, cruiser_idx, 6.0, 2.5, 1.5),
+    };
+
+    for (i, other) in world.starfighters.iter().enumerate() {
+        if skip_ship != Some(i)
+            && other.alive
+            && other.faction != fac
+            && other.faction != Faction::Neutral
+            && (is_fighter || other.position.y <= 520.0)
+        {
+            push_cand(other.position, sf_min, LockTarget::Starfighter(other.id));
+        }
+    }
+    for (i, tank) in world.hover_tanks.iter().enumerate() {
+        if skip_tank != Some(i)
+            && tank.alive
+            && tank.faction != fac
+            && tank.faction != Faction::Neutral
+        {
+            push_cand(
+                tank.position + Vec3::new(0.0, 1.5, 0.0),
+                tk_min,
+                LockTarget::HoverTank(tank.id),
+            );
+        }
+    }
+    if !is_fighter {
+        for t in &world.troopers {
+            if t.alive
+                && !t.is_player
+                && !t.in_vehicle()
+                && t.faction != fac
+                && t.faction != Faction::Neutral
+                && !t.is_hidden_from_at(t.position.distance(origin))
+            {
+                push_cand(
+                    t.position + Vec3::new(0.0, 1.15, 0.0),
+                    tr_min,
+                    LockTarget::Trooper(t.id),
+                );
             }
-            for tank in &world.hover_tanks {
-                if tank.alive && tank.faction != fac && tank.faction != Faction::Neutral {
+        }
+    }
+    if is_fighter || matches!(mode, LockMode::Infantry { .. }) {
+        for (ci, ship) in world.capital_ships.iter().enumerate() {
+            if ship.faction == fac {
+                continue;
+            }
+            let internal = !is_fighter && cruiser_idx == Some(ci);
+            for (si, sub) in ship.subsystems.iter().enumerate() {
+                if sub.destroyed {
+                    continue;
+                }
+                if internal {
                     push_cand(
-                        tank.position + Vec3::new(0.0, 1.5, 0.0),
-                        15.0,
-                        LockTarget::HoverTank(tank.id),
+                        ship.internal_subsystem_world_pos_idx(si),
+                        2.0,
+                        LockTarget::CruiserInternalSubsystem(ci, si),
+                    );
+                } else {
+                    push_cand(
+                        ship.subsystem_world_pos(si),
+                        if is_fighter { 25.0 } else { 10.0 },
+                        LockTarget::CruiserSubsystem(ci, si),
                     );
                 }
             }
-            for (ci, ship) in world.capital_ships.iter().enumerate() {
-                if ship.faction == fac {
-                    continue;
-                }
-                for (si, sub) in ship.subsystems.iter().enumerate() {
-                    if !sub.destroyed {
-                        push_cand(
-                            ship.subsystem_world_pos(si),
-                            25.0,
-                            LockTarget::CruiserSubsystem(ci, si),
-                        );
-                    }
-                }
+            if is_fighter {
                 for (ti, turret) in ship.turrets.iter().enumerate() {
                     if !turret.destroyed {
                         push_cand(
@@ -1002,104 +1041,6 @@ fn handle_manual_lock_press(
                 }
                 if ship.hull > 0.0 {
                     push_cand(ship.position, 35.0, LockTarget::CruiserHull(ci));
-                }
-            }
-        }
-        LockMode::HoverTank { tank_idx } => {
-            for (i, tank) in world.hover_tanks.iter().enumerate() {
-                if i != tank_idx
-                    && tank.alive
-                    && tank.faction != fac
-                    && tank.faction != Faction::Neutral
-                {
-                    push_cand(
-                        tank.position + Vec3::new(0.0, 1.5, 0.0),
-                        4.0,
-                        LockTarget::HoverTank(tank.id),
-                    );
-                }
-            }
-            for ship in &world.starfighters {
-                if ship.alive
-                    && ship.faction != fac
-                    && ship.faction != Faction::Neutral
-                    && ship.position.y <= 520.0
-                {
-                    push_cand(ship.position, 8.0, LockTarget::Starfighter(ship.id));
-                }
-            }
-            for t in &world.troopers {
-                if t.alive
-                    && !t.is_player
-                    && !t.in_vehicle()
-                    && t.faction != fac
-                    && t.faction != Faction::Neutral
-                    && !t.is_hidden_from_at(t.position.distance(origin))
-                {
-                    push_cand(
-                        t.position + Vec3::new(0.0, 1.15, 0.0),
-                        2.0,
-                        LockTarget::Trooper(t.id),
-                    );
-                }
-            }
-        }
-        LockMode::Infantry { cruiser_idx } => {
-            for t in &world.troopers {
-                if t.alive
-                    && !t.is_player
-                    && !t.in_vehicle()
-                    && t.faction != fac
-                    && t.faction != Faction::Neutral
-                    && !t.is_hidden_from_at(t.position.distance(origin))
-                {
-                    push_cand(
-                        t.position + Vec3::new(0.0, 1.15, 0.0),
-                        1.5,
-                        LockTarget::Trooper(t.id),
-                    );
-                }
-            }
-            for tank in &world.hover_tanks {
-                if tank.alive && tank.faction != fac && tank.faction != Faction::Neutral {
-                    push_cand(
-                        tank.position + Vec3::new(0.0, 1.5, 0.0),
-                        2.5,
-                        LockTarget::HoverTank(tank.id),
-                    );
-                }
-            }
-            for ship in &world.starfighters {
-                if ship.alive
-                    && ship.faction != fac
-                    && ship.faction != Faction::Neutral
-                    && ship.position.y <= 520.0
-                {
-                    push_cand(ship.position, 6.0, LockTarget::Starfighter(ship.id));
-                }
-            }
-            for (ci, ship) in world.capital_ships.iter().enumerate() {
-                if ship.faction == fac {
-                    continue;
-                }
-                let internal = cruiser_idx == Some(ci);
-                for (si, sub) in ship.subsystems.iter().enumerate() {
-                    if sub.destroyed {
-                        continue;
-                    }
-                    if internal {
-                        push_cand(
-                            ship.internal_subsystem_world_pos_idx(si),
-                            2.0,
-                            LockTarget::CruiserInternalSubsystem(ci, si),
-                        );
-                    } else {
-                        push_cand(
-                            ship.subsystem_world_pos(si),
-                            10.0,
-                            LockTarget::CruiserSubsystem(ci, si),
-                        );
-                    }
                 }
             }
         }
@@ -1124,7 +1065,7 @@ fn handle_manual_lock_press(
             state.clear();
             AudioCue::push_ui_pitched(sounds, SoundEvent::CaptureTick, 0.72);
         }
-        return;
+        return false;
     }
 
     let next_target = match state.target {
@@ -1148,13 +1089,16 @@ fn handle_manual_lock_press(
         state.lost_timer = 0.0;
         state.lock_tone_played = false;
         AudioCue::push_ui_pitched(sounds, SoundEvent::CaptureTick, 1.18);
+        true
     } else {
         state.clear();
         AudioCue::push_ui_pitched(sounds, SoundEvent::CaptureTick, 0.72);
+        false
     }
 }
 
 /// Steps explicit manual `[X]` target lock designation, cycling, auto-drop, and calibrated progression.
+/// Returns `true` when a hostile target was newly designated via `[X]` or reached full lock-on.
 #[allow(clippy::too_many_arguments)]
 #[inline(never)]
 pub fn step_manual_target_lock(
@@ -1167,21 +1111,22 @@ pub fn step_manual_target_lock(
     press_x: bool,
     state: &mut TargetLockState,
     sounds: &mut Vec<AudioCue>,
-) {
+) -> bool {
+    let mut lock_event = false;
     if press_x {
-        handle_manual_lock_press(world, origin, aim, fac, mode, state, sounds);
+        lock_event = handle_manual_lock_press(world, origin, aim, fac, mode, state, sounds);
     }
 
     let Some(target) = state.target else {
         state.progress = 0.0;
         state.lost_timer = 0.0;
         state.lock_tone_played = false;
-        return;
+        return lock_event;
     };
 
-    let Some(t_pos) = valid_hostile_lock_pos(world, target, fac, origin) else {
+    let Some((t_pos, _)) = resolve_lock_target(world, target, Some((fac, origin))) else {
         state.clear();
-        return;
+        return lock_event;
     };
 
     let (_, acquire_cos, drop_cos, max_range, check_los) = mode.params();
@@ -1189,7 +1134,7 @@ pub fn step_manual_target_lock(
     let dist = delta.length();
     if dist > max_range {
         state.clear();
-        return;
+        return lock_event;
     }
 
     let align = if dist > 1e-4 {
@@ -1203,7 +1148,7 @@ pub fn step_manual_target_lock(
         state.lost_timer += dt;
         if state.lost_timer > 1.8 {
             state.clear();
-            return;
+            return lock_event;
         }
     } else {
         state.lost_timer = 0.0;
@@ -1215,10 +1160,12 @@ pub fn step_manual_target_lock(
         if prev < 1.0 && state.progress >= 1.0 && !state.lock_tone_played {
             state.lock_tone_played = true;
             AudioCue::push_ui_pitched(sounds, SoundEvent::CaptureTick, 1.62);
+            lock_event = true;
         }
     } else {
         state.progress = (state.progress - 0.90 * dt).max(0.0);
     }
+    lock_event
 }
 
 pub fn locked_target_pos(world: &World, target: Option<LockTarget>) -> Option<Vec3> {
@@ -1226,48 +1173,7 @@ pub fn locked_target_pos(world: &World, target: Option<LockTarget>) -> Option<Ve
 }
 
 pub fn locked_target_pos_vel(world: &World, target: Option<LockTarget>) -> Option<(Vec3, Vec3)> {
-    let target = target?;
-    match target {
-        LockTarget::Starfighter(id) => world
-            .fighter_by_id(id)
-            .filter(|s| s.alive)
-            .map(|s| (s.position, s.velocity)),
-        LockTarget::CruiserSubsystem(ci, si) => world.capital_ships.get(ci).and_then(|c| {
-            c.subsystems
-                .get(si)
-                .filter(|s| !s.destroyed)
-                .map(|_| (c.subsystem_world_pos(si), Vec3::ZERO))
-        }),
-        LockTarget::CruiserInternalSubsystem(ci, si) => world.capital_ships.get(ci).and_then(|c| {
-            c.subsystems
-                .get(si)
-                .filter(|s| !s.destroyed)
-                .map(|_| (c.internal_subsystem_world_pos_idx(si), Vec3::ZERO))
-        }),
-        LockTarget::CruiserTurret(ci, ti) => world.capital_ships.get(ci).and_then(|c| {
-            c.turrets.get(ti).filter(|t| !t.destroyed).map(|_| {
-                (
-                    c.turret_world_pos(ti) + c.turret_world_normal(ti) * 1.6,
-                    Vec3::ZERO,
-                )
-            })
-        }),
-        LockTarget::CruiserHull(ci) => world
-            .capital_ships
-            .get(ci)
-            .filter(|c| c.hull > 0.0)
-            .map(|c| (c.position, Vec3::ZERO)),
-        LockTarget::HoverTank(id) => world
-            .hover_tanks
-            .iter()
-            .find(|t| t.id == id && t.alive)
-            .map(|t| (t.position + Vec3::new(0.0, 1.5, 0.0), t.velocity)),
-        LockTarget::Trooper(id) => world
-            .troopers
-            .iter()
-            .find(|t| t.id == id && t.alive && !t.is_player && !t.in_vehicle())
-            .map(|t| (t.position + Vec3::new(0.0, 1.15, 0.0), t.velocity)),
-    }
+    resolve_lock_target(world, target?, None)
 }
 
 /// Computes normalized `[0..1]` target bracket and predictive lead pip screen positions.
