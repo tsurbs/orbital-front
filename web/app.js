@@ -7,7 +7,9 @@ import { WebGL2Renderer } from './webgl2.js';
 
 const WASM_URL = './orbital_front_web.wasm';
 const WORKLET_URL = './audio-worklet.js';
-const MAX_DPR = 2.0;
+const MAX_DPR_HIGH = 2.0;
+const MAX_DPR_PERF = 1.25;
+const GFX_STORAGE_KEY = 'orbital_front_gfx';
 const HTTP_TIMEOUT_MS = 10000;
 const AUDIO_CHUNK_FRAMES = 1024;
 const AUDIO_CHUNK_FLOATS = AUDIO_CHUNK_FRAMES * 2;
@@ -99,6 +101,7 @@ const loadBarEl = document.getElementById('load-bar');
 const loadStatusEl = document.getElementById('load-status');
 const errorBannerEl = document.getElementById('error-banner');
 const errorMessageEl = document.getElementById('error-message');
+const gfxBtnEl = document.getElementById('gfx-btn');
 const audioBtnEl = document.getElementById('audio-btn');
 
 const state = {
@@ -106,6 +109,7 @@ const state = {
   exports: null,
   memory: null,
   renderer: null,
+  perfMode: false,
   width: 1,
   height: 1,
   dpr: 1,
@@ -477,12 +481,33 @@ const audio = {
   },
 
   toggleMute() {
-    this.muted = !this.muted;
-    if (!this.ctx && !this.muted) {
-      void this.ensureStarted();
+    if (this.mode === 'unavailable') {
+      this.updateButton();
+      return;
     }
+    // Clicking SFX: STANDBY as the very first user gesture starts & unmutes audio
+    // instead of flipping muted = true and skipping ensureStarted().
+    if (!this.ctx || (!this.muted && this.ctx.state !== 'running')) {
+      this.muted = false;
+      void this.ensureStarted().then(() => {
+        if (this.gain && this.ctx && !this.muted) {
+          this.gain.gain.setTargetAtTime(1.0, this.ctx.currentTime, 0.015);
+        }
+        if (!this.muted && this.mode === 'worklet' && this.ctx && this.ctx.state === 'running') {
+          this.pumpChunk();
+          this.pumpChunk();
+        }
+        this.updateButton();
+      });
+      this.updateButton();
+      return;
+    }
+    this.muted = !this.muted;
     if (this.gain && this.ctx) {
       this.gain.gain.setTargetAtTime(this.muted ? 0.0 : 1.0, this.ctx.currentTime, 0.015);
+    }
+    if (!this.muted && this.ctx.state === 'suspended') {
+      void this.ensureStarted();
     }
     if (!this.muted && this.mode === 'worklet' && this.ctx && this.ctx.state === 'running') {
       this.pumpChunk();
@@ -491,6 +516,64 @@ const audio = {
     this.updateButton();
   },
 };
+
+function readStoredGfxMode() {
+  try {
+    return window.localStorage.getItem(GFX_STORAGE_KEY);
+  } catch {
+    return null;
+  }
+}
+
+function writeStoredGfxMode(mode) {
+  try {
+    window.localStorage.setItem(GFX_STORAGE_KEY, mode);
+  } catch {
+    // Ignore storage access errors in restricted/private browser contexts.
+  }
+}
+
+function resolveInitialPerfMode() {
+  const params = new URLSearchParams(window.location.search);
+  const perfParam = params.get('perf');
+  if (perfParam !== null) {
+    const norm = perfParam.trim().toLowerCase();
+    if (norm === '1' || norm === 'true') return true;
+    if (norm === '0' || norm === 'false') return false;
+  }
+  return readStoredGfxMode() === 'perf';
+}
+
+function updateGfxButton() {
+  if (!gfxBtnEl) return;
+  gfxBtnEl.textContent = state.perfMode ? 'GFX: PERF' : 'GFX: HIGH';
+  gfxBtnEl.classList.toggle('perf-active', state.perfMode);
+  gfxBtnEl.setAttribute('aria-pressed', state.perfMode ? 'true' : 'false');
+}
+
+function setPerfMode(enabled, persist = true) {
+  const next = Boolean(enabled);
+  state.perfMode = next;
+  if (persist) {
+    writeStoredGfxMode(next ? 'perf' : 'high');
+  }
+  updateGfxButton();
+  if (state.renderer) {
+    state.renderer.setPerfMode(next);
+  }
+  syncCanvasSize();
+}
+
+if (gfxBtnEl) {
+  gfxBtnEl.addEventListener('mousedown', (ev) => {
+    ev.stopPropagation();
+  });
+  gfxBtnEl.addEventListener('click', (ev) => {
+    ev.stopPropagation();
+    setPerfMode(!state.perfMode, true);
+    canvas.focus({ preventScroll: true });
+  });
+}
 
 if (audioBtnEl) {
   audioBtnEl.addEventListener('mousedown', (ev) => {
@@ -508,7 +591,8 @@ if (audioBtnEl) {
 // ============================================================================
 function syncCanvasSize() {
   const rect = canvas.getBoundingClientRect();
-  const dpr = Math.min(window.devicePixelRatio || 1, MAX_DPR);
+  const maxDpr = state.perfMode ? MAX_DPR_PERF : MAX_DPR_HIGH;
+  const dpr = Math.min(window.devicePixelRatio || 1, maxDpr);
   const w = Math.max(1, Math.round((rect.width || window.innerWidth || 1280) * dpr));
   const h = Math.max(1, Math.round((rect.height || window.innerHeight || 720) * dpr));
   state.dpr = dpr;
@@ -871,6 +955,9 @@ function frameLoop(now) {
 // QA & Telemetry Debug Hook
 // ============================================================================
 window.__orbitalFront = {
+  setPerfMode(enabled) {
+    setPerfMode(enabled, true);
+  },
   getStats() {
     return {
       ready: state.ready,
@@ -879,6 +966,8 @@ window.__orbitalFront = {
       width: state.width,
       height: state.height,
       dpr: state.dpr,
+      perfMode: state.renderer ? state.renderer.perfMode : state.perfMode,
+      shadowSize: state.renderer ? state.renderer.shadowSize : 0,
       hdrFloat: state.renderer ? state.renderer.hdrFloatSupported : false,
       drawCalls: state.lastRenderStats.drawCalls,
       instances: state.lastRenderStats.instances,
@@ -903,8 +992,10 @@ window.__orbitalFront = {
 async function boot() {
   try {
     setProgress(18, 'INITIALIZING WEBGL2 HDR PIPELINE...');
+    state.perfMode = resolveInitialPerfMode();
+    updateGfxButton();
     syncCanvasSize();
-    const renderer = new WebGL2Renderer(canvas);
+    const renderer = new WebGL2Renderer(canvas, { perfMode: state.perfMode });
     state.renderer = renderer;
 
     setProgress(42, 'LOADING ORBITAL FRONT WASM...');

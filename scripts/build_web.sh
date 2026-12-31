@@ -9,7 +9,9 @@ WASM_OUT="$ROOT_DIR/web/wasm/target/wasm32-unknown-unknown/release/orbital_front
 
 if command -v node >/dev/null 2>&1; then
   echo "==> Checking JS syntax (node --check)..."
-  node --check web/app.js web/webgl2.js web/audio-worklet.js
+  for f in web/app.js web/webgl2.js web/audio-worklet.js; do
+    node --check "$f"
+  done
 fi
 
 echo "==> Building orbital_front_web.wasm (wasm32-unknown-unknown --release)..."

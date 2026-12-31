@@ -2,7 +2,8 @@
 // Faithful 1:1 port of src/render/shaders.rs & src/render/metal.rs.
 // Zero dependencies, zero cached WASM memory views.
 
-const SHADOW_MAP_SIZE = 2048;
+const SHADOW_SIZE_HIGH = 2048;
+const SHADOW_SIZE_PERF = 1024;
 const VERTEX_STRIDE = 48;    // 12 f32: pos3, norm3, uv2, col4
 const INSTANCE_STRIDE = 96;  // 24 f32: mat4 model (16) + color (4) + material (4)
 const HUD_QUAD_STRIDE = 64;  // 16 f32: rect (4) + uv_rect (4) + color (4) + params (4)
@@ -297,6 +298,8 @@ void main() {
 // 4. Scene Vertex Shader (Opaque + Grass Wind/Pushers + Transparent + Additive)
 // ============================================================================
 const VS_SCENE = `${GLSL_HEADER}${GLSL_UNIFORMS_BLOCK}
+uniform float u_perf_mode;
+
 layout(location = 0) in vec3 a_pos;
 layout(location = 1) in vec3 a_norm;
 layout(location = 2) in vec2 a_uv;
@@ -332,7 +335,10 @@ void main() {
   if (is_g) {
     vec3 base = model[3].xyz;
     float gd = length(base - u.camera_pos.xyz);
-    float keep = 1.0 - smoothstep(42.0, max(u.wind_params.w, 48.0), gd);
+    float grass_scale = (u_perf_mode > 0.5) ? 0.55 : 1.0;
+    float fade_start = 42.0 * grass_scale;
+    float fade_end = max(u.wind_params.w * grass_scale, fade_start + 6.0);
+    float keep = 1.0 - smoothstep(fade_start, fade_end, gd);
     float rk = a_mat.x * 0.84;
     slod = smoothstep(rk, rk + 0.16, keep);
     if (slod <= 0.002) {
@@ -421,6 +427,7 @@ uniform highp sampler2DShadow u_shadow_tex;
 uniform sampler2D u_noise_tex;
 uniform sampler2D u_detail_tex;
 uniform sampler2D u_ground_tex;
+uniform float u_perf_mode;
 
 ${GLSL_COMMON_HELPERS}
 
@@ -443,7 +450,18 @@ float sample_shadow_pcf(highp sampler2DShadow stex, vec4 sp, vec2 px, vec3 N, ve
   if (uv.x < 0.01 || uv.x > 0.99 || uv.y < 0.01 || uv.y > 0.99 || depth_z <= 0.0 || depth_z >= 1.0) return 1.0;
   vec2 ed = min(uv, 1.0 - uv);
   float bf = smoothstep(0.01, 0.08, min(ed.x, ed.y));
-  float bias = 0.00055 + 0.0018 * (1.0 - max(dot(N, L), 0.0));
+  float slope = 1.0 - max(dot(N, L), 0.0);
+  if (u_perf_mode > 0.5) {
+    float bias_p = 0.00085 + 0.0024 * slope;
+    float ref_p = saturate(depth_z - bias_p);
+    vec2 o = vec2(0.85 / 1024.0);
+    float acc4 = texture(stex, vec3(uv + vec2(-o.x, -o.y), ref_p))
+               + texture(stex, vec3(uv + vec2( o.x, -o.y), ref_p))
+               + texture(stex, vec3(uv + vec2(-o.x,  o.y), ref_p))
+               + texture(stex, vec3(uv + vec2( o.x,  o.y), ref_p));
+    return mix(1.0, acc4 * 0.25, sf * bf);
+  }
+  float bias = 0.00055 + 0.0018 * slope;
   float ref = saturate(depth_z - bias);
   float ang = fract(52.9829189 * fract(dot(px, vec2(0.06711056, 0.00583715)))) * 6.2831853;
   float acc = 0.0;
@@ -1115,6 +1133,7 @@ void main() {
 const FS_COMPOSITE = `${GLSL_HEADER}${GLSL_UNIFORMS_BLOCK}${GLSL_COMMON_HELPERS}
 uniform sampler2D u_hdr_tex;
 uniform sampler2D u_bloom_tex;
+uniform float u_perf_mode;
 
 in vec2 v_uv;
 out vec4 fragColor;
@@ -1124,7 +1143,10 @@ vec3 aces_filmic(vec3 x) {
 }
 
 void main() {
-  vec3 col = texture(u_hdr_tex, v_uv).rgb + texture(u_bloom_tex, v_uv).rgb * 0.34;
+  vec3 col = texture(u_hdr_tex, v_uv).rgb;
+  if (u_perf_mode < 0.5) {
+    col += texture(u_bloom_tex, v_uv).rgb * 0.34;
+  }
   vec2 ctr = v_uv * 2.0 - 1.0;
   float r = length(ctr);
   vec2 dir = ctr / max(r, 1e-4);
@@ -1334,7 +1356,7 @@ function bindUniformBlock(gl, prog, name, binding) {
 }
 
 export class WebGL2Renderer {
-  constructor(canvas) {
+  constructor(canvas, options = {}) {
     const gl = canvas.getContext('webgl2', {
       alpha: false,
       antialias: false,
@@ -1351,6 +1373,8 @@ export class WebGL2Renderer {
     this.gl = gl;
     this.width = Math.max(1, canvas.width | 0);
     this.height = Math.max(1, canvas.height | 0);
+    this.perfMode = Boolean(options && options.perfMode);
+    this.shadowSize = this.perfMode ? SHADOW_SIZE_PERF : SHADOW_SIZE_HIGH;
 
     // Feature probes
     this.extFloatBuf =
@@ -1366,7 +1390,9 @@ export class WebGL2Renderer {
     this.hdrFloatSupported = false;
 
     // Compile & link all shader programs
+    this.perfModeLocs = {};
     this.programs = this._buildPrograms();
+    this._syncPerfModeUniforms();
 
     // Shared UBOs
     this.uniformUbo = gl.createBuffer();
@@ -1437,7 +1463,7 @@ export class WebGL2Renderer {
     // Shadow FBO + depth texture
     this.shadowTex = null;
     this.shadowFbo = null;
-    this._createShadowTarget();
+    this._createShadowTarget(this.shadowSize);
 
     // Size-dependent HDR + 3-level Kawase bloom targets
     this.hdrTex = null;
@@ -1506,20 +1532,49 @@ export class WebGL2Renderer {
     gl.useProgram(p.hud);
     gl.uniform1i(gl.getUniformLocation(p.hud, 'u_font_tex'), 0);
 
+    this.perfModeLocs = {
+      opaque: gl.getUniformLocation(p.opaque, 'u_perf_mode'),
+      transparent: gl.getUniformLocation(p.transparent, 'u_perf_mode'),
+      additive: gl.getUniformLocation(p.additive, 'u_perf_mode'),
+      composite: gl.getUniformLocation(p.composite, 'u_perf_mode'),
+    };
+
     gl.useProgram(null);
     return p;
   }
 
-  _createShadowTarget() {
+  _syncPerfModeUniforms() {
     const gl = this.gl;
+    const val = this.perfMode ? 1.0 : 0.0;
+    for (const key of ['opaque', 'transparent', 'additive', 'composite']) {
+      const loc = this.perfModeLocs[key];
+      if (loc !== null && loc !== undefined) {
+        gl.useProgram(this.programs[key]);
+        gl.uniform1f(loc, val);
+      }
+    }
+    gl.useProgram(null);
+  }
+
+  _destroyShadowTarget() {
+    const gl = this.gl;
+    if (this.shadowFbo) gl.deleteFramebuffer(this.shadowFbo);
+    if (this.shadowTex) gl.deleteTexture(this.shadowTex);
+    this.shadowFbo = null;
+    this.shadowTex = null;
+  }
+
+  _createShadowTarget(size = SHADOW_SIZE_HIGH) {
+    const gl = this.gl;
+    this._destroyShadowTarget();
     const tex = gl.createTexture();
     gl.bindTexture(gl.TEXTURE_2D, tex);
     gl.texImage2D(
       gl.TEXTURE_2D,
       0,
       gl.DEPTH_COMPONENT24,
-      SHADOW_MAP_SIZE,
-      SHADOW_MAP_SIZE,
+      size,
+      size,
       0,
       gl.DEPTH_COMPONENT,
       gl.UNSIGNED_INT,
@@ -1541,6 +1596,8 @@ export class WebGL2Renderer {
     const status = gl.checkFramebufferStatus(gl.FRAMEBUFFER);
     if (status !== gl.FRAMEBUFFER_COMPLETE) {
       gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+      gl.deleteFramebuffer(fbo);
+      gl.deleteTexture(tex);
       throw new Error(`WebGL2 shadow FBO incomplete: 0x${status.toString(16)}`);
     }
     gl.clearDepth(1.0);
@@ -1549,6 +1606,21 @@ export class WebGL2Renderer {
 
     this.shadowTex = tex;
     this.shadowFbo = fbo;
+    this.shadowSize = size;
+  }
+
+  setPerfMode(enabled) {
+    const next = Boolean(enabled);
+    const nextShadowSize = next ? SHADOW_SIZE_PERF : SHADOW_SIZE_HIGH;
+    if (next === this.perfMode && this.shadowSize === nextShadowSize) {
+      return;
+    }
+    this.perfMode = next;
+    this._syncPerfModeUniforms();
+    if (this.shadowSize !== nextShadowSize) {
+      this._unbindSamplerUnits();
+      this._createShadowTarget(nextShadowSize);
+    }
   }
 
   _destroySizeDependentTargets() {
@@ -1871,11 +1943,11 @@ export class WebGL2Renderer {
     this._unbindSamplerUnits();
 
     // ------------------------------------------------------------------------
-    // Pass 1: Directional Shadow Map (2048x2048 DEPTH_COMPONENT24)
+    // Pass 1: Directional Shadow Map (2048x2048 HIGH / 1024x1024 PERF DEPTH_COMPONENT24)
     // ------------------------------------------------------------------------
     if (shadowFade > 0.01) {
       gl.bindFramebuffer(gl.FRAMEBUFFER, this.shadowFbo);
-      gl.viewport(0, 0, SHADOW_MAP_SIZE, SHADOW_MAP_SIZE);
+      gl.viewport(0, 0, this.shadowSize, this.shadowSize);
       gl.colorMask(false, false, false, false);
       gl.enable(gl.DEPTH_TEST);
       gl.depthFunc(gl.LEQUAL);
@@ -1973,54 +2045,57 @@ export class WebGL2Renderer {
 
     // ------------------------------------------------------------------------
     // Passes 3..7: 3-Level Kawase HDR Bloom Pyramid (1/2 -> 1/4 -> 1/8 -> 1/4 -> 1/2)
+    // Bypassed in PERF mode (skips 5 fullscreen passes).
     // ------------------------------------------------------------------------
     this._unbindSamplerUnits();
     gl.disable(gl.DEPTH_TEST);
     gl.depthMask(false);
     gl.bindVertexArray(this.fsVao);
 
-    // Extract HDR -> bloom_0
-    gl.disable(gl.BLEND);
-    gl.bindFramebuffer(gl.FRAMEBUFFER, this.bloomFbo[0]);
-    gl.viewport(0, 0, this.bloomSizes[0][0], this.bloomSizes[0][1]);
-    gl.useProgram(this.programs.bloomExtract);
-    gl.activeTexture(gl.TEXTURE0);
-    gl.bindTexture(gl.TEXTURE_2D, this.hdrTex);
-    gl.drawArrays(gl.TRIANGLES, 0, 3);
-    drawCalls += 1;
+    if (!this.perfMode) {
+      // Extract HDR -> bloom_0
+      gl.disable(gl.BLEND);
+      gl.bindFramebuffer(gl.FRAMEBUFFER, this.bloomFbo[0]);
+      gl.viewport(0, 0, this.bloomSizes[0][0], this.bloomSizes[0][1]);
+      gl.useProgram(this.programs.bloomExtract);
+      gl.activeTexture(gl.TEXTURE0);
+      gl.bindTexture(gl.TEXTURE_2D, this.hdrTex);
+      gl.drawArrays(gl.TRIANGLES, 0, 3);
+      drawCalls += 1;
 
-    // Downsample bloom_0 -> bloom_1
-    gl.bindFramebuffer(gl.FRAMEBUFFER, this.bloomFbo[1]);
-    gl.viewport(0, 0, this.bloomSizes[1][0], this.bloomSizes[1][1]);
-    gl.useProgram(this.programs.bloomDown);
-    gl.bindTexture(gl.TEXTURE_2D, this.bloomTex[0]);
-    gl.drawArrays(gl.TRIANGLES, 0, 3);
-    drawCalls += 1;
+      // Downsample bloom_0 -> bloom_1
+      gl.bindFramebuffer(gl.FRAMEBUFFER, this.bloomFbo[1]);
+      gl.viewport(0, 0, this.bloomSizes[1][0], this.bloomSizes[1][1]);
+      gl.useProgram(this.programs.bloomDown);
+      gl.bindTexture(gl.TEXTURE_2D, this.bloomTex[0]);
+      gl.drawArrays(gl.TRIANGLES, 0, 3);
+      drawCalls += 1;
 
-    // Downsample bloom_1 -> bloom_2
-    gl.bindFramebuffer(gl.FRAMEBUFFER, this.bloomFbo[2]);
-    gl.viewport(0, 0, this.bloomSizes[2][0], this.bloomSizes[2][1]);
-    gl.bindTexture(gl.TEXTURE_2D, this.bloomTex[1]);
-    gl.drawArrays(gl.TRIANGLES, 0, 3);
-    drawCalls += 1;
+      // Downsample bloom_1 -> bloom_2
+      gl.bindFramebuffer(gl.FRAMEBUFFER, this.bloomFbo[2]);
+      gl.viewport(0, 0, this.bloomSizes[2][0], this.bloomSizes[2][1]);
+      gl.bindTexture(gl.TEXTURE_2D, this.bloomTex[1]);
+      gl.drawArrays(gl.TRIANGLES, 0, 3);
+      drawCalls += 1;
 
-    // Additive Upsample bloom_2 -> bloom_1
-    gl.enable(gl.BLEND);
-    gl.blendEquation(gl.FUNC_ADD);
-    gl.blendFuncSeparate(gl.ONE, gl.ONE, gl.ONE, gl.ONE);
-    gl.bindFramebuffer(gl.FRAMEBUFFER, this.bloomFbo[1]);
-    gl.viewport(0, 0, this.bloomSizes[1][0], this.bloomSizes[1][1]);
-    gl.useProgram(this.programs.bloomUp);
-    gl.bindTexture(gl.TEXTURE_2D, this.bloomTex[2]);
-    gl.drawArrays(gl.TRIANGLES, 0, 3);
-    drawCalls += 1;
+      // Additive Upsample bloom_2 -> bloom_1
+      gl.enable(gl.BLEND);
+      gl.blendEquation(gl.FUNC_ADD);
+      gl.blendFuncSeparate(gl.ONE, gl.ONE, gl.ONE, gl.ONE);
+      gl.bindFramebuffer(gl.FRAMEBUFFER, this.bloomFbo[1]);
+      gl.viewport(0, 0, this.bloomSizes[1][0], this.bloomSizes[1][1]);
+      gl.useProgram(this.programs.bloomUp);
+      gl.bindTexture(gl.TEXTURE_2D, this.bloomTex[2]);
+      gl.drawArrays(gl.TRIANGLES, 0, 3);
+      drawCalls += 1;
 
-    // Additive Upsample bloom_1 -> bloom_0
-    gl.bindFramebuffer(gl.FRAMEBUFFER, this.bloomFbo[0]);
-    gl.viewport(0, 0, this.bloomSizes[0][0], this.bloomSizes[0][1]);
-    gl.bindTexture(gl.TEXTURE_2D, this.bloomTex[1]);
-    gl.drawArrays(gl.TRIANGLES, 0, 3);
-    drawCalls += 1;
+      // Additive Upsample bloom_1 -> bloom_0
+      gl.bindFramebuffer(gl.FRAMEBUFFER, this.bloomFbo[0]);
+      gl.viewport(0, 0, this.bloomSizes[0][0], this.bloomSizes[0][1]);
+      gl.bindTexture(gl.TEXTURE_2D, this.bloomTex[1]);
+      gl.drawArrays(gl.TRIANGLES, 0, 3);
+      drawCalls += 1;
+    }
 
     // ------------------------------------------------------------------------
     // Pass 8: ACES Filmic Composite + Single-Draw-Call Instanced 2D GPU HUD
