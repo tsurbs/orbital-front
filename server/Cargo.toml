@@ -1,0 +1,17 @@
+[package]
+name = "orbital-front-server"
+version = "0.1.0"
+edition = "2024"
+description = "Authoritative pure-Rust WebSocket multiplayer server for Orbital Front"
+license = "MIT"
+
+[dependencies]
+
+[profile.release]
+opt-level = "z"
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = true
+debug = false
+overflow-checks = false
