@@ -19,6 +19,7 @@ pub use architecture::{
     HangarBaySpec, NavGraph, NavNode,
 };
 pub use cover::{SIGHTLINE_EYE_H, SIGHTLINE_MAX_M, SightlineStats, route_sightline_stats};
+pub use dressing::{ArtifactKind, DressingArtifact, DressingCollider, DressingWorld};
 pub use entities::*;
 pub use factions::{
     DOMINION_PROFILE, FactionProfile, MARINE_PATROL_PAIRS, MARINE_SLOTS, MAX_BONUS_AI_PER_SIDE,
@@ -26,7 +27,6 @@ pub use factions::{
     flagship_index, flagship_name, parse_faction_cli, roster_for_size, sanitize_playable,
     toggle_playable,
 };
-pub use dressing::{ArtifactKind, DressingArtifact, DressingCollider, DressingWorld};
 pub use foliage::{FoliageBush, NaturalObstacle, NaturalObstacleKind, VisualCullMeta};
 pub use outpost::{OutpostMeta, OutpostRampSpec};
 pub use weather::WeatherState;

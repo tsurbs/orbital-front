@@ -1421,9 +1421,9 @@ pub fn probe_ground_obstacle(
             {
                 continue;
             }
-            if let Some((t, wn)) =
-                col.obb
-                    .ray_intersect_padded(origin, dir, best_t, inflate_r, pad_y)
+            if let Some((t, wn)) = col
+                .obb
+                .ray_intersect_padded(origin, dir, best_t, inflate_r, pad_y)
             {
                 record_hit(dir, t, wn, &mut best_t, &mut best_n, &mut hit);
             }

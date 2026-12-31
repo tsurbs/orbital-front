@@ -5308,26 +5308,116 @@ fn emit_cruiser_interior_instances(
 
     // 3b. Shipboard Interior Props (Crates, Fuel Barrels, Tactical Consoles, Floor Cable Runs)
     // Tucked flush along Hangar Bay, Fore Corridor & Bridge/Engine chamber side bulkheads.
-    const CRUISER_PROPS: [(MeshId, [f32; 3], [f32; 3], f32, u8); 14] = [
+    type CruiserProp = (MeshId, [f32; 3], [f32; 3], f32, u8);
+    const CRUISER_PROPS: [CruiserProp; 14] = [
         // Hangar deck side cargo & drums
-        (MeshId::SupplyCrate, [-15.2, -15.5, 18.0], [1.6, 1.15, 1.2], 0.1, 0),
-        (MeshId::SupplyCrate, [-15.2, -15.5, 20.0], [1.4, 1.0, 1.1], -0.12, 0),
-        (MeshId::FuelBarrel, [15.4, -15.5, 16.0], [1.05, 1.15, 1.05], 0.0, 1),
-        (MeshId::FuelBarrel, [15.4, -15.5, 17.1], [1.05, 1.15, 1.05], 0.4, 1),
-        (MeshId::TechConsole, [-15.0, -15.5, -6.0], [1.0, 1.0, 1.0], -core::f32::consts::FRAC_PI_2, 2),
-        (MeshId::TechConsole, [15.0, -15.5, -6.0], [1.0, 1.0, 1.0], core::f32::consts::FRAC_PI_2, 2),
+        (
+            MeshId::SupplyCrate,
+            [-15.2, -15.5, 18.0],
+            [1.6, 1.15, 1.2],
+            0.1,
+            0,
+        ),
+        (
+            MeshId::SupplyCrate,
+            [-15.2, -15.5, 20.0],
+            [1.4, 1.0, 1.1],
+            -0.12,
+            0,
+        ),
+        (
+            MeshId::FuelBarrel,
+            [15.4, -15.5, 16.0],
+            [1.05, 1.15, 1.05],
+            0.0,
+            1,
+        ),
+        (
+            MeshId::FuelBarrel,
+            [15.4, -15.5, 17.1],
+            [1.05, 1.15, 1.05],
+            0.4,
+            1,
+        ),
+        (
+            MeshId::TechConsole,
+            [-15.0, -15.5, -6.0],
+            [1.0, 1.0, 1.0],
+            -core::f32::consts::FRAC_PI_2,
+            2,
+        ),
+        (
+            MeshId::TechConsole,
+            [15.0, -15.5, -6.0],
+            [1.0, 1.0, 1.0],
+            core::f32::consts::FRAC_PI_2,
+            2,
+        ),
         // Fore corridor & Bridge chamber alcoves
-        (MeshId::TechConsole, [-8.3, -15.5, -42.0], [1.0, 1.0, 1.0], -core::f32::consts::FRAC_PI_2, 2),
-        (MeshId::SupplyCrate, [8.2, -15.5, -42.0], [1.45, 1.05, 1.15], 0.0, 0),
-        (MeshId::TechConsole, [-13.2, -15.5, -96.0], [1.0, 1.0, 1.0], -core::f32::consts::FRAC_PI_2, 2),
-        (MeshId::TechConsole, [13.2, -15.5, -96.0], [1.0, 1.0, 1.0], core::f32::consts::FRAC_PI_2, 2),
+        (
+            MeshId::TechConsole,
+            [-8.3, -15.5, -42.0],
+            [1.0, 1.0, 1.0],
+            -core::f32::consts::FRAC_PI_2,
+            2,
+        ),
+        (
+            MeshId::SupplyCrate,
+            [8.2, -15.5, -42.0],
+            [1.45, 1.05, 1.15],
+            0.0,
+            0,
+        ),
+        (
+            MeshId::TechConsole,
+            [-13.2, -15.5, -96.0],
+            [1.0, 1.0, 1.0],
+            -core::f32::consts::FRAC_PI_2,
+            2,
+        ),
+        (
+            MeshId::TechConsole,
+            [13.2, -15.5, -96.0],
+            [1.0, 1.0, 1.0],
+            core::f32::consts::FRAC_PI_2,
+            2,
+        ),
         // Aft Engine bay supplies & cables
-        (MeshId::FuelBarrel, [-13.4, -15.5, 92.0], [1.05, 1.15, 1.05], 0.2, 1),
-        (MeshId::SupplyCrate, [13.2, -15.5, 92.0], [1.5, 1.1, 1.2], 0.15, 0),
-        (MeshId::Cube, [-7.6, -15.46, -48.0], [0.22, 0.07, 14.0], 0.0, 3),
-        (MeshId::Cube, [7.6, -15.46, 82.0], [0.22, 0.07, 12.0], 0.0, 3),
+        (
+            MeshId::FuelBarrel,
+            [-13.4, -15.5, 92.0],
+            [1.05, 1.15, 1.05],
+            0.2,
+            1,
+        ),
+        (
+            MeshId::SupplyCrate,
+            [13.2, -15.5, 92.0],
+            [1.5, 1.1, 1.2],
+            0.15,
+            0,
+        ),
+        (
+            MeshId::Cube,
+            [-7.6, -15.46, -48.0],
+            [0.22, 0.07, 14.0],
+            0.0,
+            3,
+        ),
+        (
+            MeshId::Cube,
+            [7.6, -15.46, 82.0],
+            [0.22, 0.07, 12.0],
+            0.0,
+            3,
+        ),
     ];
-    let prop_tint = [fc[0] * 0.65 + 0.30, fc[1] * 0.65 + 0.30, fc[2] * 0.65 + 0.30, 1.0];
+    let prop_tint = [
+        fc[0] * 0.65 + 0.30,
+        fc[1] * 0.65 + 0.30,
+        fc[2] * 0.65 + 0.30,
+        1.0,
+    ];
     let cable_col = [0.14, 0.16, 0.20, 1.0];
     for &(mesh, lp, ls, yaw, style) in &CRUISER_PROPS {
         let wp = ship.local_to_world(Vec3::from_array(lp));
@@ -13304,11 +13394,7 @@ mod tests {
                 .iter()
                 .chain(snap.additive.iter())
                 .filter(|inst| {
-                    inst.model
-                        .w_axis
-                        .truncate()
-                        .distance_squared(ship.position)
-                        < 160.0 * 160.0
+                    inst.model.w_axis.truncate().distance_squared(ship.position) < 160.0 * 160.0
                 })
                 .count()
         };

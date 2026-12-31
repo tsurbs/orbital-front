@@ -224,6 +224,28 @@ fn sandbag_tint(biome: BiomeId, shade: f32) -> [f32; 4] {
     shade_rgb(base, shade)
 }
 
+fn crater_tint(biome: BiomeId, shade: f32) -> [f32; 4] {
+    let base = match biome {
+        BiomeId::VerdantHigh => [0.34, 0.36, 0.25],
+        BiomeId::CryoTundra => [0.64, 0.68, 0.74],
+        BiomeId::RedCanyon => [0.54, 0.38, 0.28],
+        BiomeId::DuskSaltFlat => [0.50, 0.44, 0.42],
+        BiomeId::VolcanicAsh => [0.22, 0.19, 0.18],
+    };
+    shade_rgb(base, shade)
+}
+
+#[inline]
+fn terrain_curvature_local(map: &MapSpec, x: f32, z: f32, h: f32) -> f32 {
+    const D: f32 = 4.5;
+    let avg = 0.25
+        * (map.terrain_height(x + D, z)
+            + map.terrain_height(x - D, z)
+            + map.terrain_height(x, z + D)
+            + map.terrain_height(x, z - D));
+    (h - avg).abs()
+}
+
 fn concrete_tint(biome: BiomeId, shade: f32) -> [f32; 4] {
     let base = match biome {
         BiomeId::CryoTundra => [0.78, 0.82, 0.86],
@@ -403,7 +425,11 @@ fn place_supply_depot(
         if map.liquid_level.is_some_and(|ly| py < ly + 1.1) {
             return None;
         }
-        if map.cps().iter().any(|cp| (px - cp.x).hypot(pz - cp.z) < CP_CLEARANCE_M) {
+        if map
+            .cps()
+            .iter()
+            .any(|cp| (px - cp.x).hypot(pz - cp.z) < CP_CLEARANCE_M)
+        {
             return None;
         }
         if map
@@ -603,12 +629,12 @@ fn place_comms_or_lamp(
                 MeshId::AntennaMast,
                 Vec3::new(x, y - 0.08, z),
                 ry,
-                Vec3::splat(rng.range_f32(0.92, 1.18)),
+                Vec3::splat(rng.range_f32(1.12, 1.38)),
                 tint,
                 [0.48, 0.40, 0.0, 2.0],
-                560.0,
-                880.0,
-                250.0,
+                620.0,
+                960.0,
+                260.0,
             );
             out.push_collider(
                 ArtifactKind::AntennaMast,
@@ -693,17 +719,17 @@ fn place_wreck_and_scorch(
     let align = Quat::from_rotation_arc(Vec3::Y, n);
     let rot = align * Quat::from_rotation_y(yaw);
     let crater_scale = if is_fighter {
-        rng.range_f32(7.0, 8.8)
+        rng.range_f32(4.6, 5.6)
     } else {
-        rng.range_f32(5.6, 7.2)
+        rng.range_f32(4.2, 5.0)
     };
-    // Darkened scorch crater directly beneath the wreckage
+    // Biome-harmonized scorch crater grounded beneath the wreckage
     out.push_vis(
         MeshId::ShellCrater,
         Vec3::new(x, y + 0.03, z),
         rot,
-        Vec3::new(crater_scale, 1.35, crater_scale),
-        [0.42, 0.38, 0.36, 1.0],
+        Vec3::new(crater_scale, 1.25, crater_scale),
+        crater_tint(map.biome, 0.72),
         [0.05, 0.94, 0.0, 13.0],
         480.0,
         780.0,
@@ -725,7 +751,7 @@ fn place_wreck_and_scorch(
     if is_fighter {
         out.push_vis(
             MeshId::FighterWreck,
-            Vec3::new(x, y - 0.15, z),
+            Vec3::new(x, y - 0.34, z),
             rot,
             Vec3::splat(1.05),
             hull_tint,
@@ -736,8 +762,8 @@ fn place_wreck_and_scorch(
         );
         out.push_collider(
             ArtifactKind::FighterWreck,
-            Vec3::new(x, y + 1.25, z),
-            Vec3::new(2.7, 1.35, 3.6),
+            Vec3::new(x, y + 1.15, z),
+            Vec3::new(2.7, 1.25, 3.6),
             rot,
             true,
         );
@@ -750,7 +776,7 @@ fn place_wreck_and_scorch(
     } else {
         out.push_vis(
             MeshId::TankWreck,
-            Vec3::new(x, y - 0.12, z),
+            Vec3::new(x, y - 0.24, z),
             rot,
             Vec3::splat(1.02),
             hull_tint,
@@ -761,8 +787,8 @@ fn place_wreck_and_scorch(
         );
         out.push_collider(
             ArtifactKind::TankWreck,
-            Vec3::new(x, y + 1.08, z),
-            Vec3::new(2.35, 1.12, 3.45),
+            Vec3::new(x, y + 1.00, z),
+            Vec3::new(2.35, 1.05, 3.45),
             rot,
             true,
         );
@@ -777,7 +803,7 @@ fn place_wreck_and_scorch(
     // Warm smoldering fire ember glow at crash core + dark rising smoke plume visible from mid/overview!
     out.push_add(
         MeshId::ExplosionSphere,
-        Vec3::new(x, y + 1.15, z),
+        Vec3::new(x, y + 1.05, z),
         Quat::from_rotation_y(yaw),
         Vec3::new(1.15, 0.85, 1.15),
         [1.0, 0.36, 0.08, 0.36],
@@ -785,19 +811,22 @@ fn place_wreck_and_scorch(
         340.0,
         520.0,
     );
-    // Rising dark smoke column (CloudPuff detail_id 5.0 softly fades < 24 m so never blinds close infantry!)
     out.push_add(
         MeshId::CloudPuff,
-        Vec3::new(x, y + 5.8, z),
+        Vec3::new(x, y + 5.6, z),
         Quat::from_rotation_y(yaw + 0.5),
-        Vec3::new(3.8, 5.2, 3.8),
-        [0.16, 0.15, 0.15, 0.46],
+        Vec3::new(3.2, 4.8, 3.2),
+        [0.12, 0.11, 0.11, 0.62],
         [0.0, 0.96, 0.04, 5.0],
         580.0,
         960.0,
     );
-    out.lights
-        .push(PointLight::new(Vec3::new(x, y + 2.1, z), 22.0, [1.0, 0.44, 0.14], 1.7));
+    out.lights.push(PointLight::new(
+        Vec3::new(x, y + 2.1, z),
+        22.0,
+        [1.0, 0.44, 0.14],
+        1.7,
+    ));
 
     // 2–3 non-colliding charred armor debris fragments scattered around the scorch rim (dry & clear!)
     let ry = Quat::from_rotation_y(yaw);
@@ -811,7 +840,11 @@ fn place_wreck_and_scorch(
         if map.liquid_level.is_some_and(|ly| dy < ly + 1.0) {
             continue;
         }
-        if map.cps().iter().any(|cp| (dx - cp.x).hypot(dz - cp.z) < CP_CLEARANCE_M) {
+        if map
+            .cps()
+            .iter()
+            .any(|cp| (dx - cp.x).hypot(dz - cp.z) < CP_CLEARANCE_M)
+        {
             continue;
         }
         if map
@@ -1006,7 +1039,8 @@ fn generate_outdoor_dressing(
                 true,
             ) {
                 // Aim floodlight cantilever inward toward the CP/compound!
-                let face_cp_yaw = (cp.position.x - x).atan2(cp.position.z - z) + core::f32::consts::PI;
+                let face_cp_yaw =
+                    (cp.position.x - x).atan2(cp.position.z - z) + core::f32::consts::PI;
                 place_comms_or_lamp(
                     &mut out,
                     map,
@@ -1160,7 +1194,16 @@ fn generate_outdoor_dressing(
                 ) {
                     let yaw = (cx - ox).atan2(cz - oz);
                     if rng.next_bool(0.55) {
-                        place_barricade(&mut out, map, ox, py, oz, yaw, rng.next_bool(0.5), &mut rng);
+                        place_barricade(
+                            &mut out,
+                            map,
+                            ox,
+                            py,
+                            oz,
+                            yaw,
+                            rng.next_bool(0.5),
+                            &mut rng,
+                        );
                     } else {
                         place_supply_depot(&mut out, map, ox, py, oz, yaw, faction, &mut rng);
                     }
@@ -1264,15 +1307,21 @@ fn generate_outdoor_dressing(
     let mut placed_tanks = 0usize;
     let mut placed_fighters = 0usize;
 
-    for attempt in 0..90 {
+    let max_prop_y = cps
+        .iter()
+        .map(|c| c.position.y)
+        .fold(f32::NEG_INFINITY, f32::max)
+        + 18.0;
+
+    for attempt in 0..110 {
         if placed_tanks >= target_tanks && placed_fighters >= target_fighters {
             break;
         }
-        let is_fighter = placed_tanks >= target_tanks
-            || (placed_fighters < target_fighters && attempt % 2 == 1);
-        // Concentrate around center CP & front line (`38..195 m`)
+        let is_fighter =
+            placed_tanks >= target_tanks || (placed_fighters < target_fighters && attempt % 2 == 1);
+        // Concentrate on walkable valley floor & gentle approaches (`36..175 m` around center CP)
         let ang = rng.range_f32(0.0, TAU);
-        let dist = rng.range_f32(38.0, if is_fighter { 215.0 } else { 155.0 });
+        let dist = rng.range_f32(36.0, if is_fighter { 175.0 } else { 145.0 });
         let x = center_pos.x + ang.cos() * dist;
         let z = center_pos.z + ang.sin() * dist;
         let fp = if is_fighter { 5.2 } else { 4.8 };
@@ -1288,9 +1337,12 @@ fn generate_outdoor_dressing(
             fp,
             BUILDING_CLEARANCE_M,
             16.5,
-            0.88,
+            0.91,
             true,
         ) {
+            if y > max_prop_y || terrain_curvature_local(map, x, z, y) > 0.75 {
+                continue;
+            }
             let faction = if rng.next_bool(0.5) {
                 Faction::Vanguard
             } else {
@@ -1319,9 +1371,9 @@ fn generate_outdoor_dressing(
     // 4b. Frontline Tactical Field Cover (Sandbags, Jersey Barriers & Supply Caches)
     //     Scattered organically around the contested front line so even rugged Small maps have cover!
     // -------------------------------------------------------------------------
-    let target_field_cover = (14.0 * size_mul).round() as usize;
+    let target_field_cover = (16.0 * size_mul).round() as usize;
     let mut placed_field = 0usize;
-    for _ in 0..80 {
+    for _ in 0..110 {
         if placed_field >= target_field_cover || out.visuals.len() + 6 > MAX_DRESSING_VISUALS {
             break;
         }
@@ -1331,7 +1383,7 @@ fn generate_outdoor_dressing(
             cps[(rng.next_u32() as usize) % cps.len().max(1)].position
         };
         let ang = rng.range_f32(0.0, TAU);
-        let dist = rng.range_f32(34.0, 130.0);
+        let dist = rng.range_f32(32.0, 145.0);
         let x = anchor.x + ang.cos() * dist;
         let z = anchor.z + ang.sin() * dist;
         if let Some((y, _)) = outdoor_slot_clear(
@@ -1343,12 +1395,15 @@ fn generate_outdoor_dressing(
             &out,
             x,
             z,
-            2.6,
-            5.0,
-            14.5,
+            2.4,
+            4.5,
+            14.0,
             0.80,
             true,
         ) {
+            if y > max_prop_y || terrain_curvature_local(map, x, z, y) > 1.05 {
+                continue;
+            }
             let faction = nearest_cp_faction(cps, x, z);
             let face = (center_pos.x - x).atan2(center_pos.z - z);
             if rng.next_bool(0.35) {
@@ -1361,25 +1416,24 @@ fn generate_outdoor_dressing(
     }
 
     // -------------------------------------------------------------------------
-    // 5. Artillery Shell Craters & Scattered Frontline Debris (Visual-only, Terrain-Conforming!)
+    // 5. Artillery Shell Craters & Scattered Frontline Debris (Flat-Ground, Biome-Blended!)
     // -------------------------------------------------------------------------
-    let target_craters = (28.0 * size_mul).round() as usize;
+    let target_craters = (22.0 * size_mul).round() as usize;
     let mut placed_craters = 0usize;
-    for _ in 0..140 {
+    for _ in 0..180 {
         if placed_craters >= target_craters || out.visuals.len() + 2 > MAX_DRESSING_VISUALS {
             break;
         }
-        // Bias craters toward front-line center CP & mid-map skirmish lanes
         let anchor = if rng.next_bool(0.65) {
             center_pos
         } else {
             cps[(rng.next_u32() as usize) % cps.len().max(1)].position
         };
         let ang = rng.range_f32(0.0, TAU);
-        let dist = rng.range_f32(30.0, 175.0);
+        let dist = rng.range_f32(30.0, 165.0);
         let x = anchor.x + ang.cos() * dist;
         let z = anchor.z + ang.sin() * dist;
-        let rad = rng.range_f32(2.8, 5.4);
+        let rad = rng.range_f32(2.2, 3.6);
         if let Some((y, n)) = outdoor_slot_clear(
             map,
             arch,
@@ -1392,28 +1446,31 @@ fn generate_outdoor_dressing(
             rad * 0.65,
             5.0,
             12.0,
-            0.84,
+            0.93,
             false,
         ) {
+            if y > max_prop_y || terrain_curvature_local(map, x, z, y) > 0.48 {
+                continue;
+            }
             let dup = out.artifacts.iter().any(|a| {
                 a.kind == ArtifactKind::ShellCrater
-                    && (a.position.x - x).hypot(a.position.z - z) < rad + a.footprint_radius + 3.0
+                    && (a.position.x - x).hypot(a.position.z - z) < rad + a.footprint_radius + 6.0
             });
             if dup {
                 continue;
             }
             let rot = Quat::from_rotation_arc(Vec3::Y, n)
                 * Quat::from_rotation_y(rng.range_f32(0.0, TAU));
-            let shade = rng.range_f32(0.75, 1.05);
+            let shade = rng.range_f32(0.84, 1.08);
             out.push_vis(
                 MeshId::ShellCrater,
                 Vec3::new(x, y + 0.02, z),
                 rot,
-                Vec3::new(rad, 1.0, rad),
-                shade_rgb([0.54, 0.50, 0.46], shade),
+                Vec3::new(rad, 0.95, rad),
+                crater_tint(map.biome, shade),
                 [0.05, 0.94, 0.0, 13.0],
-                360.0,
-                620.0,
+                320.0,
+                540.0,
                 0.0,
             );
             out.artifacts.push(DressingArtifact {
@@ -1459,7 +1516,7 @@ fn generate_indoor_dressing(
         }
         // 2. Keep wide clearance from all Command Posts (capture rings + match-start spawns!)
         for cp in command_posts {
-            let min_d = 9.0 + r;
+            let min_d = 8.4 + r;
             let dx = x - cp.position.x;
             let dz = z - cp.position.z;
             if dx * dx + dz * dz < min_d * min_d {
@@ -1499,9 +1556,10 @@ fn generate_indoor_dressing(
         }
         let edge_r = 2.2 + r;
         for &(u, v, _) in &arch.nav.edges {
-            if let (Some(na), Some(nb)) =
-                (arch.nav.nodes.get(u as usize), arch.nav.nodes.get(v as usize))
-            {
+            if let (Some(na), Some(nb)) = (
+                arch.nav.nodes.get(u as usize),
+                arch.nav.nodes.get(v as usize),
+            ) {
                 let a = Vec2::new(na.pos.x, na.pos.z);
                 let b = Vec2::new(nb.pos.x, nb.pos.z);
                 if dist_point_to_segment_2d(p, a, b) < edge_r {
@@ -1532,24 +1590,116 @@ fn generate_indoor_dressing(
 
         // Candidate wall-backing slots along all 4 walls `(pos_x, pos_z, wall_probe_x, wall_probe_z, face_yaw)`
         let inset = 1.28f32;
-        let c_off = 2.6f32;
+        let c_off = 2.4f32;
+        let qx1 = rect.min_x + w * 0.28;
+        let qx2 = rect.min_x + w * 0.72;
+        let qz1 = rect.min_z + d * 0.28;
+        let qz2 = rect.min_z + d * 0.72;
         let mut slots = [
             // North wall (-Z), facing +Z (yaw = PI)
-            (rect.min_x + c_off, rect.min_z + inset, rect.min_x + c_off, rect.min_z, core::f32::consts::PI),
-            (cx, rect.min_z + inset, cx, rect.min_z, core::f32::consts::PI),
-            (rect.max_x - c_off, rect.min_z + inset, rect.max_x - c_off, rect.min_z, core::f32::consts::PI),
+            (
+                rect.min_x + c_off,
+                rect.min_z + inset,
+                rect.min_x + c_off,
+                rect.min_z,
+                core::f32::consts::PI,
+            ),
+            (
+                qx1,
+                rect.min_z + inset,
+                qx1,
+                rect.min_z,
+                core::f32::consts::PI,
+            ),
+            (
+                qx2,
+                rect.min_z + inset,
+                qx2,
+                rect.min_z,
+                core::f32::consts::PI,
+            ),
+            (
+                rect.max_x - c_off,
+                rect.min_z + inset,
+                rect.max_x - c_off,
+                rect.min_z,
+                core::f32::consts::PI,
+            ),
             // South wall (+Z), facing -Z (yaw = 0)
-            (rect.min_x + c_off, rect.max_z - inset, rect.min_x + c_off, rect.max_z, 0.0),
-            (cx, rect.max_z - inset, cx, rect.max_z, 0.0),
-            (rect.max_x - c_off, rect.max_z - inset, rect.max_x - c_off, rect.max_z, 0.0),
+            (
+                rect.min_x + c_off,
+                rect.max_z - inset,
+                rect.min_x + c_off,
+                rect.max_z,
+                0.0,
+            ),
+            (qx1, rect.max_z - inset, qx1, rect.max_z, 0.0),
+            (qx2, rect.max_z - inset, qx2, rect.max_z, 0.0),
+            (
+                rect.max_x - c_off,
+                rect.max_z - inset,
+                rect.max_x - c_off,
+                rect.max_z,
+                0.0,
+            ),
             // West wall (-X), facing +X (yaw = -FRAC_PI_2)
-            (rect.min_x + inset, rect.min_z + c_off, rect.min_x, rect.min_z + c_off, -core::f32::consts::FRAC_PI_2),
-            (rect.min_x + inset, cz, rect.min_x, cz, -core::f32::consts::FRAC_PI_2),
-            (rect.min_x + inset, rect.max_z - c_off, rect.min_x, rect.max_z - c_off, -core::f32::consts::FRAC_PI_2),
+            (
+                rect.min_x + inset,
+                rect.min_z + c_off,
+                rect.min_x,
+                rect.min_z + c_off,
+                -core::f32::consts::FRAC_PI_2,
+            ),
+            (
+                rect.min_x + inset,
+                qz1,
+                rect.min_x,
+                qz1,
+                -core::f32::consts::FRAC_PI_2,
+            ),
+            (
+                rect.min_x + inset,
+                qz2,
+                rect.min_x,
+                qz2,
+                -core::f32::consts::FRAC_PI_2,
+            ),
+            (
+                rect.min_x + inset,
+                rect.max_z - c_off,
+                rect.min_x,
+                rect.max_z - c_off,
+                -core::f32::consts::FRAC_PI_2,
+            ),
             // East wall (+X), facing -X (yaw = +FRAC_PI_2)
-            (rect.max_x - inset, rect.min_z + c_off, rect.max_x, rect.min_z + c_off, core::f32::consts::FRAC_PI_2),
-            (rect.max_x - inset, cz, rect.max_x, cz, core::f32::consts::FRAC_PI_2),
-            (rect.max_x - inset, rect.max_z - c_off, rect.max_x, rect.max_z - c_off, core::f32::consts::FRAC_PI_2),
+            (
+                rect.max_x - inset,
+                rect.min_z + c_off,
+                rect.max_x,
+                rect.min_z + c_off,
+                core::f32::consts::FRAC_PI_2,
+            ),
+            (
+                rect.max_x - inset,
+                qz1,
+                rect.max_x,
+                qz1,
+                core::f32::consts::FRAC_PI_2,
+            ),
+            (
+                rect.max_x - inset,
+                qz2,
+                rect.max_x,
+                qz2,
+                core::f32::consts::FRAC_PI_2,
+            ),
+            (
+                rect.max_x - inset,
+                rect.max_z - c_off,
+                rect.max_x,
+                rect.max_z - c_off,
+                core::f32::consts::FRAC_PI_2,
+            ),
         ];
 
         // Deterministic shuffle via Fisher-Yates so rooms have varied prop arrangements
@@ -1559,9 +1709,9 @@ fn generate_indoor_dressing(
         }
 
         let room_cap = match rect.kind {
-            1 | 2 => 5usize, // Atrium & Hangar Bay
-            3 => 3usize,     // Wing Command
-            _ => 2usize,     // Aux Room
+            1 | 2 => 8usize, // Atrium & Hangar Bay (dress all solid corners & side walls!)
+            3 => 5usize,     // Wing Command
+            _ => 3usize,     // Aux Room
         };
         let mut placed_in_room = 0usize;
 
@@ -1761,14 +1911,49 @@ mod tests {
                     },
                 );
                 let world = World::from_map(map);
+                if size == MapSize::Medium {
+                    let trees = world
+                        .natural_obstacles
+                        .iter()
+                        .filter(|o| o.kind == crate::world::NaturalObstacleKind::Tree)
+                        .count();
+                    let rocks = world
+                        .natural_obstacles
+                        .iter()
+                        .filter(|o| o.kind == crate::world::NaturalObstacleKind::RockFormation)
+                        .count();
+                    let logs = world
+                        .natural_obstacles
+                        .iter()
+                        .filter(|o| {
+                            matches!(
+                                o.kind,
+                                crate::world::NaturalObstacleKind::FallenLog
+                                    | crate::world::NaturalObstacleKind::TreeStump
+                            )
+                        })
+                        .count();
+                    println!(
+                        "{biome:?}/Medium: trees={trees}, bushes={}, logs_stumps={logs}, rocks={rocks}, artifacts={}, solid_colliders={}, lights={}",
+                        world.foliage_bushes.len(),
+                        world.dressing.artifacts.len(),
+                        world.dressing.colliders.len(),
+                        world.dressing.lights.len(),
+                    );
+                }
                 assert!(
                     world.dressing.artifacts.len() >= 45,
                     "{biome:?}/{size:?} expected >= 45 artifacts, got {}",
                     world.dressing.artifacts.len()
                 );
+                let min_solids = match size {
+                    MapSize::Small => 14,
+                    MapSize::Medium => 22,
+                    MapSize::Large => 28,
+                };
                 assert!(
-                    world.dressing.colliders.len() >= 18,
-                    "{biome:?}/{size:?} expected >= 18 solid colliders, got {}",
+                    world.dressing.colliders.len() >= min_solids,
+                    "{biome:?}/{size:?} expected >= {min_solids} solid colliders, got {}",
                     world.dressing.colliders.len()
                 );
                 assert!(
@@ -1780,10 +1965,7 @@ mod tests {
                     "{biome:?}/{size:?} exceeded dressing visual cap"
                 );
                 let has_wreck = world.dressing.artifacts.iter().any(|a| {
-                    matches!(
-                        a.kind,
-                        ArtifactKind::TankWreck | ArtifactKind::FighterWreck
-                    )
+                    matches!(a.kind, ArtifactKind::TankWreck | ArtifactKind::FighterWreck)
                 });
                 let has_crater = world
                     .dressing
@@ -1962,13 +2144,23 @@ mod tests {
             p = mv.position;
             hit |= mv.hit_wall;
         }
-        assert!(hit && p.x < base.x - 1.5, "container must block infantry (hit={hit}, x={})", p.x);
+        assert!(
+            hit && p.x < base.x - 1.5,
+            "container must block infantry (hit={hit}, x={})",
+            p.x
+        );
 
         // 2. Blaster raycast & LOS blocked
         let a = Vec3::new(base.x - 7.0, y + 1.4, base.z);
         let b = Vec3::new(base.x + 7.0, y + 1.4, base.z);
-        assert!(world.raycast_solid_hit(a, b).is_some(), "container must stop bolts");
-        assert!(!world.has_line_of_sight(a, b), "tall container must block LOS");
+        assert!(
+            world.raycast_solid_hit(a, b).is_some(),
+            "container must stop bolts"
+        );
+        assert!(
+            !world.has_line_of_sight(a, b),
+            "tall container must block LOS"
+        );
 
         // 3. AI obstacle probe detects solid dressing for both infantry & tanks
         let inf_probe = probe_ground_obstacle(
@@ -2086,13 +2278,20 @@ mod tests {
             } else {
                 Faction::Vanguard
             };
-            let Some(ti) = med.world.troopers.iter().enumerate().skip(1).find_map(|(i, t)| {
-                (t.alive
-                    && t.cruiser_home.is_none()
-                    && t.faction == attacker_faction
-                    && !runners.iter().any(|&(used, _)| used == i))
-                .then_some(i)
-            }) else {
+            let Some(ti) = med
+                .world
+                .troopers
+                .iter()
+                .enumerate()
+                .skip(1)
+                .find_map(|(i, t)| {
+                    (t.alive
+                        && t.cruiser_home.is_none()
+                        && t.faction == attacker_faction
+                        && !runners.iter().any(|&(used, _)| used == i))
+                    .then_some(i)
+                })
+            else {
                 continue;
             };
             let cp = med.world.command_posts[ci].position;

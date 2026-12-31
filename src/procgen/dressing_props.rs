@@ -69,9 +69,21 @@ pub fn build_tree_trunk() -> MeshData {
     }
     // 3 structural upper crown limbs
     const LIMBS: [(Vec3, Vec3, f32); 3] = [
-        (Vec3::new(0.02, 0.66, 0.0), Vec3::new(0.46, 0.94, 0.24), 0.15),
-        (Vec3::new(0.0, 0.72, -0.02), Vec3::new(-0.42, 0.98, 0.28), 0.14),
-        (Vec3::new(0.01, 0.76, 0.01), Vec3::new(-0.08, 1.04, -0.46), 0.13),
+        (
+            Vec3::new(0.02, 0.66, 0.0),
+            Vec3::new(0.46, 0.94, 0.24),
+            0.15,
+        ),
+        (
+            Vec3::new(0.0, 0.72, -0.02),
+            Vec3::new(-0.42, 0.98, 0.28),
+            0.14,
+        ),
+        (
+            Vec3::new(0.01, 0.76, 0.01),
+            Vec3::new(-0.08, 1.04, -0.46),
+            0.13,
+        ),
     ];
     for &(p0, p1, r0) in &LIMBS {
         b.add_cylinder_between(p0, p1, r0, r0 * 0.42, 6, false, true, true, WHITE_MID);
@@ -101,8 +113,16 @@ pub fn build_pine_canopy() -> MeshData {
         let mut ring = [Vec3::ZERO; SIDES];
         for (i, pt) in ring.iter_mut().enumerate() {
             let a = (i as f32 / SIDES as f32) * TAU + yoff;
-            let lobe = if i % 2 == 0 { 1.0 + amp } else { 1.0 - amp * 0.85 };
-            let droop = if i % 2 == 0 { y0 } else { mid_y * 0.55 + y0 * 0.45 };
+            let lobe = if i % 2 == 0 {
+                1.0 + amp
+            } else {
+                1.0 - amp * 0.85
+            };
+            let droop = if i % 2 == 0 {
+                y0
+            } else {
+                mid_y * 0.55 + y0 * 0.45
+            };
             let (s, c) = a.sin_cos();
             *pt = Vec3::new(c * r * lobe, droop, s * r * lobe);
         }
@@ -129,12 +149,42 @@ pub fn build_broadleaf_canopy() -> MeshData {
     let mut b = MeshBuilder::with_capacity(380, 960);
     // (offset, radius, stretch, shade_mul)
     const LOBES: [(Vec3, f32, Vec3, f32); 6] = [
-        (Vec3::new(0.00, 0.24, 0.00), 0.44, Vec3::new(1.08, 0.86, 1.04), 1.02),
-        (Vec3::new(0.36, 0.02, 0.18), 0.36, Vec3::new(1.05, 0.80, 0.96), 0.94),
-        (Vec3::new(-0.34, 0.06, 0.22), 0.35, Vec3::new(0.98, 0.84, 1.06), 0.92),
-        (Vec3::new(0.10, -0.02, -0.36), 0.36, Vec3::new(1.04, 0.80, 1.00), 0.88),
-        (Vec3::new(-0.26, -0.08, -0.26), 0.32, Vec3::new(1.02, 0.78, 0.98), 0.84),
-        (Vec3::new(0.24, 0.28, -0.16), 0.30, Vec3::new(0.96, 0.86, 0.94), 1.00),
+        (
+            Vec3::new(0.00, 0.24, 0.00),
+            0.44,
+            Vec3::new(1.08, 0.86, 1.04),
+            1.02,
+        ),
+        (
+            Vec3::new(0.36, 0.02, 0.18),
+            0.36,
+            Vec3::new(1.05, 0.80, 0.96),
+            0.94,
+        ),
+        (
+            Vec3::new(-0.34, 0.06, 0.22),
+            0.35,
+            Vec3::new(0.98, 0.84, 1.06),
+            0.92,
+        ),
+        (
+            Vec3::new(0.10, -0.02, -0.36),
+            0.36,
+            Vec3::new(1.04, 0.80, 1.00),
+            0.88,
+        ),
+        (
+            Vec3::new(-0.26, -0.08, -0.26),
+            0.32,
+            Vec3::new(1.02, 0.78, 0.98),
+            0.84,
+        ),
+        (
+            Vec3::new(0.24, 0.28, -0.16),
+            0.30,
+            Vec3::new(0.96, 0.86, 0.94),
+            1.00,
+        ),
     ];
     for &(off, rad, stretch, shade) in &LOBES {
         let start = b.vertex_count();
@@ -144,14 +194,19 @@ pub fn build_broadleaf_canopy() -> MeshData {
             1,
             false,
             |d| {
-                let ruffle = 0.12 * (d.x * 4.2 + d.z * 3.1).sin()
-                    + 0.09 * (d.y * 5.0 - d.x * 3.7).cos();
+                let ruffle =
+                    0.12 * (d.x * 4.2 + d.z * 3.1).sin() + 0.09 * (d.y * 5.0 - d.x * 3.7).cos();
                 clamp(1.0 + ruffle, 0.80, 1.20)
             },
             |d, _| {
                 let sun_t = clamp(d.y * 0.5 + 0.55, 0.0, 1.0);
                 let l = shade * (0.64 + 0.40 * sun_t);
-                [clamp(l, 0.35, 1.0), clamp(l, 0.38, 1.0), clamp(l * 0.96, 0.32, 1.0), 1.0]
+                [
+                    clamp(l, 0.35, 1.0),
+                    clamp(l, 0.38, 1.0),
+                    clamp(l * 0.96, 0.32, 1.0),
+                    1.0,
+                ]
             },
         );
         for v in &mut b.vertices[start..] {
@@ -200,7 +255,11 @@ pub fn build_palm_canopy() -> MeshData {
             let l1 = rot.mul_vec3(Vec3::new(x1, y1 - v1, -w1));
             let r0 = rot.mul_vec3(Vec3::new(x0, y0 - v0, w0));
             let r1 = rot.mul_vec3(Vec3::new(x1, y1 - v1, w1));
-            let col_top = lerp_color([0.78, 0.86, 0.72, 1.0], [1.0, 1.0, 0.92, 1.0], s as f32 / 2.0);
+            let col_top = lerp_color(
+                [0.78, 0.86, 0.72, 1.0],
+                [1.0, 1.0, 0.92, 1.0],
+                s as f32 / 2.0,
+            );
             let col_bot = [col_top[0] * 0.66, col_top[1] * 0.70, col_top[2] * 0.64, 1.0];
             // Top folded ridge faces (+Y upward)
             b.add_quad_flat(c0, c1, l1, l0, col_top);
@@ -252,10 +311,30 @@ pub fn build_dead_snag() -> MeshData {
         WHITE_HI,
     );
     const BRANCHES: [(Vec3, Vec3, f32, f32); 4] = [
-        (Vec3::new(0.02, 0.48, 0.0), Vec3::new(0.42, 0.74, 0.16), 0.16, 0.04),
-        (Vec3::new(0.28, 0.65, 0.10), Vec3::new(0.50, 0.88, -0.06), 0.08, 0.02),
-        (Vec3::new(-0.05, 0.64, 0.04), Vec3::new(-0.46, 0.86, -0.22), 0.14, 0.03),
-        (Vec3::new(-0.04, 0.72, 0.05), Vec3::new(0.06, 0.96, -0.34), 0.10, 0.02),
+        (
+            Vec3::new(0.02, 0.48, 0.0),
+            Vec3::new(0.42, 0.74, 0.16),
+            0.16,
+            0.04,
+        ),
+        (
+            Vec3::new(0.28, 0.65, 0.10),
+            Vec3::new(0.50, 0.88, -0.06),
+            0.08,
+            0.02,
+        ),
+        (
+            Vec3::new(-0.05, 0.64, 0.04),
+            Vec3::new(-0.46, 0.86, -0.22),
+            0.14,
+            0.03,
+        ),
+        (
+            Vec3::new(-0.04, 0.72, 0.05),
+            Vec3::new(0.06, 0.96, -0.34),
+            0.10,
+            0.02,
+        ),
     ];
     for &(p0, p1, r0, r1) in &BRANCHES {
         b.add_cylinder_between(p0, p1, r0, r1, 6, false, true, false, WHITE_MID);
@@ -269,11 +348,36 @@ pub fn build_dead_snag() -> MeshData {
 pub fn build_shrub_cluster() -> MeshData {
     let mut b = MeshBuilder::with_capacity(300, 760);
     const TUFTS: [(Vec3, f32, Vec3, f32); 5] = [
-        (Vec3::new(0.00, 0.36, 0.00), 0.42, Vec3::new(1.04, 1.02, 1.00), 1.00),
-        (Vec3::new(0.34, 0.22, 0.16), 0.32, Vec3::new(1.12, 0.82, 0.98), 0.92),
-        (Vec3::new(-0.32, 0.24, 0.20), 0.31, Vec3::new(1.02, 0.86, 1.10), 0.90),
-        (Vec3::new(0.08, 0.20, -0.34), 0.30, Vec3::new(1.08, 0.80, 1.04), 0.86),
-        (Vec3::new(-0.24, 0.18, -0.24), 0.28, Vec3::new(1.00, 0.78, 1.02), 0.82),
+        (
+            Vec3::new(0.00, 0.36, 0.00),
+            0.42,
+            Vec3::new(1.04, 1.02, 1.00),
+            1.00,
+        ),
+        (
+            Vec3::new(0.34, 0.22, 0.16),
+            0.32,
+            Vec3::new(1.12, 0.82, 0.98),
+            0.92,
+        ),
+        (
+            Vec3::new(-0.32, 0.24, 0.20),
+            0.31,
+            Vec3::new(1.02, 0.86, 1.10),
+            0.90,
+        ),
+        (
+            Vec3::new(0.08, 0.20, -0.34),
+            0.30,
+            Vec3::new(1.08, 0.80, 1.04),
+            0.86,
+        ),
+        (
+            Vec3::new(-0.24, 0.18, -0.24),
+            0.28,
+            Vec3::new(1.00, 0.78, 1.02),
+            0.82,
+        ),
     ];
     for &(off, rad, stretch, shade) in &TUFTS {
         let start = b.vertex_count();
@@ -283,14 +387,19 @@ pub fn build_shrub_cluster() -> MeshData {
             1,
             false,
             |d| {
-                let jagged = 0.16 * (d.x * 5.1 + d.y * 3.7).sin()
-                    + 0.11 * (d.z * 4.7 - d.x * 4.3).cos();
+                let jagged =
+                    0.16 * (d.x * 5.1 + d.y * 3.7).sin() + 0.11 * (d.z * 4.7 - d.x * 4.3).cos();
                 clamp(1.0 + jagged, 0.74, 1.24)
             },
             |d, _| {
                 let top_t = clamp(d.y * 0.55 + 0.48, 0.0, 1.0);
                 let l = shade * (0.50 + 0.52 * top_t);
-                [clamp(l, 0.26, 1.0), clamp(l, 0.28, 1.0), clamp(l * 0.94, 0.24, 1.0), 1.0]
+                [
+                    clamp(l, 0.26, 1.0),
+                    clamp(l, 0.28, 1.0),
+                    clamp(l * 0.94, 0.24, 1.0),
+                    1.0,
+                ]
             },
         );
         for v in &mut b.vertices[start..] {
@@ -435,20 +544,48 @@ pub fn build_tree_stump() -> MeshData {
 pub fn build_supply_crate() -> MeshData {
     let mut b = MeshBuilder::with_capacity(280, 420);
     // Recessed inner hull
-    b.add_box(Vec3::new(0.0, 0.50, 0.0), Vec3::new(0.90, 0.88, 0.90), palette::ARMOR_SECONDARY);
+    b.add_box(
+        Vec3::new(0.0, 0.50, 0.0),
+        Vec3::new(0.90, 0.88, 0.90),
+        palette::ARMOR_SECONDARY,
+    );
     // Top & bottom bumper frames
-    b.add_box(Vec3::new(0.0, 0.08, 0.0), Vec3::new(1.00, 0.16, 1.00), palette::GUNMETAL);
-    b.add_box(Vec3::new(0.0, 0.92, 0.0), Vec3::new(1.00, 0.16, 1.00), palette::GUNMETAL);
+    b.add_box(
+        Vec3::new(0.0, 0.08, 0.0),
+        Vec3::new(1.00, 0.16, 1.00),
+        palette::GUNMETAL,
+    );
+    b.add_box(
+        Vec3::new(0.0, 0.92, 0.0),
+        Vec3::new(1.00, 0.16, 1.00),
+        palette::GUNMETAL,
+    );
     // 4 vertical armored corner bumper posts
     for &sx in &[-0.44f32, 0.44] {
         for &sz in &[-0.44f32, 0.44] {
-            b.add_box(Vec3::new(sx, 0.50, sz), Vec3::new(0.12, 0.96, 0.12), palette::CHARCOAL);
+            b.add_box(
+                Vec3::new(sx, 0.50, sz),
+                Vec3::new(0.12, 0.96, 0.12),
+                palette::CHARCOAL,
+            );
         }
     }
     // Bright faction-tintable stencil stripe around waist + top lid handle bars
-    b.add_box(Vec3::new(0.0, 0.56, 0.0), Vec3::new(0.94, 0.18, 0.94), palette::TITANIUM);
-    b.add_box(Vec3::new(0.0, 0.99, -0.24), Vec3::new(0.56, 0.06, 0.08), palette::CHARCOAL);
-    b.add_box(Vec3::new(0.0, 0.99, 0.24), Vec3::new(0.56, 0.06, 0.08), palette::CHARCOAL);
+    b.add_box(
+        Vec3::new(0.0, 0.56, 0.0),
+        Vec3::new(0.94, 0.18, 0.94),
+        palette::TITANIUM,
+    );
+    b.add_box(
+        Vec3::new(0.0, 0.99, -0.24),
+        Vec3::new(0.56, 0.06, 0.08),
+        palette::CHARCOAL,
+    );
+    b.add_box(
+        Vec3::new(0.0, 0.99, 0.24),
+        Vec3::new(0.56, 0.06, 0.08),
+        palette::CHARCOAL,
+    );
     b.build()
 }
 
@@ -538,10 +675,19 @@ pub fn build_fuel_barrel() -> MeshData {
 pub fn build_sandbag_pile() -> MeshData {
     let mut b = MeshBuilder::with_capacity(420, 840);
     // Embedded dirt/sand base apron so wall sits cleanly on uneven terrain
-    b.add_box(Vec3::new(0.0, 0.02, 0.0), Vec3::new(3.7, 0.20, 1.05), [0.68, 0.64, 0.56, 1.0]);
+    b.add_box(
+        Vec3::new(0.0, 0.02, 0.0),
+        Vec3::new(3.7, 0.20, 1.05),
+        [0.68, 0.64, 0.56, 1.0],
+    );
 
     let add_bag = |b: &mut MeshBuilder, pos: Vec3, yaw: f32, shade: f32| {
-        let col = [clamp(0.92 * shade, 0.5, 1.0), clamp(0.88 * shade, 0.48, 1.0), clamp(0.76 * shade, 0.42, 1.0), 1.0];
+        let col = [
+            clamp(0.92 * shade, 0.5, 1.0),
+            clamp(0.88 * shade, 0.48, 1.0),
+            clamp(0.76 * shade, 0.42, 1.0),
+            1.0,
+        ];
         let start = b.vertex_count();
         b.add_tapered_box(
             Vec3::new(0.0, 0.0, -0.42),
@@ -551,18 +697,42 @@ pub fn build_sandbag_pile() -> MeshData {
             col,
         );
         // Slightly pinched ends via tapered side caps along X (rotated 90° so length is along X)
-        b.transform_range(start, Quat::from_rotation_y(yaw + core::f32::consts::FRAC_PI_2), pos);
+        b.transform_range(
+            start,
+            Quat::from_rotation_y(yaw + core::f32::consts::FRAC_PI_2),
+            pos,
+        );
     };
 
     // Row 0 (bottom, 4 bags in gentle arc)
-    const R0: [(f32, f32, f32); 4] = [(-1.32, 0.14, -0.18), (-0.44, 0.02, -0.05), (0.44, 0.02, 0.05), (1.32, 0.14, 0.18)];
+    const R0: [(f32, f32, f32); 4] = [
+        (-1.32, 0.14, -0.18),
+        (-0.44, 0.02, -0.05),
+        (0.44, 0.02, 0.05),
+        (1.32, 0.14, 0.18),
+    ];
     for (i, &(x, z, yaw)) in R0.iter().enumerate() {
-        add_bag(&mut b, Vec3::new(x, 0.24, z), yaw, 0.86 + (i as f32 % 2.0) * 0.06);
+        add_bag(
+            &mut b,
+            Vec3::new(x, 0.24, z),
+            yaw,
+            0.86 + (i as f32 % 2.0) * 0.06,
+        );
     }
     // Row 1 (mid, 4 staggered bags)
-    const R1: [(f32, f32, f32); 4] = [(-1.18, 0.12, -0.16), (-0.36, 0.0, -0.04), (0.46, 0.02, 0.06), (1.24, 0.13, 0.17)];
+    const R1: [(f32, f32, f32); 4] = [
+        (-1.18, 0.12, -0.16),
+        (-0.36, 0.0, -0.04),
+        (0.46, 0.02, 0.06),
+        (1.24, 0.13, 0.17),
+    ];
     for (i, &(x, z, yaw)) in R1.iter().enumerate() {
-        add_bag(&mut b, Vec3::new(x, 0.54, z), yaw, 0.94 + ((i + 1) as f32 % 2.0) * 0.05);
+        add_bag(
+            &mut b,
+            Vec3::new(x, 0.54, z),
+            yaw,
+            0.94 + ((i + 1) as f32 % 2.0) * 0.05,
+        );
     }
     // Row 2 (top, 3 crenellated crest bags)
     const R2: [(f32, f32, f32); 3] = [(-0.88, 0.07, -0.11), (0.0, -0.01, 0.0), (0.88, 0.07, 0.11)];
@@ -591,23 +761,41 @@ pub fn build_jersey_barrier() -> MeshData {
     // For -Z slope moving up (+Y, -Z): (+Y) x (+X) = -Z (OUTWARD)!
     // So the CCW ring order in (y, z) is: top-back -> top-front -> lower-front -> foot-front -> foot-back -> lower-back!
     const PROFILE: [(f32, f32); 8] = [
-        (1.12, -0.14), // top -Z
-        (1.12, 0.14),  // top +Z
-        (0.46, 0.22),  // haunch +Z
-        (0.24, 0.45),  // flare +Z
-        (-0.15, 0.45), // skirt base +Z
-        (-0.15, -0.45),// skirt base -Z
-        (0.24, -0.45), // flare -Z
-        (0.46, -0.22), // haunch -Z
+        (1.12, -0.14),  // top -Z
+        (1.12, 0.14),   // top +Z
+        (0.46, 0.22),   // haunch +Z
+        (0.24, 0.45),   // flare +Z
+        (-0.15, 0.45),  // skirt base +Z
+        (-0.15, -0.45), // skirt base -Z
+        (0.24, -0.45),  // flare -Z
+        (0.46, -0.22),  // haunch -Z
     ];
-    let r0: Vec<Vec3> = PROFILE.iter().map(|&(y, z)| Vec3::new(-1.80, y, z)).collect();
-    let r1: Vec<Vec3> = PROFILE.iter().map(|&(y, z)| Vec3::new(1.80, y, z)).collect();
+    let r0: Vec<Vec3> = PROFILE
+        .iter()
+        .map(|&(y, z)| Vec3::new(-1.80, y, z))
+        .collect();
+    let r1: Vec<Vec3> = PROFILE
+        .iter()
+        .map(|&(y, z)| Vec3::new(1.80, y, z))
+        .collect();
     b.add_loft_rings(&[r0, r1], true, true, palette::CONCRETE_LIGHT);
 
     // Recessed forklift drain notches along bottom + faction/hazard stripe band near crest
-    b.add_box(Vec3::new(0.0, 0.96, 0.0), Vec3::new(3.46, 0.14, 0.34), palette::TITANIUM);
-    b.add_box(Vec3::new(-1.05, 0.08, 0.0), Vec3::new(0.36, 0.16, 0.92), palette::DARK_RECESS);
-    b.add_box(Vec3::new(1.05, 0.08, 0.0), Vec3::new(0.36, 0.16, 0.92), palette::DARK_RECESS);
+    b.add_box(
+        Vec3::new(0.0, 0.96, 0.0),
+        Vec3::new(3.46, 0.14, 0.34),
+        palette::TITANIUM,
+    );
+    b.add_box(
+        Vec3::new(-1.05, 0.08, 0.0),
+        Vec3::new(0.36, 0.16, 0.92),
+        palette::DARK_RECESS,
+    );
+    b.add_box(
+        Vec3::new(1.05, 0.08, 0.0),
+        Vec3::new(0.36, 0.16, 0.92),
+        palette::DARK_RECESS,
+    );
     b.build()
 }
 
@@ -618,7 +806,11 @@ pub fn build_metal_fence() -> MeshData {
     let mut b = MeshBuilder::with_capacity(280, 420);
     // 3 heavy vertical posts embedded below ground
     for &px in &[-2.15f32, 0.0, 2.15] {
-        b.add_box(Vec3::new(px, 0.95, 0.0), Vec3::new(0.14, 2.30, 0.14), palette::GUNMETAL);
+        b.add_box(
+            Vec3::new(px, 0.95, 0.0),
+            Vec3::new(0.14, 2.30, 0.14),
+            palette::GUNMETAL,
+        );
         // Angled security outrigger arm at top
         b.add_box_rot(
             Vec3::new(px, 2.22, 0.16),
@@ -628,16 +820,36 @@ pub fn build_metal_fence() -> MeshData {
         );
     }
     // Horizontal structural rails + bottom concrete curb
-    b.add_box(Vec3::new(0.0, 0.06, 0.0), Vec3::new(4.36, 0.28, 0.22), palette::CONCRETE_MID);
+    b.add_box(
+        Vec3::new(0.0, 0.06, 0.0),
+        Vec3::new(4.36, 0.28, 0.22),
+        palette::CONCRETE_MID,
+    );
     for &ry in &[0.34f32, 1.15, 2.02] {
-        b.add_box(Vec3::new(0.0, ry, 0.0), Vec3::new(4.28, 0.09, 0.08), palette::ARMOR_SECONDARY);
+        b.add_box(
+            Vec3::new(0.0, ry, 0.0),
+            Vec3::new(4.28, 0.09, 0.08),
+            palette::ARMOR_SECONDARY,
+        );
     }
     // Security top wire strands along outrigger
-    b.add_box(Vec3::new(0.0, 2.34, 0.26), Vec3::new(4.30, 0.04, 0.04), palette::TITANIUM);
-    b.add_box(Vec3::new(0.0, 2.18, 0.14), Vec3::new(4.30, 0.04, 0.04), palette::TITANIUM);
+    b.add_box(
+        Vec3::new(0.0, 2.34, 0.26),
+        Vec3::new(4.30, 0.04, 0.04),
+        palette::TITANIUM,
+    );
+    b.add_box(
+        Vec3::new(0.0, 2.18, 0.14),
+        Vec3::new(4.30, 0.04, 0.04),
+        palette::TITANIUM,
+    );
     // Vertical mesh picket bars & diagonal cross braces (open silhouette!)
     for &bx in &[-1.62f32, -1.08, -0.54, 0.54, 1.08, 1.62] {
-        b.add_box(Vec3::new(bx, 1.18, 0.0), Vec3::new(0.045, 1.66, 0.045), palette::CHARCOAL);
+        b.add_box(
+            Vec3::new(bx, 1.18, 0.0),
+            Vec3::new(0.045, 1.66, 0.045),
+            palette::CHARCOAL,
+        );
     }
     for &cx in &[-1.08f32, 1.08] {
         b.add_box_rot(
@@ -656,11 +868,19 @@ pub fn build_metal_fence() -> MeshData {
 pub fn build_antenna_mast() -> MeshData {
     let mut b = MeshBuilder::with_capacity(320, 640);
     // Anchored armored equipment plinth
-    b.add_box(Vec3::new(0.0, 0.45, 0.0), Vec3::new(1.80, 1.40, 1.80), palette::CONCRETE_MID);
-    b.add_box(Vec3::new(0.0, 1.22, 0.0), Vec3::new(1.50, 0.24, 1.50), palette::GUNMETAL);
+    b.add_box(
+        Vec3::new(0.0, 0.45, 0.0),
+        Vec3::new(1.80, 1.40, 1.80),
+        palette::CONCRETE_MID,
+    );
+    b.add_box(
+        Vec3::new(0.0, 1.22, 0.0),
+        Vec3::new(1.50, 0.24, 1.50),
+        palette::GUNMETAL,
+    );
     // 4 tapered lattice corner legs
     for i in 0..4 {
-        let a = (i as f32) * (TAU * 0.25) + 0.7854;
+        let a = (i as f32) * (TAU * 0.25) + core::f32::consts::FRAC_PI_4;
         let (s, c) = a.sin_cos();
         b.add_cylinder_between(
             Vec3::new(c * 0.72, 1.20, s * 0.72),
@@ -676,14 +896,38 @@ pub fn build_antenna_mast() -> MeshData {
     }
     // Horizontal cross-frame collar rings ascending the mast
     for &(ry, hw) in &[(3.2f32, 0.62f32), (5.6, 0.48), (8.0, 0.34), (10.2, 0.24)] {
-        b.add_box(Vec3::new(0.0, ry, hw), Vec3::new(hw * 2.0, 0.09, 0.08), palette::CHARCOAL);
-        b.add_box(Vec3::new(0.0, ry, -hw), Vec3::new(hw * 2.0, 0.09, 0.08), palette::CHARCOAL);
-        b.add_box(Vec3::new(hw, ry, 0.0), Vec3::new(0.08, 0.09, hw * 2.0), palette::CHARCOAL);
-        b.add_box(Vec3::new(-hw, ry, 0.0), Vec3::new(0.08, 0.09, hw * 2.0), palette::CHARCOAL);
+        b.add_box(
+            Vec3::new(0.0, ry, hw),
+            Vec3::new(hw * 2.0, 0.09, 0.08),
+            palette::CHARCOAL,
+        );
+        b.add_box(
+            Vec3::new(0.0, ry, -hw),
+            Vec3::new(hw * 2.0, 0.09, 0.08),
+            palette::CHARCOAL,
+        );
+        b.add_box(
+            Vec3::new(hw, ry, 0.0),
+            Vec3::new(0.08, 0.09, hw * 2.0),
+            palette::CHARCOAL,
+        );
+        b.add_box(
+            Vec3::new(-hw, ry, 0.0),
+            Vec3::new(0.08, 0.09, hw * 2.0),
+            palette::CHARCOAL,
+        );
     }
     // Upper sensor cross-arms & whip spire
-    b.add_box(Vec3::new(0.0, 9.6, 0.0), Vec3::new(2.8, 0.12, 0.12), palette::TITANIUM);
-    b.add_box(Vec3::new(0.0, 10.6, 0.0), Vec3::new(0.12, 0.12, 2.2), palette::TITANIUM);
+    b.add_box(
+        Vec3::new(0.0, 9.6, 0.0),
+        Vec3::new(2.8, 0.12, 0.12),
+        palette::TITANIUM,
+    );
+    b.add_box(
+        Vec3::new(0.0, 10.6, 0.0),
+        Vec3::new(0.12, 0.12, 2.2),
+        palette::TITANIUM,
+    );
     b.add_cylinder_between(
         Vec3::new(0.0, 11.0, 0.0),
         Vec3::new(0.0, 13.7, 0.0),
@@ -713,7 +957,19 @@ pub fn build_antenna_mast() -> MeshData {
 pub fn build_comm_dish() -> MeshData {
     let mut b = MeshBuilder::with_capacity(320, 680);
     // Pedestal base & rotating yoke
-    b.add_prism_y(Vec2::ZERO, -0.20, 0.55, 1.15, 0.95, 8, 0.39, true, true, false, palette::CONCRETE_MID);
+    b.add_prism_y(
+        Vec2::ZERO,
+        -0.20,
+        0.55,
+        1.15,
+        0.95,
+        8,
+        0.39,
+        true,
+        true,
+        false,
+        palette::CONCRETE_MID,
+    );
     b.add_cylinder_between(
         Vec3::new(0.0, 0.55, 0.0),
         Vec3::new(0.0, 1.95, 0.0),
@@ -725,7 +981,11 @@ pub fn build_comm_dish() -> MeshData {
         true,
         palette::GUNMETAL,
     );
-    b.add_box(Vec3::new(0.0, 2.05, 0.0), Vec3::new(1.10, 0.42, 0.68), palette::CHARCOAL);
+    b.add_box(
+        Vec3::new(0.0, 2.05, 0.0),
+        Vec3::new(1.10, 0.42, 0.68),
+        palette::CHARCOAL,
+    );
 
     // Parabolic dish built upright around +Y then tilted 52° forward
     let dish_start = b.vertex_count();
@@ -785,7 +1045,11 @@ pub fn build_comm_dish() -> MeshData {
         true,
         palette::glow_neutral(0.28),
     );
-    b.transform_range(dish_start, Quat::from_rotation_x(-0.88), Vec3::new(0.0, 2.38, 0.0));
+    b.transform_range(
+        dish_start,
+        Quat::from_rotation_x(-0.88),
+        Vec3::new(0.0, 2.38, 0.0),
+    );
     b.build()
 }
 
@@ -795,7 +1059,11 @@ pub fn build_comm_dish() -> MeshData {
 pub fn build_lamp_post() -> MeshData {
     let mut b = MeshBuilder::with_capacity(180, 340);
     // Weighted concrete/steel base plinth
-    b.add_box(Vec3::new(0.0, 0.35, 0.0), Vec3::new(0.68, 1.20, 0.68), palette::CONCRETE_MID);
+    b.add_box(
+        Vec3::new(0.0, 0.35, 0.0),
+        Vec3::new(0.68, 1.20, 0.68),
+        palette::CONCRETE_MID,
+    );
     // Tapered stanchion shaft
     b.add_cylinder_between(
         Vec3::new(0.0, 0.90, 0.0),
@@ -821,8 +1089,16 @@ pub fn build_lamp_post() -> MeshData {
         palette::ARMOR_SECONDARY,
     );
     // Armored floodlight hood + glowing luminaire face underneath
-    b.add_box(Vec3::new(0.0, 6.64, -1.52), Vec3::new(0.76, 0.20, 0.56), palette::CHARCOAL);
-    b.add_box(Vec3::new(0.0, 6.50, -1.52), Vec3::new(0.64, 0.10, 0.44), palette::glow_amber(0.16));
+    b.add_box(
+        Vec3::new(0.0, 6.64, -1.52),
+        Vec3::new(0.76, 0.20, 0.56),
+        palette::CHARCOAL,
+    );
+    b.add_box(
+        Vec3::new(0.0, 6.50, -1.52),
+        Vec3::new(0.64, 0.10, 0.44),
+        palette::glow_amber(0.16),
+    );
     b.build()
 }
 
@@ -836,7 +1112,12 @@ pub fn build_tank_wreck() -> MeshData {
     let hull_metal = [0.36, 0.35, 0.34, 1.0];
     // Lower armored hull chassis tilted asymmetrically into ground
     let hull_rot = Quat::from_euler_yxz(0.0, 0.08, -0.14);
-    b.add_box_rot(Vec3::new(0.0, 0.72, 0.0), Vec3::new(4.1, 1.15, 6.6), hull_rot, hull_char);
+    b.add_box_rot(
+        Vec3::new(0.0, 0.72, 0.0),
+        Vec3::new(4.1, 1.15, 6.6),
+        hull_rot,
+        hull_char,
+    );
     // Sloped front glacis plate
     b.add_box_rot(
         Vec3::new(0.0, 0.86, -3.55),
@@ -859,7 +1140,12 @@ pub fn build_tank_wreck() -> MeshData {
     );
     // Blown-askew breached turret + snapped downward cannon barrel
     let tur_rot = Quat::from_euler_yxz(0.42, 0.22, -0.26);
-    b.add_box_rot(Vec3::new(-0.22, 1.56, 0.35), Vec3::new(2.45, 0.82, 2.75), tur_rot, hull_metal);
+    b.add_box_rot(
+        Vec3::new(-0.22, 1.56, 0.35),
+        Vec3::new(2.45, 0.82, 2.75),
+        tur_rot,
+        hull_metal,
+    );
     b.add_cylinder_between(
         Vec3::new(-0.35, 1.68, -0.85),
         Vec3::new(-1.35, 1.05, -3.95),
@@ -900,7 +1186,11 @@ pub fn build_fighter_wreck() -> MeshData {
         hull_tint,
     );
     // Aft fuselage body
-    b.add_box(Vec3::new(0.0, 0.18, 1.45), Vec3::new(1.85, 1.10, 4.1), hull_dark);
+    b.add_box(
+        Vec3::new(0.0, 0.18, 1.45),
+        Vec3::new(1.85, 1.10, 4.1),
+        hull_dark,
+    );
     // Shattered dark cockpit canopy
     b.add_tapered_box(
         Vec3::new(0.0, 0.86, -1.6),
@@ -966,16 +1256,15 @@ pub fn build_fighter_wreck() -> MeshData {
     b.build()
 }
 
-/// `MeshId::ShellCrater`: Terrain-hugging flat scorched blast crater (`radius = 1.0`, `y in [-0.14..0.18]`)
-/// with charred dark center bowl fading to a raised outer blast rim and embedded outer skirt.
+/// `MeshId::ShellCrater`: Terrain-hugging flat scorched blast crater (`radius = 1.0`, `y in [-0.42..0.16]`)
+/// with charred dark center bowl fading smoothly to a low biome-tintable outer rim and deep grounded skirt.
 #[inline(never)]
 pub fn build_shell_crater() -> MeshData {
     let mut b = MeshBuilder::with_capacity(140, 240);
     const SIDES: usize = 16;
-    let center_col = [0.10, 0.09, 0.09, 1.0];
-    let scorch_col = [0.22, 0.20, 0.18, 1.0];
-    let rim_col = [0.56, 0.52, 0.47, 1.0];
-    let edge_col = [0.44, 0.41, 0.37, 1.0];
+    let center_col = [0.22, 0.21, 0.20, 1.0];
+    let scorch_col = [0.46, 0.44, 0.42, 1.0];
+    let rim_col = [0.84, 0.82, 0.80, 1.0];
 
     let ring = |r: f32, y: f32, jitter: f32| -> [Vec3; SIDES] {
         let mut out = [Vec3::ZERO; SIDES];
@@ -987,20 +1276,17 @@ pub fn build_shell_crater() -> MeshData {
         }
         out
     };
-    let r_in = ring(0.42, 0.05, 0.08);
-    let r_rim = ring(0.74, 0.17, 0.10);
-    let r_out = ring(1.00, -0.14, 0.09);
-    let ctr = Vec3::new(0.0, 0.02, 0.0);
+    let r_in = ring(0.42, 0.04, 0.10);
+    let r_rim = ring(0.72, 0.15, 0.12);
+    let r_out = ring(1.00, -0.42, 0.10);
+    let ctr = Vec3::new(0.0, 0.01, 0.0);
 
     for i in 0..SIDES {
         let next = (i + 1) % SIDES;
-        // Note: (c, s) goes +X -> +Z which is CW from +Y, so upward (+Y) CCW order is (ctr, next, i)!
         b.add_tri_flat(ctr, r_in[next], r_in[i], center_col);
         b.add_quad_flat(r_in[next], r_rim[next], r_rim[i], r_in[i], scorch_col);
         b.add_quad_flat(r_rim[next], r_out[next], r_out[i], r_rim[i], rim_col);
     }
-    // Keep outer skirt grounded
-    let _ = edge_col;
     b.build()
 }
 
@@ -1010,7 +1296,11 @@ pub fn build_shell_crater() -> MeshData {
 pub fn build_tech_console() -> MeshData {
     let mut b = MeshBuilder::with_capacity(220, 340);
     // Main armored pedestal base
-    b.add_box(Vec3::new(0.0, 0.42, 0.04), Vec3::new(1.56, 0.84, 0.82), palette::GUNMETAL);
+    b.add_box(
+        Vec3::new(0.0, 0.42, 0.04),
+        Vec3::new(1.56, 0.84, 0.82),
+        palette::GUNMETAL,
+    );
     // Sloped keypad desk deck protruding slightly toward -Z
     b.add_box_rot(
         Vec3::new(0.0, 0.86, -0.22),
@@ -1041,7 +1331,11 @@ pub fn build_tech_console() -> MeshData {
     );
     // Side protective armor flanges
     for &sx in &[-0.78f32, 0.78] {
-        b.add_box(Vec3::new(sx, 0.68, 0.04), Vec3::new(0.10, 1.36, 0.86), palette::ARMOR_PRIMARY);
+        b.add_box(
+            Vec3::new(sx, 0.68, 0.04),
+            Vec3::new(0.10, 1.36, 0.86),
+            palette::ARMOR_PRIMARY,
+        );
     }
     b.build()
 }

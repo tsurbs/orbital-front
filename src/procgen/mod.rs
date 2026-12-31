@@ -60,7 +60,10 @@ pub fn build_all_meshes(map: &MapSpec) -> Vec<(MeshId, MeshData)> {
         (MeshId::SupplyCrate, dressing_props::build_supply_crate()),
         (MeshId::FuelBarrel, dressing_props::build_fuel_barrel()),
         (MeshId::SandbagPile, dressing_props::build_sandbag_pile()),
-        (MeshId::JerseyBarrier, dressing_props::build_jersey_barrier()),
+        (
+            MeshId::JerseyBarrier,
+            dressing_props::build_jersey_barrier(),
+        ),
         (MeshId::MetalFence, dressing_props::build_metal_fence()),
         (MeshId::AntennaMast, dressing_props::build_antenna_mast()),
         (MeshId::CommDish, dressing_props::build_comm_dish()),

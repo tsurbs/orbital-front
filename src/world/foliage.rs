@@ -10,7 +10,7 @@ use crate::types::{MeshId, RenderInstance};
 use crate::world::{ArchitectureWorld, StructureProp};
 
 /// Hard GPU visual storage budget for all outdoor natural foliage & rock visuals.
-pub const MAX_NATURAL_VISUALS: usize = 1920;
+pub const MAX_NATURAL_VISUALS: usize = 3600;
 /// Minimum clearance from every Command Post center (`>= 26 m` + obstacle footprint).
 pub const CP_CLEARANCE_M: f32 = 26.0;
 /// Minimum clearance from every Starfighter Landing Pad center (`>= 32 m` + obstacle footprint).
@@ -124,7 +124,7 @@ pub struct NaturalGeneration {
 /// Evaluates the seeded tree-grove Perlin fBm field at world `(x, z)` in `[-1.0, 1.0]`.
 #[inline]
 pub fn tree_grove_noise(x: f32, z: f32, seed: u64) -> f32 {
-    fbm2d(x * 0.0048, z * 0.0048, seed ^ SALT_TREE_NOISE, 3)
+    fbm2d(x * 0.0068, z * 0.0068, seed ^ SALT_TREE_NOISE, 3)
 }
 
 /// Evaluates the ridge-sharpened geological rock-outcrop fBm field at world `(x, z)` in `[0.0, 1.0]`.
@@ -190,57 +190,57 @@ fn biome_config(biome: BiomeId, size: MapSize) -> BiomeFoliageCfg {
     let s = |v: usize| ((v as f32) * scale).round() as usize;
     match biome {
         BiomeId::VerdantHigh => BiomeFoliageCfg {
-            tree_threshold: -0.14,
-            max_trees: s(205),
-            max_rocks: s(28),
-            max_logs_stumps: s(30),
-            max_bushes: s(230),
-            tree_spacing: 9.2,
-            dense_spacing: 6.8,
+            tree_threshold: -0.26,
+            max_trees: s(440),
+            max_rocks: s(30),
+            max_logs_stumps: s(42),
+            max_bushes: s(420),
+            tree_spacing: 8.6,
+            dense_spacing: 6.2,
             rock_spacing: 19.0,
             valley_bias: false,
         },
         BiomeId::CryoTundra => BiomeFoliageCfg {
-            tree_threshold: -0.05,
-            max_trees: s(160),
-            max_rocks: s(34),
-            max_logs_stumps: s(22),
-            max_bushes: s(170),
-            tree_spacing: 10.2,
-            dense_spacing: 7.4,
+            tree_threshold: -0.18,
+            max_trees: s(330),
+            max_rocks: s(36),
+            max_logs_stumps: s(28),
+            max_bushes: s(300),
+            tree_spacing: 9.4,
+            dense_spacing: 6.8,
             rock_spacing: 19.5,
             valley_bias: true,
         },
         BiomeId::RedCanyon => BiomeFoliageCfg {
-            tree_threshold: -0.04,
-            max_trees: s(130),
-            max_rocks: s(40),
-            max_logs_stumps: s(18),
-            max_bushes: s(155),
-            tree_spacing: 11.2,
-            dense_spacing: 8.2,
+            tree_threshold: -0.14,
+            max_trees: s(245),
+            max_rocks: s(42),
+            max_logs_stumps: s(24),
+            max_bushes: s(265),
+            tree_spacing: 10.4,
+            dense_spacing: 7.6,
             rock_spacing: 18.5,
             valley_bias: false,
         },
         BiomeId::DuskSaltFlat => BiomeFoliageCfg {
-            tree_threshold: -0.02,
-            max_trees: s(118),
-            max_rocks: s(40),
-            max_logs_stumps: s(16),
-            max_bushes: s(140),
-            tree_spacing: 11.8,
-            dense_spacing: 8.6,
+            tree_threshold: -0.10,
+            max_trees: s(220),
+            max_rocks: s(42),
+            max_logs_stumps: s(20),
+            max_bushes: s(230),
+            tree_spacing: 11.0,
+            dense_spacing: 8.0,
             rock_spacing: 19.0,
             valley_bias: false,
         },
         BiomeId::VolcanicAsh => BiomeFoliageCfg {
-            tree_threshold: -0.04,
-            max_trees: s(126),
-            max_rocks: s(40),
-            max_logs_stumps: s(18),
-            max_bushes: s(130),
-            tree_spacing: 10.8,
-            dense_spacing: 8.0,
+            tree_threshold: -0.14,
+            max_trees: s(240),
+            max_rocks: s(42),
+            max_logs_stumps: s(24),
+            max_bushes: s(225),
+            tree_spacing: 10.0,
+            dense_spacing: 7.4,
             rock_spacing: 18.5,
             valley_bias: false,
         },
@@ -439,8 +439,10 @@ pub(crate) fn is_placement_clear_world(
     if building_margin < BUILDING_CLEARANCE_M {
         let edge_r = 4.2 + footprint_r;
         for &(u, v, _) in &arch.nav.edges {
-            if let (Some(na), Some(nb)) = (arch.nav.nodes.get(u as usize), arch.nav.nodes.get(v as usize))
-            {
+            if let (Some(na), Some(nb)) = (
+                arch.nav.nodes.get(u as usize),
+                arch.nav.nodes.get(v as usize),
+            ) {
                 let a = Vec2::new(na.pos.x, na.pos.z);
                 let b = Vec2::new(nb.pos.x, nb.pos.z);
                 if dist_point_to_segment_2d(p, a, b) < edge_r {
@@ -748,7 +750,11 @@ fn build_tree_obstacle(
                     meta,
                     MeshId::DeadSnag,
                     base,
-                    Quat::from_euler_yxz(yaw, rng.range_f32(-0.12, 0.12), rng.range_f32(-0.12, 0.12)),
+                    Quat::from_euler_yxz(
+                        yaw,
+                        rng.range_f32(-0.12, 0.12),
+                        rng.range_f32(-0.12, 0.12),
+                    ),
                     Vec3::new(tr * 2.1, th, tr * 2.1),
                     shade_rgb([0.52, 0.56, 0.60], shade),
                     mat_bark,
@@ -821,7 +827,11 @@ fn build_tree_obstacle(
                 let scale_h = rng.range_f32(0.76, 1.16);
                 let tr = clamp(0.48 * scale_h.sqrt(), 0.44, 0.70);
                 let th = 8.4 * scale_h;
-                let trot = Quat::from_euler_yxz(yaw, rng.range_f32(-0.10, 0.10), rng.range_f32(-0.10, 0.10));
+                let trot = Quat::from_euler_yxz(
+                    yaw,
+                    rng.range_f32(-0.10, 0.10),
+                    rng.range_f32(-0.10, 0.10),
+                );
                 push_vis_cull(
                     visuals,
                     meta,
@@ -1005,7 +1015,11 @@ fn build_tree_obstacle(
                     meta,
                     MeshId::DeadSnag,
                     base,
-                    Quat::from_euler_yxz(yaw, rng.range_f32(-0.14, 0.14), rng.range_f32(-0.10, 0.10)),
+                    Quat::from_euler_yxz(
+                        yaw,
+                        rng.range_f32(-0.14, 0.14),
+                        rng.range_f32(-0.10, 0.10),
+                    ),
                     Vec3::new(tr * 2.1, th, tr * 2.1),
                     shade_rgb([0.62, 0.54, 0.44], shade),
                     mat_bark,
@@ -1027,7 +1041,11 @@ fn build_tree_obstacle(
                     meta,
                     MeshId::DeadSnag,
                     base,
-                    Quat::from_euler_yxz(yaw, rng.range_f32(-0.12, 0.12), rng.range_f32(-0.10, 0.10)),
+                    Quat::from_euler_yxz(
+                        yaw,
+                        rng.range_f32(-0.12, 0.12),
+                        rng.range_f32(-0.10, 0.10),
+                    ),
                     Vec3::new(tr * 2.1, th, tr * 2.1),
                     shade_rgb([0.16, 0.14, 0.14], shade),
                     mat_bark,
@@ -1040,7 +1058,8 @@ fn build_tree_obstacle(
                         visuals,
                         meta,
                         MeshId::Cube,
-                        Vec3::new(x, y + th * 0.24, z) + ry.mul_vec3(Vec3::new(tr * 0.42, 0.0, 0.0)),
+                        Vec3::new(x, y + th * 0.24, z)
+                            + ry.mul_vec3(Vec3::new(tr * 0.42, 0.0, 0.0)),
                         ry,
                         Vec3::new(0.24, th * 0.42, 0.24),
                         [1.0, 0.38, 0.08, 1.0],
@@ -1107,7 +1126,11 @@ fn build_tree_obstacle(
                 let scale_h = rng.range_f32(0.75, 1.15);
                 let tr = clamp(0.62 * scale_h.sqrt(), 0.48, 0.88);
                 let th = 9.0 * scale_h;
-                let trot = Quat::from_euler_yxz(yaw, rng.range_f32(-0.08, 0.08), rng.range_f32(-0.08, 0.08));
+                let trot = Quat::from_euler_yxz(
+                    yaw,
+                    rng.range_f32(-0.08, 0.08),
+                    rng.range_f32(-0.08, 0.08),
+                );
                 push_vis_cull(
                     visuals,
                     meta,
@@ -1135,7 +1158,13 @@ fn build_tree_obstacle(
                     950.0,
                     250.0,
                 );
-                (tr, th, Vec3::new(x, y + th * 0.68, z), crown_w * 0.46, tr + 1.8)
+                (
+                    tr,
+                    th,
+                    Vec3::new(x, y + th * 0.68, z),
+                    crown_w * 0.46,
+                    tr + 1.8,
+                )
             }
         }
     };
@@ -1295,34 +1324,234 @@ fn push_bush(
     // 3: Biome accent shrub (heather/snow-juniper/sage/ember-bramble)
     let (rgb, sx, sy, sz, blocks_los, cull_m, over_m, shad_m, mat) = match biome {
         BiomeId::VerdantHigh => match variant % 4 {
-            0 => ([0.16, 0.42, 0.15], 2.75, 2.35, 2.55, true, 225.0, 310.0, 85.0, [0.02, 0.78, 0.0, 12.0]),
-            1 => ([0.22, 0.48, 0.17], 2.15, 1.65, 2.05, false, 180.0, 240.0, 55.0, [0.02, 0.78, 0.0, 12.0]),
-            2 => ([0.25, 0.54, 0.16], 2.10, 0.95, 1.95, false, 140.0, 180.0, 0.0, [0.02, 0.78, 0.0, 12.0]),
-            _ => ([0.44, 0.46, 0.18], 1.95, 1.35, 1.85, false, 165.0, 215.0, 0.0, [0.02, 0.78, 0.0, 12.0]),
+            0 => (
+                [0.16, 0.42, 0.15],
+                2.75,
+                2.35,
+                2.55,
+                true,
+                225.0,
+                310.0,
+                85.0,
+                [0.02, 0.78, 0.0, 12.0],
+            ),
+            1 => (
+                [0.22, 0.48, 0.17],
+                2.15,
+                1.65,
+                2.05,
+                false,
+                180.0,
+                240.0,
+                55.0,
+                [0.02, 0.78, 0.0, 12.0],
+            ),
+            2 => (
+                [0.25, 0.54, 0.16],
+                2.10,
+                0.95,
+                1.95,
+                false,
+                140.0,
+                180.0,
+                0.0,
+                [0.02, 0.78, 0.0, 12.0],
+            ),
+            _ => (
+                [0.44, 0.46, 0.18],
+                1.95,
+                1.35,
+                1.85,
+                false,
+                165.0,
+                215.0,
+                0.0,
+                [0.02, 0.78, 0.0, 12.0],
+            ),
         },
         BiomeId::CryoTundra => match variant % 4 {
-            0 => ([0.26, 0.44, 0.42], 2.55, 2.10, 2.40, true, 220.0, 300.0, 85.0, [0.02, 0.76, 0.0, 12.0]),
-            1 => ([0.62, 0.72, 0.76], 2.10, 1.50, 2.00, false, 175.0, 230.0, 50.0, [0.02, 0.64, 0.0, 12.0]),
-            2 => ([0.78, 0.85, 0.90], 1.95, 0.92, 1.85, false, 135.0, 175.0, 0.0, [0.02, 0.56, 0.0, 12.0]),
-            _ => ([0.34, 0.50, 0.48], 2.00, 1.25, 1.90, false, 160.0, 210.0, 0.0, [0.02, 0.74, 0.0, 12.0]),
+            0 => (
+                [0.26, 0.44, 0.42],
+                2.55,
+                2.10,
+                2.40,
+                true,
+                220.0,
+                300.0,
+                85.0,
+                [0.02, 0.76, 0.0, 12.0],
+            ),
+            1 => (
+                [0.62, 0.72, 0.76],
+                2.10,
+                1.50,
+                2.00,
+                false,
+                175.0,
+                230.0,
+                50.0,
+                [0.02, 0.64, 0.0, 12.0],
+            ),
+            2 => (
+                [0.78, 0.85, 0.90],
+                1.95,
+                0.92,
+                1.85,
+                false,
+                135.0,
+                175.0,
+                0.0,
+                [0.02, 0.56, 0.0, 12.0],
+            ),
+            _ => (
+                [0.34, 0.50, 0.48],
+                2.00,
+                1.25,
+                1.90,
+                false,
+                160.0,
+                210.0,
+                0.0,
+                [0.02, 0.74, 0.0, 12.0],
+            ),
         },
         BiomeId::RedCanyon => match variant % 4 {
-            0 => ([0.38, 0.48, 0.24], 2.45, 2.05, 2.30, true, 215.0, 290.0, 80.0, [0.02, 0.82, 0.0, 12.0]),
-            1 => ([0.52, 0.50, 0.28], 2.05, 1.45, 1.95, false, 170.0, 225.0, 45.0, [0.02, 0.84, 0.0, 12.0]),
-            2 => ([0.32, 0.46, 0.26], 1.90, 0.95, 1.85, false, 135.0, 175.0, 0.0, [0.02, 0.80, 0.0, 12.0]),
-            _ => ([0.62, 0.48, 0.26], 1.85, 1.20, 1.80, false, 160.0, 205.0, 0.0, [0.02, 0.86, 0.0, 12.0]),
+            0 => (
+                [0.38, 0.48, 0.24],
+                2.45,
+                2.05,
+                2.30,
+                true,
+                215.0,
+                290.0,
+                80.0,
+                [0.02, 0.82, 0.0, 12.0],
+            ),
+            1 => (
+                [0.52, 0.50, 0.28],
+                2.05,
+                1.45,
+                1.95,
+                false,
+                170.0,
+                225.0,
+                45.0,
+                [0.02, 0.84, 0.0, 12.0],
+            ),
+            2 => (
+                [0.32, 0.46, 0.26],
+                1.90,
+                0.95,
+                1.85,
+                false,
+                135.0,
+                175.0,
+                0.0,
+                [0.02, 0.80, 0.0, 12.0],
+            ),
+            _ => (
+                [0.62, 0.48, 0.26],
+                1.85,
+                1.20,
+                1.80,
+                false,
+                160.0,
+                205.0,
+                0.0,
+                [0.02, 0.86, 0.0, 12.0],
+            ),
         },
         BiomeId::DuskSaltFlat => match variant % 4 {
-            0 => ([0.44, 0.47, 0.36], 2.40, 2.00, 2.25, true, 215.0, 290.0, 80.0, [0.02, 0.82, 0.0, 12.0]),
-            1 => ([0.54, 0.48, 0.38], 2.00, 1.40, 1.90, false, 170.0, 225.0, 45.0, [0.02, 0.84, 0.0, 12.0]),
-            2 => ([0.58, 0.52, 0.44], 1.85, 0.90, 1.80, false, 135.0, 175.0, 0.0, [0.02, 0.86, 0.0, 12.0]),
-            _ => ([0.40, 0.44, 0.34], 1.90, 1.22, 1.85, false, 160.0, 205.0, 0.0, [0.02, 0.82, 0.0, 12.0]),
+            0 => (
+                [0.44, 0.47, 0.36],
+                2.40,
+                2.00,
+                2.25,
+                true,
+                215.0,
+                290.0,
+                80.0,
+                [0.02, 0.82, 0.0, 12.0],
+            ),
+            1 => (
+                [0.54, 0.48, 0.38],
+                2.00,
+                1.40,
+                1.90,
+                false,
+                170.0,
+                225.0,
+                45.0,
+                [0.02, 0.84, 0.0, 12.0],
+            ),
+            2 => (
+                [0.58, 0.52, 0.44],
+                1.85,
+                0.90,
+                1.80,
+                false,
+                135.0,
+                175.0,
+                0.0,
+                [0.02, 0.86, 0.0, 12.0],
+            ),
+            _ => (
+                [0.40, 0.44, 0.34],
+                1.90,
+                1.22,
+                1.85,
+                false,
+                160.0,
+                205.0,
+                0.0,
+                [0.02, 0.82, 0.0, 12.0],
+            ),
         },
         BiomeId::VolcanicAsh => match variant % 4 {
-            0 => ([0.20, 0.18, 0.17], 2.45, 2.05, 2.35, true, 215.0, 290.0, 75.0, [0.04, 0.88, 0.0, 13.0]),
-            1 => ([0.28, 0.22, 0.18], 2.00, 1.40, 1.90, false, 170.0, 225.0, 0.0, [0.04, 0.88, 0.0, 13.0]),
-            2 => ([0.24, 0.22, 0.16], 1.85, 0.88, 1.80, false, 135.0, 175.0, 0.0, [0.04, 0.86, 0.0, 12.0]),
-            _ => ([0.34, 0.20, 0.14], 1.90, 1.20, 1.85, false, 160.0, 205.0, 0.0, [0.06, 0.84, 0.12, 13.0]),
+            0 => (
+                [0.20, 0.18, 0.17],
+                2.45,
+                2.05,
+                2.35,
+                true,
+                215.0,
+                290.0,
+                75.0,
+                [0.04, 0.88, 0.0, 13.0],
+            ),
+            1 => (
+                [0.28, 0.22, 0.18],
+                2.00,
+                1.40,
+                1.90,
+                false,
+                170.0,
+                225.0,
+                0.0,
+                [0.04, 0.88, 0.0, 13.0],
+            ),
+            2 => (
+                [0.24, 0.22, 0.16],
+                1.85,
+                0.88,
+                1.80,
+                false,
+                135.0,
+                175.0,
+                0.0,
+                [0.04, 0.86, 0.0, 12.0],
+            ),
+            _ => (
+                [0.34, 0.20, 0.14],
+                1.90,
+                1.20,
+                1.85,
+                false,
+                160.0,
+                205.0,
+                0.0,
+                [0.06, 0.84, 0.12, 13.0],
+            ),
         },
     };
     let s_mul = rng.range_f32(0.84, 1.18);
@@ -1529,27 +1758,30 @@ pub fn generate_natural_obstacles(
 
     let cfg = biome_config(map.biome, map.map_size);
     let mut rng = Rng::from_seed(map.seed ^ SALT_FOLIAGE_RNG);
-    let (min_x, max_x, min_z, max_z, min_cp_h, max_cp_h, mean_cp_h) = dynamic_placement_bounds(map);
+    let (min_x, max_x, min_z, max_z, min_cp_h, max_cp_h, _mean_cp_h) =
+        dynamic_placement_bounds(map);
     let home_shoulders = collect_home_tank_shoulders(map);
 
-    let mut tree_cands: Vec<Candidate> = Vec::with_capacity(2400);
-    let mut rock_cands: Vec<Candidate> = Vec::with_capacity(800);
-    let mut log_cands: Vec<Candidate> = Vec::with_capacity(400);
+    let mut tree_cands: Vec<Candidate> = Vec::with_capacity(4200);
+    let mut rock_cands: Vec<Candidate> = Vec::with_capacity(900);
+    let mut log_cands: Vec<Candidate> = Vec::with_capacity(500);
 
-    // Finer deterministic jittered grid to support real interlocking forests & tree lines
+    // Finer deterministic jittered grid to populate interlocking hillside forests, glades & hedgerows
     let span_x = (max_x - min_x).max(200.0);
     let span_z = (max_z - min_z).max(200.0);
-    let step = clamp((span_x.max(span_z) / 86.0).max(9.0), 9.0, 14.5);
-    let nx = ((span_x / step).ceil() as usize).clamp(28, 96);
-    let nz = ((span_z / step).ceil() as usize).clamp(28, 96);
+    let step = clamp((span_x.max(span_z) / 106.0).max(7.5), 7.5, 12.5);
+    let nx = ((span_x / step).ceil() as usize).clamp(36, 118);
+    let nz = ((span_z / step).ceil() as usize).clamp(36, 118);
 
     let tree_max_h = if cfg.valley_bias {
-        mean_cp_h + 28.0
+        max_cp_h + 46.0
     } else {
-        max_cp_h + 38.0
+        max_cp_h + 62.0
     };
     let tree_min_h = min_cp_h - 18.0;
-    let rock_max_h = max_cp_h + 62.0;
+    let rock_max_h = max_cp_h + 68.0;
+    let cps = map.cps();
+    let center_cp = cps.get(map.center_cp_idx()).copied();
 
     for iz in 0..nz {
         for ix in 0..nx {
@@ -1565,24 +1797,23 @@ pub fn generate_natural_obstacles(
             let n = map.terrain_normal(x, z);
             let curv = terrain_curvature(map, x, z, h);
 
-            // 1. Tree / Biome Flora candidate (Perlin forest cores + clearing carve + corridor hedgerows)
+            // 1. Tree / Biome Flora candidate (Perlin forest cores + hillside forests + corridor hedgerows)
             let dry_tree = map.liquid_level.is_none_or(|ly| h >= ly + 1.5);
-            if dry_tree && n.y >= 0.84 && h >= tree_min_h && h <= tree_max_h {
+            if dry_tree && n.y >= 0.74 && h >= tree_min_h && h <= tree_max_h {
                 let tn = tree_grove_noise(x, z, map.seed);
                 let cn = clearing_noise(x, z, map.seed);
                 let hn = hedgerow_noise(x, z, map.seed);
                 let corr_d = map.min_corridor_dist(x, z);
-                // Tree line / hedgerow boost flanking roads (`18..34 m` off corridor centerline)
-                let is_hedgerow = (18.0..=34.0).contains(&corr_d) && hn > 0.02;
-                let in_clearing = cn > 0.44 && !is_hedgerow;
+                // Tree line / hedgerow boost flanking roads (`18..38 m` off corridor centerline)
+                let is_hedgerow = (18.0..=38.0).contains(&corr_d) && hn > -0.08;
+                let in_clearing = cn > 0.48 && !is_hedgerow;
 
-                let shelter_ok = !cfg.valley_bias || curv <= 2.6;
-                if (tn > cfg.tree_threshold || (is_hedgerow && tn > cfg.tree_threshold - 0.12))
+                let shelter_ok = !cfg.valley_bias || curv <= 3.6;
+                if (tn > cfg.tree_threshold || (is_hedgerow && tn > cfg.tree_threshold - 0.14))
                     && shelter_ok
                 {
                     if in_clearing {
-                        // Sunlit forest clearing: prime candidate for fallen logs & stumps!
-                        if tn > 0.02 && n.y >= 0.90 {
+                        if tn > -0.02 && n.y >= 0.88 {
                             log_cands.push(Candidate {
                                 x,
                                 z,
@@ -1594,15 +1825,38 @@ pub fn generate_natural_obstacles(
                             });
                         }
                     } else {
-                        let shelter_bonus = if cfg.valley_bias {
-                            clamp(-curv * 0.04, -0.08, 0.14)
+                        // Prioritize lush visible forests around the active theater & hills (`40..300 m` of CPs)
+                        // instead of dumping the entire tree budget into distant map corners!
+                        let min_cp_d = cps
+                            .iter()
+                            .map(|cp| (x - cp.x).hypot(z - cp.z))
+                            .fold(f32::INFINITY, f32::min);
+                        let theater_bonus = if min_cp_d < 160.0 {
+                            0.24
+                        } else if min_cp_d < 290.0 {
+                            0.14
                         } else {
-                            clamp(-curv * 0.015, -0.04, 0.06)
+                            -0.06
                         };
-                        let hedge_bonus = if is_hedgerow { 0.16 } else { 0.0 };
+                        let center_bonus = center_cp.map_or(0.0, |c| {
+                            let d = (x - c.x).hypot(z - c.z);
+                            if (35.0..=340.0).contains(&d) {
+                                0.16
+                            } else {
+                                0.0
+                            }
+                        });
+                        let shelter_bonus = if cfg.valley_bias {
+                            clamp(-curv * 0.03, -0.06, 0.12)
+                        } else {
+                            clamp(-curv * 0.012, -0.03, 0.05)
+                        };
+                        let hedge_bonus = if is_hedgerow { 0.18 } else { 0.0 };
                         let score = tn
+                            + theater_bonus
+                            + center_bonus
                             + hedge_bonus
-                            + (n.y - 0.84) * 0.30
+                            + (n.y - 0.74) * 0.18
                             + shelter_bonus
                             + rng.range_f32(-0.03, 0.03);
                         tree_cands.push(Candidate {
@@ -1615,13 +1869,12 @@ pub fn generate_natural_obstacles(
                             in_clearing: false,
                         });
                     }
-                } else if tn > cfg.tree_threshold - 0.12 && n.y >= 0.90 && rng.next_bool(0.18) {
-                    // Forest edge log/stump candidate
+                } else if tn > cfg.tree_threshold - 0.14 && n.y >= 0.88 && rng.next_bool(0.20) {
                     log_cands.push(Candidate {
                         x,
                         z,
                         h,
-                        score: tn + 0.12 + rng.range_f32(-0.04, 0.04),
+                        score: tn + 0.14 + rng.range_f32(-0.04, 0.04),
                         core_density: tn,
                         curv,
                         in_clearing: false,
@@ -1919,15 +2172,15 @@ pub fn generate_natural_obstacles(
     }
 
     // Niche B: Rock formation bases (2–3 shrubs hugging each rocky outcrop!)
-    for oi in 0..obstacles.len() {
+    for obs in &obstacles {
         if placed_bushes >= cfg.max_bushes {
             break;
         }
-        if obstacles[oi].kind != NaturalObstacleKind::RockFormation {
+        if obs.kind != NaturalObstacleKind::RockFormation {
             continue;
         }
-        let opos = obstacles[oi].position;
-        let fr = obstacles[oi].footprint_radius;
+        let opos = obs.position;
+        let fr = obs.footprint_radius;
         let count = if rng.next_bool(0.5) { 3 } else { 2 };
         let a0 = rng.range_f32(0.0, TAU);
         for k in 0..count {
@@ -1942,18 +2195,16 @@ pub fn generate_natural_obstacles(
     }
 
     // Niche C: Forest edges, under-canopy rings & fallen log bases
-    for oi in 0..obstacles.len() {
+    for (oi, obs) in obstacles.iter().enumerate() {
         if placed_bushes >= cfg.max_bushes {
             break;
         }
-        let kind = obstacles[oi].kind;
+        let kind = obs.kind;
         if kind != NaturalObstacleKind::Tree && kind != NaturalObstacleKind::FallenLog {
             continue;
         }
-        let opos = obstacles[oi].position;
-        let tries = if kind == NaturalObstacleKind::FallenLog {
-            2
-        } else if rng.next_bool(0.65) {
+        let opos = obs.position;
+        let tries = if kind == NaturalObstacleKind::FallenLog || rng.next_bool(0.65) {
             2
         } else {
             1
@@ -2101,7 +2352,7 @@ mod tests {
                     NaturalObstacleKind::Tree => {
                         trees += 1;
                         assert!(
-                            n.y >= 0.84,
+                            n.y >= 0.74,
                             "{biome:?} tree placed on too-steep slope n.y={}",
                             n.y
                         );
@@ -2162,7 +2413,7 @@ mod tests {
             );
             let mean_tree_noise = tree_noise_sum / (trees as f32);
             assert!(
-                mean_tree_noise > 0.04,
+                mean_tree_noise > -0.02,
                 "{biome:?} trees must correlate with Perlin groves, got mean={mean_tree_noise}"
             );
         }
@@ -2466,8 +2717,16 @@ mod tests {
             bp.x > bush.position.x + 2.5,
             "infantry must walk freely straight through bushes"
         );
-        let los_a = Vec3::new(bush.position.x - 8.0, bush.position.y + 1.2, bush.position.z);
-        let los_b = Vec3::new(bush.position.x + 8.0, bush.position.y + 1.2, bush.position.z);
+        let los_a = Vec3::new(
+            bush.position.x - 8.0,
+            bush.position.y + 1.2,
+            bush.position.z,
+        );
+        let los_b = Vec3::new(
+            bush.position.x + 8.0,
+            bush.position.y + 1.2,
+            bush.position.z,
+        );
         assert!(
             !world.has_line_of_sight(los_a, los_b),
             "large dense bush must block line of sight"
@@ -2574,7 +2833,10 @@ mod tests {
                 );
             }
         }
-        assert!(tank_hit, "Hover Tank must collide cleanly with rock formation");
+        assert!(
+            tank_hit,
+            "Hover Tank must collide cleanly with rock formation"
+        );
 
         // 6. LOS, Blaster Cover, Grenade Banking, and 3P Camera Pullback
         let eye_y = rock.position.y + 1.5;
@@ -2819,10 +3081,30 @@ mod tests {
         use crate::types::{AlertSeverity, GamePhase, InputState, TelemetrySnapshot};
 
         let cases = [
-            (77u64, BiomeId::VerdantHigh, MapArchetype::Archipelago, LiquidKind::Water),
-            (42u64, BiomeId::VerdantHigh, MapArchetype::CanyonCitadel, LiquidKind::Water),
-            (88u64, BiomeId::CryoTundra, MapArchetype::CalderaBasin, LiquidKind::IceWater),
-            (99u64, BiomeId::VolcanicAsh, MapArchetype::CalderaBasin, LiquidKind::Lava),
+            (
+                77u64,
+                BiomeId::VerdantHigh,
+                MapArchetype::Archipelago,
+                LiquidKind::Water,
+            ),
+            (
+                42u64,
+                BiomeId::VerdantHigh,
+                MapArchetype::CanyonCitadel,
+                LiquidKind::Water,
+            ),
+            (
+                88u64,
+                BiomeId::CryoTundra,
+                MapArchetype::CalderaBasin,
+                LiquidKind::IceWater,
+            ),
+            (
+                99u64,
+                BiomeId::VolcanicAsh,
+                MapArchetype::CalderaBasin,
+                LiquidKind::Lava,
+            ),
         ];
         for (seed, biome, arch, expected_liq) in cases {
             let map = MapSpec::generate(
