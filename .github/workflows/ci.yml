@@ -21,6 +21,18 @@ jobs:
       - name: Check formatting
         run: cargo fmt --check
 
+      - name: Verify shared multiplayer protocol byte-identity
+        run: diff -u src/net/protocol.rs server/src/protocol.rs
+
+      - name: Check server formatting
+        run: cargo fmt --manifest-path server/Cargo.toml --check
+
+      - name: Run server tests
+        run: cargo test --manifest-path server/Cargo.toml
+
+      - name: Run server Clippy
+        run: cargo clippy --manifest-path server/Cargo.toml --all-targets -- -D warnings
+
       - name: Run unit tests
         run: cargo test
 
