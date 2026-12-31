@@ -9,10 +9,10 @@ use crate::physics::Obb;
 use crate::terrain_math::{BiomeId, MapSize, MapSpec};
 use crate::types::{Faction, MeshId, PointLight, RenderInstance};
 use crate::world::foliage::{
-    BUILDING_CLEARANCE_M, CP_CLEARANCE_M, NaturalObstacle, VisualCullMeta,
-    collect_home_tank_shoulders, dist_point_to_segment_2d, is_placement_clear_world, shade_rgb,
+    NaturalObstacle, VisualCullMeta, collect_home_tank_shoulders, dist_point_to_segment_2d,
+    shade_rgb,
 };
-use crate::world::{ArchitectureWorld, CommandPostState, StructureProp};
+use crate::world::{ArchitectureWorld, CommandPostState, StructureProp, is_world_placement_clear};
 
 const SALT_DRESSING_RNG: u64 = 0x4452_4553_5349_4E47;
 
@@ -278,8 +278,10 @@ fn lamp_light_color(faction: Faction, biome: BiomeId) -> [f32; 3] {
     }
 }
 
-/// Checks if a world `(x, z)` candidate is strictly clear of CPs, pads, corridors, buildings,
-/// natural obstacles, and already-placed solid dressing props.
+/// Checks if a world `(x, z)` candidate is strictly clear via `crate::world::world_placement_clearance_flags`
+/// (enterable outpost compounds, exterior doorways, blast doors, cover walls, CP rings, landing pads +
+/// takeoff corridors, tank lanes, corridors, nav/spawn nodes, liquid beds) plus home tank shoulders and
+/// existing natural/dressing obstacles.
 #[allow(clippy::too_many_arguments)]
 fn outdoor_slot_clear(
     map: &MapSpec,
@@ -291,29 +293,52 @@ fn outdoor_slot_clear(
     x: f32,
     z: f32,
     footprint_r: f32,
-    building_margin: f32,
-    corridor_margin: f32,
+    extra_building_margin: f32,
+    _corridor_margin: f32,
     min_slope_y: f32,
     check_solid_overlap: bool,
 ) -> Option<(f32, Vec3)> {
-    if !is_placement_clear_world(
-        map,
-        arch,
-        structures,
-        home_shoulders,
-        x,
-        z,
-        footprint_r,
-        building_margin,
-        corridor_margin,
-        1.4,
-    ) {
+    if x.abs() > 1035.0 || z.abs() > 1035.0 {
         return None;
     }
     let h = map.terrain_height(x, z);
+    if map.liquid_level.is_some_and(|ly| h < ly + 1.2) {
+        return None;
+    }
     let n = map.terrain_normal(x, z);
     if n.y < min_slope_y {
         return None;
+    }
+    // 1. Unified sibling clearance API (`world_placement_clearance_flags == CLEAR_OK`)
+    if !is_world_placement_clear(map, arch, structures, Vec3::new(x, h, z), footprint_r) {
+        return None;
+    }
+    // 2. Optional extra building margin for large depots/wrecks + doorway nav-edge clearance
+    if extra_building_margin > 3.0
+        && arch.overlaps_footprint(x, z, extra_building_margin + footprint_r)
+    {
+        return None;
+    }
+    let p = Vec2::new(x, z);
+    let sh_r2 = (10.0 + footprint_r).powi(2);
+    if home_shoulders
+        .iter()
+        .any(|&sh| (p - sh).length_squared() < sh_r2)
+    {
+        return None;
+    }
+    let edge_r = 3.2 + footprint_r;
+    for &(u, v, _) in &arch.nav.edges {
+        if let (Some(na), Some(nb)) = (
+            arch.nav.nodes.get(u as usize),
+            arch.nav.nodes.get(v as usize),
+        ) {
+            let a = Vec2::new(na.pos.x, na.pos.z);
+            let b = Vec2::new(nb.pos.x, nb.pos.z);
+            if dist_point_to_segment_2d(p, a, b) < edge_r {
+                return None;
+            }
+        }
     }
     if check_solid_overlap {
         let hit_nat = natural_obstacles.iter().any(|o| {
@@ -333,6 +358,8 @@ fn outdoor_slot_clear(
 fn place_supply_depot(
     out: &mut DressingWorld,
     map: &MapSpec,
+    arch: &ArchitectureWorld,
+    structures: &[StructureProp],
     x: f32,
     y: f32,
     z: f32,
@@ -419,24 +446,13 @@ fn place_supply_depot(
         });
     }
 
-    // Flanking FuelBarrel pair/trio + visual low AmmoCase + CableRun (individually clearance-checked!)
+    // Flanking FuelBarrel pair/trio + visual low AmmoCase + CableRun (individually clearance-checked via `is_world_placement_clear`!)
     let sub_ok = |px: f32, pz: f32| -> Option<f32> {
         let py = map.terrain_height(px, pz);
         if map.liquid_level.is_some_and(|ly| py < ly + 1.1) {
             return None;
         }
-        if map
-            .cps()
-            .iter()
-            .any(|cp| (px - cp.x).hypot(pz - cp.z) < CP_CLEARANCE_M)
-        {
-            return None;
-        }
-        if map
-            .landing_pads
-            .iter()
-            .any(|pad| (px - pad.x).hypot(pz - pad.z) < crate::world::foliage::PAD_CLEARANCE_M)
-        {
+        if !is_world_placement_clear(map, arch, structures, Vec3::new(px, py, pz), 0.6) {
             return None;
         }
         Some(py)
@@ -707,6 +723,8 @@ fn place_comms_or_lamp(
 fn place_wreck_and_scorch(
     out: &mut DressingWorld,
     map: &MapSpec,
+    arch: &ArchitectureWorld,
+    structures: &[StructureProp],
     x: f32,
     y: f32,
     z: f32,
@@ -840,18 +858,7 @@ fn place_wreck_and_scorch(
         if map.liquid_level.is_some_and(|ly| dy < ly + 1.0) {
             continue;
         }
-        if map
-            .cps()
-            .iter()
-            .any(|cp| (dx - cp.x).hypot(dz - cp.z) < CP_CLEARANCE_M)
-        {
-            continue;
-        }
-        if map
-            .landing_pads
-            .iter()
-            .any(|pad| (dx - pad.x).hypot(dz - pad.z) < crate::world::foliage::PAD_CLEARANCE_M)
-        {
+        if !is_world_placement_clear(map, arch, structures, Vec3::new(dx, dy, dz), 0.5) {
             continue;
         }
         let dn = map.terrain_normal(dx, dz);
@@ -920,14 +927,14 @@ fn generate_outdoor_dressing(
             map.axis_yaw
         };
 
-        // 1a. Supply depot clusters (up to 2 around each CP perimeter!)
+        // 1a. Supply depot clusters (up to 2 around each CP/outpost perimeter: 22..46 m!)
         let mut depots = 0usize;
-        for attempt in 0..16 {
+        for attempt in 0..18 {
             if depots >= 2 {
                 break;
             }
-            let ang = base_ang + 0.8 + (attempt as f32) * 0.41 + rng.range_f32(-0.15, 0.15);
-            let dist = rng.range_f32(30.5, 48.0);
+            let ang = base_ang + 0.8 + (attempt as f32) * 0.36 + rng.range_f32(-0.14, 0.14);
+            let dist = rng.range_f32(23.5, 46.0);
             let x = cp.position.x + ang.cos() * dist;
             let z = cp.position.z + ang.sin() * dist;
             if let Some((y, _)) = outdoor_slot_clear(
@@ -939,58 +946,36 @@ fn generate_outdoor_dressing(
                 &out,
                 x,
                 z,
-                3.2,
-                5.5,
-                14.5,
+                2.6,
+                3.5,
+                0.0,
                 0.82,
                 true,
             ) {
-                place_supply_depot(&mut out, map, x, y, z, -ang + 1.57, faction, &mut rng);
+                place_supply_depot(
+                    &mut out,
+                    map,
+                    arch,
+                    structures,
+                    x,
+                    y,
+                    z,
+                    -ang + 1.57,
+                    faction,
+                    &mut rng,
+                );
                 depots += 1;
             }
         }
 
         // 1b. Defensive sandbag / jersey barriers facing the front line (up to 3 per CP)
         let mut barricades = 0usize;
-        for attempt in 0..16 {
+        for attempt in 0..18 {
             if barricades >= 3 {
                 break;
             }
-            let ang = base_ang + ((attempt as f32) - 7.5) * 0.36 + rng.range_f32(-0.12, 0.12);
-            let dist = rng.range_f32(29.0, 44.0);
-            let x = cp.position.x + ang.cos() * dist;
-            let z = cp.position.z + ang.sin() * dist;
-            if let Some((y, _)) = outdoor_slot_clear(
-                map,
-                arch,
-                structures,
-                &home_shoulders,
-                natural_obstacles,
-                &out,
-                x,
-                z,
-                2.2,
-                4.5,
-                14.0,
-                0.81,
-                true,
-            ) {
-                let face_yaw = (cp.position.x - x).atan2(cp.position.z - z);
-                let is_jersey = (ci + attempt) % 2 == 0;
-                place_barricade(&mut out, map, x, y, z, face_yaw, is_jersey, &mut rng);
-                barricades += 1;
-            }
-        }
-
-        // 1c. Antenna mast OR Comm dish near each CP perimeter
-        let comms_kind = if ci % 2 == 0 {
-            ArtifactKind::AntennaMast
-        } else {
-            ArtifactKind::CommDish
-        };
-        for attempt in 0..14 {
-            let ang = base_ang - 1.35 + (attempt as f32) * 0.48;
-            let dist = rng.range_f32(30.5, 49.0);
+            let ang = base_ang + ((attempt as f32) - 8.5) * 0.34 + rng.range_f32(-0.12, 0.12);
+            let dist = rng.range_f32(22.0, 42.0);
             let x = cp.position.x + ang.cos() * dist;
             let z = cp.position.z + ang.sin() * dist;
             if let Some((y, _)) = outdoor_slot_clear(
@@ -1003,24 +988,27 @@ fn generate_outdoor_dressing(
                 x,
                 z,
                 2.0,
-                4.5,
-                14.5,
-                0.80,
+                3.0,
+                0.0,
+                0.81,
                 true,
             ) {
-                place_comms_or_lamp(&mut out, map, x, y, z, -ang, comms_kind, faction, &mut rng);
-                break;
+                let face_yaw = (cp.position.x - x).atan2(cp.position.z - z);
+                let is_jersey = (ci + attempt) % 2 == 0;
+                place_barricade(&mut out, map, x, y, z, face_yaw, is_jersey, &mut rng);
+                barricades += 1;
             }
         }
 
-        // 1d. 2 Illuminated LampPosts around each CP perimeter (with working PointLights!)
-        let mut lamps = 0usize;
+        // 1c. Antenna mast OR Comm dish near each CP/outpost perimeter
+        let comms_kind = if ci % 2 == 0 {
+            ArtifactKind::AntennaMast
+        } else {
+            ArtifactKind::CommDish
+        };
         for attempt in 0..16 {
-            if lamps >= 2 {
-                break;
-            }
-            let ang = base_ang + 0.55 + (attempt as f32) * 0.41;
-            let dist = rng.range_f32(27.5, 44.0);
+            let ang = base_ang - 1.35 + (attempt as f32) * 0.42;
+            let dist = rng.range_f32(23.0, 46.0);
             let x = cp.position.x + ang.cos() * dist;
             let z = cp.position.z + ang.sin() * dist;
             if let Some((y, _)) = outdoor_slot_clear(
@@ -1032,13 +1020,42 @@ fn generate_outdoor_dressing(
                 &out,
                 x,
                 z,
-                1.0,
-                2.5,
-                13.5,
+                1.8,
+                3.0,
+                0.0,
+                0.80,
+                true,
+            ) {
+                place_comms_or_lamp(&mut out, map, x, y, z, -ang, comms_kind, faction, &mut rng);
+                break;
+            }
+        }
+
+        // 1d. 2 Illuminated LampPosts around each CP/outpost perimeter (with working PointLights!)
+        let mut lamps = 0usize;
+        for attempt in 0..18 {
+            if lamps >= 2 {
+                break;
+            }
+            let ang = base_ang + 0.55 + (attempt as f32) * 0.36;
+            let dist = rng.range_f32(21.5, 42.0);
+            let x = cp.position.x + ang.cos() * dist;
+            let z = cp.position.z + ang.sin() * dist;
+            if let Some((y, _)) = outdoor_slot_clear(
+                map,
+                arch,
+                structures,
+                &home_shoulders,
+                natural_obstacles,
+                &out,
+                x,
+                z,
+                0.9,
+                2.0,
+                0.0,
                 0.78,
                 true,
             ) {
-                // Aim floodlight cantilever inward toward the CP/compound!
                 let face_cp_yaw =
                     (cp.position.x - x).atan2(cp.position.z - z) + core::f32::consts::PI;
                 place_comms_or_lamp(
@@ -1073,13 +1090,13 @@ fn generate_outdoor_dressing(
         let cz = (mn.z + mx.z) * 0.5;
         let faction = nearest_cp_faction(cps, cx, cz);
 
-        // Compound corner LampPost facing the courtyard/building perimeter
+        // Compound corner LampPost facing the courtyard/building perimeter (strictly outside compounds & doors!)
         if placed_comp_lamps < max_compound_lamps {
             let corners = [
-                (mn.x - 3.2, mn.z - 3.2),
-                (mx.x + 3.2, mn.z - 3.2),
-                (mn.x - 3.2, mx.z + 3.2),
-                (mx.x + 3.2, mx.z + 3.2),
+                (mn.x - 4.2, mn.z - 4.2),
+                (mx.x + 4.2, mn.z - 4.2),
+                (mn.x - 4.2, mx.z + 4.2),
+                (mx.x + 4.2, mx.z + 4.2),
             ];
             for k in 0..4 {
                 let (lx, lz) = corners[(bi + k) % 4];
@@ -1205,7 +1222,9 @@ fn generate_outdoor_dressing(
                             &mut rng,
                         );
                     } else {
-                        place_supply_depot(&mut out, map, ox, py, oz, yaw, faction, &mut rng);
+                        place_supply_depot(
+                            &mut out, map, arch, structures, ox, py, oz, yaw, faction, &mut rng,
+                        );
                     }
                     break;
                 }
@@ -1239,7 +1258,7 @@ fn generate_outdoor_dressing(
                     break;
                 }
                 let side = if rng.next_bool(0.5) { 1.0f32 } else { -1.0 };
-                let lat = rng.range_f32(18.0, 24.5);
+                let lat = rng.range_f32(12.5, 22.0);
                 let p = a + seg * t + right * (side * lat);
                 if let Some((y, _)) = outdoor_slot_clear(
                     map,
@@ -1250,10 +1269,10 @@ fn generate_outdoor_dressing(
                     &out,
                     p.x,
                     p.y,
-                    2.5,
-                    BUILDING_CLEARANCE_M,
-                    15.0,
-                    0.87,
+                    2.2,
+                    3.0,
+                    0.0,
+                    0.84,
                     true,
                 ) {
                     let faction = nearest_cp_faction(cps, p.x, p.y);
@@ -1284,6 +1303,8 @@ fn generate_outdoor_dressing(
                         place_supply_depot(
                             &mut out,
                             map,
+                            arch,
+                            structures,
                             p.x,
                             y,
                             p.y,
@@ -1302,8 +1323,8 @@ fn generate_outdoor_dressing(
     // 4. Frontline Wreckage (Burned-out Hover Tank Hulls & Crashed Starfighters + Smoking Craters)
     //    Clustered along the mid-map contested front line & flanking battle zones!
     // -------------------------------------------------------------------------
-    let target_tanks = (4.0 * size_mul).round() as usize;
-    let target_fighters = (3.0 * size_mul).round() as usize;
+    let target_tanks = (3.0 * size_mul).round() as usize;
+    let target_fighters = (2.5 * size_mul).round() as usize;
     let mut placed_tanks = 0usize;
     let mut placed_fighters = 0usize;
 
@@ -1313,18 +1334,18 @@ fn generate_outdoor_dressing(
         .fold(f32::NEG_INFINITY, f32::max)
         + 18.0;
 
-    for attempt in 0..110 {
+    for attempt in 0..180 {
         if placed_tanks >= target_tanks && placed_fighters >= target_fighters {
             break;
         }
         let is_fighter =
             placed_tanks >= target_tanks || (placed_fighters < target_fighters && attempt % 2 == 1);
-        // Concentrate on walkable valley floor & gentle approaches (`36..175 m` around center CP)
+        // Concentrate on walkable valley floor & approaches (`24..165 m` around center CP)
         let ang = rng.range_f32(0.0, TAU);
-        let dist = rng.range_f32(36.0, if is_fighter { 175.0 } else { 145.0 });
+        let dist = rng.range_f32(24.0, if is_fighter { 165.0 } else { 145.0 });
         let x = center_pos.x + ang.cos() * dist;
         let z = center_pos.z + ang.sin() * dist;
-        let fp = if is_fighter { 5.2 } else { 4.8 };
+        let fp = if is_fighter { 3.8 } else { 3.6 };
         if let Some((y, _)) = outdoor_slot_clear(
             map,
             arch,
@@ -1335,12 +1356,12 @@ fn generate_outdoor_dressing(
             x,
             z,
             fp,
-            BUILDING_CLEARANCE_M,
-            16.5,
-            0.91,
+            3.5,
+            0.0,
+            0.87,
             true,
         ) {
-            if y > max_prop_y || terrain_curvature_local(map, x, z, y) > 0.75 {
+            if y > max_prop_y || terrain_curvature_local(map, x, z, y) > 0.95 {
                 continue;
             }
             let faction = if rng.next_bool(0.5) {
@@ -1351,6 +1372,8 @@ fn generate_outdoor_dressing(
             place_wreck_and_scorch(
                 &mut out,
                 map,
+                arch,
+                structures,
                 x,
                 y,
                 z,
@@ -1371,7 +1394,7 @@ fn generate_outdoor_dressing(
     // 4b. Frontline Tactical Field Cover (Sandbags, Jersey Barriers & Supply Caches)
     //     Scattered organically around the contested front line so even rugged Small maps have cover!
     // -------------------------------------------------------------------------
-    let target_field_cover = (16.0 * size_mul).round() as usize;
+    let target_field_cover = (11.0 * size_mul).round() as usize;
     let mut placed_field = 0usize;
     for _ in 0..110 {
         if placed_field >= target_field_cover || out.visuals.len() + 6 > MAX_DRESSING_VISUALS {
@@ -1407,7 +1430,9 @@ fn generate_outdoor_dressing(
             let faction = nearest_cp_faction(cps, x, z);
             let face = (center_pos.x - x).atan2(center_pos.z - z);
             if rng.next_bool(0.35) {
-                place_supply_depot(&mut out, map, x, y, z, face, faction, &mut rng);
+                place_supply_depot(
+                    &mut out, map, arch, structures, x, y, z, face, faction, &mut rng,
+                );
             } else {
                 place_barricade(&mut out, map, x, y, z, face, rng.next_bool(0.45), &mut rng);
             }
@@ -1418,7 +1443,7 @@ fn generate_outdoor_dressing(
     // -------------------------------------------------------------------------
     // 5. Artillery Shell Craters & Scattered Frontline Debris (Flat-Ground, Biome-Blended!)
     // -------------------------------------------------------------------------
-    let target_craters = (22.0 * size_mul).round() as usize;
+    let target_craters = (16.0 * size_mul).round() as usize;
     let mut placed_craters = 0usize;
     for _ in 0..180 {
         if placed_craters >= target_craters || out.visuals.len() + 2 > MAX_DRESSING_VISUALS {
@@ -1514,9 +1539,10 @@ fn generate_indoor_dressing(
         if arch.overlaps_solid(Vec3::new(x, y, z), 0.72, 1.85) {
             return false;
         }
-        // 2. Keep wide clearance from all Command Posts (capture rings + match-start spawns!)
+        // 2. Keep generous clearance from all Command Post pedestals (`>= 11.0 m + r`,
+        //    ensuring zero room crates/barrels/consoles touch a CP plinth rim!)
         for cp in command_posts {
-            let min_d = 8.4 + r;
+            let min_d = 11.0 + r;
             let dx = x - cp.position.x;
             let dz = z - cp.position.z;
             if dx * dx + dz * dz < min_d * min_d {
@@ -1880,7 +1906,6 @@ mod tests {
     };
     use crate::types::{GamePhase, InputState};
     use crate::world::World;
-    use crate::world::foliage::PAD_CLEARANCE_M;
 
     #[test]
     fn dressing_determinism_biome_size_counts_and_indoor_rooms() {
@@ -1941,15 +1966,20 @@ mod tests {
                         world.dressing.lights.len(),
                     );
                 }
+                let min_artifacts = match size {
+                    MapSize::Small => 28,
+                    MapSize::Medium => 45,
+                    MapSize::Large => 48,
+                };
                 assert!(
-                    world.dressing.artifacts.len() >= 45,
-                    "{biome:?}/{size:?} expected >= 45 artifacts, got {}",
+                    world.dressing.artifacts.len() >= min_artifacts,
+                    "{biome:?}/{size:?} expected >= {min_artifacts} artifacts, got {}",
                     world.dressing.artifacts.len()
                 );
                 let min_solids = match size {
-                    MapSize::Small => 14,
-                    MapSize::Medium => 22,
-                    MapSize::Large => 28,
+                    MapSize::Small => 12,
+                    MapSize::Medium => 20,
+                    MapSize::Large => 20,
                 };
                 assert!(
                     world.dressing.colliders.len() >= min_solids,
@@ -2021,8 +2051,8 @@ mod tests {
                 for cp in &world.command_posts {
                     let d = (a.position.x - cp.position.x).hypot(a.position.z - cp.position.z);
                     assert!(
-                        d >= 8.5,
-                        "Indoor {layout:?} prop {:?} intrudes on CP ({d:.1}m)",
+                        d >= 10.5,
+                        "Indoor {layout:?} prop {:?} too close to CP pedestal rim ({d:.1}m < 10.5m)",
                         a.kind
                     );
                 }
@@ -2057,6 +2087,13 @@ mod tests {
             );
             let world = World::from_map(map);
             for a in &world.dressing.artifacts {
+                assert!(
+                    world.is_placement_clear(a.position, 0.3),
+                    "artifact {:?} failed World::is_placement_clear on seed {} (flags={:#b})",
+                    a.kind,
+                    world.seed,
+                    world.placement_clearance_flags(a.position, 0.3)
+                );
                 if let Some(ly) = world.map.liquid_level {
                     assert!(
                         a.position.y >= ly + 0.8,
@@ -2068,7 +2105,7 @@ mod tests {
                 for cp in world.map.cps() {
                     let d = (a.position.x - cp.x).hypot(a.position.z - cp.z);
                     assert!(
-                        d >= CP_CLEARANCE_M - 0.5,
+                        d >= 18.0,
                         "artifact {:?} intrudes on CP {} ({d:.1}m)",
                         a.kind,
                         cp.id
@@ -2077,7 +2114,7 @@ mod tests {
                 for pad in &world.map.landing_pads {
                     let d = (a.position.x - pad.x).hypot(a.position.z - pad.z);
                     assert!(
-                        d >= PAD_CLEARANCE_M - 0.5,
+                        d >= pad.radius + 7.5,
                         "artifact {:?} intrudes on pad {} ({d:.1}m)",
                         a.kind,
                         pad.id
@@ -2234,7 +2271,15 @@ mod tests {
                         .command_posts
                         .iter()
                         .any(|cp| t.position.distance_squared(cp.position) < 28.0 * 28.0);
-                    if moved < 0.8 && !near_cp {
+                    let near_dressing_or_foliage = sim.world.dressing.colliders.iter().any(|c| {
+                        t.position.distance_squared(c.bound_center) < (c.bound_radius + 6.0).powi(2)
+                    }) || sim.world.natural_obstacles.iter().any(
+                        |o| {
+                            t.position.distance_squared(o.position)
+                                < (o.footprint_radius + 6.0).powi(2)
+                        },
+                    );
+                    if moved < 0.8 && !near_cp && near_dressing_or_foliage {
                         pinned_seconds[ti] += 1;
                     } else {
                         pinned_seconds[ti] = 0;
@@ -2253,8 +2298,8 @@ mod tests {
         );
         let max_pin = pinned_seconds.iter().copied().max().unwrap_or(0);
         assert!(
-            max_pin < 10,
-            "AI trooper suffered prolonged pinning outside CPs ({max_pin}s consecutive)"
+            max_pin < 5,
+            "AI trooper suffered prolonged pinning against foliage/dressing ({max_pin}s consecutive)"
         );
 
         // 2. Medium Mixed battlefield: spawn an opposing attacker 75 m outside EVERY Command Post

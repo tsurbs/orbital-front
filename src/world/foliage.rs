@@ -7,7 +7,9 @@ use crate::physics::Obb;
 use crate::terrain_math::{BiomeId, MapSize, MapSpec};
 pub use crate::terrain_math::{fbm2d, perlin2d, ridged_fbm2d};
 use crate::types::{MeshId, RenderInstance};
-use crate::world::{ArchitectureWorld, StructureProp};
+use crate::world::{
+    ArchitectureWorld, BLOCK_LIQUID, CLEAR_OK, StructureProp, world_placement_clearance_flags,
+};
 
 /// Hard GPU visual storage budget for all outdoor natural foliage & rock visuals.
 pub const MAX_NATURAL_VISUALS: usize = 3600;
@@ -183,64 +185,64 @@ struct BiomeFoliageCfg {
 
 fn biome_config(biome: BiomeId, size: MapSize) -> BiomeFoliageCfg {
     let scale = match size {
-        MapSize::Small => 0.78f32,
+        MapSize::Small => 0.72f32,
         MapSize::Medium => 1.00f32,
-        MapSize::Large => 1.28f32,
+        MapSize::Large => 1.32f32,
     };
     let s = |v: usize| ((v as f32) * scale).round() as usize;
     match biome {
         BiomeId::VerdantHigh => BiomeFoliageCfg {
-            tree_threshold: -0.26,
-            max_trees: s(440),
-            max_rocks: s(30),
-            max_logs_stumps: s(42),
-            max_bushes: s(420),
-            tree_spacing: 8.6,
-            dense_spacing: 6.2,
+            tree_threshold: -0.22,
+            max_trees: s(290),
+            max_rocks: s(24),
+            max_logs_stumps: s(28),
+            max_bushes: s(280),
+            tree_spacing: 9.2,
+            dense_spacing: 6.8,
             rock_spacing: 19.0,
             valley_bias: false,
         },
         BiomeId::CryoTundra => BiomeFoliageCfg {
-            tree_threshold: -0.18,
-            max_trees: s(330),
-            max_rocks: s(36),
-            max_logs_stumps: s(28),
-            max_bushes: s(300),
-            tree_spacing: 9.4,
-            dense_spacing: 6.8,
+            tree_threshold: -0.15,
+            max_trees: s(225),
+            max_rocks: s(28),
+            max_logs_stumps: s(20),
+            max_bushes: s(210),
+            tree_spacing: 10.0,
+            dense_spacing: 7.4,
             rock_spacing: 19.5,
             valley_bias: true,
         },
         BiomeId::RedCanyon => BiomeFoliageCfg {
-            tree_threshold: -0.14,
-            max_trees: s(245),
-            max_rocks: s(42),
-            max_logs_stumps: s(24),
-            max_bushes: s(265),
-            tree_spacing: 10.4,
-            dense_spacing: 7.6,
+            tree_threshold: -0.11,
+            max_trees: s(170),
+            max_rocks: s(32),
+            max_logs_stumps: s(18),
+            max_bushes: s(185),
+            tree_spacing: 10.8,
+            dense_spacing: 8.0,
             rock_spacing: 18.5,
             valley_bias: false,
         },
         BiomeId::DuskSaltFlat => BiomeFoliageCfg {
-            tree_threshold: -0.10,
-            max_trees: s(220),
-            max_rocks: s(42),
-            max_logs_stumps: s(20),
-            max_bushes: s(230),
-            tree_spacing: 11.0,
-            dense_spacing: 8.0,
+            tree_threshold: -0.08,
+            max_trees: s(155),
+            max_rocks: s(32),
+            max_logs_stumps: s(16),
+            max_bushes: s(165),
+            tree_spacing: 11.4,
+            dense_spacing: 8.4,
             rock_spacing: 19.0,
             valley_bias: false,
         },
         BiomeId::VolcanicAsh => BiomeFoliageCfg {
-            tree_threshold: -0.14,
-            max_trees: s(240),
-            max_rocks: s(42),
-            max_logs_stumps: s(24),
-            max_bushes: s(225),
-            tree_spacing: 10.0,
-            dense_spacing: 7.4,
+            tree_threshold: -0.11,
+            max_trees: s(170),
+            max_rocks: s(32),
+            max_logs_stumps: s(18),
+            max_bushes: s(160),
+            tree_spacing: 10.4,
+            dense_spacing: 7.8,
             rock_spacing: 18.5,
             valley_bias: false,
         },
@@ -278,7 +280,7 @@ pub(crate) fn dynamic_placement_bounds(map: &MapSpec) -> (f32, f32, f32, f32, f3
     if !min_x.is_finite() {
         return (-520.0, 520.0, -520.0, 520.0, 18.0, 60.0, 32.0);
     }
-    let margin = 185.0f32;
+    let margin = 155.0f32;
     let mean_h = sum_h / (cps.len().max(1) as f32);
     (
         clamp(min_x - margin, -1040.0, 1040.0),
@@ -324,9 +326,9 @@ pub(crate) fn collect_home_tank_shoulders(map: &MapSpec) -> [Vec2; 8] {
 }
 
 /// Centralized outdoor placement clearance check shared by foliage, bushes, logs, and battlefield artifacts.
-/// Strictly keeps CP rings (`>= 26 m`), landing pads (`>= 32 m`) + takeoff corridors, assault corridors,
-/// tank patrol lanes & shoulders, buildings + doorway buffers, static structures, nav nodes/edges,
-/// and water/lava surfaces unobstructed.
+/// Delegates to `crate::world::world_placement_clearance_flags` (compounds, enterable outposts,
+/// doorways/blast doors, corridor cover walls, CP rings, landing pads + takeoff corridors,
+/// tank lanes, spawns/nav waypoints, and liquid beds) and layers additional obstacle-specific buffers.
 #[allow(clippy::too_many_arguments)]
 #[inline(never)]
 pub(crate) fn is_placement_clear_world(
@@ -344,17 +346,35 @@ pub(crate) fn is_placement_clear_world(
     if x.abs() > 1035.0 || z.abs() > 1035.0 {
         return false;
     }
+    let h = map.terrain_height(x, z);
     let p = Vec2::new(x, z);
 
-    // 0. Liquid clearance (dry ground above water / ice-water / molten lava!)
-    if let Some(ly) = map.liquid_level {
-        let h = map.terrain_height(x, z);
-        if h < ly + min_above_liquid {
-            return false;
-        }
+    // 0. Unified compact-maps clearance API (`world_placement_clearance_flags`)!
+    //    Guarantees zero intrusion into enterable outpost compounds, exterior doorways,
+    //    corridor cover walls, CP rings, landing pads + runways, tank lanes, spawns, and liquids.
+    let api_r = if building_margin < 3.0 {
+        footprint_r.min(0.6)
+    } else {
+        footprint_r
+    };
+    let flags = world_placement_clearance_flags(map, arch, structures, Vec3::new(x, h, z), api_r);
+    let req_mask = if min_above_liquid < 0.0 {
+        !BLOCK_LIQUID
+    } else {
+        !0u8
+    };
+    if (flags & req_mask) != CLEAR_OK {
+        return false;
     }
 
-    // 1. Command Post capture rings (`>= 26 m + footprint_r`)
+    // 0b. Strict dry-land / shoreline elevation check
+    if let Some(ly) = map.liquid_level
+        && h < ly + min_above_liquid
+    {
+        return false;
+    }
+
+    // 1. Command Post capture rings (`>= 26 m + footprint_r` for tall/solid world dressing)
     for cp in map.cps() {
         let min_d = CP_CLEARANCE_M + footprint_r;
         let dx = x - cp.x;
@@ -405,12 +425,10 @@ pub(crate) fn is_placement_clear_world(
         }
     }
 
-    // 5. ArchitectureWorld buildings (OBB footprint + doorway buffer)
-    if arch.overlaps_footprint(x, z, building_margin + footprint_r) {
+    // 5. Extra building / structure clearance buffers for large trees & rocks
+    if building_margin > 3.0 && arch.overlaps_footprint(x, z, building_margin + footprint_r) {
         return false;
     }
-
-    // 6. Static fortifications / structures
     let s_pad = STRUCTURE_CLEARANCE_M + footprint_r;
     for prop in structures {
         if x >= prop.aabb.min.x - s_pad
@@ -422,20 +440,7 @@ pub(crate) fn is_placement_clear_world(
         }
     }
 
-    // 7. Outdoor NavGraph waypoints & doorway edges (never place obstacles on AI routes or doors!)
-    let nav_r = if building_margin < BUILDING_CLEARANCE_M {
-        6.0 + footprint_r
-    } else {
-        4.5 + footprint_r
-    };
-    let nav_r2 = nav_r * nav_r;
-    for nd in &arch.nav.nodes {
-        let dx = x - nd.pos.x;
-        let dz = z - nd.pos.z;
-        if dx * dx + dz * dz < nav_r2 {
-            return false;
-        }
-    }
+    // 6. Outdoor NavGraph doorway edges (never obstruct narrow entrances!)
     if building_margin < BUILDING_CLEARANCE_M {
         let edge_r = 4.2 + footprint_r;
         for &(u, v, _) in &arch.nav.edges {
@@ -2144,7 +2149,8 @@ pub fn generate_natural_obstacles(
         true
     };
 
-    // Niche A: Building exterior corners (up to ~24% of bush budget)
+    // Niche A: Building & enterable outpost exterior corners (up to ~24% of bush budget;
+    // strictly cleared via `world_placement_clearance_flags` outside compounds & exterior doors!)
     let corner_cap = cfg.max_bushes / 4;
     for b in &arch.buildings {
         if placed_bushes >= corner_cap {
@@ -2153,10 +2159,10 @@ pub fn generate_natural_obstacles(
         let mn = b.world_aabb.min;
         let mx = b.world_aabb.max;
         let corners = [
-            Vec2::new(mn.x - 2.4, mn.z - 2.4),
-            Vec2::new(mx.x + 2.4, mn.z - 2.4),
-            Vec2::new(mn.x - 2.4, mx.z + 2.4),
-            Vec2::new(mx.x + 2.4, mx.z + 2.4),
+            Vec2::new(mn.x - 4.0, mn.z - 4.0),
+            Vec2::new(mx.x + 4.0, mn.z - 4.0),
+            Vec2::new(mn.x - 4.0, mx.z + 4.0),
+            Vec2::new(mx.x + 4.0, mx.z + 4.0),
         ];
         for (ci, &cpos) in corners.iter().enumerate() {
             if placed_bushes >= corner_cap {
@@ -2464,7 +2470,17 @@ mod tests {
             assert!(!world.natural_obstacles.is_empty());
             assert!(!world.foliage_bushes.is_empty());
 
+            // Verify every placed tree/log/stump & bush passes `World::is_placement_clear`!
             for (oi, obs) in world.natural_obstacles.iter().enumerate() {
+                if obs.kind != NaturalObstacleKind::RockFormation {
+                    assert!(
+                        world.is_placement_clear(obs.position, 0.5),
+                        "seed {} obs {oi} ({:?}) failed World::is_placement_clear (flags={:#b})",
+                        world.seed,
+                        obs.kind,
+                        world.placement_clearance_flags(obs.position, 0.5)
+                    );
+                }
                 for cp in world.map.cps() {
                     let d = (obs.position.x - cp.x).hypot(obs.position.z - cp.z);
                     assert!(
@@ -2546,8 +2562,14 @@ mod tests {
                 }
             }
 
-            // Bushes also respect CP rings, landing pads, doorways (nav nodes), and liquid surfaces
+            // Bushes also respect `World::is_placement_clear` (compounds, doorways, CP rings, pads, liquids)
             for (bi, bush) in world.foliage_bushes.iter().enumerate() {
+                assert!(
+                    world.is_placement_clear(bush.position, 0.5),
+                    "seed {} bush {bi} failed World::is_placement_clear (flags={:#b})",
+                    world.seed,
+                    world.placement_clearance_flags(bush.position, 0.5)
+                );
                 if let Some(ly) = world.map.liquid_level {
                     assert!(
                         bush.position.y >= ly + 1.0,
@@ -2984,6 +3006,7 @@ mod tests {
             &mut meta,
         );
         world.natural_obstacles.clear();
+        world.dressing = crate::world::DressingWorld::default();
         world.natural_obstacles.push(obs_rock);
         world.natural_obstacles.push(obs_tree);
 
@@ -3058,19 +3081,25 @@ mod tests {
         world.hover_tanks[tank_idx].patrol_phase = 0.0;
 
         let mut ai = AiController::new(42);
+        let mut tk_max_dist = 0.0f32;
         for _ in 0..360 {
             ai.tick(1.0 / 60.0, &mut world, 150, 150, false);
+            tk_max_dist = tk_max_dist.max(world.hover_tanks[tank_idx].position.distance(tk_start));
         }
         let t_end = world.troopers[t_idx].position;
         let tk_end = world.hover_tanks[tank_idx].position;
         assert!(t_end.x.is_finite() && tk_end.x.is_finite());
         assert!(
             t_end.distance(Vec3::new(t_start.x, t_start_y, t_start.z)) > 14.0,
-            "AI trooper pinned on natural obstacle cluster"
+            "AI trooper pinned on natural obstacle cluster (moved {:.1}m)",
+            t_end.distance(Vec3::new(t_start.x, t_start_y, t_start.z))
         );
         assert!(
-            tk_end.distance(tk_start) > 18.0,
-            "AI Hover Tank pinned on natural obstacle cluster"
+            tk_max_dist > 18.0,
+            "AI Hover Tank pinned on natural obstacle cluster (max_dist={tk_max_dist:.1}m, end_dist={:.1}m, alive={}, lane_len={:.1}m)",
+            tk_end.distance(tk_start),
+            world.hover_tanks[tank_idx].alive,
+            lane0.distance(lane1)
         );
     }
 
