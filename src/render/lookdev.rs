@@ -1,0 +1,166 @@
+//! Opt-in look-development capture harness (PRD 044).
+//!
+//! Renders deterministic eye-height, close ground, low-flight (~60 m) and indoor views for the
+//! main biomes so texture / ground-cover changes can be compared before vs after:
+//!
+//! ```text
+//! LOOKDEV_DIR=/abs/out cargo test --release lookdev_capture -- --ignored --nocapture
+//! ```
+//!
+//! Optional `LOOKDEV_W` / `LOOKDEV_H` override the default `1920x1080` resolution.
+
+use std::path::PathBuf;
+
+use crate::math::{Vec2, Vec3};
+use crate::render::Renderer;
+use crate::sim::{CameraOverride, Simulation};
+use crate::terrain_math::{BiomeId, BuildingDensity, MapOverrides, MapSize, WeatherKind};
+use crate::types::{GamePhase, InputState, TelemetrySnapshot};
+
+fn env_u32(key: &str, default: u32) -> u32 {
+    std::env::var(key)
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(default)
+}
+
+fn cam(eye: Vec3, target: Vec3, fov_deg: f32) -> CameraOverride {
+    CameraOverride {
+        eye,
+        target,
+        up: Vec3::Y,
+        fov_deg,
+        reentry_intensity: 0.0,
+        speed_factor: 0.0,
+        damage_flash: 0.0,
+    }
+}
+
+/// Picks a deterministic open, walkable, gently sloped outdoor spot `50..140 m` from the
+/// central Command Post that is clear of buildings, corridors and liquids.
+fn pick_open_ground(sim: &Simulation) -> (Vec3, Vec2) {
+    let w = &sim.world;
+    let center = w.command_posts[w.map.center_cp_idx()].position;
+    let mut best = (
+        Vec3::new(center.x + 60.0, center.y, center.z),
+        Vec2::X,
+        f32::MIN,
+    );
+    for ri in 0..6 {
+        let r = 50.0 + ri as f32 * 18.0;
+        for k in 0..24 {
+            let a = k as f32 * (core::f32::consts::TAU / 24.0) + w.map.axis_yaw;
+            let (sa, ca) = a.sin_cos();
+            let x = center.x + ca * r;
+            let z = center.z + sa * r;
+            let (y, n) = w.terrain.sample(&w.map, x, z);
+            if n.y < 0.93 || w.arch.overlaps_footprint(x, z, 10.0) {
+                continue;
+            }
+            if w.map.liquid_level.is_some_and(|l| y < l + 1.5) {
+                continue;
+            }
+            let corr = w.map.min_corridor_dist(x, z);
+            // Look tangentially so the view sweeps across open terrain toward the CP flank.
+            let dir = Vec2::new(-sa, ca)
+                .lerp(Vec2::new(-ca, -sa), 0.35)
+                .normalize_or_zero();
+            let ahead = w.terrain.height(&w.map, x + dir.x * 30.0, z + dir.y * 30.0);
+            let score = n.y * 40.0 + corr.min(40.0) * 0.5 - (ahead - y).abs() * 0.8 - r * 0.05;
+            if score > best.2 {
+                best = (Vec3::new(x, y, z), dir, score);
+            }
+        }
+    }
+    (best.0, best.1)
+}
+
+fn render_outdoor_biome(out: &std::path::Path, w: u32, h: u32, key: &str, biome: BiomeId) {
+    let overrides = MapOverrides {
+        biome: Some(biome),
+        building_density: Some(BuildingDensity::Mixed),
+        map_size: Some(MapSize::Medium),
+        weather: Some(WeatherKind::Clear),
+        ..MapOverrides::default()
+    };
+    let mut sim = Simulation::new_with_overrides(42, overrides);
+    let mut renderer = Renderer::new(w, h, true).expect("renderer");
+    renderer.upload_meshes(&crate::procgen::build_all_meshes(&sim.world.map));
+    sim.game_phase = GamePhase::Playing;
+    let idle = InputState::default();
+    for _ in 0..30 {
+        sim.step(1.0 / 60.0, &idle);
+    }
+    let aspect = w as f32 / h as f32;
+    let tel = TelemetrySnapshot::default();
+    let (g, dir) = pick_open_ground(&sim);
+    let d3 = Vec3::new(dir.x, 0.0, dir.y);
+    let right = Vec3::new(-dir.y, 0.0, dir.x);
+    let th = |p: Vec3| sim.world.terrain.height(&sim.world.map, p.x, p.z);
+
+    let eye = g + Vec3::Y * 1.7;
+    let tgt = g + d3 * 40.0;
+    let shots = [
+        (
+            "eye",
+            cam(eye, Vec3::new(tgt.x, th(tgt) + 1.0, tgt.z), 70.0),
+        ),
+        ("down", cam(eye, g + d3 * 1.9 + right * 0.3, 70.0)),
+        ("flight60", {
+            let e = g - d3 * 90.0;
+            let e = Vec3::new(e.x, th(e) + 60.0, e.z);
+            let t = g + d3 * 40.0;
+            cam(e, Vec3::new(t.x, th(t), t.z), 68.0)
+        }),
+    ];
+    for (name, c) in shots {
+        let snap = sim.build_snapshot_with_override(&tel, aspect, Some(&c));
+        let p = out.join(format!("{key}_{name}.png"));
+        renderer.render_to_png(&snap, &p).expect("png");
+        eprintln!("[lookdev] {}", p.display());
+    }
+}
+
+fn render_indoor(out: &std::path::Path, w: u32, h: u32) {
+    let overrides = MapOverrides {
+        building_density: Some(BuildingDensity::Indoor),
+        map_size: Some(MapSize::Medium),
+        ..MapOverrides::default()
+    };
+    let mut sim = Simulation::new_with_overrides(42, overrides);
+    let mut renderer = Renderer::new(w, h, true).expect("renderer");
+    renderer.upload_meshes(&crate::procgen::build_all_meshes(&sim.world.map));
+    let shots = sim.build_capture_tour(w as f32 / h as f32);
+    if let Some(shot) = shots.get(1) {
+        let p = out.join("indoor.png");
+        renderer.render_to_png(&shot.snapshot, &p).expect("png");
+        eprintln!("[lookdev] {}", p.display());
+    }
+}
+
+#[test]
+#[ignore = "opt-in look-dev capture; set LOOKDEV_DIR"]
+fn lookdev_capture() {
+    let Some(dir) = std::env::var_os("LOOKDEV_DIR").map(PathBuf::from) else {
+        eprintln!("LOOKDEV_DIR not set; skipping");
+        return;
+    };
+    std::fs::create_dir_all(&dir).expect("mkdir");
+    let w = env_u32("LOOKDEV_W", 1920);
+    let h = env_u32("LOOKDEV_H", 1080);
+    let only = std::env::var("LOOKDEV_ONLY").unwrap_or_default();
+    for (key, biome) in [
+        ("highland", BiomeId::VerdantHigh),
+        ("canyon", BiomeId::RedCanyon),
+        ("cryo", BiomeId::CryoTundra),
+        ("volcanic", BiomeId::VolcanicAsh),
+        ("dusk", BiomeId::DuskSaltFlat),
+    ] {
+        if only.is_empty() || only.split(',').any(|o| o == key) {
+            render_outdoor_biome(&dir, w, h, key, biome);
+        }
+    }
+    if only.is_empty() || only.contains("indoor") {
+        render_indoor(&dir, w, h);
+    }
+}

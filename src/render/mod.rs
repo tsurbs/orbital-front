@@ -1,5 +1,7 @@
 pub mod font;
 pub mod hud;
+#[cfg(all(test, target_os = "macos"))]
+mod lookdev;
 #[cfg(target_os = "macos")]
 mod metal;
 pub mod png;
