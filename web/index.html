@@ -1,0 +1,196 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
+  <meta name="color-scheme" content="dark">
+  <title>ORBITAL FRONT</title>
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='6' fill='%23040a16'/%3E%3Ccircle cx='16' cy='16' r='10' fill='none' stroke='%233dd6ff' stroke-width='2.5'/%3E%3Ccircle cx='16' cy='16' r='3' fill='%235ef0ff'/%3E%3C/svg%3E">
+  <style>
+    *, *::before, *::after {
+      box-sizing: border-box;
+      margin: 0;
+      padding: 0;
+    }
+
+    html, body {
+      width: 100%;
+      height: 100%;
+      overflow: hidden;
+      background: #030710;
+      color: #e6f4ff;
+      font-family: ui-monospace, "SFMono-Regular", Menlo, Monaco, Consolas, "Liberation Mono", monospace;
+      user-select: none;
+      -webkit-user-select: none;
+      touch-action: none;
+    }
+
+    #game-canvas {
+      display: block;
+      width: 100vw;
+      height: 100vh;
+      touch-action: none;
+      user-select: none;
+      outline: none;
+      background: #030710;
+    }
+
+    #splash {
+      position: fixed;
+      inset: 0;
+      z-index: 20;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      justify-content: center;
+      gap: 16px;
+      background:
+        radial-gradient(ellipse at 50% 42%, rgba(22, 68, 118, 0.34) 0%, rgba(4, 10, 22, 0.96) 62%, #02050c 100%);
+      transition: opacity 0.28s ease-out, visibility 0.28s ease-out;
+    }
+
+    #splash.hidden {
+      opacity: 0;
+      visibility: hidden;
+      pointer-events: none;
+    }
+
+    .splash-title {
+      font-size: clamp(26px, 4.2vw, 44px);
+      font-weight: 700;
+      letter-spacing: 0.28em;
+      padding-left: 0.28em;
+      color: #eef8ff;
+      text-shadow: 0 0 24px rgba(61, 214, 255, 0.45);
+    }
+
+    .splash-sub {
+      font-size: 11px;
+      letter-spacing: 0.24em;
+      padding-left: 0.24em;
+      color: #7eb6d9;
+      text-transform: uppercase;
+    }
+
+    .progress-track {
+      width: min(360px, 76vw);
+      height: 4px;
+      margin-top: 8px;
+      border-radius: 2px;
+      background: rgba(87, 179, 245, 0.16);
+      border: 1px solid rgba(87, 179, 245, 0.28);
+      overflow: hidden;
+    }
+
+    #load-bar {
+      width: 14%;
+      height: 100%;
+      background: linear-gradient(90deg, #38a3ff, #5ef0ff);
+      box-shadow: 0 0 12px rgba(61, 214, 255, 0.7);
+      transition: width 0.2s ease-out;
+    }
+
+    #load-status {
+      font-size: 12px;
+      letter-spacing: 0.14em;
+      color: #9ed4f5;
+      min-height: 1.2em;
+    }
+
+    #error-banner {
+      position: fixed;
+      inset: 0;
+      z-index: 30;
+      display: none;
+      align-items: center;
+      justify-content: center;
+      padding: 24px;
+      background: rgba(3, 7, 16, 0.94);
+    }
+
+    #error-banner.visible {
+      display: flex;
+    }
+
+    .error-card {
+      max-width: 560px;
+      width: 100%;
+      padding: 24px 28px;
+      border-radius: 6px;
+      background: rgba(10, 18, 32, 0.96);
+      border: 1px solid rgba(255, 82, 82, 0.55);
+      box-shadow: 0 16px 48px rgba(0, 0, 0, 0.65);
+    }
+
+    .error-card h1 {
+      font-size: 15px;
+      letter-spacing: 0.18em;
+      color: #ff6e6e;
+      margin-bottom: 10px;
+    }
+
+    .error-card p {
+      font-size: 13px;
+      line-height: 1.55;
+      color: #d6e8f7;
+      white-space: pre-wrap;
+      word-break: break-word;
+    }
+
+    #audio-btn {
+      position: fixed;
+      bottom: 10px;
+      right: 12px;
+      z-index: 12;
+      padding: 4px 9px;
+      border-radius: 4px;
+      border: 1px solid rgba(87, 179, 245, 0.32);
+      background: rgba(4, 11, 22, 0.62);
+      color: #a8d8f5;
+      font: inherit;
+      font-size: 10px;
+      letter-spacing: 0.12em;
+      cursor: pointer;
+      opacity: 0.55;
+      transition: opacity 0.16s ease, border-color 0.16s ease;
+    }
+
+    #audio-btn:hover {
+      opacity: 0.98;
+      border-color: rgba(94, 240, 255, 0.7);
+    }
+
+    body.in-gameplay #audio-btn {
+      top: 8px;
+      right: 10px;
+      bottom: auto;
+    }
+
+    body.pointer-locked #audio-btn {
+      opacity: 0;
+      pointer-events: none;
+    }
+  </style>
+</head>
+<body>
+  <canvas id="game-canvas" tabindex="0" aria-label="ORBITAL FRONT"></canvas>
+
+  <div id="splash" role="status" aria-live="polite">
+    <div class="splash-title">ORBITAL FRONT</div>
+    <div class="splash-sub">SPACE-TO-GROUND TACTICAL SANDBOX</div>
+    <div class="progress-track"><div id="load-bar"></div></div>
+    <div id="load-status">LOADING ORBITAL FRONT WASM...</div>
+  </div>
+
+  <button id="audio-btn" type="button" tabindex="-1" title="Toggle Audio">SFX: STANDBY</button>
+
+  <div id="error-banner" role="alert">
+    <div class="error-card">
+      <h1>WEBGL2 INITIALIZATION ERROR</h1>
+      <p id="error-message"></p>
+    </div>
+  </div>
+
+  <script type="module" src="./app.js"></script>
+</body>
+</html>
