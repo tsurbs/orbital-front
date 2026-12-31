@@ -18,12 +18,12 @@ use crate::net::{
 use crate::platform::HapticCue;
 use crate::sim::combat::{hit_confirm_pitch, spatialize_cue};
 use crate::terrain_math::{
-    BiomeId, BuildingDensity, MapArchetype, MapOverrides, MapSize, WeatherKind,
+    BiomeId, BuildingDensity, IndoorLayoutKind, MapArchetype, MapOverrides, MapSize, WeatherKind,
 };
 use crate::types::{
     AudioCue, DeathAttribution, Faction, GamePhase, HudState, InfantryClass, KillFeedEntry,
-    LobbyHudState, LobbyRoomRow, MeshId, MpRosterRow, PointLight, RadarBlip, RadarBlipKind,
-    RemoteNametag, RenderInstance, RespawnMapDot, ScorePopup, SoundEvent,
+    LobbyHudState, LobbyRoomRow, MeshId, MpRoomConfig, MpRosterRow, PointLight, RadarBlip,
+    RadarBlipKind, RemoteNametag, RenderInstance, RespawnMapDot, ScorePopup, SoundEvent,
 };
 use crate::world::{
     HoverTank, PilotKind, Projectile, ProjectileKind, ProjectileSource, Trooper, World,
@@ -113,13 +113,17 @@ pub fn wire_map_overrides(
         2 => 7,
         _ => 5,
     };
+    let dens = BuildingDensity::ALL[(density as usize).min(BuildingDensity::ALL.len() - 1)];
     MapOverrides {
         biome: Some(BiomeId::ALL[(biome as usize).min(BiomeId::ALL.len() - 1)]),
         archetype: Some(MapArchetype::ALL[(archetype as usize).min(MapArchetype::ALL.len() - 1)]),
+        indoor_layout: if dens.is_indoor() {
+            Some(IndoorLayoutKind::ALL[(archetype as usize).min(IndoorLayoutKind::ALL.len() - 1)])
+        } else {
+            None
+        },
         weather: Some(WeatherKind::ALL[(weather as usize).min(WeatherKind::ALL.len() - 1)]),
-        building_density: Some(
-            BuildingDensity::ALL[(density as usize).min(BuildingDensity::ALL.len() - 1)],
-        ),
+        building_density: Some(dens),
         map_size: Some(size),
         cp_count: Some(cp_count),
         player_faction: Some(if assigned_faction == FACTION_DOMINION {
@@ -140,6 +144,17 @@ pub struct WelcomeWorldSync {
     pub map_size: u8,
     pub weather: u8,
     pub assigned_faction: u8,
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+pub struct MatchResetSync {
+    pub new_seed: u32,
+    pub biome: u8,
+    pub archetype: u8,
+    pub density: u8,
+    pub map_size: u8,
+    pub weather: u8,
+    pub winner_faction: u8,
 }
 
 #[derive(Debug, Clone, Copy, Default)]
@@ -456,9 +471,14 @@ pub struct MultiplayerSession {
     pub tick_rate_hz: u8,
     pub remotes: Vec<RemotePlayerInterp>,
     pub roster: Vec<MpRosterRow>,
+    pub room_config: MpRoomConfig,
+    pub notice_text: [u8; 48],
+    pub notice_is_error: bool,
+    pub notice_timer: f32,
     pub lobby: LobbyHudState,
     pub pending_welcome: Option<WelcomeWorldSync>,
-    pub pending_match_reset: Option<u32>,
+    pub pending_match_reset: Option<MatchResetSync>,
+    pub pending_side_change: Option<Faction>,
     pub mp_time: f32,
     state_send_accum: f32,
     cp_send_accum: f32,
@@ -508,9 +528,14 @@ impl MultiplayerSession {
             tick_rate_hz: 20,
             remotes: Vec::with_capacity(16),
             roster: Vec::with_capacity(16),
+            room_config: MpRoomConfig::default(),
+            notice_text: [0; 48],
+            notice_is_error: false,
+            notice_timer: 0.0,
             lobby,
             pending_welcome: None,
             pending_match_reset: None,
+            pending_side_change: None,
             mp_time: 0.0,
             state_send_accum: 0.0,
             cp_send_accum: 0.0,
@@ -615,8 +640,13 @@ impl MultiplayerSession {
 
         self.remotes.clear();
         self.roster.clear();
+        self.room_config = MpRoomConfig::default();
+        self.notice_text = [0; 48];
+        self.notice_is_error = false;
+        self.notice_timer = 0.0;
         self.pending_welcome = None;
         self.pending_match_reset = None;
+        self.pending_side_change = None;
         self.pending_host_join = false;
         self.active = true;
         self.joined = false;
@@ -639,10 +669,99 @@ impl MultiplayerSession {
         self.room_code = [0; ROOM_CODE_LEN];
         self.remotes.clear();
         self.roster.clear();
+        self.room_config = MpRoomConfig::default();
+        self.notice_text = [0; 48];
+        self.notice_is_error = false;
+        self.notice_timer = 0.0;
         self.pending_welcome = None;
         self.pending_match_reset = None;
+        self.pending_side_change = None;
         self.pending_host_join = false;
         self.lobby.connecting = false;
+    }
+
+    #[inline(never)]
+    pub fn set_notice(&mut self, text: &str, is_error: bool) {
+        self.notice_text = encode_ascii_fixed(text);
+        self.notice_is_error = is_error;
+        self.notice_timer = 4.5;
+    }
+
+    #[inline(never)]
+    pub fn set_notice_raw(&mut self, raw: [u8; 48], is_error: bool) {
+        self.notice_text = raw;
+        self.notice_is_error = is_error;
+        self.notice_timer = 4.5;
+    }
+
+    #[inline(never)]
+    pub fn send_room_config_req(
+        &mut self,
+        seed: u32,
+        biome: u8,
+        archetype: u8,
+        density: u8,
+        map_size: u8,
+        weather: u8,
+    ) {
+        if !self.is_online_match() {
+            return;
+        }
+        let s = seed.max(1);
+        let b = biome.min(4);
+        let d = density.min(2);
+        let a = if d == 2 {
+            archetype.min(5)
+        } else {
+            archetype.min(4)
+        };
+        let ms = map_size.min(2);
+        let w = weather.min(4);
+        if self.room_config.map_locked {
+            self.set_notice("MAP LOCKED // PLAYERS SPAWNED", true);
+        } else {
+            // Optimistic local preview so rapid clicks cycle smoothly even over WAN RTT
+            self.room_config.seed = s;
+            self.room_config.biome = b;
+            self.room_config.archetype = a;
+            self.room_config.density = d;
+            self.room_config.map_size = ms;
+            self.room_config.weather = w;
+        }
+        let _ = self.net.send(&ClientMsg::RoomConfigReq {
+            seed: s,
+            biome: b,
+            archetype: a,
+            density: d,
+            map_size: ms,
+            weather: w,
+        });
+    }
+
+    #[inline(never)]
+    pub fn request_switch_side(&mut self, target_faction: Faction) {
+        if !self.is_online_match() {
+            return;
+        }
+        let wire = if target_faction == Faction::Dominion {
+            FACTION_DOMINION
+        } else {
+            FACTION_VANGUARD
+        };
+        let _ = self.net.send(&ClientMsg::SwitchSideReq {
+            target_faction: wire,
+        });
+    }
+
+    #[inline(never)]
+    pub fn toggle_intermission_ready(&mut self) {
+        if !self.is_online_match() {
+            return;
+        }
+        self.room_config.local_ready = !self.room_config.local_ready;
+        let _ = self.net.send(&ClientMsg::IntermissionReady {
+            ready: self.room_config.local_ready,
+        });
     }
 
     #[inline(never)]
@@ -750,6 +869,7 @@ impl MultiplayerSession {
             return;
         }
         self.mp_time += dt;
+        self.notice_timer = (self.notice_timer - dt).max(0.0);
         for r in &mut self.remotes {
             r.step_visual_timers(dt, self.mp_time);
         }
@@ -806,6 +926,19 @@ impl MultiplayerSession {
                 self.lobby.is_error = false;
                 self.lobby.status_text = encode_ascii_fixed("JOINED ROOM");
                 self.remotes.clear();
+                self.room_config = MpRoomConfig {
+                    seed,
+                    biome,
+                    archetype,
+                    density,
+                    map_size,
+                    weather,
+                    map_locked: false,
+                    intermission_secs: 0,
+                    ready_count: 0,
+                    total_players: 1,
+                    local_ready: false,
+                };
                 self.pending_welcome = Some(WelcomeWorldSync {
                     seed: seed as u64,
                     biome,
@@ -1236,14 +1369,113 @@ impl MultiplayerSession {
                 AudioCue::push_ui_pitched(hooks.sounds, SoundEvent::CaptureTick, 1.18);
             }
             ServerMsg::Pong { .. } => {}
-            ServerMsg::MatchReset { new_seed, .. } => {
-                push_mp_feed(hooks.kill_feed, &["REMATCH STARTING"], Faction::Neutral);
-                self.pending_match_reset = Some(new_seed);
+            ServerMsg::RoomConfigState {
+                seed,
+                biome,
+                archetype,
+                density,
+                map_size,
+                weather,
+                map_locked,
+                intermission_secs,
+                ready_count,
+                total_players,
+            } => {
+                let keep_ready = self.room_config.local_ready && ready_count > 0;
+                self.room_config = MpRoomConfig {
+                    seed,
+                    biome,
+                    archetype,
+                    density,
+                    map_size,
+                    weather,
+                    map_locked,
+                    intermission_secs,
+                    ready_count,
+                    total_players,
+                    local_ready: keep_ready,
+                };
+            }
+            ServerMsg::SideChanged {
+                player_id,
+                new_faction,
+            } => {
+                let fac = wire_to_faction(new_faction);
+                if player_id == self.local_player_id {
+                    self.assigned_faction = new_faction;
+                    self.pending_side_change = Some(fac);
+                    for row in &mut self.roster {
+                        if row.is_local {
+                            row.faction = new_faction;
+                        }
+                    }
+                    self.set_notice(
+                        if fac == Faction::Dominion {
+                            "SWITCHED SIDE: DOMINION"
+                        } else {
+                            "SWITCHED SIDE: VANGUARD"
+                        },
+                        false,
+                    );
+                    let name = decode_ascii_str(&self.callsign);
+                    push_mp_feed(hooks.kill_feed, &[&name, " -> ", fac.name()], fac);
+                    AudioCue::push_ui_pitched(hooks.sounds, SoundEvent::CaptureTick, 1.18);
+                    HapticCue::merge_pending(hooks.pending_haptic, HapticCue::UiSelect);
+                } else {
+                    let mut remote_name = [0u8; CALLSIGN_LEN];
+                    if let Some(r) = self.remotes.iter_mut().find(|r| r.player_id == player_id) {
+                        r.faction = fac;
+                        remote_name = r.callsign;
+                    }
+                    if remote_name[0] != 0 {
+                        for row in &mut self.roster {
+                            if !row.is_local && row.callsign == remote_name {
+                                row.faction = new_faction;
+                            }
+                        }
+                        let name = decode_ascii_str(&remote_name);
+                        push_mp_feed(hooks.kill_feed, &[&name, " -> ", fac.name()], fac);
+                    }
+                }
+            }
+            ServerMsg::MatchReset {
+                new_seed,
+                biome,
+                archetype,
+                density,
+                map_size,
+                weather,
+                winner_faction,
+            } => {
+                self.room_config = MpRoomConfig {
+                    seed: new_seed,
+                    biome,
+                    archetype,
+                    density,
+                    map_size,
+                    weather,
+                    map_locked: true,
+                    intermission_secs: 0,
+                    ready_count: 0,
+                    total_players: self.human_player_count(),
+                    local_ready: false,
+                };
+                push_mp_feed(hooks.kill_feed, &["NEXT ROUND STARTING"], Faction::Neutral);
+                self.pending_match_reset = Some(MatchResetSync {
+                    new_seed,
+                    biome,
+                    archetype,
+                    density,
+                    map_size,
+                    weather,
+                    winner_faction,
+                });
             }
             ServerMsg::Error { message, .. } => {
                 self.lobby.is_error = true;
                 self.lobby.connecting = false;
                 self.lobby.status_text = message;
+                self.set_notice_raw(message, true);
                 if !self.joined {
                     self.active = false;
                     self.net.disconnect();
@@ -1687,6 +1919,10 @@ impl MultiplayerSession {
         hud.mp_room_code = self.room_code;
         hud.mp_player_count = self.human_player_count();
         hud.mp_ping_ms = self.ping_ms();
+        hud.mp_room_config = self.room_config;
+        hud.mp_notice_text = self.notice_text;
+        hud.mp_notice_is_error = self.notice_is_error;
+        hud.mp_notice_active = self.notice_timer > 0.0 && self.notice_text[0] != 0;
         hud.mp_nametags.clear();
         hud.mp_roster.clear();
 
@@ -2657,5 +2893,404 @@ mod tests {
         assert_eq!(sim.death_info.killer_faction, Faction::Dominion);
         assert!(sim.death_info.is_human_player);
         assert!(sim.death_info.headshot);
+    }
+
+    #[test]
+    fn online_intermission_map_config_ready_and_mid_match_side_switch_flow() {
+        use crate::sim::Simulation;
+        use crate::types::{InputState, Key, TelemetrySnapshot};
+
+        let mut sim = Simulation::new(42);
+        sim.mp.active = true;
+        sim.mp.joined = true;
+        sim.mp.local_player_id = 1;
+        sim.mp.assigned_faction = FACTION_VANGUARD;
+        sim.mp.room_code = encode_ascii_fixed("XK42");
+        sim.mp.roster = vec![
+            MpRosterRow {
+                callsign: encode_ascii_fixed("LOCAL_ACE"),
+                faction: FACTION_VANGUARD,
+                kills: 6,
+                deaths: 2,
+                ping_ms: 44,
+                is_local: true,
+            },
+            MpRosterRow {
+                callsign: encode_ascii_fixed("IRON_VEX"),
+                faction: FACTION_DOMINION,
+                kills: 5,
+                deaths: 3,
+                ping_ms: 72,
+                is_local: false,
+            },
+        ];
+
+        // 1. Enter Online Victory Intermission with synced RoomConfigState
+        sim.game_phase = GamePhase::Victory;
+        {
+            let mut sounds = Vec::new();
+            let mut haptic = None;
+            let mut hooks = MpSimHooks {
+                world: &mut sim.world,
+                game_phase: &mut sim.game_phase,
+                vanguard_tickets: &mut sim.vanguard_tickets,
+                dominion_tickets: &mut sim.dominion_tickets,
+                player_kills: &mut sim.player_kills,
+                player_score: &mut sim.player_score,
+                hit_marker: &mut sim.hit_marker,
+                kill_marker: &mut sim.kill_marker,
+                damage_flash: &mut sim.damage_flash,
+                kill_feed: &mut sim.kill_feed,
+                damage_sources: &mut sim.damage_sources,
+                score_popups: &mut sim.score_popups,
+                listener_pos: Vec3::ZERO,
+                listener_right: Vec3::X,
+                sounds: &mut sounds,
+                pending_haptic: &mut haptic,
+                death_info: &mut sim.death_info,
+            };
+            sim.mp.handle_server_msg(
+                ServerMsg::RoomConfigState {
+                    seed: 43,
+                    biome: 0,
+                    archetype: 0,
+                    density: 1,
+                    map_size: 1,
+                    weather: 0,
+                    map_locked: false,
+                    intermission_secs: 14,
+                    ready_count: 0,
+                    total_players: 2,
+                },
+                &mut hooks,
+            );
+        }
+        assert!(!sim.mp.room_config.map_locked);
+        assert_eq!(sim.mp.room_config.intermission_secs, 14);
+
+        // Cycle Biome [B], Mode [D], Size [S], Terrain [M], Weather [W], Seed [N], Ready [Enter]
+        for k in [Key::B, Key::D, Key::S, Key::M, Key::W, Key::N, Key::Enter] {
+            let mut inp = InputState::default();
+            inp.set_key(k, true);
+            sim.step(1.0 / 60.0, &inp);
+        }
+        assert_eq!(sim.mp.room_config.biome, 1);
+        assert_eq!(sim.mp.room_config.density, 2); // Mixed -> Indoor
+        assert_eq!(sim.mp.room_config.map_size, 2); // Medium -> Large
+        assert_eq!(sim.mp.room_config.archetype, 1);
+        assert_eq!(sim.mp.room_config.weather, 1);
+        assert_ne!(sim.mp.room_config.seed, 43);
+        assert!(sim.mp.room_config.local_ready);
+
+        // Switch side during Intermission -> updates faction & stays in Intermission
+        {
+            let mut sounds = Vec::new();
+            let mut haptic = None;
+            let mut hooks = MpSimHooks {
+                world: &mut sim.world,
+                game_phase: &mut sim.game_phase,
+                vanguard_tickets: &mut sim.vanguard_tickets,
+                dominion_tickets: &mut sim.dominion_tickets,
+                player_kills: &mut sim.player_kills,
+                player_score: &mut sim.player_score,
+                hit_marker: &mut sim.hit_marker,
+                kill_marker: &mut sim.kill_marker,
+                damage_flash: &mut sim.damage_flash,
+                kill_feed: &mut sim.kill_feed,
+                damage_sources: &mut sim.damage_sources,
+                score_popups: &mut sim.score_popups,
+                listener_pos: Vec3::ZERO,
+                listener_right: Vec3::X,
+                sounds: &mut sounds,
+                pending_haptic: &mut haptic,
+                death_info: &mut sim.death_info,
+            };
+            sim.mp.handle_server_msg(
+                ServerMsg::SideChanged {
+                    player_id: 1,
+                    new_faction: FACTION_DOMINION,
+                },
+                &mut hooks,
+            );
+        }
+        sim.step(1.0 / 60.0, &InputState::default());
+        assert_eq!(sim.game_phase, GamePhase::Victory);
+        assert_eq!(sim.world.player().faction, Faction::Dominion);
+
+        // 2. MatchReset rebuilds world with the EXACT agreed-upon map & player's chosen side!
+        let rev_before = sim.map_generation_rev;
+        {
+            let mut sounds = Vec::new();
+            let mut haptic = None;
+            let mut hooks = MpSimHooks {
+                world: &mut sim.world,
+                game_phase: &mut sim.game_phase,
+                vanguard_tickets: &mut sim.vanguard_tickets,
+                dominion_tickets: &mut sim.dominion_tickets,
+                player_kills: &mut sim.player_kills,
+                player_score: &mut sim.player_score,
+                hit_marker: &mut sim.hit_marker,
+                kill_marker: &mut sim.kill_marker,
+                damage_flash: &mut sim.damage_flash,
+                kill_feed: &mut sim.kill_feed,
+                damage_sources: &mut sim.damage_sources,
+                score_popups: &mut sim.score_popups,
+                listener_pos: Vec3::ZERO,
+                listener_right: Vec3::X,
+                sounds: &mut sounds,
+                pending_haptic: &mut haptic,
+                death_info: &mut sim.death_info,
+            };
+            sim.mp.handle_server_msg(
+                ServerMsg::MatchReset {
+                    new_seed: 901,
+                    biome: 3,     // VerdantHigh
+                    archetype: 4, // MountainPass
+                    density: 1,   // Mixed
+                    map_size: 2,  // Large (7 CPs)
+                    weather: 1,   // Rainstorm
+                    winner_faction: FACTION_VANGUARD,
+                },
+                &mut hooks,
+            );
+        }
+        sim.step(1.0 / 60.0, &InputState::default());
+        assert_eq!(sim.game_phase, GamePhase::Playing);
+        assert!(sim.map_generation_rev > rev_before);
+        assert_eq!(sim.world.seed, 901);
+        assert_eq!(sim.world.map.biome, BiomeId::VerdantHigh);
+        assert_eq!(sim.world.map.archetype, MapArchetype::MountainPass);
+        assert_eq!(sim.world.map.map_size, MapSize::Large);
+        assert_eq!(sim.world.player().faction, Faction::Dominion);
+        assert!(sim.mp.room_config.map_locked);
+
+        // 3. Mid-match side switch from Online Pause while unlocked Infiltrator -> remaps to Aegis & enters Respawn!
+        sim.unlocked_infiltrator = true;
+        sim.selected_class = InfantryClass::Infiltrator;
+        sim.game_phase = GamePhase::Paused;
+        {
+            let mut sounds = Vec::new();
+            let mut haptic = None;
+            let mut hooks = MpSimHooks {
+                world: &mut sim.world,
+                game_phase: &mut sim.game_phase,
+                vanguard_tickets: &mut sim.vanguard_tickets,
+                dominion_tickets: &mut sim.dominion_tickets,
+                player_kills: &mut sim.player_kills,
+                player_score: &mut sim.player_score,
+                hit_marker: &mut sim.hit_marker,
+                kill_marker: &mut sim.kill_marker,
+                damage_flash: &mut sim.damage_flash,
+                kill_feed: &mut sim.kill_feed,
+                damage_sources: &mut sim.damage_sources,
+                score_popups: &mut sim.score_popups,
+                listener_pos: Vec3::ZERO,
+                listener_right: Vec3::X,
+                sounds: &mut sounds,
+                pending_haptic: &mut haptic,
+                death_info: &mut sim.death_info,
+            };
+            sim.mp.handle_server_msg(
+                ServerMsg::SideChanged {
+                    player_id: 1,
+                    new_faction: FACTION_VANGUARD,
+                },
+                &mut hooks,
+            );
+        }
+        sim.step(1.0 / 60.0, &InputState::default());
+        assert_eq!(sim.game_phase, GamePhase::Respawn);
+        assert_eq!(sim.world.player().faction, Faction::Vanguard);
+        assert_eq!(sim.selected_class, InfantryClass::Aegis);
+        assert!(!sim.world.player().alive);
+        assert_eq!(sim.world.player().respawn_timer, 0.0);
+        assert!(!sim.death_info.active);
+        assert_eq!(
+            sim.world.command_posts[sim.selected_spawn_cp].owner,
+            Faction::Vanguard
+        );
+
+        // 4. Online Respawn preserves death timer when switching sides while already dead
+        sim.world.player_mut().respawn_timer = 2.4;
+        {
+            let mut sounds = Vec::new();
+            let mut haptic = None;
+            let mut hooks = MpSimHooks {
+                world: &mut sim.world,
+                game_phase: &mut sim.game_phase,
+                vanguard_tickets: &mut sim.vanguard_tickets,
+                dominion_tickets: &mut sim.dominion_tickets,
+                player_kills: &mut sim.player_kills,
+                player_score: &mut sim.player_score,
+                hit_marker: &mut sim.hit_marker,
+                kill_marker: &mut sim.kill_marker,
+                damage_flash: &mut sim.damage_flash,
+                kill_feed: &mut sim.kill_feed,
+                damage_sources: &mut sim.damage_sources,
+                score_popups: &mut sim.score_popups,
+                listener_pos: Vec3::ZERO,
+                listener_right: Vec3::X,
+                sounds: &mut sounds,
+                pending_haptic: &mut haptic,
+                death_info: &mut sim.death_info,
+            };
+            sim.mp.handle_server_msg(
+                ServerMsg::SideChanged {
+                    player_id: 1,
+                    new_faction: FACTION_DOMINION,
+                },
+                &mut hooks,
+            );
+        }
+        sim.step(1.0 / 60.0, &InputState::default());
+        assert_eq!(sim.game_phase, GamePhase::Respawn);
+        assert_eq!(sim.world.player().faction, Faction::Dominion);
+        assert_eq!(sim.selected_class, InfantryClass::Infiltrator);
+        assert!(sim.world.player().respawn_timer > 2.0);
+        assert_eq!(
+            sim.world.command_posts[sim.selected_spawn_cp].owner,
+            Faction::Dominion
+        );
+
+        let snap = sim.build_snapshot(&TelemetrySnapshot::default(), 16.0 / 9.0);
+        assert!(snap.hud.mp_online);
+        assert!(snap.hud.mp_room_config.map_locked);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    #[ignore = "renders 3x 1920x1080 Metal visual QA captures for PRD 053"]
+    fn render_prd053_visual_qa_captures() {
+        use std::path::PathBuf;
+
+        use crate::procgen;
+        use crate::render::Renderer;
+        use crate::sim::Simulation;
+        use crate::types::{DeathAttribution, MpRoomConfig, MpRosterRow, TelemetrySnapshot};
+
+        let out_dir = std::env::var("PRD053_QA_DIR")
+            .map(PathBuf::from)
+            .unwrap_or_else(|_| std::env::temp_dir().join("prd053_qa"));
+        std::fs::create_dir_all(&out_dir).expect("create QA dir");
+
+        let mut sim = Simulation::new_with_overrides(
+            42,
+            MapOverrides {
+                biome: Some(BiomeId::VerdantHigh),
+                archetype: Some(MapArchetype::MountainPass),
+                building_density: Some(BuildingDensity::Mixed),
+                map_size: Some(MapSize::Medium),
+                weather: Some(WeatherKind::Clear),
+                ..MapOverrides::default()
+            },
+        );
+        let meshes = procgen::build_all_meshes(&sim.world.map);
+        let mut renderer = Renderer::new(1920, 1080, true).expect("headless Metal renderer");
+        renderer.upload_meshes(&meshes);
+        let tel = TelemetrySnapshot {
+            fps: 240.0,
+            frame_ms: 4.1,
+            ..TelemetrySnapshot::default()
+        };
+        let aspect = 1920.0 / 1080.0;
+
+        sim.mp.active = true;
+        sim.mp.joined = true;
+        sim.mp.local_player_id = 1;
+        sim.mp.assigned_faction = FACTION_VANGUARD;
+        sim.mp.room_code = encode_ascii_fixed("XK42");
+        sim.mp.lobby.server_rtt_ms = 52;
+        sim.mp.roster = vec![
+            MpRosterRow {
+                callsign: encode_ascii_fixed("ORBITAL_ACE"),
+                faction: FACTION_VANGUARD,
+                kills: 14,
+                deaths: 3,
+                ping_ms: 52,
+                is_local: true,
+            },
+            MpRosterRow {
+                callsign: encode_ascii_fixed("WINGMAN_07"),
+                faction: FACTION_VANGUARD,
+                kills: 9,
+                deaths: 4,
+                ping_ms: 64,
+                is_local: false,
+            },
+            MpRosterRow {
+                callsign: encode_ascii_fixed("IRON_VEX"),
+                faction: FACTION_DOMINION,
+                kills: 11,
+                deaths: 5,
+                ping_ms: 78,
+                is_local: false,
+            },
+            MpRosterRow {
+                callsign: encode_ascii_fixed("RED_BARON"),
+                faction: FACTION_DOMINION,
+                kills: 8,
+                deaths: 6,
+                ping_ms: 86,
+                is_local: false,
+            },
+        ];
+
+        // 1. Online Between-Rounds Intermission Menu (Victory, MAP CONFIG: OPEN)
+        sim.game_phase = GamePhase::Victory;
+        sim.vanguard_tickets = 142;
+        sim.dominion_tickets = 0;
+        sim.player_kills = 14;
+        sim.player_captures = 4;
+        sim.player_subsystems_destroyed = 1;
+        sim.hovered_menu_btn = Some(crate::types::menu_layout::IntermissionButton::Ready as u8);
+        sim.mp.room_config = MpRoomConfig {
+            seed: 43,
+            biome: 3,     // Verdant Highlands
+            archetype: 4, // Mountain Pass
+            density: 1,   // Mixed
+            map_size: 1,  // Medium
+            weather: 0,   // Clear Skies
+            map_locked: false,
+            intermission_secs: 12,
+            ready_count: 1,
+            total_players: 4,
+            local_ready: false,
+        };
+        let s1 = sim.build_snapshot(&tel, aspect);
+        renderer.update_grass(&sim.world, s1.camera_eye, s1.camera_altitude);
+        renderer
+            .render_to_png(&s1, &out_dir.join("01_online_intermission_menu.png"))
+            .expect("render 01");
+
+        // 2. Online Pause Menu showing [F] SWITCH TO DOMINION, MAP LOCKED IN MATCH, Room Code, Roster
+        sim.game_phase = GamePhase::Paused;
+        sim.vanguard_tickets = 164;
+        sim.dominion_tickets = 148;
+        sim.mp.room_config.map_locked = true;
+        sim.mp.room_config.intermission_secs = 0;
+        sim.hovered_menu_btn = Some(crate::types::menu_layout::OnlinePauseButton::SwitchSide as u8);
+        let s2 = sim.build_snapshot(&tel, aspect);
+        renderer.update_grass(&sim.world, s2.camera_eye, s2.camera_altitude);
+        renderer
+            .render_to_png(&s2, &out_dir.join("02_online_pause_side_switch.png"))
+            .expect("render 02");
+
+        // 3. Online Redeployment screen showing [F] SWITCH TO DOMINION + Killer Card + Class Grid
+        sim.game_phase = GamePhase::Respawn;
+        sim.world.player_mut().alive = false;
+        sim.world.player_mut().respawn_timer = 1.6;
+        sim.hovered_menu_btn = Some(1);
+        sim.death_info = DeathAttribution::new(
+            "RED_BARON",
+            "DOMINION STARFIGHTER",
+            Faction::Dominion,
+            true,
+            true,
+        );
+        let s3 = sim.build_snapshot(&tel, aspect);
+        renderer.update_grass(&sim.world, s3.camera_eye, s3.camera_altitude);
+        renderer
+            .render_to_png(&s3, &out_dir.join("03_online_respawn_side_switch.png"))
+            .expect("render 03");
     }
 }

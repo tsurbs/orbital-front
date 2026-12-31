@@ -346,13 +346,109 @@ impl Simulation {
                 self.suppress_local_ai_bots();
             }
             self.apply_resume_fire_guard(0.15);
-        } else if let Some(new_seed) = self.mp.pending_match_reset.take() {
-            let ovr = self.map_overrides;
-            self.rebuild_map(new_seed as u64, ovr, GamePhase::Playing);
+        } else if let Some(mr) = self.mp.pending_match_reset.take() {
+            let ovr = multiplayer::wire_map_overrides(
+                mr.biome,
+                mr.archetype,
+                mr.density,
+                mr.map_size,
+                mr.weather,
+                self.mp.assigned_faction,
+            );
+            self.rebuild_map(mr.new_seed as u64, ovr, GamePhase::Playing);
             if self.mp.mp_no_bots {
                 self.suppress_local_ai_bots();
             }
             self.apply_resume_fire_guard(0.15);
+        } else if let Some(new_faction) = self.mp.pending_side_change.take() {
+            self.apply_local_side_change(new_faction);
+        }
+    }
+
+    /// Applies an authoritative `ServerMsg::SideChanged` for the local player cleanly across
+    /// active combat, Online Pause, Redeployment, and Intermission (PRD 053).
+    #[inline(never)]
+    fn apply_local_side_change(&mut self, new_faction: Faction) {
+        self.map_overrides.player_faction = Some(new_faction);
+        self.world.map.player_faction = new_faction;
+
+        // Remap or clear faction-exclusive slot-5 elite class (Aegis <-> Infiltrator)
+        if new_faction == Faction::Vanguard && self.selected_class == InfantryClass::Infiltrator {
+            self.selected_class = if self.is_class_unlocked(InfantryClass::Aegis) {
+                InfantryClass::Aegis
+            } else {
+                InfantryClass::Trooper
+            };
+        } else if new_faction == Faction::Dominion && self.selected_class == InfantryClass::Aegis {
+            self.selected_class = if self.is_class_unlocked(InfantryClass::Infiltrator) {
+                InfantryClass::Infiltrator
+            } else {
+                InfantryClass::Trooper
+            };
+        }
+
+        let (ship_id, tank_id) = {
+            let p = self.world.player_mut();
+            p.faction = new_faction;
+            if matches!(self.game_phase, GamePhase::Playing | GamePhase::Paused) {
+                (p.in_ship_id.take(), p.in_tank_id.take())
+            } else {
+                (None, None)
+            }
+        };
+
+        if let Some(sid) = ship_id
+            && let Some(s) = self.world.fighter_by_id_mut(sid)
+        {
+            s.pilot = if s.home_pad.is_some()
+                || s.home_cruiser.is_some()
+                || s.home_indoor_bay.is_some()
+            {
+                PilotKind::Parked
+            } else {
+                PilotKind::Ai
+            };
+        }
+        if let Some(tid) = tank_id
+            && let Some(t) = self.world.tank_by_id_mut(tid)
+        {
+            t.pilot = if t.home_cp.is_some() {
+                PilotKind::Parked
+            } else {
+                PilotKind::Ai
+            };
+        }
+
+        match self.game_phase {
+            GamePhase::Playing | GamePhase::Paused => {
+                let p = self.world.player_mut();
+                p.alive = false;
+                p.health = 0.0;
+                p.shield = 0.0;
+                p.on_cruiser_hangar = None;
+                p.respawn_timer = 0.0;
+                self.death_info.clear();
+                self.ground_lock.clear();
+                self.damage_sources.clear();
+                self.interact_prompt = None;
+                self.map_expanded = false;
+                self.hovered_menu_btn = None;
+                self.selected_spawn_cp = self.closest_friendly_cp_to_center();
+                self.ensure_valid_spawn_cp();
+                self.game_phase = GamePhase::Respawn;
+            }
+            GamePhase::Respawn => {
+                let cls = self.selected_class;
+                let p = self.world.player_mut();
+                let was_alive = p.alive;
+                let prev_timer = p.respawn_timer;
+                p.apply_class(cls);
+                p.alive = was_alive;
+                p.respawn_timer = prev_timer;
+                self.selected_spawn_cp = self.closest_friendly_cp_to_center();
+                self.ensure_valid_spawn_cp();
+            }
+            GamePhase::Victory | GamePhase::Defeat | GamePhase::Title | GamePhase::Lobby => {}
         }
     }
 
@@ -693,41 +789,55 @@ impl Simulation {
                 self.step_multiplayer_network(safe_dt, &mut pause_sounds);
                 self.mp
                     .step_outbound(safe_dt, &self.world, GamePhase::Paused);
-                let layout = menu_layout::OnlinePauseLayout::from_screen(
-                    input.window_width as f32,
-                    input.window_height as f32,
-                );
-                let hovered = layout.hit_test(layout.to_logical(input.mouse_pos));
-                self.hovered_menu_btn = hovered.map(|b| b as u8);
-                if input.just_pressed(Key::H)
-                    || gp.pressed(GamepadButton::Lb)
-                    || (input.mouse_left_pressed
-                        && hovered == Some(menu_layout::OnlinePauseButton::Haptics))
-                {
-                    let next = !self.haptics_enabled;
-                    self.set_haptics_enabled(next);
-                    if next {
+                if self.game_phase == GamePhase::Paused {
+                    let layout = menu_layout::OnlinePauseLayout::from_screen(
+                        input.window_width as f32,
+                        input.window_height as f32,
+                    );
+                    let hovered = layout.hit_test(layout.to_logical(input.mouse_pos));
+                    self.hovered_menu_btn = hovered.map(|b| b as u8);
+                    if input.just_pressed(Key::F)
+                        || gp.pressed(GamepadButton::X)
+                        || (input.mouse_left_pressed
+                            && hovered == Some(menu_layout::OnlinePauseButton::SwitchSide))
+                    {
+                        let target = self.world.player().faction.enemy();
+                        self.mp.request_switch_side(target);
+                        AudioCue::push_ui(&mut pause_sounds, SoundEvent::CaptureTick);
                         self.push_haptic(HapticCue::UiSelect);
+                    } else if input.just_pressed(Key::H)
+                        || gp.pressed(GamepadButton::Lb)
+                        || (input.mouse_left_pressed
+                            && hovered == Some(menu_layout::OnlinePauseButton::Haptics))
+                    {
+                        let next = !self.haptics_enabled;
+                        self.set_haptics_enabled(next);
+                        if next {
+                            self.push_haptic(HapticCue::UiSelect);
+                        }
+                    } else if input.just_pressed(Key::L)
+                        || gp.pressed(GamepadButton::Y)
+                        || (input.mouse_left_pressed
+                            && hovered == Some(menu_layout::OnlinePauseButton::LeaveMatch))
+                    {
+                        self.mp.disconnect();
+                        self.return_to_title();
+                    } else if pause_key
+                        || input.just_pressed(Key::Enter)
+                        || gp.pressed(GamepadButton::A)
+                        || gp.pressed(GamepadButton::B)
+                        || (input.mouse_left_pressed
+                            && hovered == Some(menu_layout::OnlinePauseButton::Resume))
+                    {
+                        self.game_phase = GamePhase::Playing;
+                        self.hovered_menu_btn = None;
+                        self.suppress_lmb_until_release = input.mouse_left_down;
+                        self.apply_resume_fire_guard(0.15);
                     }
-                } else if input.just_pressed(Key::L)
-                    || gp.pressed(GamepadButton::Y)
-                    || (input.mouse_left_pressed
-                        && hovered == Some(menu_layout::OnlinePauseButton::LeaveMatch))
-                {
-                    self.mp.disconnect();
-                    self.return_to_title();
-                } else if pause_key
-                    || input.just_pressed(Key::Enter)
-                    || gp.pressed(GamepadButton::A)
-                    || gp.pressed(GamepadButton::B)
-                    || (input.mouse_left_pressed
-                        && hovered == Some(menu_layout::OnlinePauseButton::Resume))
-                {
-                    self.game_phase = GamePhase::Playing;
-                    self.hovered_menu_btn = None;
-                    self.suppress_lmb_until_release = input.mouse_left_down;
-                    self.apply_resume_fire_guard(0.15);
                 }
+                self.smooth_mouse_delta = Vec2::ZERO;
+                self.kb_look_ramp = 0.0;
+                return (pause_sounds, self.build_engine_audio_state());
             } else {
                 let layout = menu_layout::PauseMenuLayout::from_screen(
                     input.window_width as f32,
@@ -1072,38 +1182,175 @@ impl Simulation {
             }
             GamePhase::Paused => {}
             GamePhase::Victory | GamePhase::Defeat => {
-                let layout = menu_layout::EndgameLayout::from_screen(
-                    input.window_width as f32,
-                    input.window_height as f32,
-                );
-                let hovered = layout.hit_test(layout.to_logical(input.mouse_pos));
-                self.hovered_menu_btn = hovered.map(|b| b as u8);
-                if input.just_pressed(Key::M)
-                    || esc_key
-                    || gp.pressed(GamepadButton::B)
-                    || gp.pressed(GamepadButton::Y)
-                    || (input.mouse_left_pressed
-                        && hovered == Some(menu_layout::EndgameButton::MainMenu))
-                {
-                    if self.mp.active {
+                if self.mp.is_online_match() {
+                    let layout = menu_layout::IntermissionLayout::from_screen(
+                        input.window_width as f32,
+                        input.window_height as f32,
+                    );
+                    let hovered = layout.hit_test(layout.to_logical(input.mouse_pos));
+                    self.hovered_menu_btn = hovered.map(|b| b as u8);
+                    let cfg = self.mp.room_config;
+                    let clicked = |btn: menu_layout::IntermissionButton| {
+                        input.mouse_left_pressed && hovered == Some(btn)
+                    };
+
+                    if input.just_pressed(Key::L)
+                        || esc_key
+                        || gp.pressed(GamepadButton::B)
+                        || clicked(menu_layout::IntermissionButton::LeaveMatch)
+                    {
                         self.mp.disconnect();
+                        self.return_to_title();
+                        return (Vec::new(), self.build_engine_audio_state());
+                    } else if input.just_pressed(Key::D)
+                        || gp.pressed(GamepadButton::DpadRight)
+                        || clicked(menu_layout::IntermissionButton::Mode)
+                    {
+                        let next_density = (cfg.density + 1) % 3;
+                        let next_arch = if next_density == 2 {
+                            cfg.archetype.min(5)
+                        } else {
+                            cfg.archetype.min(4)
+                        };
+                        self.mp.send_room_config_req(
+                            cfg.seed,
+                            cfg.biome,
+                            next_arch,
+                            next_density,
+                            cfg.map_size,
+                            cfg.weather,
+                        );
+                        AudioCue::push_ui(&mut sounds, SoundEvent::CaptureTick);
+                        self.push_haptic(HapticCue::UiSelect);
+                    } else if input.just_pressed(Key::S)
+                        || gp.pressed(GamepadButton::DpadLeft)
+                        || clicked(menu_layout::IntermissionButton::Size)
+                    {
+                        let next_size = (cfg.map_size + 1) % 3;
+                        self.mp.send_room_config_req(
+                            cfg.seed,
+                            cfg.biome,
+                            cfg.archetype,
+                            cfg.density,
+                            next_size,
+                            cfg.weather,
+                        );
+                        AudioCue::push_ui(&mut sounds, SoundEvent::CaptureTick);
+                        self.push_haptic(HapticCue::UiSelect);
+                    } else if input.just_pressed(Key::M)
+                        || gp.pressed(GamepadButton::DpadUp)
+                        || clicked(menu_layout::IntermissionButton::Terrain)
+                    {
+                        let arch_mod = if cfg.density == 2 { 6 } else { 5 };
+                        let next_arch = (cfg.archetype + 1) % arch_mod;
+                        self.mp.send_room_config_req(
+                            cfg.seed,
+                            cfg.biome,
+                            next_arch,
+                            cfg.density,
+                            cfg.map_size,
+                            cfg.weather,
+                        );
+                        AudioCue::push_ui(&mut sounds, SoundEvent::CaptureTick);
+                        self.push_haptic(HapticCue::UiSelect);
+                    } else if input.just_pressed(Key::B)
+                        || gp.pressed(GamepadButton::Y)
+                        || clicked(menu_layout::IntermissionButton::Biome)
+                    {
+                        let next_biome = (cfg.biome + 1) % 5;
+                        self.mp.send_room_config_req(
+                            cfg.seed,
+                            next_biome,
+                            cfg.archetype,
+                            cfg.density,
+                            cfg.map_size,
+                            cfg.weather,
+                        );
+                        AudioCue::push_ui(&mut sounds, SoundEvent::CaptureTick);
+                        self.push_haptic(HapticCue::UiSelect);
+                    } else if input.just_pressed(Key::W)
+                        || gp.pressed(GamepadButton::Rb)
+                        || clicked(menu_layout::IntermissionButton::Weather)
+                    {
+                        let next_weather = (cfg.weather + 1) % 5;
+                        self.mp.send_room_config_req(
+                            cfg.seed,
+                            cfg.biome,
+                            cfg.archetype,
+                            cfg.density,
+                            cfg.map_size,
+                            next_weather,
+                        );
+                        AudioCue::push_ui(&mut sounds, SoundEvent::CaptureTick);
+                        self.push_haptic(HapticCue::UiSelect);
+                    } else if input.just_pressed(Key::N)
+                        || gp.pressed(GamepadButton::X)
+                        || clicked(menu_layout::IntermissionButton::Seed)
+                    {
+                        let next_seed = ((cfg.seed as u64)
+                            .wrapping_mul(6_364_136_223_846_793_005)
+                            .wrapping_add(1_442_695_040_888_963_407)
+                            % 99_999
+                            + 1) as u32;
+                        self.mp.send_room_config_req(
+                            next_seed,
+                            cfg.biome,
+                            cfg.archetype,
+                            cfg.density,
+                            cfg.map_size,
+                            cfg.weather,
+                        );
+                        AudioCue::push_ui(&mut sounds, SoundEvent::CaptureTick);
+                        self.push_haptic(HapticCue::UiSelect);
+                    } else if input.just_pressed(Key::F)
+                        || gp.pressed(GamepadButton::Lb)
+                        || clicked(menu_layout::IntermissionButton::SwitchSide)
+                    {
+                        let target = self.world.player().faction.enemy();
+                        self.mp.request_switch_side(target);
+                        AudioCue::push_ui(&mut sounds, SoundEvent::CaptureTick);
+                        self.push_haptic(HapticCue::UiSelect);
+                    } else if input.just_pressed(Key::Enter)
+                        || gp.pressed(GamepadButton::A)
+                        || clicked(menu_layout::IntermissionButton::Ready)
+                    {
+                        self.mp.toggle_intermission_ready();
+                        AudioCue::push_ui(&mut sounds, SoundEvent::CaptureTick);
+                        self.push_haptic(HapticCue::UiSelect);
                     }
-                    self.return_to_title();
-                    return (Vec::new(), self.build_engine_audio_state());
-                } else if !self.mp.is_online_match()
-                    && (input.just_pressed(Key::R)
+                } else {
+                    let layout = menu_layout::EndgameLayout::from_screen(
+                        input.window_width as f32,
+                        input.window_height as f32,
+                    );
+                    let hovered = layout.hit_test(layout.to_logical(input.mouse_pos));
+                    self.hovered_menu_btn = hovered.map(|b| b as u8);
+                    if input.just_pressed(Key::M)
+                        || esc_key
+                        || gp.pressed(GamepadButton::B)
+                        || gp.pressed(GamepadButton::Y)
+                        || (input.mouse_left_pressed
+                            && hovered == Some(menu_layout::EndgameButton::MainMenu))
+                    {
+                        if self.mp.active {
+                            self.mp.disconnect();
+                        }
+                        self.return_to_title();
+                        return (Vec::new(), self.build_engine_audio_state());
+                    } else if input.just_pressed(Key::R)
                         || input.just_pressed(Key::Enter)
                         || gp.pressed(GamepadButton::A)
                         || (input.mouse_left_pressed
-                            && hovered == Some(menu_layout::EndgameButton::Rematch)))
-                {
-                    let clicked = input.mouse_left_pressed;
-                    self.reset_match();
-                    if clicked {
-                        self.suppress_lmb_until_release = input.mouse_left_down;
-                        self.apply_resume_fire_guard(0.15);
+                            && hovered == Some(menu_layout::EndgameButton::Rematch))
+                    {
+                        let clicked = input.mouse_left_pressed;
+                        self.reset_match();
+                        if clicked {
+                            self.suppress_lmb_until_release = input.mouse_left_down;
+                            self.apply_resume_fire_guard(0.15);
+                        }
+                        return (Vec::new(), self.build_engine_audio_state());
                     }
-                    return (Vec::new(), self.build_engine_audio_state());
                 }
             }
             GamePhase::Respawn => {
@@ -1123,9 +1370,22 @@ impl Simulation {
                 let cp_count = self.world.command_posts.len().min(MAX_CPS);
                 let orbital_ok = self.orbital_spawn_available();
                 let mp = layout.to_logical(input.mouse_pos);
+                let online_respawn = self.mp.is_online_match();
+                let hover_switch = online_respawn && layout.hit_test_switch_side(mp);
+                self.hovered_menu_btn = if hover_switch { Some(1) } else { None };
                 self.hovered_spawn_id = layout
                     .hit_test_spawn(mp, &cp_pos[..cp_count], orbital_ok)
                     .filter(|&id| self.is_valid_spawn_id(id));
+
+                // Online Redeployment mid-match side switching via [F] or header pill (PRD 053)
+                let switched_side = online_respawn
+                    && (input.just_pressed(Key::F) || (input.mouse_left_pressed && hover_switch));
+                if switched_side {
+                    let target = self.world.player().faction.enemy();
+                    self.mp.request_switch_side(target);
+                    AudioCue::push_ui(&mut sounds, SoundEvent::CaptureTick);
+                    self.push_haptic(HapticCue::UiSelect);
+                }
 
                 // Direct A..I Command Post hotkeys (when friendly) + Left/Right/Tab/D-Pad/Stick cycling
                 const CP_KEYS: [Key; MAX_CPS] = [
@@ -1139,12 +1399,17 @@ impl Simulation {
                     Key::H,
                     Key::I,
                 ];
-                let mut picked_hotkey = false;
-                for (ci, &k) in CP_KEYS.iter().take(cp_count).enumerate() {
-                    if input.just_pressed(k) && self.is_valid_spawn_id(ci) {
-                        self.selected_spawn_cp = ci;
-                        picked_hotkey = true;
-                        break;
+                let mut picked_hotkey = switched_side;
+                if !picked_hotkey {
+                    for (ci, &k) in CP_KEYS.iter().take(cp_count).enumerate() {
+                        if online_respawn && k == Key::F {
+                            continue;
+                        }
+                        if input.just_pressed(k) && self.is_valid_spawn_id(ci) {
+                            self.selected_spawn_cp = ci;
+                            picked_hotkey = true;
+                            break;
+                        }
                     }
                 }
                 if !picked_hotkey {
@@ -1178,7 +1443,7 @@ impl Simulation {
                     && (input.just_pressed(Key::Enter)
                         || input.just_pressed(Key::Space)
                         || gp.pressed(GamepadButton::A));
-                if input.mouse_left_pressed {
+                if input.mouse_left_pressed && !switched_side {
                     if let Some(id) = self.hovered_spawn_id {
                         if self.selected_spawn_cp == id && timer <= 0.0 {
                             trigger_deploy = true;
@@ -4164,7 +4429,7 @@ impl Simulation {
         hud.hovered_spawn_id = None;
         hud.hovered_menu_btn = if matches!(
             self.game_phase,
-            GamePhase::Paused | GamePhase::Victory | GamePhase::Defeat
+            GamePhase::Paused | GamePhase::Respawn | GamePhase::Victory | GamePhase::Defeat
         ) {
             self.hovered_menu_btn
         } else {

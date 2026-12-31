@@ -7,6 +7,9 @@
 
 use crate::math::{PI, TAU, Vec3, clamp, lerp, saturate};
 use crate::render::font::{GLYPH_ADVANCE, GLYPH_H, GLYPH_W, glyph_uv};
+use crate::terrain_math::{
+    BiomeId, BuildingDensity, IndoorLayoutKind, MapArchetype, MapSize, WeatherKind,
+};
 use crate::types::{
     ActiveCaptureHud, AlertSeverity, AltitudeRegime, AwardTier, Faction, GamePhase, HudState,
     InfantryClass, ORBITAL_SPAWN_ID, OffscreenMarkerKind, RadarBlipKind, SubsystemKind,
@@ -3799,7 +3802,123 @@ fn draw_mp_nametags(b: &mut HudBuilder<'_>, hud: &HudState) {
     }
 }
 
-/// Online Pause Menu with Room Code, `[L] LEAVE MATCH`, and live human Player Roster (PRD 048).
+/// Shared live human player roster panel rendered in Online Pause & Intermission (PRD 048 & 053).
+#[inline(never)]
+fn draw_mp_roster_panel(
+    b: &mut HudBuilder<'_>,
+    rp: menu_layout::UiRect,
+    hud: &HudState,
+    max_rows: usize,
+) {
+    b.box_ui(
+        rp.x,
+        rp.y,
+        rp.w,
+        rp.h,
+        0x050E_1CE0,
+        ca(CYAN_ACCENT, 130),
+        BOX_PANEL,
+    );
+    let mut van_cnt = 0usize;
+    let mut dom_cnt = 0usize;
+    for r in &hud.mp_roster {
+        if r.faction == 1 {
+            dom_cnt += 1;
+        } else {
+            van_cnt += 1;
+        }
+    }
+    b.buf.len = 0;
+    b.buf.push_bytes(b"LIVE TEAM ROSTER (");
+    fmt_fixed_bytes(
+        &mut b.buf,
+        hud.mp_roster.len().max(1) as f32,
+        0,
+        0,
+        false,
+        false,
+    );
+    b.buf.push(b')');
+    b.flush(rp.x + 12.0, rp.y + 10.0, CYAN_ACCENT, S12);
+
+    b.buf.len = 0;
+    b.buf.push_bytes(b"VAN ");
+    fmt_fixed_bytes(&mut b.buf, van_cnt as f32, 0, 0, false, false);
+    b.buf.push_bytes(b" // DOM ");
+    fmt_fixed_bytes(&mut b.buf, dom_cnt as f32, 0, 0, false, false);
+    b.flush(
+        rp.x + rp.w - 12.0,
+        rp.y + 12.0,
+        TEXT_MUTED,
+        S10 | ALIGN_RIGHT,
+    );
+
+    let side_x = rp.x + rp.w - 196.0;
+    let kd_x = rp.x + rp.w - 76.0;
+    let ping_x = rp.x + rp.w - 14.0;
+    let hy = rp.y + 32.0;
+    b.t1(rp.x + 12.0, hy, TEXT_MUTED, "CALLSIGN");
+    b.t1(side_x, hy, TEXT_MUTED, "SIDE");
+    b.txt(kd_x, hy, TEXT_MUTED, "K/D", S10 | ALIGN_RIGHT);
+    b.txt(ping_x, hy, TEXT_MUTED, "PING", S10 | ALIGN_RIGHT);
+    b.rect(
+        rp.x + 10.0,
+        hy + 13.0,
+        rp.w - 20.0,
+        1.0,
+        ca(GLASS_BORDER, 110),
+        0.0,
+    );
+
+    for (i, row) in hud.mp_roster.iter().take(max_rows).enumerate() {
+        let ry = rp.y + 52.0 + (i as f32) * 23.0;
+        let bg = if row.is_local {
+            0x0E30_4AD8
+        } else if i % 2 == 0 {
+            0x0816_2899
+        } else {
+            0x050E_1B66
+        };
+        b.rect(rp.x + 8.0, ry - 3.0, rp.w - 16.0, 20.0, bg, 2.0);
+
+        b.buf.len = 0;
+        push_fixed_ascii(&mut b.buf, &row.callsign);
+        if b.buf.len == 0 {
+            b.buf.push_bytes(b"PILOT");
+        }
+        b.flush(
+            rp.x + 12.0,
+            ry + 2.0,
+            if row.is_local {
+                CYAN_ACCENT
+            } else {
+                TEXT_WHITE
+            },
+            S11,
+        );
+
+        let (side_lbl, side_col) = if row.faction == 1 {
+            ("DOMINION", DOMINION_LABEL)
+        } else {
+            ("VANGUARD", VANGUARD_LABEL)
+        };
+        b.txt(side_x, ry + 2.0, side_col, side_lbl, S11);
+
+        b.buf.len = 0;
+        fmt_fixed_bytes(&mut b.buf, row.kills as f32, 0, 0, false, false);
+        b.buf.push(b'/');
+        fmt_fixed_bytes(&mut b.buf, row.deaths as f32, 0, 0, false, false);
+        b.flush(kd_x, ry + 2.0, TEXT_WHITE, S11 | ALIGN_RIGHT);
+
+        b.buf.len = 0;
+        fmt_fixed_bytes(&mut b.buf, row.ping_ms as f32, 0, 0, false, false);
+        b.buf.push_bytes(b"MS");
+        b.flush(ping_x, ry + 2.0, GREEN_ACCENT, S11 | ALIGN_RIGHT);
+    }
+}
+
+/// Online Pause Menu with Room Code, `[F] SWITCH SIDE`, map-lock status, `[L] LEAVE MATCH`,
+/// and live human Player Roster (PRD 048 & PRD 053).
 #[inline(never)]
 fn draw_online_pause_overlay(b: &mut HudBuilder<'_>, hud: &HudState) {
     let layout = menu_layout::OnlinePauseLayout::from_logical(b.vw, b.vh, b.s);
@@ -3865,8 +3984,42 @@ fn draw_online_pause_overlay(b: &mut HudBuilder<'_>, hud: &HudState) {
         CYAN_ACCENT,
         TEXT_WHITE,
         S13,
-        hov == Some(0),
+        hov == Some(menu_layout::OnlinePauseButton::Resume as u8),
     );
+
+    let target_is_dom = hud.player_faction != Faction::Dominion;
+    draw_menu_button(
+        b,
+        layout.switch_side_btn,
+        if target_is_dom {
+            "[F] SWITCH TO DOMINION"
+        } else {
+            "[F] SWITCH TO VANGUARD"
+        },
+        if target_is_dom {
+            0x3012_18E6
+        } else {
+            0x0B24_42E6
+        },
+        if target_is_dom {
+            0x4A1B_24F2
+        } else {
+            0x1540_70F2
+        },
+        if target_is_dom {
+            DOMINION_RED
+        } else {
+            VANGUARD_BLUE
+        },
+        if target_is_dom {
+            DOMINION_LABEL
+        } else {
+            VANGUARD_LABEL
+        },
+        S12,
+        hov == Some(menu_layout::OnlinePauseButton::SwitchSide as u8),
+    );
+
     draw_menu_button(
         b,
         layout.haptics_btn,
@@ -3896,7 +4049,7 @@ fn draw_online_pause_overlay(b: &mut HudBuilder<'_>, hud: &HudState) {
             TEXT_MUTED
         },
         S13,
-        hov == Some(1),
+        hov == Some(menu_layout::OnlinePauseButton::Haptics as u8),
     );
     draw_menu_button(
         b,
@@ -3907,109 +4060,75 @@ fn draw_online_pause_overlay(b: &mut HudBuilder<'_>, hud: &HudState) {
         RED_ACCENT,
         DOMINION_LABEL,
         S13,
-        hov == Some(2),
+        hov == Some(menu_layout::OnlinePauseButton::LeaveMatch as u8),
     );
 
-    // Human player scoreboard roster on right panel
-    let rp = layout.roster_panel;
-    b.box_ui(
-        rp.x,
-        rp.y,
-        rp.w,
-        rp.h,
-        0x050E_1CE0,
-        ca(CYAN_ACCENT, 130),
-        BOX_PANEL,
-    );
-    b.buf.len = 0;
-    b.buf.push_bytes(b"LIVE PLAYER ROSTER (");
-    fmt_fixed_bytes(
-        &mut b.buf,
-        hud.mp_roster.len().max(1) as f32,
-        0,
-        0,
-        false,
-        false,
-    );
-    b.buf.push(b')');
-    b.flush(rp.x + 12.0, rp.y + 10.0, CYAN_ACCENT, S12);
-
-    let hy = rp.y + 32.0;
-    b.t1(rp.x + 12.0, hy, TEXT_MUTED, "CALLSIGN");
-    b.t1(rp.x + 224.0, hy, TEXT_MUTED, "SIDE");
-    b.txt(rp.x + 372.0, hy, TEXT_MUTED, "K/D", S10 | ALIGN_RIGHT);
-    b.txt(
-        rp.x + rp.w - 14.0,
-        hy,
-        TEXT_MUTED,
-        "PING",
-        S10 | ALIGN_RIGHT,
-    );
-    b.rect(
-        rp.x + 10.0,
-        hy + 13.0,
-        rp.w - 20.0,
-        1.0,
-        ca(GLASS_BORDER, 110),
-        0.0,
-    );
-
-    for (i, row) in hud.mp_roster.iter().take(8).enumerate() {
-        let ry = rp.y + 52.0 + (i as f32) * 23.0;
-        let bg = if row.is_local {
-            0x0E30_4AD8
-        } else if i % 2 == 0 {
-            0x0816_2899
+    // Subtle map-lock info card + live side-switch / error feedback
+    let note = layout.map_lock_note;
+    let (n_bg, n_bd) = if hud.mp_notice_active {
+        if hud.mp_notice_is_error {
+            (0x2D16_0EE0, AMBER_ACCENT)
         } else {
-            0x050E_1B66
-        };
-        b.rect(rp.x + 8.0, ry - 3.0, rp.w - 16.0, 20.0, bg, 2.0);
-
-        b.buf.len = 0;
-        push_fixed_ascii(&mut b.buf, &row.callsign);
-        if b.buf.len == 0 {
-            b.buf.push_bytes(b"PILOT");
+            (0x0826_1EE0, GREEN_ACCENT)
         }
+    } else {
+        (0x1614_0BE0, ca(AMBER_ACCENT, 155))
+    };
+    b.box_ui(note.x, note.y, note.w, note.h, n_bg, n_bd, BOX_CHIP);
+    if hud.mp_notice_active {
+        b.buf.len = 0;
+        push_fixed_ascii(&mut b.buf, &hud.mp_notice_text);
         b.flush(
-            rp.x + 12.0,
-            ry + 2.0,
-            if row.is_local {
-                CYAN_ACCENT
+            note.x + 12.0,
+            note.y + 12.0,
+            if hud.mp_notice_is_error {
+                AMBER_ACCENT
             } else {
-                TEXT_WHITE
+                GREEN_ACCENT
             },
+            S10,
+        );
+        b.t1(
+            note.x + 12.0,
+            note.y + 30.0,
+            TEXT_MUTED,
+            "MAP LOCKED IN MATCH",
+        );
+        b.t1(
+            note.x + 12.0,
+            note.y + 46.0,
+            CYAN_ACCENT,
+            "CHANGE MAP BETWEEN ROUNDS",
+        );
+    } else {
+        b.txt(
+            note.x + 12.0,
+            note.y + 11.0,
+            AMBER_ACCENT,
+            "MAP LOCKED IN MATCH",
             S11,
         );
-
-        let (side_lbl, side_col) = if row.faction == 1 {
-            ("DOMINION", DOMINION_LABEL)
-        } else {
-            ("VANGUARD", VANGUARD_LABEL)
-        };
-        b.txt(rp.x + 224.0, ry + 2.0, side_col, side_lbl, S11);
-
-        b.buf.len = 0;
-        fmt_fixed_bytes(&mut b.buf, row.kills as f32, 0, 0, false, false);
-        b.buf.push(b'/');
-        fmt_fixed_bytes(&mut b.buf, row.deaths as f32, 0, 0, false, false);
-        b.flush(rp.x + 372.0, ry + 2.0, TEXT_WHITE, S11 | ALIGN_RIGHT);
-
-        b.buf.len = 0;
-        fmt_fixed_bytes(&mut b.buf, row.ping_ms as f32, 0, 0, false, false);
-        b.buf.push_bytes(b"MS");
-        b.flush(
-            rp.x + rp.w - 14.0,
-            ry + 2.0,
-            GREEN_ACCENT,
-            S11 | ALIGN_RIGHT,
+        b.t1(
+            note.x + 12.0,
+            note.y + 30.0,
+            TEXT_MUTED,
+            "CHANGE MAP BETWEEN ROUNDS",
+        );
+        b.t1(
+            note.x + 12.0,
+            note.y + 46.0,
+            CYAN_ACCENT,
+            "SIDE SWITCHING ALWAYS OPEN",
         );
     }
+
+    draw_mp_roster_panel(b, layout.roster_panel, hud, 9);
 
     b.txt(
         card.x + card.w * 0.5,
         card.y + card.h - 24.0,
         TEXT_MUTED,
-        "[ESC/P] RESUME   [L] LEAVE MATCH   [B] RADIO COMMS   [M/TAB] MAP   [E] BOARD",
+        "[ESC/P] RESUME   [F] SWITCH SIDE   [H] HAPTICS   [L] LEAVE   [B] RADIO",
         S10 | ALIGN_CENTER,
     );
 }
@@ -4749,15 +4868,80 @@ fn draw_respawn_overlay(b: &mut HudBuilder<'_>, hud: &HudState) {
     b.rect(m.x + 16.0, m.y + 2.0, m.w - 32.0, 2.0, CYAN_ACCENT, 1.0);
     b.txt(m.x + 18.0, m.y + 12.0, TEXT_WHITE, "REDEPLOYMENT", S20);
 
-    // Header sector & archetype metadata (zero heap allocation, pure ASCII)
-    b.buf.len = 0;
-    b.buf.push_bytes(b"SECTOR ");
-    b.buf.push_bytes(hud.sector_code.as_bytes());
-    b.buf.push(b'-');
-    fmt_fixed_bytes(&mut b.buf, hud.sector_num as f32, 0, 0, false, false);
-    b.buf.push_bytes(b" // ");
-    b.buf.push_bytes(hud.archetype_label.as_bytes());
-    b.flush(m.x + m.w - 18.0, m.y + 17.0, CYAN_ACCENT, S10 | ALIGN_RIGHT);
+    // Header metadata (offline sector/archetype vs online room/side + [F] SWITCH SIDE pill)
+    if hud.mp_online {
+        if hud.mp_notice_active {
+            b.buf.len = 0;
+            push_fixed_ascii(&mut b.buf, &hud.mp_notice_text);
+            b.flush(
+                m.x + 178.0,
+                m.y + 17.0,
+                if hud.mp_notice_is_error {
+                    AMBER_ACCENT
+                } else {
+                    GREEN_ACCENT
+                },
+                S10,
+            );
+        } else {
+            b.buf.len = 0;
+            b.buf.push_bytes(b"ROOM ");
+            if hud.mp_room_code[0] != 0 {
+                push_fixed_ascii(&mut b.buf, &hud.mp_room_code);
+            } else {
+                b.buf.push_bytes(b"----");
+            }
+            b.buf.push_bytes(b" // SIDE: ");
+            b.buf.push_bytes(hud.player_faction.name().as_bytes());
+            b.flush(
+                m.x + 178.0,
+                m.y + 17.0,
+                faction_label_col(hud.player_faction),
+                S10,
+            );
+        }
+        let target_is_dom = hud.player_faction != Faction::Dominion;
+        draw_menu_button(
+            b,
+            layout.switch_side_btn,
+            if target_is_dom {
+                "[F] SWITCH TO DOMINION"
+            } else {
+                "[F] SWITCH TO VANGUARD"
+            },
+            if target_is_dom {
+                0x3012_18E6
+            } else {
+                0x0B24_42E6
+            },
+            if target_is_dom {
+                0x4A1B_24F2
+            } else {
+                0x1540_70F2
+            },
+            if target_is_dom {
+                DOMINION_RED
+            } else {
+                VANGUARD_BLUE
+            },
+            if target_is_dom {
+                DOMINION_LABEL
+            } else {
+                VANGUARD_LABEL
+            },
+            S11,
+            hud.hovered_menu_btn == Some(1),
+        );
+    } else {
+        b.buf.len = 0;
+        b.buf.push_bytes(b"SECTOR ");
+        b.buf.push_bytes(hud.sector_code.as_bytes());
+        b.buf.push(b'-');
+        fmt_fixed_bytes(&mut b.buf, hud.sector_num as f32, 0, 0, false, false);
+        b.buf.push_bytes(b" // ");
+        b.buf.push_bytes(hud.archetype_label.as_bytes());
+        b.flush(m.x + m.w - 18.0, m.y + 17.0, CYAN_ACCENT, S10 | ALIGN_RIGHT);
+    }
     b.line(
         m.x + 16.0,
         m.y + 42.0,
@@ -4882,6 +5066,12 @@ fn draw_respawn_overlay(b: &mut HudBuilder<'_>, hud: &HudState) {
                 "RED:SPAWN  BLUE:FOE  [DPAD/LS] ZONE  [LB/RB] CLASS"
             } else {
                 "BLUE:SPAWN  RED:FOE  [DPAD/LS] ZONE  [LB/RB] CLASS"
+            }
+        } else if hud.mp_online {
+            if hud.player_faction == Faction::Dominion {
+                "RED:SPAWN  BLUE:FOE  CLICK/ARROWS  [F] SWITCH SIDE"
+            } else {
+                "BLUE:SPAWN  RED:FOE  CLICK/ARROWS  [F] SWITCH SIDE"
             }
         } else if hud.is_indoor_base {
             if hud.player_faction == Faction::Dominion {
@@ -5199,7 +5389,418 @@ fn draw_respawn_overlay(b: &mut HudBuilder<'_>, hud: &HudState) {
     }
 }
 
+/// Draws a crisp 2-line map configuration control tile for Online Intermission (PRD 053).
+#[inline(never)]
+fn draw_intermission_config_tile(
+    b: &mut HudBuilder<'_>,
+    r: menu_layout::UiRect,
+    key_lbl: &str,
+    val_lbl: &str,
+    locked: bool,
+    hovered: bool,
+) {
+    let (bg, bd, style) = if locked {
+        (0x1612_0EE0, ca(AMBER_ACCENT, 115), BOX_CHIP)
+    } else if hovered {
+        (0x1642_6CF2, b.pulse_col(CYAN_ACCENT, false), BOX_PANEL)
+    } else {
+        (0x091A_30E6, ca(CYAN_ACCENT, 160), BOX_PANEL)
+    };
+    b.box_ui(r.x, r.y, r.w, r.h, bg, bd, style);
+    if hovered && !locked {
+        b.rbox(r.x, r.y, r.w, r.h, bd, 3.0, 1.5);
+    }
+    b.t1(
+        r.x + 12.0,
+        r.y + 7.0,
+        if locked { AMBER_ACCENT } else { CYAN_ACCENT },
+        key_lbl,
+    );
+    b.txt(
+        r.x + 12.0,
+        r.y + 21.0,
+        if locked { TEXT_MUTED } else { TEXT_WHITE },
+        val_lbl,
+        S12,
+    );
+    if !locked {
+        b.chevron(
+            r.x + r.w - 14.0,
+            r.y + r.h * 0.5,
+            1.0,
+            0.0,
+            4.5,
+            1.6,
+            if hovered { TEXT_WHITE } else { CYAN_ACCENT },
+        );
+    }
+}
+
+/// Online Between-Rounds Intermission Menu with live map/side customization, lock badge,
+/// ready counter, and team roster (PRD 053).
+#[inline(never)]
+fn draw_online_intermission_overlay(b: &mut HudBuilder<'_>, hud: &HudState) {
+    let layout = menu_layout::IntermissionLayout::from_logical(b.vw, b.vh, b.s);
+    let m = layout.modal;
+    let cfg = hud.mp_room_config;
+    let is_victory = hud.game_phase == GamePhase::Victory;
+    let winning_fac = if is_victory {
+        hud.player_faction
+    } else {
+        hud.player_faction.enemy()
+    };
+    let accent = faction_col(winning_fac);
+
+    b.rect(0.0, 0.0, b.vw, b.vh, ca(DARK_PILL, 150), 0.0);
+    b.box_ui(m.x, m.y, m.w, m.h, GLASS_DARK, accent, BOX_PANEL);
+    b.rect(m.x + 18.0, m.y + 2.0, m.w - 36.0, 2.0, accent, 1.0);
+    b.rect(
+        m.x + 20.0,
+        m.y + 72.0,
+        m.w - 40.0,
+        1.5,
+        ca(CYAN_ACCENT, 155),
+        0.5,
+    );
+    b.rect(
+        m.x + 20.0,
+        m.y + m.h - 46.0,
+        m.w - 40.0,
+        1.0,
+        ca(GLASS_BORDER, 115),
+        0.0,
+    );
+
+    // Header Left: Outcome + Subtitle + Match Stats
+    b.txt(
+        m.x + 22.0,
+        m.y + 12.0,
+        accent,
+        if is_victory { "VICTORY" } else { "DEFEAT" },
+        S20,
+    );
+    b.txt(
+        m.x + 132.0,
+        m.y + 17.0,
+        CYAN_ACCENT,
+        "// NEXT ROUND INTERMISSION",
+        S12,
+    );
+    let stats = [
+        hud.vanguard_tickets.max(0) as f32,
+        hud.dominion_tickets.max(0) as f32,
+        hud.player_kills as f32,
+        hud.player_captures as f32,
+        hud.player_subsystems_destroyed as f32,
+    ];
+    b.fmt_txt(
+        m.x + 22.0,
+        m.y + 45.0,
+        TEXT_WHITE,
+        S10,
+        "VANGUARD ~00 - ~00 DOMINION  //  KILLS ~00  CAP ~00  SUB ~00",
+        &stats,
+        "",
+    );
+
+    // Header Right: Live Countdown & Ready Counter + Map Lock Status Badge
+    let total_p = cfg.total_players.max(hud.mp_player_count).max(1);
+    b.buf.len = 0;
+    b.buf.push_bytes(b"NEXT ROUND IN ");
+    fmt_fixed_bytes(&mut b.buf, cfg.intermission_secs as f32, 0, 0, false, false);
+    b.buf.push_bytes(b"S // READY ");
+    fmt_fixed_bytes(&mut b.buf, cfg.ready_count as f32, 0, 0, false, false);
+    b.buf.push(b'/');
+    fmt_fixed_bytes(&mut b.buf, total_p as f32, 0, 0, false, false);
+    b.text_box(
+        m.x + m.w - 20.0,
+        m.y + 12.0,
+        24.0,
+        16.0,
+        0x0A24_42E6,
+        CYAN_ACCENT,
+        TEXT_WHITE,
+        tb_meta(BOX_PANEL, ALIGN_RIGHT, 9),
+    );
+
+    let (lk_txt, lk_bg, lk_bd, lk_col) = if cfg.map_locked {
+        (
+            "MAP LOCKED // PLAYERS SPAWNED",
+            0x2D1E_0AE6,
+            AMBER_ACCENT,
+            AMBER_ACCENT,
+        )
+    } else {
+        ("MAP CONFIG: OPEN", 0x082C_20E6, GREEN_ACCENT, GREEN_ACCENT)
+    };
+    b.set_str(lk_txt);
+    b.text_box(
+        m.x + m.w - 20.0,
+        m.y + 42.0,
+        20.0,
+        14.0,
+        lk_bg,
+        lk_bd,
+        lk_col,
+        tb_meta(BOX_CHIP, ALIGN_RIGHT, 8),
+    );
+
+    // Live Synced Next-Round Map Summary Strip
+    let biome_lbl = BiomeId::ALL[(cfg.biome as usize).min(BiomeId::ALL.len() - 1)].label();
+    let dens = BuildingDensity::ALL[(cfg.density as usize).min(BuildingDensity::ALL.len() - 1)];
+    let is_indoor = dens.is_indoor();
+    let terrain_lbl = if is_indoor {
+        IndoorLayoutKind::ALL[(cfg.archetype as usize).min(IndoorLayoutKind::ALL.len() - 1)].label()
+    } else {
+        MapArchetype::ALL[(cfg.archetype as usize).min(MapArchetype::ALL.len() - 1)].label()
+    };
+    let size_lbl = MapSize::ALL[(cfg.map_size as usize).min(MapSize::ALL.len() - 1)].label();
+    let weather_lbl =
+        WeatherKind::ALL[(cfg.weather as usize).min(WeatherKind::ALL.len() - 1)].label();
+
+    let sb = layout.summary_bar;
+    b.box_ui(
+        sb.x,
+        sb.y,
+        sb.w,
+        sb.h,
+        0x0715_28E8,
+        ca(CYAN_ACCENT, 145),
+        BOX_CHIP,
+    );
+    b.buf.len = 0;
+    b.buf.push_bytes(biome_lbl.as_bytes());
+    b.buf.push_bytes(b" // ");
+    b.buf.push_bytes(terrain_lbl.as_bytes());
+    b.buf.push_bytes(b" // ");
+    b.buf.push_bytes(dens.label().as_bytes());
+    b.buf.push_bytes(b" // ");
+    b.buf.push_bytes(size_lbl.as_bytes());
+    if !is_indoor {
+        b.buf.push_bytes(b" // ");
+        b.buf.push_bytes(weather_lbl.as_bytes());
+    }
+    b.buf.push_bytes(b" // SEED ");
+    fmt_fixed_bytes(
+        &mut b.buf,
+        (cfg.seed % 1_000_000) as f32,
+        0,
+        0,
+        false,
+        false,
+    );
+    b.flush(
+        sb.x + sb.w * 0.5,
+        sb.y + 10.5,
+        CYAN_ACCENT,
+        S11 | ALIGN_CENTER,
+    );
+
+    // Left Column Header + 2x3 Map Customization Grid
+    let lx = layout.mode_btn.x;
+    b.t1(lx, m.y + 125.0, CYAN_ACCENT, "NEXT ROUND MAP CONFIG");
+    b.buf.len = 0;
+    b.buf.push_bytes(b"ROOM ");
+    if hud.mp_room_code[0] != 0 {
+        push_fixed_ascii(&mut b.buf, &hud.mp_room_code);
+    } else {
+        b.buf.push_bytes(b"----");
+    }
+    b.flush(lx + 486.0, m.y + 125.0, TEXT_MUTED, S10 | ALIGN_RIGHT);
+
+    let hov = hud.hovered_menu_btn;
+    let locked = cfg.map_locked;
+    draw_intermission_config_tile(
+        b,
+        layout.mode_btn,
+        "[D] MODE",
+        dens.label(),
+        locked,
+        hov == Some(menu_layout::IntermissionButton::Mode as u8),
+    );
+    draw_intermission_config_tile(
+        b,
+        layout.size_btn,
+        "[S] SIZE",
+        size_lbl,
+        locked,
+        hov == Some(menu_layout::IntermissionButton::Size as u8),
+    );
+    draw_intermission_config_tile(
+        b,
+        layout.terrain_btn,
+        if is_indoor {
+            "[M] LAYOUT"
+        } else {
+            "[M] TERRAIN"
+        },
+        terrain_lbl,
+        locked,
+        hov == Some(menu_layout::IntermissionButton::Terrain as u8),
+    );
+    draw_intermission_config_tile(
+        b,
+        layout.biome_btn,
+        "[B] BIOME",
+        biome_lbl,
+        locked,
+        hov == Some(menu_layout::IntermissionButton::Biome as u8),
+    );
+    draw_intermission_config_tile(
+        b,
+        layout.weather_btn,
+        "[W] WEATHER",
+        if is_indoor {
+            "INDOOR (N/A)"
+        } else {
+            weather_lbl
+        },
+        locked,
+        hov == Some(menu_layout::IntermissionButton::Weather as u8),
+    );
+
+    // Seed tile (formatted with zero heap alloc)
+    let sr = layout.seed_btn;
+    let s_hov = hov == Some(menu_layout::IntermissionButton::Seed as u8);
+    draw_intermission_config_tile(b, sr, "[N] SEED", "", locked, s_hov);
+    b.buf.len = 0;
+    b.buf.push_bytes(b"SEED ");
+    fmt_fixed_bytes(
+        &mut b.buf,
+        (cfg.seed % 1_000_000) as f32,
+        0,
+        0,
+        false,
+        false,
+    );
+    b.flush(
+        sr.x + 12.0,
+        sr.y + 21.0,
+        if locked { TEXT_MUTED } else { TEXT_WHITE },
+        S12,
+    );
+
+    // [F] SWITCH SIDE button (always available!)
+    let target_is_dom = hud.player_faction != Faction::Dominion;
+    draw_menu_button(
+        b,
+        layout.switch_side_btn,
+        if target_is_dom {
+            "[F] SWITCH SIDE: VANGUARD -> DOMINION"
+        } else {
+            "[F] SWITCH SIDE: DOMINION -> VANGUARD"
+        },
+        if target_is_dom {
+            0x2C11_18E6
+        } else {
+            0x0B24_42E6
+        },
+        if target_is_dom {
+            0x481A_24F4
+        } else {
+            0x1642_72F4
+        },
+        if target_is_dom {
+            DOMINION_RED
+        } else {
+            VANGUARD_BLUE
+        },
+        if target_is_dom {
+            DOMINION_LABEL
+        } else {
+            VANGUARD_LABEL
+        },
+        S12,
+        hov == Some(menu_layout::IntermissionButton::SwitchSide as u8),
+    );
+
+    // [ENTER] READY UP & [L] LEAVE MATCH
+    draw_menu_button(
+        b,
+        layout.ready_btn,
+        if cfg.local_ready {
+            "[ENTER] READY // WAITING"
+        } else {
+            "[ENTER] READY UP"
+        },
+        if cfg.local_ready {
+            0x0E3A_2CE8
+        } else {
+            0x143D_6BE8
+        },
+        if cfg.local_ready {
+            0x165A_42F5
+        } else {
+            0x1D58_96F5
+        },
+        if cfg.local_ready {
+            GREEN_ACCENT
+        } else {
+            CYAN_ACCENT
+        },
+        if cfg.local_ready {
+            GREEN_ACCENT
+        } else {
+            TEXT_WHITE
+        },
+        S13,
+        hov == Some(menu_layout::IntermissionButton::Ready as u8),
+    );
+    draw_menu_button(
+        b,
+        layout.leave_btn,
+        "[L] LEAVE MATCH",
+        0x3610_14E6,
+        0x5218_1DF2,
+        RED_ACCENT,
+        DOMINION_LABEL,
+        S12,
+        hov == Some(menu_layout::IntermissionButton::LeaveMatch as u8),
+    );
+
+    // Right Column: Live Team Roster
+    draw_mp_roster_panel(b, layout.roster_panel, hud, 10);
+
+    // Live Notice / Sync Bar
+    let nb = layout.notice_bar;
+    let (nb_bg, nb_bd, nb_col) = if hud.mp_notice_active {
+        if hud.mp_notice_is_error {
+            (0x2D16_0EE0, AMBER_ACCENT, AMBER_ACCENT)
+        } else {
+            (0x0828_1EE0, GREEN_ACCENT, GREEN_ACCENT)
+        }
+    } else {
+        (0x0713_22D8, ca(GLASS_BORDER, 110), TEXT_MUTED)
+    };
+    b.box_ui(nb.x, nb.y, nb.w, nb.h, nb_bg, nb_bd, BOX_CHIP);
+    if hud.mp_notice_active {
+        b.buf.len = 0;
+        push_fixed_ascii(&mut b.buf, &hud.mp_notice_text);
+        b.flush(nb.x + nb.w * 0.5, nb.y + 10.0, nb_col, S10 | ALIGN_CENTER);
+    } else {
+        b.txt(
+            nb.x + nb.w * 0.5,
+            nb.y + 10.0,
+            nb_col,
+            "ALL MAP & SIDE CHANGES SYNC LIVE TO EVERY PLAYER IN THE ROOM",
+            S10 | ALIGN_CENTER,
+        );
+    }
+
+    b.txt(
+        m.x + m.w * 0.5,
+        m.y + m.h - 28.0,
+        TEXT_MUTED,
+        "[D] MODE  [S] SIZE  [M] MAP  [B] BIOME  [W] WEATHER  [N] SEED  [F] SIDE  [ENTER] READY  [L] LEAVE",
+        S10 | ALIGN_CENTER,
+    );
+}
+
 fn draw_endgame_overlay(b: &mut HudBuilder<'_>, hud: &HudState) {
+    if hud.mp_online {
+        draw_online_intermission_overlay(b, hud);
+        return;
+    }
     let layout = menu_layout::EndgameLayout::from_logical(b.vw, b.vh, b.s);
     const OPS: [Op; 4] = [
         op_rect(F_VW | F_VH, 0.0, 0.0, 0.0, 0.0, DARK_PILL, 140, 0.0),
@@ -7298,6 +7899,219 @@ mod tests {
                     "expected >= 28 glyphs inside killer card, got {card_glyphs}"
                 );
             }
+        }
+    }
+
+    #[test]
+    fn online_intermission_pause_and_respawn_side_switch_hud_no_overlap_and_pure_ascii() {
+        use crate::net::protocol::encode_ascii_fixed;
+        use crate::types::{DeathAttribution, MpRoomConfig, MpRosterRow};
+
+        let roster = vec![
+            MpRosterRow {
+                callsign: encode_ascii_fixed("ORBITAL_ACE"),
+                faction: 0,
+                kills: 11,
+                deaths: 3,
+                ping_ms: 42,
+                is_local: true,
+            },
+            MpRosterRow {
+                callsign: encode_ascii_fixed("IRON_VEX"),
+                faction: 1,
+                kills: 8,
+                deaths: 5,
+                ping_ms: 68,
+                is_local: false,
+            },
+            MpRosterRow {
+                callsign: encode_ascii_fixed("RED_BARON"),
+                faction: 1,
+                kills: 7,
+                deaths: 4,
+                ping_ms: 74,
+                is_local: false,
+            },
+        ];
+
+        let mut quads = Vec::new();
+        for &(w, h) in &[
+            (1280.0f32, 720.0f32),
+            (1920.0, 1080.0),
+            (2560.0, 1440.0),
+            (3024.0, 1964.0),
+        ] {
+            // 1. Online Intermission (both unlocked outdoor/mixed and locked indoor variants)
+            for &(phase, locked, density, notice_on) in &[
+                (GamePhase::Victory, false, 1u8, false),
+                (GamePhase::Defeat, true, 2u8, true),
+            ] {
+                let hud = HudState {
+                    game_phase: phase,
+                    vanguard_tickets: 142,
+                    dominion_tickets: 0,
+                    player_faction: Faction::Vanguard,
+                    player_kills: 11,
+                    player_captures: 3,
+                    player_subsystems_destroyed: 1,
+                    mp_online: true,
+                    mp_room_code: encode_ascii_fixed("XK42"),
+                    mp_player_count: 3,
+                    mp_ping_ms: 42,
+                    mp_roster: roster.clone(),
+                    mp_room_config: MpRoomConfig {
+                        seed: 43,
+                        biome: 3,
+                        archetype: 4,
+                        density,
+                        map_size: 1,
+                        weather: 0,
+                        map_locked: locked,
+                        intermission_secs: 12,
+                        ready_count: 1,
+                        total_players: 3,
+                        local_ready: !locked,
+                    },
+                    mp_notice_text: encode_ascii_fixed("MAP LOCKED // MATCH IN PROGRESS"),
+                    mp_notice_is_error: true,
+                    mp_notice_active: notice_on,
+                    ..HudState::default()
+                };
+                build_hud_quads(&hud, Vec3::ZERO, w, h, 2.0, &mut quads);
+                let layout = menu_layout::IntermissionLayout::from_screen(w, h);
+                let s = layout.scale;
+                let mx0 = layout.modal.x * s;
+                let my0 = layout.modal.y * s;
+                let mx1 = (layout.modal.x + layout.modal.w) * s;
+                let my1 = (layout.modal.y + layout.modal.h) * s;
+                assert!(quads.len() > 350, "intermission overlay must emit rich HUD");
+                for q in &quads {
+                    assert!(q.rect.iter().all(|v| v.is_finite()));
+                    assert!(q.color.iter().all(|v| v.is_finite()));
+                    if q.params[0] == HUD_MODE_GLYPH && q.rect[1] >= my0 - 1.0 {
+                        assert!(
+                            q.rect[0] >= mx0 + 4.0 * s && q.rect[0] + q.rect[2] <= mx1 - 4.0 * s,
+                            "intermission glyph X {:?} overflowed [{mx0}..{mx1}] at {w}x{h}",
+                            q.rect
+                        );
+                        assert!(
+                            q.rect[1] + q.rect[3] <= my1 - 2.0 * s,
+                            "intermission glyph Y {:?} overflowed bottom {my1} at {w}x{h}",
+                            q.rect
+                        );
+                    }
+                }
+            }
+
+            // 2. Online Pause Menu with [F] SWITCH TO DOMINION + MAP LOCKED IN MATCH
+            let pause_hud = HudState {
+                game_phase: GamePhase::Paused,
+                player_faction: Faction::Vanguard,
+                mp_online: true,
+                mp_room_code: encode_ascii_fixed("XK42"),
+                mp_player_count: 3,
+                mp_ping_ms: 42,
+                mp_roster: roster.clone(),
+                mp_room_config: MpRoomConfig {
+                    map_locked: true,
+                    ..MpRoomConfig::default()
+                },
+                hovered_menu_btn: Some(menu_layout::OnlinePauseButton::SwitchSide as u8),
+                ..HudState::default()
+            };
+            build_hud_quads(&pause_hud, Vec3::ZERO, w, h, 2.0, &mut quads);
+            let pl = menu_layout::OnlinePauseLayout::from_screen(w, h);
+            let ps = pl.scale;
+            let px0 = pl.card.x * ps;
+            let py0 = pl.card.y * ps;
+            let px1 = (pl.card.x + pl.card.w) * ps;
+            let py1 = (pl.card.y + pl.card.h) * ps;
+            for q in &quads {
+                assert!(q.rect.iter().all(|v| v.is_finite()));
+                if q.params[0] == HUD_MODE_GLYPH && q.rect[1] >= py0 - 1.0 {
+                    assert!(
+                        q.rect[0] >= px0 + 4.0 * ps && q.rect[0] + q.rect[2] <= px1 - 4.0 * ps,
+                        "online pause glyph X {:?} overflowed at {w}x{h}",
+                        q.rect
+                    );
+                    assert!(
+                        q.rect[1] + q.rect[3] <= py1 - 2.0 * ps,
+                        "online pause glyph Y {:?} overflowed at {w}x{h}",
+                        q.rect
+                    );
+                }
+            }
+
+            // 3. Online Redeployment with [F] SWITCH TO DOMINION + active killer card
+            let mut respawn_hud = HudState {
+                game_phase: GamePhase::Respawn,
+                respawn_timer: 1.4,
+                selected_spawn_cp: 0,
+                orbital_spawn_available: true,
+                mp_online: true,
+                mp_room_code: encode_ascii_fixed("XK42"),
+                mp_player_count: 3,
+                mp_ping_ms: 42,
+                hovered_menu_btn: Some(1),
+                death_info: DeathAttribution::new(
+                    "RED_BARON",
+                    "DOMINION STARFIGHTER",
+                    Faction::Dominion,
+                    true,
+                    true,
+                ),
+                ..HudState::default()
+            };
+            respawn_hud.command_posts.push(CommandPostHud {
+                id: 0,
+                name: "VANGUARD FORWARD BASE",
+                world_pos: Vec3::ZERO,
+                screen_pos: None,
+                owner: Faction::Vanguard,
+                capture_progress: 1.0,
+                contested: false,
+            });
+            build_hud_quads(&respawn_hud, Vec3::ZERO, w, h, 2.0, &mut quads);
+            let rl = respawn_layout::RespawnLayout::from_screen_for(w, h, true);
+            let rs = rl.scale;
+            let sw = rl.switch_side_btn;
+            let kc = rl.killer_card.expect("killer card");
+            let header_div_y = (rl.modal.y + 42.0) * rs;
+            let sw_x0 = sw.x * rs;
+            let sw_y0 = sw.y * rs;
+            let sw_x1 = (sw.x + sw.w) * rs;
+            let sw_y1 = (sw.y + sw.h) * rs;
+            let mut sw_glyphs = 0usize;
+            for q in &quads {
+                assert!(q.rect.iter().all(|v| v.is_finite()));
+                if q.params[0] == HUD_MODE_GLYPH
+                    && q.rect[1] >= rl.modal.y * rs
+                    && q.rect[1] + q.rect[3] <= header_div_y
+                {
+                    // Glyphs inside the switch_side_btn stay inside its rect; center status glyphs stay left of it
+                    if q.rect[0] >= sw_x0 - 0.5 {
+                        sw_glyphs += 1;
+                        assert!(
+                            q.rect[0] + q.rect[2] <= sw_x1 + 0.5
+                                && q.rect[1] >= sw_y0 - 0.5
+                                && q.rect[1] + q.rect[3] <= sw_y1 + 0.5,
+                            "respawn switch-side glyph {:?} overflowed button at {w}x{h}",
+                            q.rect
+                        );
+                    } else {
+                        assert!(
+                            q.rect[0] + q.rect[2] <= sw_x0 - 4.0 * rs,
+                            "respawn header glyph {:?} collided with switch_side_btn at {w}x{h}",
+                            q.rect
+                        );
+                    }
+                }
+            }
+            assert!(
+                sw_glyphs >= 18,
+                "expected [F] SWITCH TO DOMINION glyphs in header pill, got {sw_glyphs}"
+            );
+            assert!(sw.y + sw.h + 10.0 <= kc.y);
         }
     }
 }

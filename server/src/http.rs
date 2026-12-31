@@ -1131,4 +1131,175 @@ mod tests {
         drop(q2);
         server.shutdown();
     }
+
+    #[test]
+    fn localhost_e2e_ws_map_lock_and_mid_match_side_switch() {
+        let cfg = BrokerConfig {
+            respawn_sec: 0.05,
+            rematch_sec: 15.0,
+            ..BrokerConfig::default()
+        };
+        let server = RunningServer::bind("127.0.0.1:0", cfg).expect("bind test server");
+        let addr = server.local_addr;
+
+        // Create room via REST
+        let create_body =
+            r#"{"code":"SW99","seed":42,"biome":0,"archetype":0,"density":1,"size":1,"weather":0}"#;
+        let created = http_exchange(
+            addr,
+            &format!(
+                "POST /rooms HTTP/1.1\r\nHost: {addr}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{create_body}",
+                create_body.len()
+            ),
+        );
+        assert!(created.starts_with("HTTP/1.1 201 Created"), "{created}");
+
+        let mut c1 = TestWsClient::connect(addr, "/ws?room=SW99").expect("c1 ws");
+        let mut c2 = TestWsClient::connect(addr, "/ws?room=SW99").expect("c2 ws");
+
+        c1.send_binary(
+            &ClientMsg::Join {
+                callsign: encode_ascii_fixed("HOST1"),
+                room_code: encode_ascii_fixed("SW99"),
+                faction_pref: FACTION_VANGUARD,
+                class_id: 0,
+            }
+            .encode(),
+        )
+        .unwrap();
+        let p1_id = c1
+            .recv_until(Duration::from_secs(2), |m| match m {
+                WsMessage::Binary(b) => match ServerMsg::decode(b).ok()? {
+                    ServerMsg::Welcome { player_id, .. } => Some(player_id),
+                    _ => None,
+                },
+                _ => None,
+            })
+            .expect("c1 welcome");
+
+        c2.send_binary(
+            &ClientMsg::Join {
+                callsign: encode_ascii_fixed("ALLY2"),
+                room_code: encode_ascii_fixed("SW99"),
+                faction_pref: FACTION_DOMINION,
+                class_id: 0,
+            }
+            .encode(),
+        )
+        .unwrap();
+        let _p2_id = c2
+            .recv_until(Duration::from_secs(2), |m| match m {
+                WsMessage::Binary(b) => match ServerMsg::decode(b).ok()? {
+                    ServerMsg::Welcome { player_id, .. } => Some(player_id),
+                    _ => None,
+                },
+                _ => None,
+            })
+            .expect("c2 welcome");
+
+        // Pre-spawn map config succeeds before players spawn in
+        c1.send_binary(
+            &ClientMsg::RoomConfigReq {
+                seed: 55,
+                biome: 3,
+                archetype: 4,
+                density: 1,
+                map_size: 1,
+                weather: 0,
+            }
+            .encode(),
+        )
+        .unwrap();
+        c2.recv_until(Duration::from_secs(2), |m| match m {
+            WsMessage::Binary(b) => match ServerMsg::decode(b).ok()? {
+                ServerMsg::RoomConfigState {
+                    seed: 55,
+                    biome: 3,
+                    archetype: 4,
+                    map_locked: false,
+                    ..
+                } => Some(()),
+                _ => None,
+            },
+            _ => None,
+        })
+        .expect("c2 receives unlocked pre-spawn RoomConfigState");
+
+        // Player 1 spawns into combat -> map locks immediately
+        c1.send_binary(
+            &ClientMsg::PlayerState {
+                seq: 1,
+                pos: [12.0, 2.0, -8.0],
+                vel: [0.0; 3],
+                yaw: 0.0,
+                pitch: 0.0,
+                state_flags: STATE_ALIVE,
+                class_id: 0,
+                hp: 100,
+                shield: 50,
+                vehicle_kind: 0,
+                anim_phase: 0,
+            }
+            .encode(),
+        )
+        .unwrap();
+        c2.recv_until(Duration::from_secs(2), |m| match m {
+            WsMessage::Binary(b) => match ServerMsg::decode(b).ok()? {
+                ServerMsg::RoomConfigState {
+                    map_locked: true, ..
+                } => Some(()),
+                _ => None,
+            },
+            _ => None,
+        })
+        .expect("c2 sees map_locked=true once c1 spawns");
+
+        // Mid-match map edit rejected with ERR_MAP_LOCKED
+        c2.send_binary(
+            &ClientMsg::RoomConfigReq {
+                seed: 888,
+                biome: 1,
+                archetype: 1,
+                density: 2,
+                map_size: 0,
+                weather: 2,
+            }
+            .encode(),
+        )
+        .unwrap();
+        c2.recv_until(Duration::from_secs(2), |m| match m {
+            WsMessage::Binary(b) => match ServerMsg::decode(b).ok()? {
+                ServerMsg::Error { code, .. } if code == crate::protocol::ERR_MAP_LOCKED => {
+                    Some(())
+                }
+                _ => None,
+            },
+            _ => None,
+        })
+        .expect("c2 receives ERR_MAP_LOCKED");
+
+        // Mid-match side switch succeeds even while map is locked!
+        c1.send_binary(
+            &ClientMsg::SwitchSideReq {
+                target_faction: FACTION_DOMINION,
+            }
+            .encode(),
+        )
+        .unwrap();
+        c2.recv_until(Duration::from_secs(2), |m| match m {
+            WsMessage::Binary(b) => match ServerMsg::decode(b).ok()? {
+                ServerMsg::SideChanged {
+                    player_id,
+                    new_faction: FACTION_DOMINION,
+                } if player_id == p1_id => Some(()),
+                _ => None,
+            },
+            _ => None,
+        })
+        .expect("c2 receives SideChanged for c1");
+
+        drop(c1);
+        drop(c2);
+        server.shutdown();
+    }
 }
