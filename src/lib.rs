@@ -15,4 +15,6 @@ pub mod render;
 pub mod sim;
 pub mod terrain_math;
 pub mod types;
+#[cfg(target_arch = "wasm32")]
+pub mod web;
 pub mod world;

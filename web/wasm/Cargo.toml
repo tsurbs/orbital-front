@@ -1,0 +1,21 @@
+[package]
+name = "orbital-front-web"
+version = "0.1.0"
+edition = "2024"
+description = "Zero-dependency WebAssembly cdylib core for ORBITAL FRONT WebGL2 client"
+license = "MIT"
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+orbital-front = { path = "../.." }
+
+[profile.release]
+opt-level = "z"
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = true
+debug = false
+overflow-checks = false
