@@ -378,7 +378,7 @@ mod tests {
             for ch in 0..4 {
                 let mut min_v = 255u8;
                 let mut max_v = 0u8;
-                for px in buf.chunks_exact(4).step_by(17) {
+                for px in buf.as_chunks::<4>().0.iter().step_by(17) {
                     min_v = min_v.min(px[ch]);
                     max_v = max_v.max(px[ch]);
                 }
