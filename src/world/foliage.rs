@@ -1,20 +1,21 @@
-//! Deterministic 2D Gradient Perlin / fBm Noise + Topology-Driven Biome Trees & Rock Formations
-//! (PRD 028). Zero external dependencies, zero per-frame allocations, existing procedural meshes.
+//! Deterministic 2D Gradient Perlin / fBm Noise + Dense Biome Forests, Tree Lines, Hedgerows,
+//! Multi-Variant Bushes, Fallen Logs, Stumps & Multi-Rock Formations (PRD 028 & PRD 045).
+//! Zero external dependencies, zero per-frame allocations, sculpted procedural meshes + LOD culling.
 
 use crate::math::{Mat4, Quat, QuatExt, Rng, TAU, Vec2, Vec3, clamp};
 use crate::physics::Obb;
-use crate::terrain_math::{BiomeId, MapSpec};
+use crate::terrain_math::{BiomeId, MapSize, MapSpec};
 pub use crate::terrain_math::{fbm2d, perlin2d, ridged_fbm2d};
 use crate::types::{MeshId, RenderInstance};
 use crate::world::{ArchitectureWorld, StructureProp};
 
-/// Hard GPU instance budget for all outdoor natural obstacles (`~160..=336` visuals).
-pub const MAX_NATURAL_VISUALS: usize = 336;
+/// Hard GPU visual storage budget for all outdoor natural foliage & rock visuals.
+pub const MAX_NATURAL_VISUALS: usize = 1920;
 /// Minimum clearance from every Command Post center (`>= 26 m` + obstacle footprint).
 pub const CP_CLEARANCE_M: f32 = 26.0;
 /// Minimum clearance from every Starfighter Landing Pad center (`>= 32 m` + obstacle footprint).
 pub const PAD_CLEARANCE_M: f32 = 32.0;
-/// Minimum buffer outside every `ArchitectureWorld` building OBB footprint (`>= 6 m` doorway buffer).
+/// Minimum buffer outside every `ArchitectureWorld` building OBB footprint (`>= 8 m` doorway buffer).
 pub const BUILDING_CLEARANCE_M: f32 = 8.0;
 /// Minimum clearance from static `StructureProp` AABBs.
 pub const STRUCTURE_CLEARANCE_M: f32 = 4.5;
@@ -22,6 +23,33 @@ pub const STRUCTURE_CLEARANCE_M: f32 = 4.5;
 const SALT_TREE_NOISE: u64 = 0x5452_4545_4642_4D31;
 const SALT_ROCK_NOISE: u64 = 0x524F_434B_4642_4D32;
 const SALT_FOLIAGE_RNG: u64 = 0x464F_4C49_4147_4533;
+const SALT_CLEARING_NOISE: u64 = 0x434C_4541_5249_4E47;
+const SALT_HEDGE_NOISE: u64 = 0x4845_4447_4552_4F57;
+
+/// Lightweight per-visual distance culling & shadow-cutoff metadata (24 bytes, Copy).
+/// Evaluated in `build_snapshot_with_override` with zero heap allocations.
+#[derive(Debug, Clone, Copy)]
+pub struct VisualCullMeta {
+    pub center: Vec3,
+    /// Squared max visibility distance for ground cameras (`eye.y <= 90 m`).
+    pub cull_dist_sq: f32,
+    /// Squared max visibility distance for elevated overview / flight cameras (`eye.y > 90 m`).
+    pub overview_cull_sq: f32,
+    /// Squared max distance to cast directional shadows (`0.0` disables shadow casting).
+    pub shadow_dist_sq: f32,
+}
+
+impl VisualCullMeta {
+    #[inline]
+    pub const fn new(center: Vec3, cull_m: f32, overview_m: f32, shadow_m: f32) -> Self {
+        Self {
+            center,
+            cull_dist_sq: cull_m * cull_m,
+            overview_cull_sq: overview_m * overview_m,
+            shadow_dist_sq: shadow_m * shadow_m,
+        }
+    }
+}
 
 /// Coarse obstacle category for solid physics, ballistics, camera, and AI avoidance.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -29,11 +57,15 @@ const SALT_FOLIAGE_RNG: u64 = 0x464F_4C49_4147_4533;
 pub enum NaturalObstacleKind {
     Tree = 0,
     RockFormation = 1,
+    FallenLog = 2,
+    TreeStump = 3,
 }
 
-/// Solid outdoor natural obstacle: either a biome tree/flora stand (solid vertical trunk cylinder
-/// and Starfighter-only overhead canopy sphere) or a multi-rock composite geological outcrop
-/// with `1..=4` exact oriented OBB colliders.
+/// Solid outdoor natural obstacle:
+/// - `Tree`: solid vertical trunk cylinder + Starfighter-only overhead canopy sphere
+/// - `RockFormation`: multi-rock geological outcrop with `1..=4` oriented OBB colliders
+/// - `FallenLog`: solid waist-high horizontal log OBB (`rock_obbs[0]`)
+/// - `TreeStump`: solid short trunk cylinder (`trunk_radius`, `trunk_height`, no canopy)
 #[derive(Debug, Clone, Copy)]
 pub struct NaturalObstacle {
     pub kind: NaturalObstacleKind,
@@ -45,15 +77,15 @@ pub struct NaturalObstacle {
     pub bound_radius: f32,
     /// Horizontal footprint radius used for clearance & Poisson spacing checks.
     pub footprint_radius: f32,
-    /// Tree vertical trunk cylinder radius (`0.65..=1.10 m`; `0.0` for `RockFormation`).
+    /// Solid vertical trunk/stump cylinder radius (`0.0` for `RockFormation` / `FallenLog`).
     pub trunk_radius: f32,
-    /// Tree vertical trunk height (`7.0..=13.0 m`; `0.0` for `RockFormation`).
+    /// Solid vertical trunk/stump cylinder height (`0.0` for `RockFormation` / `FallenLog`).
     pub trunk_height: f32,
     /// Tree overhead canopy center (blocks low-flying Starfighters; soft/visual for troopers).
     pub canopy_center: Vec3,
-    /// Tree overhead canopy radius (`0.0` for `RockFormation`).
+    /// Tree overhead canopy radius (`0.0` except `Tree`).
     pub canopy_radius: f32,
-    /// Solid sub-rock OBBs (`1..=4` active for `RockFormation`; `0` for `Tree`).
+    /// Solid oriented OBBs (`1..=4` for `RockFormation`, `1` for `FallenLog`, `0` for `Tree`/`TreeStump`).
     pub rock_obbs: [Obb; 4],
     pub rock_obb_count: u8,
     /// Range of instances in `World::natural_visuals` belonging to this obstacle.
@@ -62,23 +94,55 @@ pub struct NaturalObstacle {
 }
 
 impl NaturalObstacle {
-    /// Active slice of solid rock OBB colliders (`empty` for `Tree`).
+    /// Active slice of solid OBB colliders (`empty` for `Tree` / `TreeStump`).
     #[inline]
     pub fn rock_colliders(&self) -> &[Obb] {
         &self.rock_obbs[..(self.rock_obb_count as usize).min(4)]
     }
 }
 
+/// Soft biome undergrowth bush/shrub: never blocks infantry or vehicle movement;
+/// large dense bushes (`blocks_los = true`) conceal troopers by breaking line of sight.
+#[derive(Debug, Clone, Copy)]
+pub struct FoliageBush {
+    pub position: Vec3,
+    pub radius: f32,
+    pub height: f32,
+    pub blocks_los: bool,
+    /// Biome-specific variant index (`0..4`: tall hedge, mid shrub, low fern/tuft, biome accent).
+    pub variant: u8,
+}
+
+/// Bundled output of procedural outdoor natural foliage & rock generation.
+pub struct NaturalGeneration {
+    pub obstacles: Vec<NaturalObstacle>,
+    pub bushes: Vec<FoliageBush>,
+    pub visuals: Vec<RenderInstance>,
+    pub visual_meta: Vec<VisualCullMeta>,
+}
+
 /// Evaluates the seeded tree-grove Perlin fBm field at world `(x, z)` in `[-1.0, 1.0]`.
 #[inline]
 pub fn tree_grove_noise(x: f32, z: f32, seed: u64) -> f32 {
-    fbm2d(x * 0.0054, z * 0.0054, seed ^ SALT_TREE_NOISE, 3)
+    fbm2d(x * 0.0048, z * 0.0048, seed ^ SALT_TREE_NOISE, 3)
 }
 
 /// Evaluates the ridge-sharpened geological rock-outcrop fBm field at world `(x, z)` in `[0.0, 1.0]`.
 #[inline]
 pub fn rock_ridge_noise(x: f32, z: f32, seed: u64) -> f32 {
     ridged_fbm2d(x * 0.0066, z * 0.0066, seed ^ SALT_ROCK_NOISE, 3)
+}
+
+/// Secondary clearing/glade carver field in `[-1.0, 1.0]`. High values carve natural meadows inside forests.
+#[inline]
+fn clearing_noise(x: f32, z: f32, seed: u64) -> f32 {
+    perlin2d(x * 0.0155, z * 0.0155, seed ^ SALT_CLEARING_NOISE)
+}
+
+/// Hedgerow / tree-line wave field in `[-1.0, 1.0]` creating organic corridor-flanking tree lines.
+#[inline]
+fn hedgerow_noise(x: f32, z: f32, seed: u64) -> f32 {
+    perlin2d(x * 0.0095, z * 0.0095, seed ^ SALT_HEDGE_NOISE)
 }
 
 /// Local terrain convexity (`> 0` ridge/shoulder, `< 0` sheltered hollow/valley).
@@ -99,6 +163,9 @@ struct Candidate {
     z: f32,
     h: f32,
     score: f32,
+    core_density: f32,
+    curv: f32,
+    in_clearing: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -106,59 +173,83 @@ struct BiomeFoliageCfg {
     tree_threshold: f32,
     max_trees: usize,
     max_rocks: usize,
+    max_logs_stumps: usize,
+    max_bushes: usize,
     tree_spacing: f32,
+    dense_spacing: f32,
     rock_spacing: f32,
     valley_bias: bool,
 }
 
-fn biome_config(biome: BiomeId) -> BiomeFoliageCfg {
+fn biome_config(biome: BiomeId, size: MapSize) -> BiomeFoliageCfg {
+    let scale = match size {
+        MapSize::Small => 0.78f32,
+        MapSize::Medium => 1.00f32,
+        MapSize::Large => 1.28f32,
+    };
+    let s = |v: usize| ((v as f32) * scale).round() as usize;
     match biome {
         BiomeId::VerdantHigh => BiomeFoliageCfg {
-            tree_threshold: -0.02,
-            max_trees: 60,
-            max_rocks: 24,
-            tree_spacing: 11.0,
+            tree_threshold: -0.14,
+            max_trees: s(205),
+            max_rocks: s(28),
+            max_logs_stumps: s(30),
+            max_bushes: s(230),
+            tree_spacing: 9.2,
+            dense_spacing: 6.8,
             rock_spacing: 19.0,
             valley_bias: false,
         },
         BiomeId::CryoTundra => BiomeFoliageCfg {
-            tree_threshold: 0.08,
-            max_trees: 46,
-            max_rocks: 32,
-            tree_spacing: 12.5,
+            tree_threshold: -0.05,
+            max_trees: s(160),
+            max_rocks: s(34),
+            max_logs_stumps: s(22),
+            max_bushes: s(170),
+            tree_spacing: 10.2,
+            dense_spacing: 7.4,
             rock_spacing: 19.5,
             valley_bias: true,
         },
         BiomeId::RedCanyon => BiomeFoliageCfg {
-            tree_threshold: 0.09,
-            max_trees: 36,
-            max_rocks: 38,
-            tree_spacing: 14.0,
+            tree_threshold: -0.04,
+            max_trees: s(130),
+            max_rocks: s(40),
+            max_logs_stumps: s(18),
+            max_bushes: s(155),
+            tree_spacing: 11.2,
+            dense_spacing: 8.2,
             rock_spacing: 18.5,
             valley_bias: false,
         },
         BiomeId::DuskSaltFlat => BiomeFoliageCfg {
-            tree_threshold: 0.11,
-            max_trees: 34,
-            max_rocks: 38,
-            tree_spacing: 14.5,
+            tree_threshold: -0.02,
+            max_trees: s(118),
+            max_rocks: s(40),
+            max_logs_stumps: s(16),
+            max_bushes: s(140),
+            tree_spacing: 11.8,
+            dense_spacing: 8.6,
             rock_spacing: 19.0,
             valley_bias: false,
         },
         BiomeId::VolcanicAsh => BiomeFoliageCfg {
-            tree_threshold: 0.10,
-            max_trees: 36,
-            max_rocks: 38,
-            tree_spacing: 13.5,
+            tree_threshold: -0.04,
+            max_trees: s(126),
+            max_rocks: s(40),
+            max_logs_stumps: s(18),
+            max_bushes: s(130),
+            tree_spacing: 10.8,
+            dense_spacing: 8.0,
             rock_spacing: 18.5,
             valley_bias: false,
         },
     }
 }
 
-/// Computes dynamic world XZ placement bounds from active CPs & Landing Pads (+ `160 m` margin),
+/// Computes dynamic world XZ placement bounds from active CPs & Landing Pads (+ `180 m` margin),
 /// automatically scaling across Small, Medium, and Large theaters.
-fn dynamic_placement_bounds(map: &MapSpec) -> (f32, f32, f32, f32, f32, f32, f32) {
+pub(crate) fn dynamic_placement_bounds(map: &MapSpec) -> (f32, f32, f32, f32, f32, f32, f32) {
     let mut min_x = f32::INFINITY;
     let mut max_x = f32::NEG_INFINITY;
     let mut min_z = f32::INFINITY;
@@ -187,7 +278,7 @@ fn dynamic_placement_bounds(map: &MapSpec) -> (f32, f32, f32, f32, f32, f32, f32
     if !min_x.is_finite() {
         return (-520.0, 520.0, -520.0, 520.0, 18.0, 60.0, 32.0);
     }
-    let margin = 160.0f32;
+    let margin = 185.0f32;
     let mean_h = sum_h / (cps.len().max(1) as f32);
     (
         clamp(min_x - margin, -1040.0, 1040.0),
@@ -201,7 +292,7 @@ fn dynamic_placement_bounds(map: &MapSpec) -> (f32, f32, f32, f32, f32, f32, f32
 }
 
 #[inline]
-fn dist_point_to_segment_2d(p: Vec2, a: Vec2, b: Vec2) -> f32 {
+pub(crate) fn dist_point_to_segment_2d(p: Vec2, a: Vec2, b: Vec2) -> f32 {
     let ab = b - a;
     let len_sq = ab.length_squared();
     if len_sq < 1e-4 {
@@ -211,9 +302,34 @@ fn dist_point_to_segment_2d(p: Vec2, a: Vec2, b: Vec2) -> f32 {
     (p - (a + ab * t)).length()
 }
 
-/// Checks ALL strict clearance invariants for a candidate at `(x, z)` with horizontal `footprint_r`.
+/// Computes parked Hover Tank shoulder anchor points around Vanguard & Dominion Home CPs.
+pub(crate) fn collect_home_tank_shoulders(map: &MapSpec) -> [Vec2; 8] {
+    const OFFSETS: [(f32, f32); 4] = [(34.0, 16.0), (46.0, 16.0), (34.0, -16.0), (46.0, -16.0)];
+    let mut out = [Vec2::ZERO; 8];
+    let cps = map.cps();
+    if cps.is_empty() {
+        return out;
+    }
+    let center = cps[map.center_cp_idx()];
+    let homes = [map.vanguard_home_cp(), map.dominion_home_cp()];
+    for (hi, &cp_idx) in homes.iter().enumerate() {
+        let cp = cps[cp_idx.min(cps.len() - 1)];
+        let fwd = Vec2::new(center.x - cp.x, center.z - cp.z).normalize_or_zero();
+        let right = Vec2::new(-fwd.y, fwd.x);
+        for (oi, &(df, dr)) in OFFSETS.iter().enumerate() {
+            out[hi * 4 + oi] = Vec2::new(cp.x, cp.z) + fwd * df + right * dr;
+        }
+    }
+    out
+}
+
+/// Centralized outdoor placement clearance check shared by foliage, bushes, logs, and battlefield artifacts.
+/// Strictly keeps CP rings (`>= 26 m`), landing pads (`>= 32 m`) + takeoff corridors, assault corridors,
+/// tank patrol lanes & shoulders, buildings + doorway buffers, static structures, nav nodes/edges,
+/// and water/lava surfaces unobstructed.
+#[allow(clippy::too_many_arguments)]
 #[inline(never)]
-fn is_clear_of_world(
+pub(crate) fn is_placement_clear_world(
     map: &MapSpec,
     arch: &ArchitectureWorld,
     structures: &[StructureProp],
@@ -221,8 +337,22 @@ fn is_clear_of_world(
     x: f32,
     z: f32,
     footprint_r: f32,
+    building_margin: f32,
+    corridor_margin: f32,
+    min_above_liquid: f32,
 ) -> bool {
+    if x.abs() > 1035.0 || z.abs() > 1035.0 {
+        return false;
+    }
     let p = Vec2::new(x, z);
+
+    // 0. Liquid clearance (dry ground above water / ice-water / molten lava!)
+    if let Some(ly) = map.liquid_level {
+        let h = map.terrain_height(x, z);
+        if h < ly + min_above_liquid {
+            return false;
+        }
+    }
 
     // 1. Command Post capture rings (`>= 26 m + footprint_r`)
     for cp in map.cps() {
@@ -254,7 +384,7 @@ fn is_clear_of_world(
     }
 
     // 3. Primary assault corridors (keep central highway clear for Hover Tanks & infantry pushes)
-    if map.min_corridor_dist(x, z) < 15.0 + footprint_r {
+    if corridor_margin > 0.0 && map.min_corridor_dist(x, z) < corridor_margin + footprint_r {
         return false;
     }
 
@@ -275,8 +405,8 @@ fn is_clear_of_world(
         }
     }
 
-    // 5. ArchitectureWorld buildings (OBB footprint + 6 m doorway buffer)
-    if arch.overlaps_footprint(x, z, BUILDING_CLEARANCE_M + footprint_r) {
+    // 5. ArchitectureWorld buildings (OBB footprint + doorway buffer)
+    if arch.overlaps_footprint(x, z, building_margin + footprint_r) {
         return false;
     }
 
@@ -292,8 +422,13 @@ fn is_clear_of_world(
         }
     }
 
-    // 7. Outdoor NavGraph waypoints (never place trees/rocks directly onto AI routing nodes!)
-    let nav_r2 = (4.5 + footprint_r).powi(2);
+    // 7. Outdoor NavGraph waypoints & doorway edges (never place obstacles on AI routes or doors!)
+    let nav_r = if building_margin < BUILDING_CLEARANCE_M {
+        6.0 + footprint_r
+    } else {
+        4.5 + footprint_r
+    };
+    let nav_r2 = nav_r * nav_r;
     for nd in &arch.nav.nodes {
         let dx = x - nd.pos.x;
         let dz = z - nd.pos.z;
@@ -301,52 +436,75 @@ fn is_clear_of_world(
             return false;
         }
     }
+    if building_margin < BUILDING_CLEARANCE_M {
+        let edge_r = 4.2 + footprint_r;
+        for &(u, v, _) in &arch.nav.edges {
+            if let (Some(na), Some(nb)) = (arch.nav.nodes.get(u as usize), arch.nav.nodes.get(v as usize))
+            {
+                let a = Vec2::new(na.pos.x, na.pos.z);
+                let b = Vec2::new(nb.pos.x, nb.pos.z);
+                if dist_point_to_segment_2d(p, a, b) < edge_r {
+                    return false;
+                }
+            }
+        }
+    }
 
     true
 }
 
-/// Computes parked Hover Tank shoulder anchor points around Vanguard & Dominion Home CPs.
-fn collect_home_tank_shoulders(map: &MapSpec) -> [Vec2; 8] {
-    const OFFSETS: [(f32, f32); 4] = [(34.0, 16.0), (46.0, 16.0), (34.0, -16.0), (46.0, -16.0)];
-    let mut out = [Vec2::ZERO; 8];
-    let cps = map.cps();
-    if cps.is_empty() {
-        return out;
-    }
-    let center = cps[map.center_cp_idx()];
-    let homes = [map.vanguard_home_cp(), map.dominion_home_cp()];
-    for (hi, &cp_idx) in homes.iter().enumerate() {
-        let cp = cps[cp_idx.min(cps.len() - 1)];
-        let fwd = Vec2::new(center.x - cp.x, center.z - cp.z).normalize_or_zero();
-        let right = Vec2::new(-fwd.y, fwd.x);
-        for (oi, &(df, dr)) in OFFSETS.iter().enumerate() {
-            out[hi * 4 + oi] = Vec2::new(cp.x, cp.z) + fwd * df + right * dr;
-        }
-    }
-    out
+/// Standard strict clearance check for solid natural obstacles (trees, rocks, logs, stumps).
+#[inline]
+fn is_clear_of_world(
+    map: &MapSpec,
+    arch: &ArchitectureWorld,
+    structures: &[StructureProp],
+    home_tank_shoulders: &[Vec2],
+    x: f32,
+    z: f32,
+    footprint_r: f32,
+) -> bool {
+    is_placement_clear_world(
+        map,
+        arch,
+        structures,
+        home_tank_shoulders,
+        x,
+        z,
+        footprint_r,
+        BUILDING_CLEARANCE_M,
+        15.0,
+        1.5,
+    )
 }
 
+#[allow(clippy::too_many_arguments)]
 #[inline]
-fn push_vis(
+fn push_vis_cull(
     visuals: &mut Vec<RenderInstance>,
+    meta: &mut Vec<VisualCullMeta>,
     mesh: MeshId,
     pos: Vec3,
     rot: Quat,
     scale: Vec3,
     color: [f32; 4],
     material: [f32; 4],
+    cull_m: f32,
+    overview_m: f32,
+    shadow_m: f32,
 ) {
     visuals.push(RenderInstance::new(
         mesh,
         Mat4::from_scale_rotation_translation(scale, rot, pos),
         color,
         material,
-        true,
+        shadow_m > 0.0,
     ));
+    meta.push(VisualCullMeta::new(pos, cull_m, overview_m, shadow_m));
 }
 
 #[inline]
-fn shade_rgb(base: [f32; 3], factor: f32) -> [f32; 4] {
+pub(crate) fn shade_rgb(base: [f32; 3], factor: f32) -> [f32; 4] {
     [
         clamp(base[0] * factor, 0.04, 0.98),
         clamp(base[1] * factor, 0.04, 0.98),
@@ -355,15 +513,21 @@ fn shade_rgb(base: [f32; 3], factor: f32) -> [f32; 4] {
     ]
 }
 
-/// Emits biome-authentic tree / flora visuals (3–4 instances) and returns its `NaturalObstacle`.
+/// Emits biome-authentic sculpted tree / flora visuals (1–3 instances with close-LOD detail drop)
+/// and returns its solid `NaturalObstacle`.
+#[allow(clippy::too_many_arguments)]
 #[inline(never)]
 fn build_tree_obstacle(
     biome: BiomeId,
     x: f32,
     y: f32,
     z: f32,
+    near_water: bool,
+    curv: f32,
+    edge_tree: bool,
     rng: &mut Rng,
     visuals: &mut Vec<RenderInstance>,
+    meta: &mut Vec<VisualCullMeta>,
 ) -> NaturalObstacle {
     let visual_start = visuals.len() as u16;
     let yaw = rng.range_f32(0.0, TAU);
@@ -372,360 +536,610 @@ fn build_tree_obstacle(
     let mat_leaf = [0.02, 0.78, 0.0, 12.0];
     let mat_rock = [0.06, 0.86, 0.0, 13.0];
 
+    let base = Vec3::new(x, y, z);
+    let ry = Quat::from_rotation_y(yaw);
+
     let (trunk_r, trunk_h, canopy_c, canopy_r, footprint_r) = match biome {
         BiomeId::VerdantHigh => {
-            if rng.next_bool(0.65) {
-                // Multi-tiered Evergreen Pine: Cylinder trunk + 3 stacked tapered Cone foliage tiers
-                let tr = rng.range_f32(0.68, 0.96);
-                let th = rng.range_f32(9.2, 13.0);
-                let embed = 1.2f32;
-                let bark_col = shade_rgb([0.33, 0.22, 0.14], shade);
-                push_vis(
+            let roll = rng.next_f32();
+            if edge_tree && roll < 0.14 || roll < 0.06 {
+                // Weathered Dead Snag at forest edges / clearings (1 instance!)
+                let tr = rng.range_f32(0.55, 0.82);
+                let th = rng.range_f32(6.8, 10.6);
+                let lean_p = rng.range_f32(-0.10, 0.10);
+                let lean_r = rng.range_f32(-0.10, 0.10);
+                push_vis_cull(
                     visuals,
-                    MeshId::Cylinder,
-                    Vec3::new(x, y + (th - embed) * 0.5, z),
-                    Quat::from_rotation_y(yaw),
-                    Vec3::new(tr * 2.0, th + embed, tr * 2.0),
-                    bark_col,
+                    meta,
+                    MeshId::DeadSnag,
+                    base,
+                    Quat::from_euler_yxz(yaw, lean_p, lean_r),
+                    Vec3::new(tr * 2.1, th, tr * 2.1),
+                    shade_rgb([0.46, 0.42, 0.37], shade),
                     mat_bark,
+                    540.0,
+                    860.0,
+                    240.0,
                 );
-                let g_base = [
-                    0.15 * rng.range_f32(0.85, 1.25),
-                    0.38 * rng.range_f32(0.86, 1.18),
-                    0.15 * rng.range_f32(0.85, 1.20),
+                (tr, th, Vec3::new(x, y + th * 0.76, z), 2.4, tr + 1.5)
+            } else if roll < 0.54 {
+                // Tall Multi-Tier Evergreen Conifer (TreeTrunk + sculpted 4-tier PineCanopy + optional LOD upper crown)
+                let scale_h = rng.range_f32(0.76, 1.32);
+                let scale_w = rng.range_f32(0.84, 1.22);
+                let tr = clamp(0.68 * scale_h.sqrt(), 0.52, 1.05);
+                let th = 10.8 * scale_h;
+                let lean_p = rng.range_f32(-0.05, 0.05);
+                let lean_r = rng.range_f32(-0.05, 0.05);
+                let trot = Quat::from_euler_yxz(yaw, lean_p, lean_r);
+                push_vis_cull(
+                    visuals,
+                    meta,
+                    MeshId::TreeTrunk,
+                    base,
+                    trot,
+                    Vec3::new(tr * 2.0, th * 0.72, tr * 2.0),
+                    shade_rgb([0.33, 0.22, 0.14], shade),
+                    mat_bark,
+                    620.0,
+                    980.0,
+                    280.0,
+                );
+                let pine_rgb = [
+                    0.14 * rng.range_f32(0.82, 1.26),
+                    0.37 * rng.range_f32(0.84, 1.22),
+                    0.15 * rng.range_f32(0.82, 1.20),
                 ];
-                let tiers: [(f32, f32, f32, f32); 3] = [
-                    (0.24, 5.2, 5.4, 0.88),
-                    (0.50, 4.1, 4.6, 1.02),
-                    (0.76, 2.7, 3.8, 1.16),
-                ];
-                let scale_w = rng.range_f32(0.88, 1.16);
-                for &(h_frac, rad, cone_h, lum) in &tiers {
-                    let cy = y + th * h_frac + cone_h * 0.5;
-                    push_vis(
+                let crown_base_y = y + th * 0.18;
+                let crown_h = th * 1.02;
+                let crown_w = 8.4 * scale_w * scale_h.sqrt();
+                push_vis_cull(
+                    visuals,
+                    meta,
+                    MeshId::PineCanopy,
+                    Vec3::new(x, crown_base_y, z),
+                    trot,
+                    Vec3::new(crown_w, crown_h, crown_w),
+                    shade_rgb(pine_rgb, shade),
+                    mat_leaf,
+                    640.0,
+                    1020.0,
+                    280.0,
+                );
+                // Cheap close-LOD secondary overlapping bough cluster (dropped beyond 210 m!)
+                if rng.next_bool(0.45) {
+                    push_vis_cull(
                         visuals,
-                        MeshId::Cone,
-                        Vec3::new(x, cy, z),
-                        Quat::from_rotation_y(yaw + h_frac * 2.1),
-                        Vec3::new(rad * 2.0 * scale_w, cone_h, rad * 2.0 * scale_w),
-                        shade_rgb(g_base, lum),
+                        meta,
+                        MeshId::PineCanopy,
+                        Vec3::new(x, crown_base_y + crown_h * 0.14, z),
+                        Quat::from_euler_yxz(yaw + 0.52, lean_p, lean_r),
+                        Vec3::new(crown_w * 0.88, crown_h * 0.78, crown_w * 0.88),
+                        shade_rgb(pine_rgb, shade * 1.12),
                         mat_leaf,
+                        210.0,
+                        260.0,
+                        150.0,
                     );
                 }
                 (
                     tr,
                     th,
-                    Vec3::new(x, y + th * 0.72, z),
-                    4.4 * scale_w,
-                    tr + 2.0,
+                    Vec3::new(x, y + th * 0.68, z),
+                    crown_w * 0.52,
+                    tr + 1.9,
                 )
-            } else {
-                // Broad-canopy Highland Tree: Cylinder trunk + 3-lobe clustered dappled Asteroid crown
-                let tr = rng.range_f32(0.75, 1.06);
-                let th = rng.range_f32(7.4, 10.6);
-                let embed = 1.2f32;
-                let tilt_p = rng.range_f32(-0.07, 0.07);
-                let tilt_r = rng.range_f32(-0.07, 0.07);
-                let bark_col = shade_rgb([0.36, 0.25, 0.16], shade);
-                push_vis(
+            } else if roll < 0.84 {
+                // Broadleaf Highland Oak / Woodland Tree (TreeTrunk + 6-lobe BroadleafCanopy + close-LOD side bough)
+                let scale_h = rng.range_f32(0.78, 1.28);
+                let tr = clamp(0.76 * scale_h.sqrt(), 0.58, 1.12);
+                let th = 8.6 * scale_h;
+                let lean_p = rng.range_f32(-0.09, 0.09);
+                let lean_r = rng.range_f32(-0.09, 0.09);
+                let trot = Quat::from_euler_yxz(yaw, lean_p, lean_r);
+                push_vis_cull(
                     visuals,
-                    MeshId::Cylinder,
-                    Vec3::new(x, y + (th - embed) * 0.5, z),
-                    Quat::from_euler_yxz(yaw, tilt_p, tilt_r),
-                    Vec3::new(tr * 2.0, th + embed, tr * 2.0),
-                    bark_col,
+                    meta,
+                    MeshId::TreeTrunk,
+                    base,
+                    trot,
+                    Vec3::new(tr * 2.05, th, tr * 2.05),
+                    shade_rgb([0.36, 0.26, 0.17], shade),
                     mat_bark,
+                    620.0,
+                    980.0,
+                    280.0,
                 );
-                // Asteroid vertex albedo averages ~0.43, so bright inst_color produces rich canopy green
-                let crown_tint = [
-                    clamp(0.42 * rng.range_f32(0.85, 1.25), 0.22, 0.72),
-                    clamp(0.94 * rng.range_f32(0.88, 1.08), 0.65, 1.0),
-                    clamp(0.36 * rng.range_f32(0.85, 1.20), 0.20, 0.62),
-                    1.0,
-                ];
-                let cr = rng.range_f32(3.4, 4.6);
-                let top = Vec3::new(x, y + th + cr * 0.35, z);
-                let lobes: [(Vec3, Vec3, f32); 3] = [
-                    (
-                        Vec3::new(0.0, 0.55, 0.0),
-                        Vec3::new(cr * 1.05, cr * 0.82, cr * 1.02),
-                        1.08,
-                    ),
-                    (
-                        Vec3::new(cr * 0.52, -0.35, cr * 0.28),
-                        Vec3::new(cr * 0.82, cr * 0.68, cr * 0.78),
-                        0.92,
-                    ),
-                    (
-                        Vec3::new(-cr * 0.48, -0.25, -cr * 0.34),
-                        Vec3::new(cr * 0.80, cr * 0.66, cr * 0.82),
-                        0.96,
-                    ),
-                ];
-                let ry = Quat::from_rotation_y(yaw);
-                for (i, &(off, sc, lum)) in lobes.iter().enumerate() {
-                    let wpos = top + ry.mul_vec3(off);
-                    let col = [
-                        clamp(crown_tint[0] * lum, 0.15, 1.0),
-                        clamp(crown_tint[1] * lum, 0.25, 1.0),
-                        clamp(crown_tint[2] * lum, 0.12, 1.0),
-                        1.0,
-                    ];
-                    push_vis(
+                let autumn_hint = rng.next_bool(0.16);
+                let leaf_rgb = if autumn_hint {
+                    [0.58, 0.52, 0.18]
+                } else {
+                    [
+                        0.22 * rng.range_f32(0.84, 1.24),
+                        0.50 * rng.range_f32(0.84, 1.18),
+                        0.18 * rng.range_f32(0.84, 1.22),
+                    ]
+                };
+                let cr = rng.range_f32(5.2, 7.6) * scale_h.sqrt();
+                let top = Vec3::new(x, y + th * 0.94 + cr * 0.18, z)
+                    + trot.mul_vec3(Vec3::new(0.0, 0.2, 0.0));
+                push_vis_cull(
+                    visuals,
+                    meta,
+                    MeshId::BroadleafCanopy,
+                    top,
+                    Quat::from_euler_yxz(yaw, lean_p * 0.5, lean_r * 0.5),
+                    Vec3::new(cr, cr * rng.range_f32(0.76, 0.96), cr),
+                    shade_rgb(leaf_rgb, shade),
+                    mat_leaf,
+                    640.0,
+                    1020.0,
+                    280.0,
+                );
+                // Close-LOD asymmetric secondary canopy crown lobe (dropped beyond 215 m!)
+                if rng.next_bool(0.55) {
+                    let off = ry.mul_vec3(Vec3::new(cr * 0.34, -cr * 0.12, cr * 0.22));
+                    push_vis_cull(
                         visuals,
-                        MeshId::Asteroid,
-                        wpos,
-                        Quat::from_euler_yxz(yaw + (i as f32) * 1.9, 0.18, -0.14),
-                        sc,
-                        col,
+                        meta,
+                        MeshId::BroadleafCanopy,
+                        top + off,
+                        Quat::from_rotation_y(yaw + 2.1),
+                        Vec3::new(cr * 0.68, cr * 0.56, cr * 0.66),
+                        shade_rgb(leaf_rgb, shade * 0.90),
                         mat_leaf,
+                        215.0,
+                        260.0,
+                        150.0,
                     );
                 }
-                (tr, th, top, cr * 1.15, tr + 2.1)
+                (tr, th, top, cr * 0.72, tr + 2.0)
+            } else {
+                // Slender White-Barked Silver Birch (bright bark + airy golden-green crown!)
+                let scale_h = rng.range_f32(0.82, 1.24);
+                let tr = clamp(0.50 * scale_h.sqrt(), 0.45, 0.74);
+                let th = 9.2 * scale_h;
+                let lean_p = rng.range_f32(-0.11, 0.11);
+                let lean_r = rng.range_f32(-0.11, 0.11);
+                let trot = Quat::from_euler_yxz(yaw, lean_p, lean_r);
+                push_vis_cull(
+                    visuals,
+                    meta,
+                    MeshId::TreeTrunk,
+                    base,
+                    trot,
+                    Vec3::new(tr * 1.9, th, tr * 1.9),
+                    shade_rgb([0.84, 0.82, 0.78], shade),
+                    mat_bark,
+                    600.0,
+                    940.0,
+                    260.0,
+                );
+                let cr = rng.range_f32(4.4, 6.2) * scale_h.sqrt();
+                let top = Vec3::new(x, y + th * 0.92 + cr * 0.15, z);
+                let birch_leaf = if rng.next_bool(0.35) {
+                    [0.64, 0.62, 0.20]
+                } else {
+                    [0.34, 0.58, 0.22]
+                };
+                push_vis_cull(
+                    visuals,
+                    meta,
+                    MeshId::BroadleafCanopy,
+                    top,
+                    Quat::from_rotation_y(yaw),
+                    Vec3::new(cr * 0.92, cr * 0.98, cr * 0.92),
+                    shade_rgb(birch_leaf, shade),
+                    mat_leaf,
+                    620.0,
+                    980.0,
+                    260.0,
+                );
+                (tr, th, top, cr * 0.64, tr + 1.7)
             }
         }
         BiomeId::CryoTundra => {
-            // Frost-dusted Alpine Snow-Pine: dark bark + pale icy-pine & snow-capped Cone tiers
-            let tr = rng.range_f32(0.66, 0.92);
-            let th = rng.range_f32(8.4, 12.6);
-            let embed = 1.2f32;
-            push_vis(
-                visuals,
-                MeshId::Cylinder,
-                Vec3::new(x, y + (th - embed) * 0.5, z),
-                Quat::from_rotation_y(yaw),
-                Vec3::new(tr * 2.0, th + embed, tr * 2.0),
-                shade_rgb([0.23, 0.20, 0.19], shade),
-                mat_bark,
-            );
-            let scale_w = rng.range_f32(0.86, 1.14);
-            let tiers: [(f32, f32, f32, [f32; 3], f32); 3] = [
-                (0.24, 4.8, 5.2, [0.22, 0.38, 0.37], 0.82),
-                (0.50, 3.8, 4.4, [0.40, 0.54, 0.58], 0.74),
-                (0.75, 2.5, 3.6, [0.86, 0.92, 0.97], 0.56),
-            ];
-            for &(h_frac, rad, cone_h, rgb, rgh) in &tiers {
-                let cy = y + th * h_frac + cone_h * 0.5;
-                push_vis(
+            let roll = rng.next_f32();
+            if roll < 0.15 || (curv > 1.4 && roll < 0.30) {
+                // Wind-blasted Frost Dead Snag
+                let tr = rng.range_f32(0.54, 0.80);
+                let th = rng.range_f32(6.5, 10.2);
+                push_vis_cull(
                     visuals,
-                    MeshId::Cone,
-                    Vec3::new(x, cy, z),
-                    Quat::from_rotation_y(yaw + h_frac * 2.5),
-                    Vec3::new(rad * 2.0 * scale_w, cone_h, rad * 2.0 * scale_w),
-                    shade_rgb(rgb, shade),
-                    [0.02, rgh, 0.0, 12.0],
+                    meta,
+                    MeshId::DeadSnag,
+                    base,
+                    Quat::from_euler_yxz(yaw, rng.range_f32(-0.12, 0.12), rng.range_f32(-0.12, 0.12)),
+                    Vec3::new(tr * 2.1, th, tr * 2.1),
+                    shade_rgb([0.52, 0.56, 0.60], shade),
+                    mat_bark,
+                    540.0,
+                    860.0,
+                    230.0,
                 );
+                (tr, th, Vec3::new(x, y + th * 0.74, z), 2.3, tr + 1.5)
+            } else if roll < 0.84 {
+                // Snow-Laden Alpine Pine (TreeTrunk + frosted teal PineCanopy + close-LOD bright snow mantle!)
+                let scale_h = rng.range_f32(0.74, 1.30);
+                let scale_w = rng.range_f32(0.84, 1.18);
+                let tr = clamp(0.66 * scale_h.sqrt(), 0.50, 0.98);
+                let th = 10.4 * scale_h;
+                let lean_p = rng.range_f32(-0.06, 0.06);
+                let lean_r = rng.range_f32(-0.06, 0.06);
+                let trot = Quat::from_euler_yxz(yaw, lean_p, lean_r);
+                push_vis_cull(
+                    visuals,
+                    meta,
+                    MeshId::TreeTrunk,
+                    base,
+                    trot,
+                    Vec3::new(tr * 2.0, th * 0.70, tr * 2.0),
+                    shade_rgb([0.24, 0.21, 0.20], shade),
+                    mat_bark,
+                    620.0,
+                    980.0,
+                    280.0,
+                );
+                let crown_base_y = y + th * 0.16;
+                let crown_h = th * 1.04;
+                let crown_w = 7.8 * scale_w * scale_h.sqrt();
+                push_vis_cull(
+                    visuals,
+                    meta,
+                    MeshId::PineCanopy,
+                    Vec3::new(x, crown_base_y, z),
+                    trot,
+                    Vec3::new(crown_w, crown_h, crown_w),
+                    shade_rgb([0.24, 0.42, 0.41], shade),
+                    [0.02, 0.78, 0.0, 12.0],
+                    640.0,
+                    1020.0,
+                    280.0,
+                );
+                // Close-LOD glistening snow-cap crown resting atop alpine boughs (dropped beyond 240 m!)
+                push_vis_cull(
+                    visuals,
+                    meta,
+                    MeshId::PineCanopy,
+                    Vec3::new(x, crown_base_y + crown_h * 0.18, z),
+                    Quat::from_euler_yxz(yaw + 0.30, lean_p, lean_r),
+                    Vec3::new(crown_w * 0.86, crown_h * 0.86, crown_w * 0.86),
+                    shade_rgb([0.88, 0.93, 0.98], shade),
+                    [0.02, 0.52, 0.0, 12.0],
+                    240.0,
+                    320.0,
+                    160.0,
+                );
+                (
+                    tr,
+                    th,
+                    Vec3::new(x, y + th * 0.66, z),
+                    crown_w * 0.50,
+                    tr + 1.8,
+                )
+            } else {
+                // Sheltered Tundra Birch
+                let scale_h = rng.range_f32(0.76, 1.16);
+                let tr = clamp(0.48 * scale_h.sqrt(), 0.44, 0.70);
+                let th = 8.4 * scale_h;
+                let trot = Quat::from_euler_yxz(yaw, rng.range_f32(-0.10, 0.10), rng.range_f32(-0.10, 0.10));
+                push_vis_cull(
+                    visuals,
+                    meta,
+                    MeshId::TreeTrunk,
+                    base,
+                    trot,
+                    Vec3::new(tr * 1.9, th, tr * 1.9),
+                    shade_rgb([0.86, 0.88, 0.90], shade),
+                    mat_bark,
+                    580.0,
+                    920.0,
+                    250.0,
+                );
+                let cr = rng.range_f32(4.2, 5.8) * scale_h.sqrt();
+                let top = Vec3::new(x, y + th * 0.92 + cr * 0.14, z);
+                push_vis_cull(
+                    visuals,
+                    meta,
+                    MeshId::BroadleafCanopy,
+                    top,
+                    Quat::from_rotation_y(yaw),
+                    Vec3::new(cr * 0.90, cr * 0.88, cr * 0.90),
+                    shade_rgb([0.62, 0.72, 0.74], shade),
+                    mat_leaf,
+                    600.0,
+                    950.0,
+                    250.0,
+                );
+                (tr, th, top, cr * 0.62, tr + 1.7)
             }
-            (
-                tr,
-                th,
-                Vec3::new(x, y + th * 0.70, z),
-                4.1 * scale_w,
-                tr + 1.9,
-            )
         }
         BiomeId::RedCanyon | BiomeId::DuskSaltFlat => {
-            if rng.next_bool(0.55) {
-                // Gnarled Desert Ironwood / Scrub Tree
-                let tr = rng.range_f32(0.65, 0.88);
-                let th = rng.range_f32(7.0, 9.6);
-                let embed = 1.2f32;
-                let lean = rng.range_f32(0.08, 0.17);
-                let ry = Quat::from_rotation_y(yaw);
-                let bark = if biome == BiomeId::RedCanyon {
-                    [0.42, 0.30, 0.21]
-                } else {
-                    [0.46, 0.38, 0.34]
-                };
-                push_vis(
+            let roll = rng.next_f32();
+            if near_water || (curv < -0.4 && roll < 0.34) || roll < 0.20 {
+                // Desert Oasis Palm (leaning TreeTrunk + radiating arched PalmCanopy!)
+                let scale_h = rng.range_f32(0.82, 1.30);
+                let tr = clamp(0.52 * scale_h.sqrt(), 0.46, 0.76);
+                let th = 9.4 * scale_h;
+                let lean = rng.range_f32(0.08, 0.19);
+                let trot = Quat::from_euler_yxz(yaw, lean, 0.03);
+                push_vis_cull(
                     visuals,
-                    MeshId::Cylinder,
-                    Vec3::new(x, y + (th - embed) * 0.5, z),
-                    Quat::from_euler_yxz(yaw, lean, 0.04),
-                    Vec3::new(tr * 2.0, th + embed, tr * 2.0),
+                    meta,
+                    MeshId::TreeTrunk,
+                    base,
+                    trot,
+                    Vec3::new(tr * 1.85, th, tr * 1.85),
+                    shade_rgb([0.52, 0.39, 0.26], shade),
+                    mat_bark,
+                    600.0,
+                    960.0,
+                    260.0,
+                );
+                let crown_top = base + trot.mul_vec3(Vec3::new(0.0, th * 0.96, 0.0));
+                let frond_r = rng.range_f32(4.0, 5.6) * scale_h.sqrt();
+                let palm_rgb = if biome == BiomeId::RedCanyon {
+                    [0.36, 0.56, 0.24]
+                } else {
+                    [0.44, 0.54, 0.32]
+                };
+                push_vis_cull(
+                    visuals,
+                    meta,
+                    MeshId::PalmCanopy,
+                    crown_top,
+                    Quat::from_euler_yxz(yaw, lean * 0.35, 0.0),
+                    Vec3::new(frond_r, frond_r * 0.85, frond_r),
+                    shade_rgb(palm_rgb, shade),
+                    mat_leaf,
+                    620.0,
+                    980.0,
+                    260.0,
+                );
+                (tr, th, crown_top, frond_r * 0.85, tr + 1.8)
+            } else if roll < 0.56 {
+                // Gnarled Desert Ironwood / Scrub Tree
+                let scale_h = rng.range_f32(0.75, 1.22);
+                let tr = clamp(0.64 * scale_h.sqrt(), 0.52, 0.92);
+                let th = 7.4 * scale_h;
+                let lean = rng.range_f32(0.08, 0.17);
+                let trot = Quat::from_euler_yxz(yaw, lean, rng.range_f32(-0.08, 0.08));
+                let bark = if biome == BiomeId::RedCanyon {
+                    [0.44, 0.30, 0.20]
+                } else {
+                    [0.48, 0.39, 0.34]
+                };
+                push_vis_cull(
+                    visuals,
+                    meta,
+                    MeshId::TreeTrunk,
+                    base,
+                    trot,
+                    Vec3::new(tr * 2.0, th, tr * 2.0),
                     shade_rgb(bark, shade),
                     mat_bark,
+                    580.0,
+                    920.0,
+                    260.0,
                 );
-                // Forked upper desert limb
-                let limb_off = ry.mul_vec3(Vec3::new(1.3, th * 0.64, 0.4));
-                push_vis(
-                    visuals,
-                    MeshId::Cylinder,
-                    Vec3::new(x, y, z) + limb_off,
-                    Quat::from_euler_yxz(yaw + 0.5, 0.42, -0.58),
-                    Vec3::new(tr * 1.15, th * 0.52, tr * 1.15),
-                    shade_rgb(bark, shade * 0.94),
-                    mat_bark,
-                );
-                // Wide flat scrub foliage pads
                 let scrub_rgb = if biome == BiomeId::RedCanyon {
-                    [0.64, 0.76, 0.40]
+                    [0.42, 0.52, 0.25]
                 } else {
-                    [0.68, 0.72, 0.58]
+                    [0.48, 0.52, 0.38]
                 };
-                let cr = rng.range_f32(3.1, 4.3);
-                let top = Vec3::new(x, y + th + 0.8, z);
-                push_vis(
+                let cr = rng.range_f32(4.6, 6.4) * scale_h.sqrt();
+                let top = base + trot.mul_vec3(Vec3::new(0.0, th * 0.96, 0.0));
+                push_vis_cull(
                     visuals,
-                    MeshId::Asteroid,
-                    top + ry.mul_vec3(Vec3::new(-0.3, 0.4, 0.2)),
+                    meta,
+                    MeshId::BroadleafCanopy,
+                    top,
                     Quat::from_rotation_y(yaw),
-                    Vec3::new(cr * 1.15, cr * 0.48, cr * 0.96),
+                    Vec3::new(cr * 1.15, cr * 0.46, cr * 1.05),
                     shade_rgb(scrub_rgb, shade),
                     mat_leaf,
+                    600.0,
+                    950.0,
+                    260.0,
                 );
-                push_vis(
-                    visuals,
-                    MeshId::Asteroid,
-                    top + ry.mul_vec3(Vec3::new(2.1, -0.2, 0.7)),
-                    Quat::from_rotation_y(yaw + 1.4),
-                    Vec3::new(cr * 0.86, cr * 0.42, cr * 0.78),
-                    shade_rgb(scrub_rgb, shade * 0.92),
-                    mat_leaf,
-                );
-                (tr, th, top, cr * 1.05, tr + 1.9)
-            } else {
-                // Tall Red-Sandstone Desert Spire / Succulent Monolith
-                let tr = rng.range_f32(0.80, 1.10);
-                let th = rng.range_f32(8.8, 13.0);
+                (tr, th, top, cr * 0.72, tr + 1.9)
+            } else if roll < 0.86 {
+                // Tall Red-Sandstone Desert Spire / Hoodoo Monolith
+                let tr = rng.range_f32(0.78, 1.12);
+                let th = rng.range_f32(8.8, 14.2);
                 let embed = 1.2f32;
                 let spire_rgb = if biome == BiomeId::RedCanyon {
                     [0.72, 0.39, 0.26]
                 } else {
                     [0.66, 0.32, 0.29]
                 };
-                let ry = Quat::from_rotation_y(yaw);
-                let base_h = th * 0.58;
-                push_vis(
+                let base_h = th * 0.56;
+                push_vis_cull(
                     visuals,
+                    meta,
                     MeshId::Cylinder,
                     Vec3::new(x, y + (base_h - embed) * 0.5, z),
                     ry,
                     Vec3::new(tr * 2.15, base_h + embed, tr * 2.05),
                     shade_rgb(spire_rgb, shade),
                     mat_rock,
+                    660.0,
+                    1050.0,
+                    280.0,
                 );
-                let tip_h = th * 0.58;
-                push_vis(
+                let tip_h = th * 0.60;
+                push_vis_cull(
                     visuals,
+                    meta,
                     MeshId::Cone,
                     Vec3::new(x, y + base_h - 0.5 + tip_h * 0.5, z),
                     Quat::from_euler_yxz(yaw, 0.04, -0.03),
                     Vec3::new(tr * 2.10, tip_h, tr * 2.00),
                     shade_rgb(spire_rgb, shade * 1.08),
                     mat_rock,
+                    660.0,
+                    1050.0,
+                    280.0,
                 );
-                // Flanking sandstone buttress fin
+                // Close-LOD flanking sandstone buttress fin
                 let fin_off = ry.mul_vec3(Vec3::new(tr * 1.05, th * 0.24, 0.2));
-                push_vis(
+                push_vis_cull(
                     visuals,
+                    meta,
                     MeshId::Cone,
-                    Vec3::new(x, y, z) + fin_off,
+                    base + fin_off,
                     Quat::from_euler_yxz(yaw + 0.6, 0.08, -0.14),
                     Vec3::new(tr * 1.45, th * 0.56, tr * 1.35),
                     shade_rgb(spire_rgb, shade * 0.88),
                     mat_rock,
+                    240.0,
+                    320.0,
+                    160.0,
                 );
                 (tr, th, Vec3::new(x, y + th * 0.72, z), tr * 2.2, tr + 1.8)
+            } else {
+                // Sun-Bleached Desert Dead Snag
+                let tr = rng.range_f32(0.55, 0.82);
+                let th = rng.range_f32(6.5, 9.8);
+                push_vis_cull(
+                    visuals,
+                    meta,
+                    MeshId::DeadSnag,
+                    base,
+                    Quat::from_euler_yxz(yaw, rng.range_f32(-0.14, 0.14), rng.range_f32(-0.10, 0.10)),
+                    Vec3::new(tr * 2.1, th, tr * 2.1),
+                    shade_rgb([0.62, 0.54, 0.44], shade),
+                    mat_bark,
+                    540.0,
+                    860.0,
+                    220.0,
+                );
+                (tr, th, Vec3::new(x, y + th * 0.74, z), 2.3, tr + 1.6)
             }
         }
         BiomeId::VolcanicAsh => {
-            if rng.next_bool(0.48) {
-                // Twisted Charred Deadwood Trunk + jagged limbs
-                let tr = rng.range_f32(0.66, 0.92);
-                let th = rng.range_f32(7.6, 11.4);
-                let embed = 1.2f32;
-                let ry = Quat::from_rotation_y(yaw);
-                let char_col = shade_rgb([0.16, 0.14, 0.14], shade);
-                push_vis(
+            let roll = rng.next_f32();
+            if roll < 0.48 {
+                // Charred Twisted Dead Snag + optional close-LOD ember cleft
+                let tr = rng.range_f32(0.58, 0.90);
+                let th = rng.range_f32(7.2, 12.0);
+                push_vis_cull(
                     visuals,
-                    MeshId::Cylinder,
-                    Vec3::new(x, y + (th - embed) * 0.5, z),
-                    Quat::from_euler_yxz(yaw, 0.11, -0.06),
-                    Vec3::new(tr * 2.0, th + embed, tr * 2.0),
-                    char_col,
+                    meta,
+                    MeshId::DeadSnag,
+                    base,
+                    Quat::from_euler_yxz(yaw, rng.range_f32(-0.12, 0.12), rng.range_f32(-0.10, 0.10)),
+                    Vec3::new(tr * 2.1, th, tr * 2.1),
+                    shade_rgb([0.16, 0.14, 0.14], shade),
                     mat_bark,
+                    580.0,
+                    920.0,
+                    250.0,
                 );
-                // Two jagged charred dead branches
-                let b1 = ry.mul_vec3(Vec3::new(1.35, th * 0.68, 0.35));
-                push_vis(
-                    visuals,
-                    MeshId::Cylinder,
-                    Vec3::new(x, y, z) + b1,
-                    Quat::from_euler_yxz(yaw + 0.4, 0.45, -0.68),
-                    Vec3::new(tr * 0.95, th * 0.48, tr * 0.95),
-                    char_col,
-                    mat_bark,
-                );
-                let b2 = ry.mul_vec3(Vec3::new(-1.15, th * 0.80, -0.45));
-                push_vis(
-                    visuals,
-                    MeshId::Cylinder,
-                    Vec3::new(x, y, z) + b2,
-                    Quat::from_euler_yxz(yaw - 0.7, -0.38, 0.62),
-                    Vec3::new(tr * 0.78, th * 0.42, tr * 0.78),
-                    shade_rgb([0.20, 0.15, 0.14], shade),
-                    mat_bark,
-                );
-                (tr, th, Vec3::new(x, y + th * 0.78, z), 2.8, tr + 1.8)
-            } else {
+                if rng.next_bool(0.35) {
+                    push_vis_cull(
+                        visuals,
+                        meta,
+                        MeshId::Cube,
+                        Vec3::new(x, y + th * 0.24, z) + ry.mul_vec3(Vec3::new(tr * 0.42, 0.0, 0.0)),
+                        ry,
+                        Vec3::new(0.24, th * 0.42, 0.24),
+                        [1.0, 0.38, 0.08, 1.0],
+                        [0.0, 0.50, 2.20, 0.0],
+                        200.0,
+                        250.0,
+                        0.0,
+                    );
+                }
+                (tr, th, Vec3::new(x, y + th * 0.78, z), 2.6, tr + 1.7)
+            } else if roll < 0.86 {
                 // Glowing-Veined Obsidian Basalt Columns
-                let tr = rng.range_f32(0.80, 1.10);
-                let th = rng.range_f32(8.4, 12.8);
+                let tr = rng.range_f32(0.78, 1.12);
+                let th = rng.range_f32(8.6, 13.8);
                 let embed = 1.2f32;
-                let ry = Quat::from_rotation_y(yaw);
                 let obs_mat = [0.26, 0.32, 0.0, 13.0];
-                let obs_col = shade_rgb([0.14, 0.13, 0.16], shade);
-                push_vis(
+                push_vis_cull(
                     visuals,
+                    meta,
                     MeshId::Cylinder,
                     Vec3::new(x, y + (th - embed) * 0.5, z),
                     ry,
                     Vec3::new(tr * 2.0, th + embed, tr * 2.0),
-                    obs_col,
+                    shade_rgb([0.14, 0.13, 0.16], shade),
                     obs_mat,
+                    660.0,
+                    1040.0,
+                    280.0,
                 );
-                // Two stepped flanking basalt columns
-                let h1 = th * 0.58;
-                let p1 = ry.mul_vec3(Vec3::new(tr * 1.15, (h1 - embed) * 0.5, tr * 0.35));
-                push_vis(
+                let h1 = th * 0.56;
+                let p1 = ry.mul_vec3(Vec3::new(tr * 1.12, (h1 - embed) * 0.5, tr * 0.32));
+                push_vis_cull(
                     visuals,
+                    meta,
                     MeshId::Cylinder,
-                    Vec3::new(x, y, z) + p1,
+                    base + p1,
                     ry,
                     Vec3::new(tr * 1.35, h1 + embed, tr * 1.35),
                     shade_rgb([0.17, 0.15, 0.18], shade),
                     obs_mat,
+                    600.0,
+                    920.0,
+                    240.0,
                 );
-                let h2 = th * 0.40;
-                let p2 = ry.mul_vec3(Vec3::new(-tr * 1.05, (h2 - embed) * 0.5, -tr * 0.45));
-                push_vis(
-                    visuals,
-                    MeshId::Cylinder,
-                    Vec3::new(x, y, z) + p2,
-                    ry,
-                    Vec3::new(tr * 1.25, h2 + embed, tr * 1.25),
-                    shade_rgb([0.15, 0.14, 0.17], shade),
-                    obs_mat,
-                );
-                // Glowing magma-vein fissure core peeking along the main obsidian shaft
-                let vein_h = th * 0.68;
+                // Close-LOD glowing magma-vein fissure core
+                let vein_h = th * 0.66;
                 let vp = ry.mul_vec3(Vec3::new(tr * 0.62, vein_h * 0.52, -tr * 0.25));
-                push_vis(
+                push_vis_cull(
                     visuals,
+                    meta,
                     MeshId::Cube,
-                    Vec3::new(x, y, z) + vp,
+                    base + vp,
                     Quat::from_euler_yxz(yaw + 0.3, 0.03, 0.02),
-                    Vec3::new(0.32, vein_h, 0.32),
+                    Vec3::new(0.30, vein_h, 0.30),
                     [1.0, 0.40, 0.08, 1.0],
                     [0.0, 0.50, 2.40, 0.0],
+                    240.0,
+                    320.0,
+                    0.0,
                 );
-                (tr, th, Vec3::new(x, y + th * 0.72, z), tr * 2.2, tr + 2.0)
+                (tr, th, Vec3::new(x, y + th * 0.72, z), tr * 2.2, tr + 1.9)
+            } else {
+                // Scorched Ash-Pine surviving on rim slopes
+                let scale_h = rng.range_f32(0.75, 1.15);
+                let tr = clamp(0.62 * scale_h.sqrt(), 0.48, 0.88);
+                let th = 9.0 * scale_h;
+                let trot = Quat::from_euler_yxz(yaw, rng.range_f32(-0.08, 0.08), rng.range_f32(-0.08, 0.08));
+                push_vis_cull(
+                    visuals,
+                    meta,
+                    MeshId::TreeTrunk,
+                    base,
+                    trot,
+                    Vec3::new(tr * 1.95, th * 0.74, tr * 1.95),
+                    shade_rgb([0.19, 0.16, 0.15], shade),
+                    mat_bark,
+                    580.0,
+                    920.0,
+                    250.0,
+                );
+                let crown_w = 6.2 * scale_h.sqrt();
+                push_vis_cull(
+                    visuals,
+                    meta,
+                    MeshId::PineCanopy,
+                    Vec3::new(x, y + th * 0.24, z),
+                    trot,
+                    Vec3::new(crown_w, th * 0.90, crown_w),
+                    shade_rgb([0.28, 0.25, 0.19], shade),
+                    mat_leaf,
+                    600.0,
+                    950.0,
+                    250.0,
+                );
+                (tr, th, Vec3::new(x, y + th * 0.68, z), crown_w * 0.46, tr + 1.8)
             }
         }
     };
 
-    let base_pos = Vec3::new(x, y, z);
     let top_y = (y + trunk_h).max(canopy_c.y + canopy_r);
     let mid_y = 0.5 * (y + top_y);
     let bound_center = Vec3::new(x, mid_y, z);
@@ -736,7 +1150,7 @@ fn build_tree_obstacle(
 
     NaturalObstacle {
         kind: NaturalObstacleKind::Tree,
-        position: base_pos,
+        position: base,
         bound_center,
         bound_radius,
         footprint_radius: footprint_r,
@@ -749,6 +1163,193 @@ fn build_tree_obstacle(
         visual_start,
         visual_len,
     }
+}
+
+/// Emits a solid horizontal Fallen Log or buttressed Tree Stump as tactical natural cover.
+#[allow(clippy::too_many_arguments)]
+#[inline(never)]
+fn build_log_or_stump(
+    map: &MapSpec,
+    x: f32,
+    y: f32,
+    z: f32,
+    is_log: bool,
+    rng: &mut Rng,
+    visuals: &mut Vec<RenderInstance>,
+    meta: &mut Vec<VisualCullMeta>,
+) -> NaturalObstacle {
+    let visual_start = visuals.len() as u16;
+    let yaw = rng.range_f32(0.0, TAU);
+    let shade = rng.range_f32(0.84, 1.15);
+    let mat_bark = [0.03, 0.92, 0.0, 11.0];
+    let bark_rgb = match map.biome {
+        BiomeId::VerdantHigh => [0.35, 0.25, 0.16],
+        BiomeId::CryoTundra => [0.30, 0.29, 0.28],
+        BiomeId::RedCanyon => [0.46, 0.33, 0.23],
+        BiomeId::DuskSaltFlat => [0.49, 0.42, 0.36],
+        BiomeId::VolcanicAsh => [0.16, 0.14, 0.14],
+    };
+    let base = Vec3::new(x, y, z);
+
+    if is_log {
+        let len = rng.range_f32(3.8, 5.4);
+        let diam = rng.range_f32(0.95, 1.18);
+        let n = map.terrain_normal(x, z);
+        let align = Quat::from_rotation_arc(Vec3::Y, n);
+        let rot = align * Quat::from_rotation_y(yaw);
+        push_vis_cull(
+            visuals,
+            meta,
+            MeshId::FallenLog,
+            Vec3::new(x, y - 0.06, z),
+            rot,
+            Vec3::new(len, diam * 2.55, diam * 2.55),
+            shade_rgb(bark_rgb, shade),
+            mat_bark,
+            280.0,
+            400.0,
+            155.0,
+        );
+        let obb_center = Vec3::new(x, y + diam * 0.46, z);
+        let obb_half = Vec3::new(len * 0.48, diam * 0.50, diam * 0.50);
+        let obb = Obb::from_center_half(obb_center, obb_half, rot);
+        let mut obbs = [Obb::from_center_half(Vec3::ZERO, Vec3::ZERO, Quat::IDENTITY); 4];
+        obbs[0] = obb;
+        let bound_radius = obb_half.length() + 0.25;
+        NaturalObstacle {
+            kind: NaturalObstacleKind::FallenLog,
+            position: base,
+            bound_center: obb_center,
+            bound_radius,
+            footprint_radius: len * 0.52,
+            trunk_radius: 0.0,
+            trunk_height: 0.0,
+            canopy_center: Vec3::ZERO,
+            canopy_radius: 0.0,
+            rock_obbs: obbs,
+            rock_obb_count: 1,
+            visual_start,
+            visual_len: 1,
+        }
+    } else {
+        let tr = rng.range_f32(0.65, 0.92);
+        let th = rng.range_f32(0.95, 1.32);
+        let rot = Quat::from_rotation_y(yaw);
+        push_vis_cull(
+            visuals,
+            meta,
+            MeshId::TreeStump,
+            base,
+            rot,
+            Vec3::new(tr * 1.95, th, tr * 1.95),
+            shade_rgb(bark_rgb, shade),
+            mat_bark,
+            260.0,
+            360.0,
+            140.0,
+        );
+        let bound_center = Vec3::new(x, y + th * 0.5, z);
+        let bound_radius = (tr * tr + (th * 0.5).powi(2)).sqrt() + 0.25;
+        NaturalObstacle {
+            kind: NaturalObstacleKind::TreeStump,
+            position: base,
+            bound_center,
+            bound_radius,
+            footprint_radius: tr + 0.55,
+            trunk_radius: tr,
+            trunk_height: th,
+            canopy_center: Vec3::ZERO,
+            canopy_radius: 0.0,
+            rock_obbs: [Obb::from_center_half(Vec3::ZERO, Vec3::ZERO, Quat::IDENTITY); 4],
+            rock_obb_count: 0,
+            visual_start,
+            visual_len: 1,
+        }
+    }
+}
+
+/// Emits a soft biome undergrowth bush (`4` variants per biome) into `bushes` & `visuals`.
+#[allow(clippy::too_many_arguments)]
+#[inline(never)]
+fn push_bush(
+    biome: BiomeId,
+    x: f32,
+    y: f32,
+    z: f32,
+    variant: u8,
+    rng: &mut Rng,
+    bushes: &mut Vec<FoliageBush>,
+    visuals: &mut Vec<RenderInstance>,
+    meta: &mut Vec<VisualCullMeta>,
+) {
+    let yaw = rng.range_f32(0.0, TAU);
+    let shade = rng.range_f32(0.84, 1.16);
+    let tilt_p = rng.range_f32(-0.10, 0.10);
+    let tilt_r = rng.range_f32(-0.10, 0.10);
+    let rot = Quat::from_euler_yxz(yaw, tilt_p, tilt_r);
+
+    // 4 distinct silhouettes & color palettes per biome:
+    // 0: Tall dense hedge bush (blocks LOS, casts near shadow)
+    // 1: Medium rounded bush (soft cover, casts very near shadow)
+    // 2: Low wide fern / agave / scrub tuft (no shadow, close cull)
+    // 3: Biome accent shrub (heather/snow-juniper/sage/ember-bramble)
+    let (rgb, sx, sy, sz, blocks_los, cull_m, over_m, shad_m, mat) = match biome {
+        BiomeId::VerdantHigh => match variant % 4 {
+            0 => ([0.16, 0.42, 0.15], 2.75, 2.35, 2.55, true, 225.0, 310.0, 85.0, [0.02, 0.78, 0.0, 12.0]),
+            1 => ([0.22, 0.48, 0.17], 2.15, 1.65, 2.05, false, 180.0, 240.0, 55.0, [0.02, 0.78, 0.0, 12.0]),
+            2 => ([0.25, 0.54, 0.16], 2.10, 0.95, 1.95, false, 140.0, 180.0, 0.0, [0.02, 0.78, 0.0, 12.0]),
+            _ => ([0.44, 0.46, 0.18], 1.95, 1.35, 1.85, false, 165.0, 215.0, 0.0, [0.02, 0.78, 0.0, 12.0]),
+        },
+        BiomeId::CryoTundra => match variant % 4 {
+            0 => ([0.26, 0.44, 0.42], 2.55, 2.10, 2.40, true, 220.0, 300.0, 85.0, [0.02, 0.76, 0.0, 12.0]),
+            1 => ([0.62, 0.72, 0.76], 2.10, 1.50, 2.00, false, 175.0, 230.0, 50.0, [0.02, 0.64, 0.0, 12.0]),
+            2 => ([0.78, 0.85, 0.90], 1.95, 0.92, 1.85, false, 135.0, 175.0, 0.0, [0.02, 0.56, 0.0, 12.0]),
+            _ => ([0.34, 0.50, 0.48], 2.00, 1.25, 1.90, false, 160.0, 210.0, 0.0, [0.02, 0.74, 0.0, 12.0]),
+        },
+        BiomeId::RedCanyon => match variant % 4 {
+            0 => ([0.38, 0.48, 0.24], 2.45, 2.05, 2.30, true, 215.0, 290.0, 80.0, [0.02, 0.82, 0.0, 12.0]),
+            1 => ([0.52, 0.50, 0.28], 2.05, 1.45, 1.95, false, 170.0, 225.0, 45.0, [0.02, 0.84, 0.0, 12.0]),
+            2 => ([0.32, 0.46, 0.26], 1.90, 0.95, 1.85, false, 135.0, 175.0, 0.0, [0.02, 0.80, 0.0, 12.0]),
+            _ => ([0.62, 0.48, 0.26], 1.85, 1.20, 1.80, false, 160.0, 205.0, 0.0, [0.02, 0.86, 0.0, 12.0]),
+        },
+        BiomeId::DuskSaltFlat => match variant % 4 {
+            0 => ([0.44, 0.47, 0.36], 2.40, 2.00, 2.25, true, 215.0, 290.0, 80.0, [0.02, 0.82, 0.0, 12.0]),
+            1 => ([0.54, 0.48, 0.38], 2.00, 1.40, 1.90, false, 170.0, 225.0, 45.0, [0.02, 0.84, 0.0, 12.0]),
+            2 => ([0.58, 0.52, 0.44], 1.85, 0.90, 1.80, false, 135.0, 175.0, 0.0, [0.02, 0.86, 0.0, 12.0]),
+            _ => ([0.40, 0.44, 0.34], 1.90, 1.22, 1.85, false, 160.0, 205.0, 0.0, [0.02, 0.82, 0.0, 12.0]),
+        },
+        BiomeId::VolcanicAsh => match variant % 4 {
+            0 => ([0.20, 0.18, 0.17], 2.45, 2.05, 2.35, true, 215.0, 290.0, 75.0, [0.04, 0.88, 0.0, 13.0]),
+            1 => ([0.28, 0.22, 0.18], 2.00, 1.40, 1.90, false, 170.0, 225.0, 0.0, [0.04, 0.88, 0.0, 13.0]),
+            2 => ([0.24, 0.22, 0.16], 1.85, 0.88, 1.80, false, 135.0, 175.0, 0.0, [0.04, 0.86, 0.0, 12.0]),
+            _ => ([0.34, 0.20, 0.14], 1.90, 1.20, 1.85, false, 160.0, 205.0, 0.0, [0.06, 0.84, 0.12, 13.0]),
+        },
+    };
+    let s_mul = rng.range_f32(0.84, 1.18);
+    let scale = Vec3::new(sx * s_mul, sy * s_mul, sz * s_mul);
+    let pos = Vec3::new(x, y - 0.08, z);
+
+    push_vis_cull(
+        visuals,
+        meta,
+        MeshId::ShrubCluster,
+        pos,
+        rot,
+        scale,
+        shade_rgb(rgb, shade),
+        mat,
+        cull_m,
+        over_m,
+        shad_m,
+    );
+
+    bushes.push(FoliageBush {
+        position: Vec3::new(x, y, z),
+        radius: 0.62 * sx.max(sz) * s_mul,
+        height: 0.88 * sy * s_mul,
+        blocks_los,
+        variant: variant % 4,
+    });
 }
 
 /// Emits a multi-rock composite geological formation (1 primary angled crag + 2–3 nested flanking
@@ -765,6 +1366,7 @@ fn build_rock_formation(
     z: f32,
     rng: &mut Rng,
     visuals: &mut Vec<RenderInstance>,
+    meta: &mut Vec<VisualCullMeta>,
 ) -> NaturalObstacle {
     let visual_start = visuals.len() as u16;
     let bdef = map.biome.def();
@@ -773,8 +1375,6 @@ fn build_rock_formation(
         BiomeId::VolcanicAsh => [0.16, 0.56, 0.0, 13.0],
         _ => [0.06, 0.86, 0.0, 13.0],
     };
-    // Compensate for MeshId::Asteroid's ~0.43 average vertex albedo so sunlit rock crags match
-    // each biome's sandstone / limestone / glacier / volcanic palette cleanly.
     let albedo_boost = match map.biome {
         BiomeId::VolcanicAsh => 1.18,
         BiomeId::CryoTundra => 1.48,
@@ -797,16 +1397,19 @@ fn build_rock_formation(
             if obb_count >= 4 {
                 return;
             }
-            push_vis(
+            push_vis_cull(
                 visuals,
+                meta,
                 MeshId::Asteroid,
                 center,
                 rot,
                 scale,
                 shade_rgb(base_rgb, shade * albedo_boost),
                 rock_mat,
+                720.0,
+                1120.0,
+                320.0,
             );
-            // Tight rock collider (`0.74 * scale`) matches faceted icosphere mass with zero invisible air.
             let half = Vec3::new(
                 (scale.x * 0.74).max(1.1),
                 (scale.y * 0.72).max(1.0),
@@ -848,7 +1451,18 @@ fn build_rock_formation(
         let fx = x + off.x;
         let fz = z + off.z;
         let fr = primary_r * rng.range_f32(0.48, 0.74);
-        if !is_clear_of_world(map, arch, structures, home_shoulders, fx, fz, fr + 0.5) {
+        if !is_placement_clear_world(
+            map,
+            arch,
+            structures,
+            home_shoulders,
+            fx,
+            fz,
+            fr + 0.5,
+            BUILDING_CLEARANCE_M,
+            15.0,
+            -0.8,
+        ) {
             continue;
         }
         let fy = map.terrain_height(fx, fz);
@@ -895,48 +1509,55 @@ fn build_rock_formation(
     }
 }
 
-/// Generates all outdoor natural obstacles (Perlin/fBm clustered trees & multi-rock outcrops)
-/// and their pre-baked `RenderInstance` visuals. Strictly returns empty vectors in Indoor Base.
+/// Generates all outdoor natural obstacles (dense Perlin/fBm forests, tree lines, hedgerows,
+/// multi-rock outcrops, fallen logs, stumps) and soft undergrowth bushes with LOD culling metadata.
+/// Strictly returns empty collections in Indoor Base mode.
 #[inline(never)]
 pub fn generate_natural_obstacles(
     map: &MapSpec,
     arch: &ArchitectureWorld,
     structures: &[StructureProp],
-) -> (Vec<NaturalObstacle>, Vec<RenderInstance>) {
+) -> NaturalGeneration {
     if map.is_indoor() || arch.is_indoor_base {
-        return (Vec::new(), Vec::new());
+        return NaturalGeneration {
+            obstacles: Vec::new(),
+            bushes: Vec::new(),
+            visuals: Vec::new(),
+            visual_meta: Vec::new(),
+        };
     }
 
-    let cfg = biome_config(map.biome);
+    let cfg = biome_config(map.biome, map.map_size);
     let mut rng = Rng::from_seed(map.seed ^ SALT_FOLIAGE_RNG);
     let (min_x, max_x, min_z, max_z, min_cp_h, max_cp_h, mean_cp_h) = dynamic_placement_bounds(map);
     let home_shoulders = collect_home_tank_shoulders(map);
 
-    let mut tree_cands: Vec<Candidate> = Vec::with_capacity(512);
-    let mut rock_cands: Vec<Candidate> = Vec::with_capacity(512);
+    let mut tree_cands: Vec<Candidate> = Vec::with_capacity(2400);
+    let mut rock_cands: Vec<Candidate> = Vec::with_capacity(800);
+    let mut log_cands: Vec<Candidate> = Vec::with_capacity(400);
 
-    // Sample deterministic jittered grid scaled dynamically to active theater bounds
+    // Finer deterministic jittered grid to support real interlocking forests & tree lines
     let span_x = (max_x - min_x).max(200.0);
     let span_z = (max_z - min_z).max(200.0);
-    let step = clamp((span_x.max(span_z) / 50.0).max(16.0), 16.0, 26.0);
-    let nx = ((span_x / step).ceil() as usize).clamp(12, 64);
-    let nz = ((span_z / step).ceil() as usize).clamp(12, 64);
+    let step = clamp((span_x.max(span_z) / 86.0).max(9.0), 9.0, 14.5);
+    let nx = ((span_x / step).ceil() as usize).clamp(28, 96);
+    let nz = ((span_z / step).ceil() as usize).clamp(28, 96);
 
     let tree_max_h = if cfg.valley_bias {
-        mean_cp_h + 24.0
+        mean_cp_h + 28.0
     } else {
-        max_cp_h + 34.0
+        max_cp_h + 38.0
     };
     let tree_min_h = min_cp_h - 18.0;
     let rock_max_h = max_cp_h + 62.0;
 
     for iz in 0..nz {
         for ix in 0..nx {
-            let jx = rng.range_f32(0.15, 0.85);
-            let jz = rng.range_f32(0.15, 0.85);
+            let jx = rng.range_f32(0.12, 0.88);
+            let jz = rng.range_f32(0.12, 0.88);
             let x = min_x + ((ix as f32) + jx) * (span_x / (nx as f32));
             let z = min_z + ((iz as f32) + jz) * (span_z / (nz as f32));
-            if x.abs() > 1040.0 || z.abs() > 1040.0 {
+            if x.abs() > 1035.0 || z.abs() > 1035.0 {
                 continue;
             }
 
@@ -944,97 +1565,199 @@ pub fn generate_natural_obstacles(
             let n = map.terrain_normal(x, z);
             let curv = terrain_curvature(map, x, z, h);
 
-            // 1. Tree / Biome Flora candidate (strictly dry land + Perlin grove + walkable slope)
+            // 1. Tree / Biome Flora candidate (Perlin forest cores + clearing carve + corridor hedgerows)
             let dry_tree = map.liquid_level.is_none_or(|ly| h >= ly + 1.5);
             if dry_tree && n.y >= 0.84 && h >= tree_min_h && h <= tree_max_h {
                 let tn = tree_grove_noise(x, z, map.seed);
-                let shelter_ok = !cfg.valley_bias || curv <= 2.2;
-                if tn > cfg.tree_threshold && shelter_ok {
-                    // Reward strong Perlin grove cores + gentle sheltered slopes
-                    let shelter_bonus = if cfg.valley_bias {
-                        clamp(-curv * 0.04, -0.08, 0.14)
+                let cn = clearing_noise(x, z, map.seed);
+                let hn = hedgerow_noise(x, z, map.seed);
+                let corr_d = map.min_corridor_dist(x, z);
+                // Tree line / hedgerow boost flanking roads (`18..34 m` off corridor centerline)
+                let is_hedgerow = (18.0..=34.0).contains(&corr_d) && hn > 0.02;
+                let in_clearing = cn > 0.44 && !is_hedgerow;
+
+                let shelter_ok = !cfg.valley_bias || curv <= 2.6;
+                if (tn > cfg.tree_threshold || (is_hedgerow && tn > cfg.tree_threshold - 0.12))
+                    && shelter_ok
+                {
+                    if in_clearing {
+                        // Sunlit forest clearing: prime candidate for fallen logs & stumps!
+                        if tn > 0.02 && n.y >= 0.90 {
+                            log_cands.push(Candidate {
+                                x,
+                                z,
+                                h,
+                                score: tn + cn * 0.4 + rng.range_f32(-0.04, 0.04),
+                                core_density: tn,
+                                curv,
+                                in_clearing: true,
+                            });
+                        }
                     } else {
-                        clamp(-curv * 0.015, -0.04, 0.06)
-                    };
-                    let score =
-                        tn + (n.y - 0.84) * 0.35 + shelter_bonus + rng.range_f32(-0.03, 0.03);
-                    tree_cands.push(Candidate { x, z, h, score });
+                        let shelter_bonus = if cfg.valley_bias {
+                            clamp(-curv * 0.04, -0.08, 0.14)
+                        } else {
+                            clamp(-curv * 0.015, -0.04, 0.06)
+                        };
+                        let hedge_bonus = if is_hedgerow { 0.16 } else { 0.0 };
+                        let score = tn
+                            + hedge_bonus
+                            + (n.y - 0.84) * 0.30
+                            + shelter_bonus
+                            + rng.range_f32(-0.03, 0.03);
+                        tree_cands.push(Candidate {
+                            x,
+                            z,
+                            h,
+                            score,
+                            core_density: tn,
+                            curv,
+                            in_clearing: false,
+                        });
+                    }
+                } else if tn > cfg.tree_threshold - 0.12 && n.y >= 0.90 && rng.next_bool(0.18) {
+                    // Forest edge log/stump candidate
+                    log_cands.push(Candidate {
+                        x,
+                        z,
+                        h,
+                        score: tn + 0.12 + rng.range_f32(-0.04, 0.04),
+                        core_density: tn,
+                        curv,
+                        in_clearing: false,
+                    });
                 }
             }
 
-            // 2. Rock Formation candidate (slope/curvature transitions + riverbanks & lava rims!)
-            let rock_elev_ok = map.liquid_level.is_none_or(|ly| h >= ly - 0.8);
-            if rock_elev_ok
-                && (0.62..=0.94).contains(&n.y)
-                && h <= rock_max_h
-                && h >= min_cp_h - 26.0
-            {
-                let rn = rock_ridge_noise(x, z, map.seed);
-                if rn >= 0.32 {
-                    let slope_t = 1.0 - n.y;
-                    let ridge_curv = clamp(curv.abs() * 0.08, 0.0, 0.32);
-                    let score =
-                        rn * 0.72 + slope_t * 0.65 + ridge_curv + rng.range_f32(-0.04, 0.04);
-                    rock_cands.push(Candidate { x, z, h, score });
-                }
-            } else if rock_elev_ok
-                && n.y > 0.94
-                && n.y <= 0.985
-                && h <= max_cp_h + 36.0
-                && h >= min_cp_h - 16.0
-            {
-                // Tactical valley cover rock clusters on strong ridge-noise peaks
-                let rn = rock_ridge_noise(x, z, map.seed);
-                if rn >= 0.68 {
-                    let score = rn * 0.60 + rng.range_f32(-0.03, 0.03);
-                    rock_cands.push(Candidate { x, z, h, score });
+            // 2. Rock Formation candidate (slope/curvature transitions + riverbanks & lava rims)
+            if (ix + iz) % 2 == 0 {
+                let rock_elev_ok = map.liquid_level.is_none_or(|ly| h >= ly - 0.8);
+                if rock_elev_ok
+                    && (0.62..=0.94).contains(&n.y)
+                    && h <= rock_max_h
+                    && h >= min_cp_h - 26.0
+                {
+                    let rn = rock_ridge_noise(x, z, map.seed);
+                    if rn >= 0.32 {
+                        let slope_t = 1.0 - n.y;
+                        let ridge_curv = clamp(curv.abs() * 0.08, 0.0, 0.32);
+                        let score =
+                            rn * 0.72 + slope_t * 0.65 + ridge_curv + rng.range_f32(-0.04, 0.04);
+                        rock_cands.push(Candidate {
+                            x,
+                            z,
+                            h,
+                            score,
+                            core_density: rn,
+                            curv,
+                            in_clearing: false,
+                        });
+                    }
+                } else if rock_elev_ok
+                    && n.y > 0.94
+                    && n.y <= 0.985
+                    && h <= max_cp_h + 36.0
+                    && h >= min_cp_h - 16.0
+                {
+                    let rn = rock_ridge_noise(x, z, map.seed);
+                    if rn >= 0.66 {
+                        rock_cands.push(Candidate {
+                            x,
+                            z,
+                            h,
+                            score: rn * 0.60 + rng.range_f32(-0.03, 0.03),
+                            core_density: rn,
+                            curv,
+                            in_clearing: false,
+                        });
+                    }
                 }
             }
         }
     }
 
-    // Sort descending so Perlin grove cores & geological ridges get first pick!
     tree_cands.sort_by(|a, b| b.score.total_cmp(&a.score));
     rock_cands.sort_by(|a, b| b.score.total_cmp(&a.score));
+    log_cands.sort_by(|a, b| b.score.total_cmp(&a.score));
 
-    let mut obstacles: Vec<NaturalObstacle> = Vec::with_capacity(cfg.max_trees + cfg.max_rocks);
+    let mut obstacles: Vec<NaturalObstacle> =
+        Vec::with_capacity(cfg.max_trees + cfg.max_rocks + cfg.max_logs_stumps);
+    let mut bushes: Vec<FoliageBush> = Vec::with_capacity(cfg.max_bushes);
     let mut visuals: Vec<RenderInstance> = Vec::with_capacity(MAX_NATURAL_VISUALS);
+    let mut visual_meta: Vec<VisualCullMeta> = Vec::with_capacity(MAX_NATURAL_VISUALS);
 
-    // Reserve enough visual budget for rock formations so every biome has dramatic outcrops too
-    let rock_reserve = (cfg.max_rocks.min(28)) * 4;
-    let tree_vis_cap = MAX_NATURAL_VISUALS.saturating_sub(rock_reserve);
+    // Reserve visual budgets cleanly for rocks, logs/stumps, and bushes so every layer shines
+    let rock_reserve = cfg.max_rocks * 4;
+    let log_reserve = cfg.max_logs_stumps;
+    let bush_reserve = cfg.max_bushes;
+    let tree_vis_cap = MAX_NATURAL_VISUALS
+        .saturating_sub(rock_reserve + log_reserve + bush_reserve)
+        .max(640);
 
-    // Pass 1: Place clustered Biome Trees / Flora
+    // Pass 1: Dense Clustered Biome Forests, Tree Lines & Hedgerows
     let mut placed_trees = 0usize;
-    let tree_sep_sq = cfg.tree_spacing * cfg.tree_spacing;
     for c in &tree_cands {
-        if placed_trees >= cfg.max_trees || visuals.len() + 4 > tree_vis_cap {
+        if placed_trees >= cfg.max_trees || visuals.len() + 3 > tree_vis_cap {
             break;
         }
-        if !is_clear_of_world(map, arch, structures, &home_shoulders, c.x, c.z, 3.2) {
+        if !is_clear_of_world(map, arch, structures, &home_shoulders, c.x, c.z, 2.8) {
             continue;
         }
+        // Tighter spacing inside rich Perlin forest cores -> real interlocking canopy stands!
+        let sep = if c.core_density > 0.20 {
+            cfg.dense_spacing
+        } else {
+            cfg.tree_spacing
+        };
+        let sep_sq = sep * sep;
         let too_close = obstacles.iter().any(|o| {
             let dx = o.position.x - c.x;
             let dz = o.position.z - c.z;
-            dx * dx + dz * dz < tree_sep_sq
+            dx * dx + dz * dz < sep_sq
         });
         if too_close {
             continue;
         }
-        let obs = build_tree_obstacle(map.biome, c.x, c.h, c.z, &mut rng, &mut visuals);
+        let near_water = map
+            .liquid_level
+            .is_some_and(|ly| c.h <= ly + 6.5 && map.biome != BiomeId::VolcanicAsh);
+        let edge_tree = c.core_density < cfg.tree_threshold + 0.14;
+        let obs = build_tree_obstacle(
+            map.biome,
+            c.x,
+            c.h,
+            c.z,
+            near_water,
+            c.curv,
+            edge_tree,
+            &mut rng,
+            &mut visuals,
+            &mut visual_meta,
+        );
         obstacles.push(obs);
         placed_trees += 1;
     }
 
-    // Pass 2: Place multi-rock geological outcrops
+    // Pass 2: Multi-Rock Geological Outcrops
     let mut placed_rocks = 0usize;
     let rock_sep_sq = cfg.rock_spacing * cfg.rock_spacing;
+    let rock_vis_cap = MAX_NATURAL_VISUALS.saturating_sub(log_reserve + bush_reserve);
     for c in &rock_cands {
-        if placed_rocks >= cfg.max_rocks || visuals.len() + 4 > MAX_NATURAL_VISUALS {
+        if placed_rocks >= cfg.max_rocks || visuals.len() + 4 > rock_vis_cap {
             break;
         }
-        if !is_clear_of_world(map, arch, structures, &home_shoulders, c.x, c.z, 6.4) {
+        if !is_placement_clear_world(
+            map,
+            arch,
+            structures,
+            &home_shoulders,
+            c.x,
+            c.z,
+            6.4,
+            BUILDING_CLEARANCE_M,
+            15.0,
+            -0.8,
+        ) {
             continue;
         }
         let too_close = obstacles.iter().any(|o| {
@@ -1042,7 +1765,7 @@ pub fn generate_natural_obstacles(
             let dz = o.position.z - c.z;
             let min_d2 = match o.kind {
                 NaturalObstacleKind::RockFormation => rock_sep_sq,
-                NaturalObstacleKind::Tree => (o.footprint_radius + 7.5).powi(2),
+                _ => (o.footprint_radius + 6.5).powi(2),
             };
             dx * dx + dz * dz < min_d2
         });
@@ -1059,12 +1782,199 @@ pub fn generate_natural_obstacles(
             c.z,
             &mut rng,
             &mut visuals,
+            &mut visual_meta,
         );
         obstacles.push(obs);
         placed_rocks += 1;
     }
 
-    (obstacles, visuals)
+    // Pass 3: Fallen Logs & Tree Stumps (small solid tactical cover in clearings & forest edges)
+    let mut placed_logs = 0usize;
+    let log_vis_cap = MAX_NATURAL_VISUALS.saturating_sub(bush_reserve);
+    for c in &log_cands {
+        if placed_logs >= cfg.max_logs_stumps || visuals.len() + 1 > log_vis_cap {
+            break;
+        }
+        let is_log = if c.in_clearing {
+            rng.next_bool(0.62)
+        } else {
+            rng.next_bool(0.55)
+        };
+        let fp = if is_log { 3.0 } else { 1.8 };
+        if !is_clear_of_world(map, arch, structures, &home_shoulders, c.x, c.z, fp) {
+            continue;
+        }
+        let too_close = obstacles.iter().any(|o| {
+            let dx = o.position.x - c.x;
+            let dz = o.position.z - c.z;
+            let min_d = o.footprint_radius + fp + 2.5;
+            dx * dx + dz * dz < min_d * min_d
+        });
+        if too_close {
+            continue;
+        }
+        let obs = build_log_or_stump(
+            map,
+            c.x,
+            c.h,
+            c.z,
+            is_log,
+            &mut rng,
+            &mut visuals,
+            &mut visual_meta,
+        );
+        obstacles.push(obs);
+        placed_logs += 1;
+    }
+
+    // Pass 4: Multi-Variant Soft Bush / Shrub Layer
+    // Niche A: Building exterior corners (strictly outside walls + doorway nav nodes/edges!)
+    // Niche B: Rock formation bases
+    // Niche C: Forest edges, under-canopy fringes & road hedgerows
+    let bush_sep_sq = 3.2f32 * 3.2;
+    let mut placed_bushes = 0usize;
+    let mut try_place_bush = |x: f32, z: f32, variant: u8, b_margin: f32, rng: &mut Rng| -> bool {
+        if bushes.len() >= cfg.max_bushes || visuals.len() >= MAX_NATURAL_VISUALS {
+            return false;
+        }
+        if !is_placement_clear_world(
+            map,
+            arch,
+            structures,
+            &home_shoulders,
+            x,
+            z,
+            1.6,
+            b_margin,
+            14.5,
+            1.2,
+        ) {
+            return false;
+        }
+        let h = map.terrain_height(x, z);
+        let n = map.terrain_normal(x, z);
+        if n.y < 0.78 {
+            return false;
+        }
+        // Keep clear of solid tree trunks & rock cores so bushes sit beside, not buried inside
+        let inside_solid = obstacles.iter().any(|o| {
+            let dx = o.position.x - x;
+            let dz = o.position.z - z;
+            let min_d = match o.kind {
+                NaturalObstacleKind::Tree | NaturalObstacleKind::TreeStump => o.trunk_radius + 1.4,
+                NaturalObstacleKind::RockFormation => o.footprint_radius * 0.78 + 0.8,
+                NaturalObstacleKind::FallenLog => o.footprint_radius * 0.65 + 1.0,
+            };
+            dx * dx + dz * dz < min_d * min_d
+        });
+        if inside_solid {
+            return false;
+        }
+        if bushes.iter().any(|b| {
+            let dx = b.position.x - x;
+            let dz = b.position.z - z;
+            dx * dx + dz * dz < bush_sep_sq
+        }) {
+            return false;
+        }
+        push_bush(
+            map.biome,
+            x,
+            h,
+            z,
+            variant,
+            rng,
+            &mut bushes,
+            &mut visuals,
+            &mut visual_meta,
+        );
+        true
+    };
+
+    // Niche A: Building exterior corners (up to ~24% of bush budget)
+    let corner_cap = cfg.max_bushes / 4;
+    for b in &arch.buildings {
+        if placed_bushes >= corner_cap {
+            break;
+        }
+        let mn = b.world_aabb.min;
+        let mx = b.world_aabb.max;
+        let corners = [
+            Vec2::new(mn.x - 2.4, mn.z - 2.4),
+            Vec2::new(mx.x + 2.4, mn.z - 2.4),
+            Vec2::new(mn.x - 2.4, mx.z + 2.4),
+            Vec2::new(mx.x + 2.4, mx.z + 2.4),
+        ];
+        for (ci, &cpos) in corners.iter().enumerate() {
+            if placed_bushes >= corner_cap {
+                break;
+            }
+            let jx = cpos.x + rng.range_f32(-1.1, 1.1);
+            let jz = cpos.y + rng.range_f32(-1.1, 1.1);
+            let var = (ci as u8).wrapping_add(rng.next_u32() as u8) % 4;
+            if try_place_bush(jx, jz, var, 1.8, &mut rng) {
+                placed_bushes += 1;
+            }
+        }
+    }
+
+    // Niche B: Rock formation bases (2–3 shrubs hugging each rocky outcrop!)
+    for oi in 0..obstacles.len() {
+        if placed_bushes >= cfg.max_bushes {
+            break;
+        }
+        if obstacles[oi].kind != NaturalObstacleKind::RockFormation {
+            continue;
+        }
+        let opos = obstacles[oi].position;
+        let fr = obstacles[oi].footprint_radius;
+        let count = if rng.next_bool(0.5) { 3 } else { 2 };
+        let a0 = rng.range_f32(0.0, TAU);
+        for k in 0..count {
+            let a = a0 + (k as f32) * (TAU / (count as f32)) + rng.range_f32(-0.35, 0.35);
+            let dist = fr + rng.range_f32(0.9, 2.8);
+            let (s, c) = a.sin_cos();
+            let var = (k as u8).wrapping_add(rng.next_u32() as u8) % 4;
+            if try_place_bush(opos.x + c * dist, opos.z + s * dist, var, 6.0, &mut rng) {
+                placed_bushes += 1;
+            }
+        }
+    }
+
+    // Niche C: Forest edges, under-canopy rings & fallen log bases
+    for oi in 0..obstacles.len() {
+        if placed_bushes >= cfg.max_bushes {
+            break;
+        }
+        let kind = obstacles[oi].kind;
+        if kind != NaturalObstacleKind::Tree && kind != NaturalObstacleKind::FallenLog {
+            continue;
+        }
+        let opos = obstacles[oi].position;
+        let tries = if kind == NaturalObstacleKind::FallenLog {
+            2
+        } else if rng.next_bool(0.65) {
+            2
+        } else {
+            1
+        };
+        for k in 0..tries {
+            let a = rng.range_f32(0.0, TAU);
+            let dist = rng.range_f32(2.6, 6.8);
+            let (s, c) = a.sin_cos();
+            let var = ((oi as u8).wrapping_add(k as u8)) % 4;
+            if try_place_bush(opos.x + c * dist, opos.z + s * dist, var, 6.0, &mut rng) {
+                placed_bushes += 1;
+            }
+        }
+    }
+
+    NaturalGeneration {
+        obstacles,
+        bushes,
+        visuals,
+        visual_meta,
+    }
 }
 
 #[cfg(test)]
@@ -1110,7 +2020,6 @@ mod tests {
             near_diff_sum * 4.0 < far_diff_sum,
             "fbm2d must exhibit strong spatial smoothness/clustering (near={near_diff_sum}, far={far_diff_sum})"
         );
-        // Different seeds produce distinct fields
         let mut diff_seed = 0.0f32;
         for i in 0..32 {
             let x = (i as f32) * 0.65;
@@ -1140,6 +2049,7 @@ mod tests {
         let wb = World::from_map(map_b);
         assert_eq!(wa.natural_obstacles.len(), wb.natural_obstacles.len());
         assert_eq!(wa.natural_visuals.len(), wb.natural_visuals.len());
+        assert_eq!(wa.foliage_bushes.len(), wb.foliage_bushes.len());
         for (oa, ob) in wa.natural_obstacles.iter().zip(wb.natural_obstacles.iter()) {
             assert_eq!(oa.kind, ob.kind);
             assert_eq!(oa.position, ob.position);
@@ -1160,8 +2070,8 @@ mod tests {
             wc.natural_obstacles[0].position
         );
 
-        // Verify all 5 biomes produce biome-authentic trees, multi-rock formations, Perlin clustering,
-        // topology slope/elevation compliance, and bounded GPU visual budget <= MAX_NATURAL_VISUALS.
+        // Verify all 5 biomes produce dense 3-5x forests, bushes (4 variants), fallen logs/stumps,
+        // rock formations, topology slope compliance, and bounded GPU visual budget.
         let mut biome_tree_counts = [0usize; 5];
         for biome in BiomeId::ALL {
             let map = MapSpec::generate(
@@ -1178,14 +2088,11 @@ mod tests {
                 "{biome:?} exceeded GPU visual budget: {}",
                 world.natural_visuals.len()
             );
-            assert!(
-                world.natural_visuals.len() >= 120,
-                "{biome:?} too sparse: {} visuals",
-                world.natural_visuals.len()
-            );
+            assert_eq!(world.natural_visuals.len(), world.natural_visual_meta.len());
 
             let mut trees = 0usize;
             let mut rocks = 0usize;
+            let mut logs_stumps = 0usize;
             let mut tree_noise_sum = 0.0f32;
             let mut slope_rocks = 0usize;
             for obs in &world.natural_obstacles {
@@ -1199,16 +2106,16 @@ mod tests {
                             n.y
                         );
                         assert!(
-                            (0.65..=1.10).contains(&obs.trunk_radius),
+                            (0.42..=1.25).contains(&obs.trunk_radius),
                             "trunk radius {} out of spec",
                             obs.trunk_radius
                         );
                         assert!(
-                            (7.0..=13.0).contains(&obs.trunk_height),
+                            (5.5..=16.5).contains(&obs.trunk_height),
                             "trunk height {} out of spec",
                             obs.trunk_height
                         );
-                        assert!(obs.visual_len >= 3 && obs.visual_len <= 4);
+                        assert!(obs.visual_len >= 1 && obs.visual_len <= 3);
                         tree_noise_sum +=
                             tree_grove_noise(obs.position.x, obs.position.z, world.seed);
                     }
@@ -1220,22 +2127,43 @@ mod tests {
                             slope_rocks += 1;
                         }
                     }
+                    NaturalObstacleKind::FallenLog | NaturalObstacleKind::TreeStump => {
+                        logs_stumps += 1;
+                    }
                 }
             }
             biome_tree_counts[biome as usize] = trees;
-            assert!(trees >= 12, "{biome:?} expected >= 12 trees, got {trees}");
+            assert!(
+                trees >= 75,
+                "{biome:?} expected dense forest >= 75 trees (3-5x upgrade), got {trees}"
+            );
             assert!(
                 rocks >= 12,
                 "{biome:?} expected >= 12 rock formations, got {rocks}"
             );
             assert!(
+                logs_stumps >= 4,
+                "{biome:?} expected >= 4 fallen logs/stumps, got {logs_stumps}"
+            );
+            assert!(
+                world.foliage_bushes.len() >= 60,
+                "{biome:?} expected >= 60 bushes, got {}",
+                world.foliage_bushes.len()
+            );
+            // Verify all 4 bush variants appear in each biome
+            let mut variant_mask = 0u8;
+            for b in &world.foliage_bushes {
+                variant_mask |= 1u8 << (b.variant & 3);
+            }
+            assert_eq!(variant_mask, 0b1111, "{biome:?} missing bush variants");
+            assert!(
                 slope_rocks * 2 >= rocks,
-                "{biome:?} expected majority of rock formations on slope/ridge transitions (0.62..=0.94), got {slope_rocks}/{rocks}"
+                "{biome:?} expected majority of rock formations on slope/ridge transitions, got {slope_rocks}/{rocks}"
             );
             let mean_tree_noise = tree_noise_sum / (trees as f32);
             assert!(
-                mean_tree_noise > 0.14,
-                "{biome:?} trees must correlate strongly with positive Perlin groves, got mean={mean_tree_noise}"
+                mean_tree_noise > 0.04,
+                "{biome:?} trees must correlate with Perlin groves, got mean={mean_tree_noise}"
             );
         }
         // Lush Verdant Highlands must have richer forest density than arid Dusk Salt Flats
@@ -1248,7 +2176,7 @@ mod tests {
 
     #[test]
     fn clearance_invariants_across_outdoor_seeds_densities_and_indoor_skip() {
-        // 1. BuildingDensity::Indoor must strictly generate ZERO outdoor trees/rocks across all 6 indoor layouts
+        // 1. BuildingDensity::Indoor must strictly generate ZERO outdoor trees/rocks/bushes
         for (i, layout) in IndoorLayoutKind::ALL.iter().enumerate() {
             let map = MapSpec::generate(
                 500 + (i as u64) * 19,
@@ -1260,8 +2188,10 @@ mod tests {
             );
             let world = World::from_map(map);
             assert!(
-                world.natural_obstacles.is_empty() && world.natural_visuals.is_empty(),
-                "Indoor {layout:?} must have zero outdoor trees/rocks"
+                world.natural_obstacles.is_empty()
+                    && world.natural_visuals.is_empty()
+                    && world.foliage_bushes.is_empty(),
+                "Indoor {layout:?} must have zero outdoor trees/rocks/bushes"
             );
         }
 
@@ -1281,9 +2211,9 @@ mod tests {
             );
             let world = World::from_map(map);
             assert!(!world.natural_obstacles.is_empty());
+            assert!(!world.foliage_bushes.is_empty());
 
             for (oi, obs) in world.natural_obstacles.iter().enumerate() {
-                // CP capture ring clearance (>= 26 m from every CP!)
                 for cp in world.map.cps() {
                     let d = (obs.position.x - cp.x).hypot(obs.position.z - cp.z);
                     assert!(
@@ -1294,7 +2224,6 @@ mod tests {
                     );
                 }
 
-                // Landing pad clearance (>= 32 m from pad center + takeoff corridor!)
                 for pad in &world.map.landing_pads {
                     let dx = obs.position.x - pad.x;
                     let dz = obs.position.z - pad.z;
@@ -1319,14 +2248,13 @@ mod tests {
                     );
                 }
 
-                // ArchitectureWorld building + 6m doorway buffer clearance (center + every sub-rock!)
                 assert!(
                     !world.arch.overlaps_footprint(
                         obs.position.x,
                         obs.position.z,
                         BUILDING_CLEARANCE_M
                     ),
-                    "seed {} obs {oi} overlaps building + 6m buffer",
+                    "seed {} obs {oi} overlaps building + 8m buffer",
                     world.seed
                 );
                 for obb in obs.rock_colliders() {
@@ -1336,12 +2264,11 @@ mod tests {
                             obb.center.z,
                             BUILDING_CLEARANCE_M
                         ),
-                        "seed {} obs {oi} sub-rock overlaps building + 6m buffer",
+                        "seed {} obs {oi} sub-rock overlaps building + 8m buffer",
                         world.seed
                     );
                 }
 
-                // Static StructureProp clearance
                 for prop in &world.structures {
                     assert!(
                         !(obs.position.x >= prop.aabb.min.x - 2.0
@@ -1354,14 +2281,13 @@ mod tests {
                     );
                 }
 
-                // Zero overlapping tree trunks
                 if obs.kind == NaturalObstacleKind::Tree {
                     for (oj, other) in world.natural_obstacles.iter().enumerate().skip(oi + 1) {
                         if other.kind == NaturalObstacleKind::Tree {
                             let d = (obs.position.x - other.position.x)
                                 .hypot(obs.position.z - other.position.z);
                             assert!(
-                                d >= obs.trunk_radius + other.trunk_radius + 4.0,
+                                d >= obs.trunk_radius + other.trunk_radius + 3.0,
                                 "trees {oi} & {oj} overlap ({d:.1}m)"
                             );
                         }
@@ -1369,7 +2295,40 @@ mod tests {
                 }
             }
 
-            // No initial unit overlaps any natural obstacle
+            // Bushes also respect CP rings, landing pads, doorways (nav nodes), and liquid surfaces
+            for (bi, bush) in world.foliage_bushes.iter().enumerate() {
+                if let Some(ly) = world.map.liquid_level {
+                    assert!(
+                        bush.position.y >= ly + 1.0,
+                        "seed {} bush {bi} submerged in liquid",
+                        world.seed
+                    );
+                }
+                for cp in world.map.cps() {
+                    let d = (bush.position.x - cp.x).hypot(bush.position.z - cp.z);
+                    assert!(
+                        d >= CP_CLEARANCE_M,
+                        "seed {} bush {bi} intrudes on CP {} ({d:.1}m)",
+                        world.seed,
+                        cp.id
+                    );
+                }
+                for pad in &world.map.landing_pads {
+                    let d = (bush.position.x - pad.x).hypot(bush.position.z - pad.z);
+                    assert!(
+                        d >= PAD_CLEARANCE_M,
+                        "seed {} bush {bi} intrudes on pad {} ({d:.1}m)",
+                        world.seed,
+                        pad.id
+                    );
+                }
+                assert!(
+                    !world.arch.overlaps_solid(bush.position, 0.5, 1.5),
+                    "seed {} bush {bi} clips inside building wall",
+                    world.seed
+                );
+            }
+
             for t in &world.troopers {
                 if t.cruiser_home.is_none() {
                     assert!(
@@ -1383,7 +2342,7 @@ mod tests {
     }
 
     #[test]
-    fn solid_physics_cover_grenade_banking_camera_and_starfighter_canopy() {
+    fn solid_physics_cover_grenade_banking_camera_bushes_and_logs() {
         let map = MapSpec::generate(
             42,
             MapOverrides {
@@ -1393,20 +2352,27 @@ mod tests {
             },
         );
         let mut world = World::from_map(map);
-        // Place deterministic test Tree & RockFormation right on flat ground near CP0 + (0, 20)
         let flat = world.command_posts[0].position + Vec3::new(0.0, 0.0, 20.0);
         let fy = world.terrain.height(&world.map, flat.x, flat.z);
         let mut rng = Rng::from_seed(777);
         let mut vis = Vec::new();
+        let mut meta = Vec::new();
         let tree_pos = Vec3::new(flat.x - 10.0, fy, flat.z);
         let rock_pos = Vec3::new(flat.x + 12.0, fy, flat.z);
+        let log_pos = Vec3::new(flat.x, fy, flat.z + 14.0);
+        let bush_pos = Vec3::new(flat.x, fy, flat.z - 14.0);
+
         let tree = build_tree_obstacle(
             BiomeId::VerdantHigh,
             tree_pos.x,
             world.terrain.height(&world.map, tree_pos.x, tree_pos.z),
             tree_pos.z,
+            false,
+            0.0,
+            false,
             &mut rng,
             &mut vis,
+            &mut meta,
         );
         let rock = build_rock_formation(
             &world.map,
@@ -1418,12 +2384,36 @@ mod tests {
             rock_pos.z,
             &mut rng,
             &mut vis,
+            &mut meta,
+        );
+        let log = build_log_or_stump(
+            &world.map,
+            log_pos.x,
+            world.terrain.height(&world.map, log_pos.x, log_pos.z),
+            log_pos.z,
+            true,
+            &mut rng,
+            &mut vis,
+            &mut meta,
         );
         world.natural_obstacles.clear();
+        world.foliage_bushes.clear();
         world.natural_obstacles.push(tree);
         world.natural_obstacles.push(rock);
+        world.natural_obstacles.push(log);
+        push_bush(
+            BiomeId::VerdantHigh,
+            bush_pos.x,
+            world.terrain.height(&world.map, bush_pos.x, bush_pos.z),
+            bush_pos.z,
+            0, // Tall dense bush with blocks_los = true
+            &mut rng,
+            &mut world.foliage_bushes,
+            &mut vis,
+            &mut meta,
+        );
 
-        // 1. Infantry cannot walk through tree trunk (slides smoothly around trunk cylinder!)
+        // 1. Infantry cannot walk through tree trunk
         let start_t = Vec3::new(
             tree.position.x - 3.5,
             world
@@ -1448,8 +2438,50 @@ mod tests {
         }
         assert!(hit_trunk, "trooper should collide solidly with tree trunk");
 
-        // 2. Overhead tree canopy is SOFT for troopers walking beneath (away from trunk),
-        //    while SOLID for low-flying Starfighters!
+        // 2. Soft bush does NOT block infantry movement, while tall bush blocks LOS!
+        let bush = world.foliage_bushes[0];
+        let b_start = Vec3::new(
+            bush.position.x - 4.0,
+            world
+                .terrain
+                .height(&world.map, bush.position.x - 4.0, bush.position.z),
+            bush.position.z,
+        );
+        let mut bp = b_start;
+        for _ in 0..50 {
+            let mv = move_and_slide_infantry(
+                &world,
+                bp,
+                Vec3::new(10.0, 0.0, 0.0),
+                1.0 / 60.0,
+                0.52,
+                1.85,
+                true,
+                1150.0,
+            );
+            bp = mv.position;
+            assert!(!mv.hit_wall, "soft bush must never block infantry movement");
+        }
+        assert!(
+            bp.x > bush.position.x + 2.5,
+            "infantry must walk freely straight through bushes"
+        );
+        let los_a = Vec3::new(bush.position.x - 8.0, bush.position.y + 1.2, bush.position.z);
+        let los_b = Vec3::new(bush.position.x + 8.0, bush.position.y + 1.2, bush.position.z);
+        assert!(
+            !world.has_line_of_sight(los_a, los_b),
+            "large dense bush must block line of sight"
+        );
+
+        // 3. Fallen log is solid cover (blocks low blaster bolts & infantry movement!)
+        let log_a = Vec3::new(log.position.x - 6.0, log.position.y + 0.55, log.position.z);
+        let log_b = Vec3::new(log.position.x + 6.0, log.position.y + 0.55, log.position.z);
+        assert!(
+            world.raycast_solid_hit(log_a, log_b).is_some(),
+            "fallen log must block low blaster bolts"
+        );
+
+        // 4. Overhead tree canopy is SOFT for troopers walking beneath, SOLID for Starfighters!
         let under_canopy = Vec3::new(
             tree.position.x + tree.trunk_radius + 2.2,
             tree.position.y,
@@ -1469,7 +2501,6 @@ mod tests {
             !mv_under.hit_wall && !mv_under.hit_ceiling,
             "overhead tree canopy must remain soft/passable for infantry"
         );
-        // Starfighter flying directly into overhead canopy must deflect cleanly!
         let sf_start = tree.canopy_center + Vec3::new(-18.0, 0.0, 0.0);
         let sf_mv = move_and_slide_starfighter(
             &mut world,
@@ -1486,7 +2517,7 @@ mod tests {
             "low-flying Starfighter must collide with tall tree canopy!"
         );
 
-        // 3. Infantry & Hover Tank cannot walk/drive through RockFormation
+        // 5. Infantry & Hover Tank cannot walk/drive through RockFormation
         let r_start = Vec3::new(
             rock.position.x - 10.0,
             world
@@ -1543,35 +2574,21 @@ mod tests {
                 );
             }
         }
-        assert!(
-            tank_hit,
-            "Hover Tank must collide cleanly with rock formation (x={})",
-            tp.x
-        );
+        assert!(tank_hit, "Hover Tank must collide cleanly with rock formation");
 
-        // 4. LOS, Blaster Cover, Grenade Banking, and 3P Camera Pullback
+        // 6. LOS, Blaster Cover, Grenade Banking, and 3P Camera Pullback
         let eye_y = rock.position.y + 1.5;
         let a_rock = Vec3::new(rock.position.x - 12.0, eye_y, rock.position.z);
         let b_rock = Vec3::new(rock.position.x + 12.0, eye_y, rock.position.z);
-        assert!(
-            !world.has_line_of_sight(a_rock, b_rock),
-            "rock formation must block LOS"
-        );
+        assert!(!world.has_line_of_sight(a_rock, b_rock));
         let cam_frac = raycast_camera_fraction(&world, a_rock, b_rock);
-        assert!(
-            cam_frac < 0.75,
-            "3P spring-arm camera must pull smoothly around rock formation (frac={cam_frac})"
-        );
+        assert!(cam_frac < 0.75);
 
         let eye_t = tree.position.y + 2.0;
         let a_tree = Vec3::new(tree.position.x - 8.0, eye_t, tree.position.z);
         let b_tree = Vec3::new(tree.position.x + 8.0, eye_t, tree.position.z);
-        assert!(
-            !world.has_line_of_sight(a_tree, b_tree),
-            "tree trunk must block LOS"
-        );
+        assert!(!world.has_line_of_sight(a_tree, b_tree));
 
-        // Fire a Vanguard blaster bolt straight into the rock formation -> must impact rock!
         world.projectiles.clear();
         world.projectiles.push(Projectile {
             position: a_rock,
@@ -1588,7 +2605,6 @@ mod tests {
             color: [0.3, 0.7, 1.0, 1.0],
             homing_target: None,
         });
-        // Throw a thermal grenade against the rock face -> must bank/deflect cleanly!
         let g_start = Vec3::new(
             rock.position.x - 7.0,
             rock.position.y + 1.6,
@@ -1674,11 +2690,11 @@ mod tests {
         let dir = Vec3::new(cp_mid.x - cp0.x, 0.0, cp_mid.z - cp0.z).normalize_or_zero();
         let right = Vec3::new(-dir.z, 0.0, dir.x);
 
-        // Place a tree & rock formation directly between a test trooper/tank and their target CP
         let mid_pt = cp0 + dir * 28.0;
         let my = world.terrain.height(&world.map, mid_pt.x, mid_pt.z);
         let mut rng = Rng::from_seed(888);
         let mut vis = Vec::new();
+        let mut meta = Vec::new();
         let obs_rock = build_rock_formation(
             &world.map,
             &world.arch,
@@ -1689,6 +2705,7 @@ mod tests {
             mid_pt.z,
             &mut rng,
             &mut vis,
+            &mut meta,
         );
         let tree_pt = cp0 + dir * 22.0 + right * 7.0;
         let ty = world.terrain.height(&world.map, tree_pt.x, tree_pt.z);
@@ -1697,14 +2714,17 @@ mod tests {
             tree_pt.x,
             ty,
             tree_pt.z,
+            false,
+            0.0,
+            false,
             &mut rng,
             &mut vis,
+            &mut meta,
         );
         world.natural_obstacles.clear();
         world.natural_obstacles.push(obs_rock);
         world.natural_obstacles.push(obs_tree);
 
-        // 1. Direct probe_ground_obstacle verification for both infantry & tank feelers
         let inf_origin = cp0 + dir * 12.0 + Vec3::new(0.0, 1.0, 0.0);
         let inf_probe = probe_ground_obstacle(
             &world,
@@ -1715,10 +2735,7 @@ mod tests {
             INFANTRY_MAX_SLOPE_COS,
             None,
         );
-        assert!(
-            inf_probe.is_some(),
-            "infantry feeler must detect rock formation ahead"
-        );
+        assert!(inf_probe.is_some());
         let tank_probe = probe_ground_obstacle(
             &world,
             inf_origin + Vec3::new(0.0, 0.6, 0.0),
@@ -1728,12 +2745,8 @@ mod tests {
             TANK_MAX_SLOPE_COS,
             None,
         );
-        assert!(
-            tank_probe.is_some(),
-            "Hover Tank feeler must detect rock formation ahead"
-        );
+        assert!(tank_probe.is_some());
 
-        // 2. Live AI trooper & AI Hover Tank steer around the obstacle cluster without pinning!
         let t_idx = world
             .troopers
             .iter()
@@ -1770,6 +2783,7 @@ mod tests {
             lane_mid.y,
             &mut rng,
             &mut vis,
+            &mut meta,
         );
         world.natural_obstacles.push(lane_rock);
         let tk_start = Vec3::new(
@@ -1790,13 +2804,11 @@ mod tests {
         assert!(t_end.x.is_finite() && tk_end.x.is_finite());
         assert!(
             t_end.distance(Vec3::new(t_start.x, t_start_y, t_start.z)) > 14.0,
-            "AI trooper pinned on natural obstacle cluster (moved {:.1}m)",
-            t_end.distance(Vec3::new(t_start.x, t_start_y, t_start.z))
+            "AI trooper pinned on natural obstacle cluster"
         );
         assert!(
             tk_end.distance(tk_start) > 18.0,
-            "AI Hover Tank pinned on natural obstacle cluster (moved {:.1}m)",
-            tk_end.distance(tk_start)
+            "AI Hover Tank pinned on natural obstacle cluster"
         );
     }
 
@@ -1806,32 +2818,11 @@ mod tests {
         use crate::terrain_math::LiquidKind;
         use crate::types::{AlertSeverity, GamePhase, InputState, TelemetrySnapshot};
 
-        // 1. Verify Perlin terrain diversity + dry vs submerged fractions across Island, River & Lava maps
         let cases = [
-            (
-                77u64,
-                BiomeId::VerdantHigh,
-                MapArchetype::Archipelago,
-                LiquidKind::Water,
-            ),
-            (
-                42u64,
-                BiomeId::VerdantHigh,
-                MapArchetype::CanyonCitadel,
-                LiquidKind::Water,
-            ),
-            (
-                88u64,
-                BiomeId::CryoTundra,
-                MapArchetype::CalderaBasin,
-                LiquidKind::IceWater,
-            ),
-            (
-                99u64,
-                BiomeId::VolcanicAsh,
-                MapArchetype::CalderaBasin,
-                LiquidKind::Lava,
-            ),
+            (77u64, BiomeId::VerdantHigh, MapArchetype::Archipelago, LiquidKind::Water),
+            (42u64, BiomeId::VerdantHigh, MapArchetype::CanyonCitadel, LiquidKind::Water),
+            (88u64, BiomeId::CryoTundra, MapArchetype::CalderaBasin, LiquidKind::IceWater),
+            (99u64, BiomeId::VolcanicAsh, MapArchetype::CalderaBasin, LiquidKind::Lava),
         ];
         for (seed, biome, arch, expected_liq) in cases {
             let map = MapSpec::generate(
@@ -1846,7 +2837,6 @@ mod tests {
             let liq_y = map.liquid_level.expect("expected active liquid level");
             let world = World::from_map(map);
 
-            // Sample grid to verify genuine dry + submerged surface mix (rivers/islands/lava pools)
             let mut dry = 0usize;
             let mut wet = 0usize;
             for xi in -12..=12 {
@@ -1861,37 +2851,21 @@ mod tests {
                     }
                 }
             }
-            assert!(
-                wet >= 15 && dry >= 40,
-                "{biome:?}/{arch:?} expected mixed wet & dry landforms (wet={wet}, dry={dry})"
-            );
+            assert!(wet >= 15 && dry >= 40);
 
-            // Zero CPs, Landing Pads, or Trees submerged below liquid_level + 1.5m!
             for cp in world.map.cps() {
-                assert!(
-                    cp.target_height >= liq_y + 3.0,
-                    "CP {} submerged ({:.1} vs liq {:.1})",
-                    cp.id,
-                    cp.target_height,
-                    liq_y
-                );
+                assert!(cp.target_height >= liq_y + 3.0);
             }
             for pad in &world.map.landing_pads {
                 assert!(pad.target_height >= liq_y + 3.0);
             }
             for obs in &world.natural_obstacles {
                 if obs.kind == NaturalObstacleKind::Tree {
-                    assert!(
-                        obs.position.y >= liq_y + 1.45,
-                        "{biome:?} tree submerged at y={:.2} < liq+1.5={:.2}",
-                        obs.position.y,
-                        liq_y + 1.5
-                    );
+                    assert!(obs.position.y >= liq_y + 1.45);
                 }
             }
         }
 
-        // BuildingDensity::Indoor strictly has LiquidKind::None and liquid_level == None
         let indoor_map = MapSpec::generate(
             42,
             MapOverrides {
@@ -1902,7 +2876,6 @@ mod tests {
         assert_eq!(indoor_map.liquid_kind, LiquidKind::None);
         assert!(indoor_map.liquid_level.is_none());
 
-        // 2. Hover Tank glides amphibiously ABOVE liquid_level on Island/Water map AND Lava map!
         let mut island_world = World::from_map(MapSpec::generate(
             77,
             MapOverrides {
@@ -1912,7 +2885,6 @@ mod tests {
             },
         ));
         let liq_y = island_world.map.liquid_level.expect("island water");
-        // Find a deep submerged ocean point
         let mut wet_pt = None;
         'search: for xi in -14..=14 {
             for zi in -14..=14 {
@@ -1934,13 +2906,7 @@ mod tests {
             1.0 / 60.0,
             1150.0,
         );
-        assert!(
-            tk_mv.position.y >= liq_y + 1.25,
-            "Hover Tank must hover cleanly above water level ({:.2} vs {:.2})",
-            tk_mv.position.y,
-            liq_y + 1.25
-        );
-        // Infantry in deep water stays buoyantly afloat (`>= liq_y - 1.20`) and grounded!
+        assert!(tk_mv.position.y >= liq_y + 1.25);
         let inf_mv = move_and_slide_infantry(
             &island_world,
             Vec3::new(wx, liq_y - 0.5, wz),
@@ -1951,14 +2917,8 @@ mod tests {
             false,
             1150.0,
         );
-        assert!(
-            inf_mv.position.y >= liq_y - 1.20 && inf_mv.grounded,
-            "Infantry must float buoyantly without drowning/trapping (y={:.2}, liq={:.2})",
-            inf_mv.position.y,
-            liq_y
-        );
+        assert!(inf_mv.position.y >= liq_y - 1.20 && inf_mv.grounded);
 
-        // 3. Infantry stepping into Volcanic Lava takes sizzling hazard damage & triggers LAVA HAZARD!
         let mut sim = Simulation::new_with_overrides(
             99,
             MapOverrides {
@@ -1995,17 +2955,13 @@ mod tests {
             sim.step(1.0 / 60.0, &input);
         }
         let hp_after = sim.world.player().health;
-        assert!(
-            hp_after < hp_before - 8.0,
-            "stepping into lava must deal sizzling damage (before={hp_before}, after={hp_after})"
-        );
+        assert!(hp_after < hp_before - 8.0);
         let snap = sim.build_snapshot(&TelemetrySnapshot::default(), 16.0 / 9.0);
         assert!(
             snap.hud
                 .combat_alerts
                 .iter()
-                .any(|a| a.text == "LAVA HAZARD" && a.severity == AlertSeverity::Critical),
-            "HUD must emit LAVA HAZARD critical alert while standing in molten lava"
+                .any(|a| a.text == "LAVA HAZARD" && a.severity == AlertSeverity::Critical)
         );
     }
 }

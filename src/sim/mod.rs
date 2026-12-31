@@ -2427,7 +2427,9 @@ impl Simulation {
                 crate::render::grass::GRASS_FADE_END,
             ],
             grass_pushers: self.collect_grass_pushers(cam.eye),
-            opaque: Vec::with_capacity(440 + self.world.arch.visuals.len()),
+            opaque: Vec::with_capacity(
+                640 + self.world.arch.visuals.len() + self.world.natural_visuals.len().min(960),
+            ),
             additive: Vec::with_capacity(240),
             lights: Vec::with_capacity(32),
             time: self.time,
@@ -2619,9 +2621,30 @@ impl Simulation {
             );
         }
 
-        // 5b. Procedural Walk-In Architecture, Natural Outdoor Obstacles, Blast Doors & Lights
+        // 5b. Procedural Walk-In Architecture, Distance-Culled Foliage/Rocks, Blast Doors & Lights
         snap.opaque.extend_from_slice(&self.world.arch.visuals);
-        snap.opaque.extend_from_slice(&self.world.natural_visuals);
+        if eye.y <= 1400.0 {
+            let elevated = eye.y > 90.0;
+            for (inst, meta) in self
+                .world
+                .natural_visuals
+                .iter()
+                .zip(self.world.natural_visual_meta.iter())
+            {
+                let d2 = (meta.center - eye).length_squared();
+                let max_d2 = if elevated {
+                    meta.overview_cull_sq
+                } else {
+                    meta.cull_dist_sq
+                };
+                if d2 > max_d2 {
+                    continue;
+                }
+                let mut out = *inst;
+                out.cast_shadow = out.cast_shadow && d2 <= meta.shadow_dist_sq;
+                snap.opaque.push(out);
+            }
+        }
         emit_blast_door_and_hangar_visuals(
             &self.world.arch,
             self.time,
@@ -13178,13 +13201,26 @@ mod tests {
         let mut sim = Simulation::new(42);
         sim.game_phase = GamePhase::Playing;
 
-        // 1. On ground (> 3000m from cruisers): interior instances are distance-gated off
+        // 1. On ground (> 3000m from cruisers) and in orbit outside 320m: interior instances are gated off
         let tel = TelemetrySnapshot::default();
         let snap_ground = sim.build_snapshot(&tel, 16.0 / 9.0);
-        let ground_total = snap_ground.opaque.len() + snap_ground.additive.len();
+        let ship = sim.world.capital_ships[1].clone();
+        let near_ship = |snap: &crate::types::SceneSnapshot| -> usize {
+            snap.opaque
+                .iter()
+                .chain(snap.additive.iter())
+                .filter(|inst| {
+                    inst.model
+                        .w_axis
+                        .truncate()
+                        .distance_squared(ship.position)
+                        < 160.0 * 160.0
+                })
+                .count()
+        };
+        let ground_near_ship = near_ship(&snap_ground);
 
         // 2. On foot inside IDS SOVEREIGN Fore Corridor looking toward Bridge Core
-        let ship = sim.world.capital_ships[1].clone();
         {
             let p = sim.world.player_mut();
             p.position = ship.local_to_world(Vec3::new(0.0, ship.hangar_deck_local_y, -52.0));
@@ -13199,9 +13235,10 @@ mod tests {
         sim.cam_rig = CameraRig::default();
         let snap_inside = sim.build_snapshot(&tel, 16.0 / 9.0);
         let inside_total = snap_inside.opaque.len() + snap_inside.additive.len();
+        let inside_near_ship = near_ship(&snap_inside);
         assert!(
-            inside_total > ground_total + 40 && inside_total < 1850,
-            "interior instances must emit when boarded & stay well within GPU budget (ground={ground_total}, inside={inside_total})"
+            inside_near_ship > ground_near_ship + 40 && inside_total < 1850,
+            "interior instances must emit when boarded & stay well within GPU budget (ground_near={ground_near_ship}, inside_near={inside_near_ship}, inside_total={inside_total})"
         );
         // Verify HUD subsystem waypoints anchor to internal cores!
         for (si, sub_hud) in snap_inside
