@@ -21,6 +21,8 @@ static inline float2 box_uv(float3 p,float3 N){float3 a=abs(N);return(a.y>0.5)?p
 static inline float4 tri_samp(texture2d<float> tx,float3 p,float3 N,float s){float3 w=abs(N);w*=w;w*=w;w/=max(w.x+w.y+w.z,1e-4);return tx.sample(tsmp,p.yz*s)*w.x+tx.sample(tsmp,p.xz*s)*w.y+tx.sample(tsmp,p.xy*s)*w.z;}
 static inline float3 tri_norm(texture2d<float> dt,float3 p,float3 N,float s,float str){float3 w=abs(N);w*=w;w*=w;w/=max(w.x+w.y+w.z,1e-4);float2 tx=dt.sample(tsmp,p.yz*s).rg*2.0-1.0;float2 ty=dt.sample(tsmp,p.xz*s).rg*2.0-1.0;float2 tz=dt.sample(tsmp,p.xy*s).rg*2.0-1.0;return normalize(N+(float3(0,tx.y,tx.x)*w.x+float3(ty.x,0,ty.y)*w.y+float3(tz.x,tz.y,0)*w.z)*str);}
 static inline float3 dom_norm(texture2d<float> dt,float3 p,float3 N,float s,float str){float3 a=abs(N);float2 d=dt.sample(tsmp,box_uv(p,N)*s).rg*2.0-1.0;float3 off=(a.y>0.5)?float3(d.x,0,d.y):((a.x>0.5)?float3(0,d.y,d.x):float3(d.x,d.y,0));return normalize(N+off*str);}
+static inline float hblend(float m,float ha,float hb,float dp){float ma=ha*0.72+(1.0-m)*1.28,mb=hb*0.72+m*1.28;float mx=max(ma,mb)-dp;float wa=max(ma-mx,0.0),wb=max(mb-mx,0.0);return wb/max(wa+wb,1e-4);}
+static inline float4 sample_ground_2scale(texture2d<float> gt,float2 xz,float dist){float4 g0=gt.sample(tsmp,xz*0.26);float2 rxz=float2(xz.x*0.80-xz.y*0.60,xz.x*0.60+xz.y*0.80);float4 g1=gt.sample(tsmp,rxz*0.068);float2 n0=g0.rg*2.0-1.0;float2 n1r=g1.rg*2.0-1.0;float2 n1=float2(n1r.x*0.80+n1r.y*0.60,-n1r.x*0.60+n1r.y*0.80);float df=smoothstep(12.0,72.0,dist);float w=mix(0.28,1.0,df);return float4(mix(n0,n1,w),mix(g0.b,g1.b,w),mix(g0.a,g1.a,w));}
 static inline float3x3 cofactor3x3(float4x4 m){float3 c0=m[0].xyz,c1=m[1].xyz,c2=m[2].xyz;return float3x3(cross(c1,c2),cross(c2,c0),cross(c0,c1));}
 static inline float3 to_linear(float3 c){return pow(max(c,float3(0.0)),float3(2.2));}
 vertex float4 vs_shadow(const device VertexIn* verts [[buffer(0)]],const device GpuInstance* insts [[buffer(1)]],constant FrameUniforms& u [[buffer(2)]],uint vid [[vertex_id]],uint iid [[instance_id]]){return u.shadow_vp*(insts[iid].model*float4(float3(verts[vid].position),1.0));}
@@ -28,6 +30,7 @@ vertex FullscreenOut vs_fullscreen(uint vid [[vertex_id]]){FullscreenOut o;if(vi
 static inline float3 eval_star_layer(float3 dir,float scale,float density,float time){float3 p=dir*scale,cell=floor(p),f=fract(p)-0.5,rnd=hash33(cell);float exist=step(density,rnd.z);float d=length(f-(rnd-0.5)*0.68);float core=exp(-d*d*88.0)*exist;float tw=0.84+0.16*sin(time*(2.5+rnd.x*5.0)+rnd.y*40.0);float lum=pow(rnd.x,2.0)*5.2+0.42;return mix(float3(0.45,0.74,1.0),float3(1.0,0.76,0.48),rnd.y)*(core*lum*tw);}
 static inline float3 compute_atmo_sky(float3 rd,float3 sd,float3 sc,float alt,float3 bz,float3 bh){float st=smoothstep(900.0,2750.0,alt),ht=smoothstep(200.0,1600.0,alt);float hy=-0.02-0.14*smoothstep(250.0,3200.0,alt);float el=saturate((rd.y-hy)/max(1.0-hy,0.15));float sdot=max(dot(rd,sd),0.0),sh=pow(sdot,3.0);float3 zen=mix(bz,bz*0.16,ht);float3 warm_h=mix(bh*1.32,sc*0.78,0.56);float3 hor=mix(bh,warm_h,0.18+0.72*sh);float3 sky=mix(hor,zen,pow(el,0.44));if(rd.y<hy){sky=mix(hor,mix(bh*0.32,bz*0.38,ht),saturate((hy-rd.y)*5.5));}sky+=sc*(pow(sdot,10.0)*0.28+pow(sdot,92.0)*0.92)*(1.0-0.65*st);float lb=exp(-pow((rd.y-hy)*14.0,2.0));float lv=smoothstep(600.0,1800.0,alt)*(1.0-smoothstep(2600.0,3900.0,alt));return sky*(1.0-st)+mix(float3(0.08,0.54,1.40),bh*2.2,0.34)*lb*lv*(0.45+0.55*sh);}
 static inline float3 weather_fog_col(int wk,float3 bh){if(wk==1)return mix(bh,float3(0.14,0.19,0.28),0.74);if(wk==2)return float3(0.58,0.66,0.78);if(wk==3)return float3(0.56,0.36,0.18);if(wk==4)return float3(0.24,0.12,0.10);return bh;}
+static inline float3 apply_aerial_fog(float3 col,float3 wp,float3 ce,float ca,float dist,float3 Ls,float3 sc,constant FrameUniforms& u){float af=1.0-smoothstep(650.0,1550.0,ca);if(af<=0.005)return col;int wk=int(round(u.w_params.x));float wi=u.w_params.y;float3 wcol=weather_fog_col(wk,u.b_hor.rgb);float fst=mix(145.0,22.0,wi);float frt=0.00034*u.b_zen.w*(1.0+wi*(wk==3?6.5:(wk==2?5.2:2.8)));float ft=(1.0-exp(-max(dist-fst,0.0)*frt))*af*mix(0.86,0.94,wi);float sa=pow(max(dot(normalize(wp-ce),Ls),0.0),4.0);float3 fc=mix(mix(u.b_hor.rgb,mix(u.b_hor.rgb,sc*0.72,0.55),0.20+0.62*sa),wcol,wi*0.86);return mix(col,fc,ft);}
 fragment float4 fs_sky(FullscreenOut in [[stage_in]],constant FrameUniforms& u [[buffer(0)]],texture2d<float> ntex [[texture(0)]],texture2d<float> dtex [[texture(1)]]){
 float2 ndc=float2(in.uv.x*2.0-1.0,1.0-in.uv.y*2.0);
 float3 rd=normalize(u.camera_fwd.xyz+ndc.x*u.camera_right.w*u.camera_right.xyz+ndc.y*u.camera_up.w*u.camera_up.xyz);
@@ -63,7 +66,7 @@ float3 F0=mix(float3(0.04),alb,met);float3 F=F0+(1.0-F0)*pow(1.0-hv,5.0);
 float3 res=(1.0-F)*(1.0-met)*alb*0.31830988+(D*G*F)/(4.0*nv*nl+0.001);
 if(cc>0.01){float ca2=0.015;float cdn=nh*nh*(ca2-1.0)+1.0;float Dc=ca2/(3.14159265*cdn*cdn+1e-5);float Fc=(0.04+0.96*pow(1.0-hv,5.0))*cc;res=res*(1.0-Fc*0.35)+float3(Dc*Fc*0.24);}
 return res*rad*nl;}
-fragment float4 fs_opaque(SceneOut in [[stage_in]],bool ff [[front_facing]],constant FrameUniforms& u [[buffer(0)]],const device PointLight* lights [[buffer(1)]],depth2d<float> shadow_tex [[texture(0)]],texture2d<float> ntex [[texture(1)]],texture2d<float> dtex [[texture(2)]]){
+fragment float4 fs_opaque(SceneOut in [[stage_in]],bool ff [[front_facing]],constant FrameUniforms& u [[buffer(0)]],const device PointLight* lights [[buffer(1)]],depth2d<float> shadow_tex [[texture(0)]],texture2d<float> ntex [[texture(1)]],texture2d<float> dtex [[texture(2)]],texture2d<float> gtex [[texture(3)]]){
 float3 N=normalize(in.world_normal);if(!ff)N=-N;
 float3 ce=u.camera_pos.xyz;float ca=u.camera_pos.w;float3 tc=ce-in.world_pos;float dist=length(tc);float3 V=tc/max(dist,1e-4);
 float3 Ls=normalize(u.sun_dir.xyz),sc=to_linear(u.sun_color.rgb);float t=u.sun_color.w;
@@ -78,85 +81,117 @@ float rr=length(wp.xz);float apron=smoothstep(1250.0,2600.0,rr);
 float3 pl=to_linear(u.b_pol.rgb);
 float is_conc=saturate(in.uv.x)*(1.0-apron);float wet_sh=saturate(in.uv.y)*(1.0-apron);
 float bw=u.b_hor.w;float slope=1.0-saturate(N.y);
-float4 nm=ntex.sample(tsmp,wp.xz*0.0065),nd=ntex.sample(tsmp,wp.xz*0.036),nf=ntex.sample(tsmp,wp.xz*0.22);
-float4 tr=(apron<0.98)?tri_samp(ntex,wp,N,0.048):nm;
-float strata=(apron<0.98)?tri_samp(dtex,wp*float3(0.32,2.4,0.32),N,0.055).a:0.5;
+float2 rxz=float2(wp.x*0.80-wp.z*0.60,wp.x*0.60+wp.z*0.80);
+float4 nm=ntex.sample(tsmp,wp.xz*0.0058),nm2=ntex.sample(tsmp,rxz*0.0155);
+float mac=mix(nm.r,nm2.r,0.45);
+float4 nd=ntex.sample(tsmp,wp.xz*0.036),nf=ntex.sample(tsmp,rxz*0.14);
+float4 gd=(apron<0.98)?sample_ground_2scale(gtex,wp.xz,dist):float4(0,0,0.5,0.5);
+float ffade=1.0-smoothstep(65.0,260.0,dist);
+float ga=mix(0.5,gd.w,0.48+0.52*ffade);float gh=gd.z;
+float4 tr=(apron<0.98)?tri_samp(ntex,wp,N,0.052):nm;
+float4 tg=(apron<0.98)?tri_samp(gtex,wp,N,0.15):float4(0.5,0.5,0.5,0.5);
+float strata=(apron<0.98)?tri_samp(dtex,wp*float3(0.28,2.2,0.28),N,0.06).a:0.5;
+float rock_h=clamp(tr.g*0.48+tg.b*0.34+strata*0.24,0.0,1.0);
 float3 nat=alb;float nrgh=0.86;float nao=1.0;float ncc=0.0;float3 bdust=pl;
 if(bw<0.04){
-float rock_m=smoothstep(0.14,0.44,slope+(nm.r-0.5)*0.16);
-float band=0.52+0.88*strata;float scree=smoothstep(0.05,0.20,slope)*(1.0-smoothstep(0.28,0.52,slope));
-float3 sand=alb*(0.80+0.34*nm.r)*(0.86+0.26*nf.b);
-float3 cliff=alb*band*(0.46+0.52*tr.g);
-nat=mix(sand,cliff,rock_m)*(1.0-scree*0.22);
-nrgh=mix(0.90,0.74,rock_m)+(nf.b-0.5)*0.16;nao=mix(0.88+0.12*nd.g,0.62+0.38*tr.a,rock_m);
+float rm0=smoothstep(0.12,0.42,slope+(mac-0.5)*0.16);
+float rock_m=hblend(rm0,gh,rock_h,0.20);
+float peb=smoothstep(0.66,0.88,gh);
+float rip=0.5+0.5*sin(wp.x*1.15+wp.z*0.42+nd.r*4.6);
+float scree=smoothstep(0.06,0.22,slope)*(1.0-smoothstep(0.28,0.52,slope));
+float3 sand=alb*(0.80+0.34*mac)*(0.74+0.52*ga)*(0.94+0.12*rip*ffade);
+sand=mix(sand,sand*float3(0.72,0.62,0.54),peb*0.46*ffade);
+float3 cliff=alb*(0.48+0.88*strata)*(0.46+0.52*tr.g)*(0.76+0.44*tg.a);
+nat=mix(sand,cliff,rock_m)*(1.0-scree*0.18*(1.0-gh*0.5));
+nrgh=mix(0.88-peb*0.14,0.72,rock_m)+(ga-0.5)*0.18;nao=mix(0.76+0.24*gh,0.54+0.46*tr.a*(0.5+0.5*tg.b),rock_m);
 }else if(bw<0.115){
-float rock_m=smoothstep(0.15,0.42,slope+(nd.r-0.5)*0.14);
-float moss=smoothstep(0.32,0.76,nm.r*0.65+nd.g*0.45);
-float3 grass=mix(alb*float3(0.68,0.84,0.62),alb*float3(1.18,1.06,0.70),moss)*(0.76+0.44*nf.b);
-grass=mix(grass,grass*float3(0.56,0.48,0.36),smoothstep(0.64,0.90,nd.r)*0.56);
-float3 lime=to_linear(float3(0.45,0.44,0.40))*(0.54+0.70*strata)*(0.68+0.44*tr.b);
-nat=mix(grass,lime,rock_m);
-nrgh=mix(0.90+(nf.b-0.5)*0.14,0.72+(tr.b-0.5)*0.16,rock_m);
-nao=mix(0.82+0.18*nd.b,0.58+0.42*tr.a,rock_m);bdust=to_linear(float3(0.28,0.36,0.22));
+float rm0=smoothstep(0.14,0.40,slope+(nd.r-0.5)*0.14);
+float rock_m=hblend(rm0,gh*0.85,rock_h,0.18);
+float moss=smoothstep(0.28,0.76,mac*0.62+nm2.g*0.38);
+float3 turf=mix(alb*float3(0.62,0.82,0.54),alb*float3(1.14,1.02,0.64),moss)*(0.72+0.54*ga);
+float sm0=smoothstep(0.50,0.82,nm2.r*0.55+nd.r*0.45+slope*0.55);
+float soil_m=hblend(sm0,gh,1.0-gh,0.22);
+float3 soil=mix(to_linear(float3(0.22,0.16,0.11)),to_linear(float3(0.42,0.40,0.36)),smoothstep(0.66,0.88,gh))*(0.70+0.56*ga);
+float3 gcol=mix(turf,soil,soil_m*0.62);
+float3 lime=to_linear(float3(0.44,0.43,0.39))*(0.52+0.72*strata)*(0.62+0.50*tg.a);
+nat=mix(gcol,lime,rock_m);
+nrgh=mix(0.88+(ga-0.5)*0.16,0.70+(tg.b-0.5)*0.18,rock_m);
+nao=mix(0.76+0.24*gh,0.54+0.46*tr.a*(0.5+0.5*tg.b),rock_m);bdust=to_linear(float3(0.26,0.34,0.20));
 }else if(bw<0.25){
-float rock_m=smoothstep(0.18,0.42,slope+(nd.r-0.5)*0.15);
-float sas=0.5+0.5*sin(wp.x*0.18+wp.z*0.07+nm.r*5.4);
-float3 snow=mix(alb*float3(0.84,0.91,1.05),alb*float3(1.05,1.06,1.08),sas*0.65+0.35*nd.r)*(0.90+0.18*nf.b);
-float3 slate=to_linear(float3(0.24,0.30,0.40))*(0.56+0.68*strata)*(0.64+0.46*tr.b);
+float sas=0.5+0.5*sin(wp.x*0.24+wp.z*0.09+mac*5.6+nd.r*2.2);
+float drf=0.5+0.5*sin(wp.x*0.95+wp.z*0.38+nd.g*4.0);
+float snow_h=clamp(sas*0.45+drf*0.18+gh*0.42,0.0,1.0);
+float rm0=smoothstep(0.16,0.42,slope+(nd.r-0.5)*0.15);
+float rock_m=hblend(rm0,snow_h,rock_h,0.16);
+float3 snow=mix(alb*float3(0.82,0.90,1.06),alb*float3(1.06,1.07,1.09),sas*0.52+ga*0.36+drf*0.12)*(0.88+0.22*ga);
+float3 slate=to_linear(float3(0.22,0.29,0.39))*(0.54+0.70*strata)*(0.62+0.48*tg.a);
 nat=mix(snow,slate,rock_m);
-float gl=step(0.86,nf.b)*(1.0-rock_m)*pow(max(dot(reflect(-V,N),Ls),0.0),36.0);
-x_em+=sc*gl*1.15;nrgh=mix(0.52+(nd.b-0.5)*0.24,0.68,rock_m);ncc=(1.0-rock_m)*0.30;
-nao=mix(0.86+0.14*sas,0.58+0.42*tr.a,rock_m);
+float gl=step(0.78,gd.w)*step(0.56,nf.b)*(1.0-rock_m)*pow(max(dot(reflect(-V,N),Ls),0.0),36.0);
+x_em+=sc*gl*1.35;nrgh=mix(0.46+(1.0-ga)*0.26,0.66,rock_m);ncc=(1.0-rock_m)*0.34;
+nao=mix(0.82+0.18*snow_h,0.54+0.46*tr.a,rock_m);
 }else if(bw<0.65){
-float rock_m=smoothstep(0.16,0.44,slope+(nm.r-0.5)*0.16);
-float scrack=1.0-smoothstep(0.0,0.16,nd.a);
-float3 salt=alb*(0.86+0.24*nm.r)*(1.0-scrack*0.34)*(0.90+0.18*nf.b);
-float3 canyon=alb*(0.48+0.78*strata)*(0.62+0.48*tr.b);
+float rm0=smoothstep(0.15,0.42,slope+(mac-0.5)*0.16);
+float rock_m=hblend(rm0,gh,rock_h,0.18);
+float2 swp=wp.xz*0.042+(nm.rg-0.5)*0.10;
+float scrack=1.0-smoothstep(0.0,0.14,ntex.sample(tsmp,swp).a);
+float3 salt=alb*(0.84+0.26*mac)*(1.0-scrack*0.34)*(0.80+0.38*ga);
+float3 canyon=alb*(0.48+0.78*strata)*(0.60+0.50*tg.a);
 nat=mix(salt,canyon,rock_m);
-nrgh=mix(0.68-scrack*0.16+(nf.b-0.5)*0.16,0.78,rock_m);ncc=(1.0-rock_m)*0.22;
-nao=mix(1.0-scrack*0.34,0.60+0.40*tr.a,rock_m);
+nrgh=mix(0.64-scrack*0.16+(ga-0.5)*0.18,0.76,rock_m);ncc=(1.0-rock_m)*0.24;
+nao=mix(clamp(0.86+0.14*gh-scrack*0.32,0.3,1.0),0.56+0.44*tr.a,rock_m);
 }else{
-float rock_m=smoothstep(0.14,0.42,slope);
-float crack=1.0-smoothstep(0.02,0.19,tr.a);
-float3 bas=alb*(0.52+0.52*tr.g)*(0.68+0.50*nf.b)*(0.64+0.48*strata);
-nat=mix(bas,bas*0.58,rock_m)*(1.0-crack*0.42);
-float emb=crack*smoothstep(0.22,0.50,slope)*smoothstep(0.36,0.68,nm.r)*(1.0-is_conc)*(1.0-apron)*(0.78+0.22*sin(t*2.1+nm.r*10.0));
+float rm0=smoothstep(0.14,0.40,slope+(mac-0.5)*0.12);
+float rock_m=hblend(rm0,gh,rock_h,0.18);
+float crack=1.0-smoothstep(0.02,0.16,ntex.sample(tsmp,wp.xz*0.048+(nm.rg-0.5)*0.12).a);
+float3 ash=alb*(0.58+0.68*ga)*(0.80+0.34*mac);
+float3 bas=alb*(0.44+0.50*tr.g)*(0.58+0.56*strata)*(0.72+0.46*tg.a)*(1.0-crack*0.38);
+nat=mix(ash,bas*0.72,rock_m);
+float emb=crack*smoothstep(0.24,0.50,slope)*smoothstep(0.36,0.68,mac)*(1.0-is_conc)*(1.0-apron)*(0.78+0.22*sin(t*2.1+mac*10.0));
 x_em+=mix(float3(1.6,0.22,0.02),float3(3.4,1.15,0.12),crack)*emb;
-nrgh=mix(0.86,0.58,rock_m)+(nf.b-0.5)*0.18;nao=mix(0.82+0.18*nd.b,0.52+0.48*tr.a,rock_m);
+nrgh=mix(0.90+(ga-0.5)*0.14,0.56+(tg.b-0.5)*0.18,rock_m);nao=mix(0.76+0.24*gh,0.48+0.52*tr.a,rock_m);
 }
-float2 ccell=floor(wp.xz*0.25),cg=abs(fract(wp.xz*0.25)-0.5);
+float2 ccell=floor(wp.xz*0.25),cf=fract(wp.xz*0.25)-0.5,cg=abs(cf);
 float cedge=max(cg.x,cg.y);float cse=smoothstep(0.464,0.493,cedge);
 float cbev=smoothstep(0.425,0.466,cedge)*(1.0-cse);
-float ctile=(hash21(ccell)-0.5)*0.18;float cgrit=nf.b*0.22+nd.r*0.12;
-float dustm=smoothstep(0.46,0.88,nd.g*0.65+cbev*0.55)*0.24;
-float scuff=smoothstep(0.52,0.88,nm.g*0.5+nd.b*0.5)*0.14;
-float3 conc=mix(saturate(alb*(0.96+ctile-cse*0.52-scuff)+cgrit*0.04+cbev*0.03),bdust*0.86,dustm);
-float crgh=clamp(0.68+cse*0.22+scuff*0.32+dustm*0.28+(nm.r-0.5)*0.20-nf.b*0.16,0.34,0.95);
+float ctile=(hash21(ccell)-0.5)*0.18;float cgrit=(ga-0.5)*0.22+(nd.r-0.5)*0.10;
+float dustm=hblend(smoothstep(0.44,0.86,nd.g*0.60+cbev*0.55),gh,0.55,0.22)*0.28;
+float scuff=smoothstep(0.52,0.88,nm.g*0.5+nd.b*0.5)*0.16;
+float3 conc=mix(saturate(alb*(0.96+ctile-cse*0.52-scuff+cgrit)+cbev*0.03),bdust*0.86,dustm);
+float crgh=clamp(0.68+cse*0.22+scuff*0.30+dustm*0.26+(nm.r-0.5)*0.18-(ga-0.5)*0.20,0.34,0.95);
 alb=mix(nat,conc,is_conc);rgh=clamp(mix(nrgh,crgh,is_conc)+u.b_pol.w,0.24,0.96);
-ao=mix(nao,1.0-cse*0.42-scuff*0.26,is_conc);cc=mix(ncc,0.10*(1.0-cse)*(1.0-dustm),is_conc);
+ao=mix(nao,clamp(0.88+0.12*gh-cse*0.44-scuff*0.24,0.2,1.0),is_conc);cc=mix(ncc,0.10*(1.0-cse)*(1.0-dustm),is_conc);
 if(wet_sh>0.01&&bw<0.65){alb*=1.0-wet_sh*0.34;rgh=mix(rgh,0.18,wet_sh*0.78);cc=max(cc,wet_sh*0.70);}
 float halt=smoothstep(900.0,2200.0,ca);
-alb=mix(alb,max(alb,pl*(0.76+0.32*nm.r)),halt*smoothstep(650.0,1750.0,rr)*0.76);
-alb=mix(alb,pl*(0.86+0.28*nm.r),smoothstep(1800.0,5200.0,rr)*0.80);
+alb=mix(alb,max(alb,pl*(0.76+0.32*mac)),halt*smoothstep(650.0,1750.0,rr)*0.76);
+alb=mix(alb,pl*(0.86+0.28*mac),smoothstep(1800.0,5200.0,rr)*0.80);
 ao=mix(ao,1.0,apron);
-if(apron<0.96){float3 n_det=tri_norm(dtex,wp,N,mix(0.16,0.42,is_conc),mix(0.46+0.44*slope,0.18,is_conc)*(1.0-apron));N=normalize(mix(n_det,pN,apron));}else{N=pN;}
+if(apron<0.96){
+float gns=mix(0.48,0.24,is_conc)*(0.45+0.55*ffade)*(1.0-apron);
+float2 cbv=(cg.x>cg.y?float2(sign(cf.x),0.0):float2(0.0,sign(cf.y)))*(cbev*0.28*is_conc);
+float3 g_n=normalize(N+float3(gd.x*gns+cbv.x,0.0,gd.y*gns+cbv.y));
+float3 t_n=tri_norm(gtex,wp,tri_norm(dtex,wp,N,0.065,0.26*(1.0-apron)),0.16,(0.48+0.38*slope)*(1.0-apron));
+float sw=smoothstep(0.16,0.44,slope)*(1.0-is_conc);
+N=normalize(mix(mix(g_n,t_n,sw),pN,apron));
+}else{N=pN;}
 }else if(did==2||did==15){
 float is_arm=(did==15)?1.0:0.0;float psc=mix(0.30,1.45,is_arm);
-float2 uv=box_uv(lp,N)*psc,gp=abs(fract(uv)-0.5),fu=fract(uv);
+float2 uv=box_uv(lp,N)*psc,fu=fract(uv),fc=fu-0.5,gp=abs(fc);
 float edge=max(gp.x,gp.y);float seam=smoothstep(0.468,0.494,edge);float bevel=smoothstep(0.436,0.470,edge)*(1.0-seam);
 float2 cdist=min(abs(fu-float2(0.08)),abs(fu-float2(0.92)));
 float rdot=(1.0-smoothstep(0.012,0.026,length(cdist)))*(1.0-seam)*(1.0-is_arm*0.4);
 float pt=(hash21(floor(uv)+floor(dot(lp,N)*psc))-0.5)*mix(0.12,0.07,is_arm);
-float4 dtv=dtex.sample(tsmp,uv*1.15);float4 nv=ntex.sample(tsmp,uv*0.85);
+float4 dtv=dtex.sample(tsmp,uv*1.15);float4 gtv=gtex.sample(tsmp,uv*1.65);float4 nv=ntex.sample(tsmp,uv*0.85);
 float streak=smoothstep(0.48,0.90,dtex.sample(tsmp,float2(lp.x*0.35,lp.y*0.09)).a)*(1.0-abs(N.y))*0.12*(1.0-is_arm);
 float wear=bevel*smoothstep(0.48,0.82,nv.b)*0.26;
 float base_ao=mix(1.0,smoothstep(0.0,1.35,abs(lp.y))*0.26+0.74,1.0-abs(N.y));
 alb=saturate(alb*(1.0+pt)*(1.0-seam*0.38-rdot*0.30-streak)+wear*mix(float3(0.30),float3(0.50),met)*0.32);
-alb*=0.92+0.14*dtv.a;
-rgh=clamp(rgh+seam*0.24-wear*0.20+(dtv.a-0.5)*0.16+streak*0.20,0.12,0.92);
-ao=(1.0-seam*0.30-rdot*0.18)*base_ao*(0.88+0.12*dtv.b);
+alb*=0.90+0.14*dtv.a+0.06*(gtv.a-0.5);
+rgh=clamp(rgh+seam*0.24-wear*0.20+(dtv.a-0.5)*0.16+(gtv.a-0.5)*0.08+streak*0.20,0.12,0.92);
+ao=(1.0-seam*0.30-rdot*0.18)*base_ao*(0.86+0.14*dtv.b);
 cc=mix(0.12,0.62,is_arm)*(1.0-seam*0.8);
-N=dom_norm(dtex,lp,N,mix(0.40,1.8,is_arm),mix(0.045,0.035,is_arm));
+float2 bv2=(gp.x>gp.y?float2(sign(fc.x),0.0):float2(0.0,sign(fc.y)))*(bevel*mix(0.16,0.10,is_arm));
+float3 aN=abs(N);float3 b_off=(aN.y>0.5)?float3(bv2.x,0,bv2.y):((aN.x>0.5)?float3(0,bv2.y,bv2.x):float3(bv2.x,bv2.y,0));
+N=normalize(dom_norm(gtex,lp,dom_norm(dtex,lp,N,mix(0.42,1.8,is_arm),mix(0.055,0.04,is_arm)),mix(0.60,2.2,is_arm),mix(0.045,0.025,is_arm))+b_off);
 }else if(did==3){
 float scan=0.86+0.14*sin(wp.y*4.5-t*11.0);
 em=max(em,2.2)*scan;x_em+=alb*(1.2+1.5*pow(1.0-max(dot(N,V),0.0),2.2));
@@ -166,15 +201,15 @@ float3 mg=abs(fract(lp*0.036)-0.5),sg=abs(fract(lp*0.14)-0.5);
 float ms=smoothstep(0.464,0.495,max(mg.x,mg.z))*(0.45+0.55*daa);
 float ss=smoothstep(0.472,0.496,max(sg.x,sg.z))*0.45*daa;
 float pv=(hash31(floor(lp*0.036))-0.5)*0.16;float flk=smoothstep(0.55,0.85,1.0-abs(N.y));
-float tr=smoothstep(10.0,3.0,abs(lp.y))*flk;float4 dt=dtex.sample(tsmp,box_uv(lp,N)*0.08);
+float tr=(1.0-smoothstep(3.0,10.0,abs(lp.y)))*flk;float4 dt=dtex.sample(tsmp,box_uv(lp,N)*0.08);
 alb=saturate(alb*(1.0+pv)*(0.90+0.16*dt.a)*(1.0-ms*0.38-ss*0.20-tr*0.44));
 ao=(1.0-ms*0.32-ss*0.16-tr*0.34)*(0.86+0.14*dt.b);rgh=clamp(rgh+ms*0.18+(dt.a-0.5)*0.16,0.18,0.88);cc=0.22*(1.0-ms);
 N=dom_norm(dtex,lp,N,0.09,0.10*daa);
 float db=exp(-pow((abs(lp.y)-6.0)*0.28,2.0))+0.65*exp(-pow((lp.y-22.0)*0.32,2.0));
 float ds=smoothstep(0.36,0.48,0.5-abs(fract(lp.y*0.22)-0.5));
 float wid=hash31(floor(float3(lp.x*0.16,lp.y*0.22,lp.z*0.16)));
-float dz=smoothstep(0.18,0.30,fract(lp.z*0.16))*smoothstep(0.86,0.74,fract(lp.z*0.16));
-float dx=smoothstep(0.18,0.30,fract(lp.x*0.16))*smoothstep(0.86,0.74,fract(lp.x*0.16));
+float dz=smoothstep(0.18,0.30,fract(lp.z*0.16))*(1.0-smoothstep(0.74,0.86,fract(lp.z*0.16)));
+float dx=smoothstep(0.18,0.30,fract(lp.x*0.16))*(1.0-smoothstep(0.74,0.86,fract(lp.x*0.16)));
 float wm=flk*saturate(db)*ds*step(0.72,wid)*max(dz,dx)*(0.35+0.65*daa);
 x_em+=mix(float3(1.0,0.74,0.34),float3(0.32,0.86,1.0),step(0.88,wid))*wm*1.85;
 }else if(did==6){
@@ -193,7 +228,7 @@ surf*=1.0-csh*(1.0-cld)*0.40;surf=mix(surf,float3(0.94,0.96,1.0),cld*0.74);
 float3 pnorm=tri_norm(dtex,dir,N,6.8,0.58*lm*(1.0-cld));
 float nl=dot(pnorm,Ls),day=smoothstep(-0.18,0.28,nl),sun_set=exp(-pow((nl-0.02)*7.5,2.0));
 float ospec=pow(max(dot(N,normalize(V+Ls)),0.0),64.0)*(1.0-lm)*(1.0-cld)*day*1.05;
-float nv=max(dot(N,V),0.0);float rim=pow(1.0-nv,4.6)*smoothstep(0.48,0.03,nv);
+float nv=max(dot(N,V),0.0);float rim=pow(1.0-nv,4.6)*(1.0-smoothstep(0.03,0.48,nv));
 float llit=smoothstep(-0.22,0.35,nl);
 float3 rlimb=mix(float3(0.06,0.52,2.10),u.b_hor.rgb*2.8,0.30)*rim*(0.24+2.15*llit);
 float3 slimb=float3(1.10,0.30,0.06)*sun_set*(0.10+0.48*rim);
@@ -211,7 +246,7 @@ float nh=max(dot(N,normalize(V+Ls)),0.0);
 float glint=pow(nh,420.0)*3.8+pow(nh,72.0)*0.22;
 float fcr=smoothstep(0.76,0.92,foam*nm*1.35)*0.22;
 float3 col=mix(alb*(sc*0.52+u.b_zen.rgb*0.72+u.b_hor.rgb*0.32),sky_r*0.76,fres*0.82)+sc*glint+float3(0.70,0.82,0.90)*fcr;
-return float4(col,1.0);
+return float4(apply_aerial_fog(col,wp,ce,ca,dist,Ls,sc,u),1.0);
 }else if(did==9){
 float4 n1=ntex.sample(tsmp,wp.xz*0.032),n2=ntex.sample(tsmp,wp.xz*0.14);
 float cr=1.0-smoothstep(0.0,0.12,n1.a);float frost=smoothstep(0.42,0.78,n2.r*0.7+n1.r*0.3);
@@ -222,14 +257,14 @@ N=dom_norm(dtex,wp,N,0.085,0.18+cr*0.26);
 float2 wpv=wp.xz*0.008;float2 warp=(ntex.sample(tsmp,wpv+float2(t*0.002,0)).rg-0.5)*0.30;
 float2 lv1=wp.xz*0.011+warp+float2(t*0.005,-t*0.003),lv2=wp.xz*0.029-warp*0.8-float2(t*0.008,t*0.005);
 float4 c1=ntex.sample(tsmp,lv1),c2=ntex.sample(tsmp,lv2);
-float edge=min(c1.a,c2.a*1.18);float river=smoothstep(0.46,0.20,c1.r*0.66+c2.r*0.34);
+float edge=min(c1.a,c2.a*1.18);float river=1.0-smoothstep(0.20,0.46,c1.r*0.66+c2.r*0.34);
 float seam=max(1.0-smoothstep(0.03,0.22,edge),river*0.95);
 float pulse=0.84+0.20*sin(t*1.8+c1.r*10.0);float heat=saturate(seam*pulse);
 float3 mag=mix(float3(0.75,0.06,0.01),float3(3.2,0.72,0.04),smoothstep(0.18,0.62,heat));
 mag=mix(mag,float3(5.0,2.8,0.80),smoothstep(0.72,1.0,heat));
 float3 crust=to_linear(float3(0.042,0.034,0.036))*(0.62+0.64*c2.b);
 float3 cn=dom_norm(dtex,wp,N,0.07,0.44);float csun=max(dot(cn,Ls),0.0)*0.45+0.08;
-return float4(crust*sc*csun+mag*smoothstep(0.08,0.92,heat),1.0);
+return float4(apply_aerial_fog(crust*sc*csun+mag*smoothstep(0.08,0.92,heat),wp,ce,ca,dist,Ls,sc,u),1.0);
 }else if(did==11){
 float3 bp=float3(lp.x*2.2,lp.y*0.30,lp.z*2.2);float gr=dtex.sample(tsmp,box_uv(bp,N)*0.55).a;
 alb=saturate(alb*(0.62+0.68*gr));rgh=clamp(0.84+(0.5-gr)*0.22,0.68,0.98);ao=0.58+0.42*gr;
@@ -241,23 +276,27 @@ rgh=clamp(0.64+(nv.b-0.5)*0.24,0.42,0.90);ao=0.62+0.38*nv.g;cc=0.14;
 N=tri_norm(dtex,wp,N,0.46,0.36);
 x_em+=alb*sc*(pow(saturate(dot(-V,Ls)),2.6)*0.42+0.12*saturate(dot(-N,Ls)));
 }else if(did==13){
-float4 n1=tri_samp(ntex,lp,N,0.32),n2=tri_samp(ntex,lp,N,0.95),dt=tri_samp(dtex,lp,N,0.52);
+float4 n1=tri_samp(ntex,lp,N,0.32),n2=tri_samp(ntex,lp,N,0.95),dt=tri_samp(dtex,lp,N,0.52),tg=tri_samp(gtex,lp,N,0.42);
 float frac=1.0-smoothstep(0.0,0.14,n1.a);
-alb=saturate(alb*(0.72+0.48*n2.b)*(1.0-frac*0.42)*(0.86+0.24*dt.a));
+alb=saturate(alb*(0.70+0.46*tg.a)*(1.0-frac*0.42)*(0.86+0.24*dt.a));
+float top=hblend(smoothstep(0.56,0.86,N.y),tg.b,0.62,0.18);
+float bw=u.b_hor.w;
+float3 cap=(bw>=0.04&&bw<0.115)?to_linear(float3(0.24,0.34,0.18)):((bw>=0.115&&bw<0.25)?to_linear(float3(0.86,0.92,0.98)):to_linear(u.b_pol.rgb)*0.82);
+alb=mix(alb,cap*(0.78+0.38*tg.a),top*((bw>=0.115&&bw<0.25)?0.72:0.34));
 x_em+=sc*(step(0.88,n2.b)*pow(max(dot(reflect(-V,N),Ls),0.0),40.0)*0.55);
-rgh=clamp(rgh+(n2.b-0.5)*0.24-frac*0.1,0.34,0.96);ao=(0.66+0.34*dt.b)*(1.0-frac*0.36);
-N=tri_norm(dtex,lp,N,0.58,0.44);
+rgh=clamp(rgh+(tg.a-0.5)*0.24-frac*0.1,0.34,0.96);ao=(0.64+0.36*dt.b)*(0.76+0.24*tg.b)*(1.0-frac*0.36);
+N=tri_norm(gtex,lp,tri_norm(dtex,lp,N,0.52,0.32),0.46,0.48);
 }else if(did==14){
 if(N.y>0.5){
 float2 cell=floor(wp.xz*0.5),fg=abs(fract(wp.xz*0.5)-0.5);float e=max(fg.x,fg.y);
 float seam=smoothstep(0.455,0.492,e);float rib=step(0.28,e)*(1.0-seam);
 float2 gr=abs(fract(wp.xz*4.0)-0.5);float slot=smoothstep(0.32,0.44,max(gr.x,gr.y))*(1.0-rib)*(1.0-seam);
-float4 d1=dtex.sample(tsmp,wp.xz*0.42),n1=ntex.sample(tsmp,wp.xz*0.24);
+float4 d1=dtex.sample(tsmp,wp.xz*0.42),n1=ntex.sample(tsmp,wp.xz*0.24),g1=gtex.sample(tsmp,wp.xz*0.85);
 float pv=(hash21(cell)-0.5)*0.12;float wear=smoothstep(0.45,0.82,n1.r)*0.22;
-alb=saturate(alb*(1.0+pv)*(0.90+0.16*d1.a)*(1.0-seam*0.46-slot*0.22)+wear*0.04);
+alb=saturate(alb*(1.0+pv)*(0.90+0.16*d1.a+0.06*(g1.a-0.5))*(1.0-seam*0.46-slot*0.22)+wear*0.04);
 rgh=clamp(0.22+seam*0.38+slot*0.26+(d1.a-0.5)*0.18-wear*0.12,0.12,0.86);
 met=max(met,0.68);cc=0.44*(1.0-seam);ao=1.0-seam*0.38-slot*0.24;
-N=dom_norm(dtex,wp,N,0.85,0.06+slot*0.12);
+N=dom_norm(gtex,wp,dom_norm(dtex,wp,N,0.85,0.06+slot*0.12),1.2,0.04);
 }else if(N.y<-0.5){
 float2 cg=abs(fract(wp.xz*0.25)-0.5);float rib=smoothstep(0.36,0.44,max(cg.x,cg.y));
 alb=saturate(alb*mix(0.76,1.12,rib));rgh=mix(0.68,0.34,rib);met=mix(0.28,0.62,rib);ao=mix(0.78,1.0,rib);
@@ -282,8 +321,8 @@ if(wl>0.01){float3 lc=mix(float3(0.68,0.84,1.20),float3(1.20,0.52,0.22),step(3.5
 int lc=min(int(u.fx_params.w),32);
 for(int i=0;i<lc;++i){float3 to_l=lights[i].pos_radius.xyz-wp;float rad=max(lights[i].pos_radius.w,1.0);float d2=dot(to_l,to_l);if(d2>=rad*rad)continue;float d=sqrt(max(d2,1e-4));float fl=saturate(1.0-d/rad);float att=(fl*fl)/(1.0+0.028*d2);Lo+=eval_pbr_light(N,V,to_l/d,to_linear(lights[i].color_intensity.rgb)*(lights[i].color_intensity.w*att*2.6),alb,met,rgh,cc);}
 Lo+=alb*em+x_em;
-if(did!=3){float af=1.0-smoothstep(650.0,1550.0,ca);if(af>0.005){float fst=mix(145.0,22.0,wi);float frt=0.00034*u.b_zen.w*(1.0+wi*(wk==3?6.5:(wk==2?5.2:2.8)));float ft=(1.0-exp(-max(dist-fst,0.0)*frt))*af*mix(0.86,0.94,wi);float sa=pow(max(dot(normalize(wp-ce),Ls),0.0),4.0);float3 fc=mix(mix(u.b_hor.rgb,mix(u.b_hor.rgb,sc*0.72,0.55),0.20+0.62*sa),wcol,wi*0.86);Lo=mix(Lo,fc,ft);}}
-if(did==1&&ca>1500.0){float ov=smoothstep(1500.0,3000.0,ca);float nv=max(dot(pN,V),0.0);float rim=pow(1.0-nv,5.2)*smoothstep(0.46,0.04,nv);Lo+=mix(float3(0.05,0.48,1.95),u.b_hor.rgb*2.6,0.30)*rim*ov*1.8;}
+if(did!=3){Lo=apply_aerial_fog(Lo,wp,ce,ca,dist,Ls,sc,u);}
+if(did==1&&ca>1500.0){float ov=smoothstep(1500.0,3000.0,ca);float nv=max(dot(pN,V),0.0);float rim=pow(1.0-nv,5.2)*(1.0-smoothstep(0.04,0.46,nv));Lo+=mix(float3(0.05,0.48,1.95),u.b_hor.rgb*2.6,0.30)*rim*ov*1.8;}
 return float4(Lo,1.0);}
 fragment float4 fs_transparent(SceneOut in [[stage_in]],bool ff [[front_facing]],constant FrameUniforms& u [[buffer(0)]],texture2d<float> ntex [[texture(0)]]){
 if(!ff)discard_fragment();
