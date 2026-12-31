@@ -13,16 +13,24 @@ glam = { version = "0.34", default-features = false, features = ["std", "bytemuc
 pico-args = "0.5"
 
 [target.'cfg(target_os = "macos")'.dependencies]
+block2 = "0.6"
 objc2 = { version = "0.6.5", default-features = false, features = ["std"] }
 objc2-core-foundation = { version = "0.3.2", default-features = false, features = ["CFCGTypes", "objc2"] }
 objc2-foundation = { version = "0.3.2", default-features = false, features = [
     "NSArray",
+    "NSData",
     "NSDate",
     "NSError",
     "NSGeometry",
     "NSObject",
+    "NSOperation",
     "NSRunLoop",
     "NSString",
+    "NSURL",
+    "NSURLRequest",
+    "NSURLResponse",
+    "NSURLSession",
+    "block2",
     "objc2-core-foundation",
 ] }
 objc2-quartz-core = { version = "0.3.2", default-features = false, features = [
