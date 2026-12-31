@@ -17,9 +17,12 @@ jobs:
         uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy
+          targets: wasm32-unknown-unknown
 
       - name: Check formatting
-        run: cargo fmt --check
+        run: |
+          cargo fmt --check
+          cargo fmt --manifest-path web/wasm/Cargo.toml --check
 
       - name: Verify shared multiplayer protocol byte-identity
         run: diff -u src/net/protocol.rs server/src/protocol.rs
@@ -71,3 +74,14 @@ jobs:
             echo "::error::Release binary exceeded 1088 KiB budget ($SIZE bytes)"
             exit 1
           fi
+
+      - name: Run WASM Clippy (wasm32-unknown-unknown)
+        run: cargo clippy --manifest-path web/wasm/Cargo.toml --target wasm32-unknown-unknown -- -D warnings
+
+      - name: Build WASM release cdylib and report size
+        run: |
+          cargo build --manifest-path web/wasm/Cargo.toml --target wasm32-unknown-unknown --release
+          WASM="web/wasm/target/wasm32-unknown-unknown/release/orbital_front_web.wasm"
+          SIZE=$(stat -f%z "$WASM")
+          GZIP_SIZE=$(gzip -c "$WASM" | wc -c | tr -d ' ')
+          echo "WASM cdylib: $WASM ($SIZE bytes / $((SIZE / 1024)) KiB; gzipped: $GZIP_SIZE bytes / $((GZIP_SIZE / 1024)) KiB)"

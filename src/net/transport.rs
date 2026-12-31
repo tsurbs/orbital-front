@@ -6,20 +6,110 @@
 //! completely non-blocking via `std::sync::mpsc`.
 
 use std::sync::{Arc, Mutex};
+#[cfg(not(target_arch = "wasm32"))]
 use std::thread;
+#[cfg(not(target_arch = "wasm32"))]
 use std::time::{Duration, Instant};
 
 use crate::net::protocol::{
     ClientMsg, ERROR_MSG_LEN, ROOM_CODE_LEN, ServerMsg, decode_ascii_str, encode_ascii_fixed,
 };
-use crate::net::ws_plain::{PlainWsHandle, http_request_plain, parse_u32_ascii, push_u32_str};
-
 #[cfg(target_os = "macos")]
 use crate::net::ws_macos::{MacOsWsHandle, http_request_macos_async};
+#[cfg(not(target_arch = "wasm32"))]
+use crate::net::ws_plain::{PlainWsHandle, http_request_plain};
+#[cfg(target_arch = "wasm32")]
+use crate::net::ws_wasm::{WasmWsHandle, http_request_wasm_async};
 
-const PING_INTERVAL: Duration = Duration::from_secs(2);
-const CONNECT_TIMEOUT: Duration = Duration::from_secs(12);
-const IDLE_DROP_TIMEOUT: Duration = Duration::from_secs(16);
+const PING_INTERVAL_MS: u64 = 2_000;
+const CONNECT_TIMEOUT_MS: u64 = 12_000;
+const IDLE_DROP_TIMEOUT_MS: u64 = 16_000;
+
+/// Monotonic timestamp wrapper backed by `std::time::Instant` on native targets
+/// and imported `js_now_ms()` (`performance.now()`) on `wasm32-unknown-unknown`.
+#[derive(Clone, Copy)]
+pub(crate) struct ClockInstant {
+    #[cfg(not(target_arch = "wasm32"))]
+    inner: Instant,
+    #[cfg(target_arch = "wasm32")]
+    ms: f64,
+}
+
+impl ClockInstant {
+    #[inline]
+    pub fn now() -> Self {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            Self {
+                inner: Instant::now(),
+            }
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            Self {
+                ms: crate::net::ws_wasm::now_ms(),
+            }
+        }
+    }
+
+    #[inline]
+    pub fn elapsed_ms(self) -> u64 {
+        Self::now().ms_since(self)
+    }
+
+    #[inline]
+    pub fn ms_since(self, earlier: Self) -> u64 {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            self.inner
+                .saturating_duration_since(earlier.inner)
+                .as_millis() as u64
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            let diff = self.ms - earlier.ms;
+            if diff > 0.0 && diff.is_finite() {
+                diff as u64
+            } else {
+                0
+            }
+        }
+    }
+}
+
+#[inline(never)]
+pub(crate) fn parse_u32_ascii(s: &str) -> Option<u32> {
+    let b = s.trim().as_bytes();
+    if b.is_empty() {
+        return None;
+    }
+    let mut acc = 0u32;
+    for &c in b {
+        if !c.is_ascii_digit() {
+            return None;
+        }
+        acc = acc.checked_mul(10)?.checked_add((c - b'0') as u32)?;
+    }
+    Some(acc)
+}
+
+pub(crate) fn push_u32_str(out: &mut String, mut v: u32) {
+    if v == 0 {
+        out.push('0');
+        return;
+    }
+    let mut digits = [0u8; 10];
+    let mut n = 0usize;
+    while v > 0 {
+        digits[n] = b'0' + (v % 10) as u8;
+        v /= 10;
+        n += 1;
+    }
+    while n > 0 {
+        n -= 1;
+        out.push(digits[n] as char);
+    }
+}
 
 /// Minimal lock-based non-blocking event queue (avoids bulky `std::sync::mpsc` monomorphizations).
 pub(crate) struct EventQueue<T> {
@@ -48,7 +138,7 @@ impl<T> EventQueue<T> {
 
 #[derive(Clone, Copy)]
 pub(crate) enum HttpKind {
-    Health(Instant),
+    Health(ClockInstant),
     Rooms,
     CreateRoom,
 }
@@ -125,25 +215,34 @@ pub(crate) enum RawWsEvent {
 }
 
 enum WsBackend {
+    #[cfg(not(target_arch = "wasm32"))]
     Plain(PlainWsHandle),
     #[cfg(target_os = "macos")]
     MacOs(MacOsWsHandle),
+    #[cfg(target_arch = "wasm32")]
+    Wasm(WasmWsHandle),
 }
 
 impl WsBackend {
     fn send_binary(&self, bytes: &[u8]) -> bool {
         match self {
+            #[cfg(not(target_arch = "wasm32"))]
             Self::Plain(h) => h.send_binary(bytes),
             #[cfg(target_os = "macos")]
             Self::MacOs(h) => h.send_binary(bytes),
+            #[cfg(target_arch = "wasm32")]
+            Self::Wasm(h) => h.send_binary(bytes),
         }
     }
 
     fn close(&self) {
         match self {
+            #[cfg(not(target_arch = "wasm32"))]
             Self::Plain(h) => h.close(),
             #[cfg(target_os = "macos")]
             Self::MacOs(h) => h.close(),
+            #[cfg(target_arch = "wasm32")]
+            Self::Wasm(h) => h.close(),
         }
     }
 }
@@ -155,10 +254,10 @@ pub struct NetClient {
     lobby_q: Arc<EventQueue<LobbyEvent>>,
     state: ConnectionState,
     ping_ms: u16,
-    epoch: Instant,
-    connect_started: Option<Instant>,
-    last_ping_sent: Option<Instant>,
-    last_rx_at: Option<Instant>,
+    epoch: ClockInstant,
+    connect_started: Option<ClockInstant>,
+    last_ping_sent: Option<ClockInstant>,
+    last_rx_at: Option<ClockInstant>,
     tx_scratch: Vec<u8>,
     raw_scratch: Vec<RawWsEvent>,
 }
@@ -178,7 +277,7 @@ impl NetClient {
             lobby_q: Arc::new(EventQueue::new()),
             state: ConnectionState::Disconnected,
             ping_ms: 0,
-            epoch: Instant::now(),
+            epoch: ClockInstant::now(),
             connect_started: None,
             last_ping_sent: None,
             last_rx_at: None,
@@ -204,7 +303,7 @@ impl NetClient {
 
     #[inline]
     fn now_ms(&self) -> u32 {
-        self.epoch.elapsed().as_millis() as u32
+        self.epoch.elapsed_ms() as u32
     }
 
     /// Asynchronously queries `GET <http_url>/health` without blocking the caller.
@@ -215,7 +314,7 @@ impl NetClient {
             "GET",
             full_url,
             None,
-            HttpKind::Health(Instant::now()),
+            HttpKind::Health(ClockInstant::now()),
             Arc::clone(&self.lobby_q),
         );
     }
@@ -253,7 +352,7 @@ impl NetClient {
         self.disconnect();
         let ev_q = Arc::new(EventQueue::new());
         let join_bytes = join_msg.encode();
-        let now = Instant::now();
+        let now = ClockInstant::now();
         self.state = ConnectionState::Connecting;
         self.ping_ms = 0;
         self.connect_started = Some(now);
@@ -262,6 +361,16 @@ impl NetClient {
         self.ws_q = Some(Arc::clone(&ev_q));
 
         let url_trimmed = ws_url.trim();
+        #[cfg(target_arch = "wasm32")]
+        {
+            if url_trimmed.starts_with("wss://") || url_trimmed.starts_with("ws://") {
+                let h = WasmWsHandle::connect(url_trimmed, join_bytes, ev_q);
+                self.backend = Some(WsBackend::Wasm(h));
+            } else {
+                self.state = ConnectionState::Error(encode_ascii_fixed("INVALID WS URL"));
+            }
+        }
+        #[cfg(not(target_arch = "wasm32"))]
         if url_trimmed.starts_with("wss://") {
             #[cfg(target_os = "macos")]
             {
@@ -315,7 +424,7 @@ impl NetClient {
     /// and detects stalled/dropped connections without ever blocking the caller.
     #[inline(never)]
     pub fn poll_events(&mut self, out: &mut Vec<NetEvent>) {
-        let now = Instant::now();
+        let now = ClockInstant::now();
         let now_ms = self.now_ms();
         let mut send_initial_ping = false;
         let mut drop_reason: Option<[u8; ERROR_MSG_LEN]> = None;
@@ -374,7 +483,7 @@ impl NetClient {
         match self.state {
             ConnectionState::Connecting => {
                 if let Some(started) = self.connect_started
-                    && now.saturating_duration_since(started) >= CONNECT_TIMEOUT
+                    && now.ms_since(started) >= CONNECT_TIMEOUT_MS
                 {
                     let reason = encode_ascii_fixed("CONNECTION TIMED OUT");
                     self.disconnect();
@@ -384,7 +493,7 @@ impl NetClient {
             }
             ConnectionState::Connected => {
                 if let Some(last_rx) = self.last_rx_at
-                    && now.saturating_duration_since(last_rx) >= IDLE_DROP_TIMEOUT
+                    && now.ms_since(last_rx) >= IDLE_DROP_TIMEOUT_MS
                 {
                     let reason = encode_ascii_fixed("SERVER CONNECTION LOST");
                     self.disconnect();
@@ -395,7 +504,7 @@ impl NetClient {
                 let ping_due = send_initial_ping
                     || self
                         .last_ping_sent
-                        .is_none_or(|t| now.saturating_duration_since(t) >= PING_INTERVAL);
+                        .is_none_or(|t| now.ms_since(t) >= PING_INTERVAL_MS);
                 if ping_due {
                     self.last_ping_sent = Some(now);
                     let ts = self.now_ms();
@@ -425,12 +534,24 @@ pub(crate) fn finish_http_response(
     kind: HttpKind,
     res: Result<(u16, Vec<u8>), [u8; ERROR_MSG_LEN]>,
 ) -> LobbyEvent {
+    finish_http_response_with_rtt(kind, res, None)
+}
+
+#[inline(never)]
+pub(crate) fn finish_http_response_with_rtt(
+    kind: HttpKind,
+    res: Result<(u16, Vec<u8>), [u8; ERROR_MSG_LEN]>,
+    explicit_rtt_ms: Option<u32>,
+) -> LobbyEvent {
     match kind {
         HttpKind::Health(started) => {
-            let rtt = started.elapsed().as_millis().min(9999) as u16;
+            let rtt = explicit_rtt_ms
+                .map(|r| r as u64)
+                .unwrap_or_else(|| started.elapsed_ms())
+                .min(9999) as u16;
             match res {
                 Ok((status, body)) if (200..300).contains(&status) => {
-                    match std::str::from_utf8(&body)
+                    match core::str::from_utf8(&body)
                         .ok()
                         .and_then(|s| parse_health_json(s, rtt))
                     {
@@ -444,7 +565,7 @@ pub(crate) fn finish_http_response(
         }
         HttpKind::Rooms => match res {
             Ok((status, body)) if (200..300).contains(&status) => {
-                match std::str::from_utf8(&body).ok().and_then(parse_rooms_json) {
+                match core::str::from_utf8(&body).ok().and_then(parse_rooms_json) {
                     Some(rooms) => LobbyEvent::Rooms(Ok(rooms)),
                     None => LobbyEvent::Rooms(Err(encode_ascii_fixed("INVALID ROOMS JSON"))),
                 }
@@ -454,7 +575,7 @@ pub(crate) fn finish_http_response(
         },
         HttpKind::CreateRoom => match res {
             Ok((status, resp_body)) if (200..300).contains(&status) => {
-                match std::str::from_utf8(&resp_body)
+                match core::str::from_utf8(&resp_body)
                     .ok()
                     .and_then(parse_room_created_json)
                 {
@@ -463,7 +584,7 @@ pub(crate) fn finish_http_response(
                 }
             }
             Ok((_, resp_body)) => {
-                let msg = std::str::from_utf8(&resp_body)
+                let msg = core::str::from_utf8(&resp_body)
                     .ok()
                     .and_then(parse_error_json)
                     .unwrap_or("CREATE ROOM FAILED");
@@ -482,6 +603,11 @@ fn dispatch_http_async(
     kind: HttpKind,
     lobby_q: Arc<EventQueue<LobbyEvent>>,
 ) {
+    #[cfg(target_arch = "wasm32")]
+    {
+        http_request_wasm_async(method, &url, body.as_deref(), kind, lobby_q);
+    }
+    #[cfg(not(target_arch = "wasm32"))]
     if url.starts_with("https://") {
         #[cfg(target_os = "macos")]
         {

@@ -4,7 +4,10 @@ pub mod protocol;
 pub mod transport;
 #[cfg(target_os = "macos")]
 pub mod ws_macos;
+#[cfg(not(target_arch = "wasm32"))]
 pub mod ws_plain;
+#[cfg(target_arch = "wasm32")]
+pub mod ws_wasm;
 
 /// Default live Google Cloud Run WebSocket endpoint (`wss://`, project `orbital-front-mp`, `us-east1`).
 pub const DEFAULT_SERVER_URL: &str = "wss://orbital-front-mp-124864086606.us-east1.run.app";

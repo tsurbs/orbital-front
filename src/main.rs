@@ -1,31 +1,18 @@
 #![cfg_attr(not(test), no_main)]
 
-pub mod ai;
-pub mod audio;
-pub mod math;
-pub mod net;
-pub mod observability;
-pub mod physics;
-pub mod platform;
-pub mod procgen;
-pub mod render;
-pub mod sim;
-pub mod terrain_math;
-pub mod types;
-pub mod world;
-
 use core::ffi::c_void;
 #[cfg(not(test))]
 use core::ffi::{CStr, c_char, c_int};
 use std::path::Path;
 use std::time::Instant;
 
-use crate::audio::AudioEngine;
-use crate::observability::{Config, FrameMetrics, Telemetry};
-use crate::platform::{HapticsEngine, PlatformWindow, probe_metal_device};
-use crate::render::Renderer;
-use crate::sim::Simulation;
-use crate::types::{AltitudeRegime, GamePhase, InputState};
+use orbital_front::audio::AudioEngine;
+use orbital_front::observability::{Config, FrameMetrics, Telemetry};
+use orbital_front::platform::{HapticsEngine, PlatformWindow, probe_metal_device};
+use orbital_front::procgen;
+use orbital_front::render::Renderer;
+use orbital_front::sim::Simulation;
+use orbital_front::types::{AltitudeRegime, GamePhase, InputState};
 
 const FIXED_DT: f32 = 1.0 / 60.0;
 
@@ -333,7 +320,7 @@ mod tests {
     #[cfg(target_os = "macos")]
     #[test]
     fn metal_device_smoke_test() {
-        let device_name = crate::platform::probe_metal_device()
+        let device_name = orbital_front::platform::probe_metal_device()
             .expect("MTLCreateSystemDefaultDevice must succeed on macOS with Metal GPU");
         assert!(
             !device_name.is_empty(),

@@ -79,6 +79,19 @@ impl AudioEngine {
         synth.update_engine(state);
     }
 
+    /// Returns the synthesizer's native output sample rate (`44100.0` Hz).
+    #[inline]
+    pub const fn sample_rate() -> f32 {
+        crate::audio::synth::SAMPLE_RATE
+    }
+
+    /// Renders interleaved stereo `f32` PCM frames (`[L0, R0, L1, R1, ...]`) at `44100 Hz`
+    /// directly into `out`. Used by browser Web Audio (`wasm32`) and headless tests.
+    pub fn render_stereo_pcm(&mut self, out: &mut [f32]) {
+        let mut synth = self.lock_synth();
+        synth.render_block(out);
+    }
+
     pub const fn is_headless(&self) -> bool {
         self.headless
     }

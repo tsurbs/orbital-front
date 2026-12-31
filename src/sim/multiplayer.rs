@@ -430,6 +430,7 @@ pub fn default_callsign(override_name: Option<&str>) -> [u8; CALLSIGN_LEN] {
             return enc;
         }
     }
+    #[cfg(not(target_arch = "wasm32"))]
     if let Ok(user) = std::env::var("USER") {
         let enc = encode_ascii_fixed::<CALLSIGN_LEN>(&user);
         if enc[0] != 0 {
