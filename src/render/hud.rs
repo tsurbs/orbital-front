@@ -5,7 +5,7 @@
 //! 720p logical coordinate space scaled uniformly by `s = clamp(height / 720, 0.75, 2.5)`
 //! with zero per-frame heap allocations.
 
-use crate::math::{PI, TAU, Vec3, clamp, lerp, saturate};
+use crate::math::{PI, TAU, Vec3, clamp, lerp, saturate, smoothstep};
 use crate::render::font::{GLYPH_ADVANCE, GLYPH_H, GLYPH_W, glyph_uv};
 use crate::terrain_math::{
     BiomeId, BuildingDensity, IndoorLayoutKind, MapArchetype, MapSize, WeatherKind,
@@ -236,6 +236,28 @@ const fn resolve_col(c: u32) -> u32 {
 #[inline(never)]
 fn ca(c: u32, alpha: u8) -> u32 {
     (resolve_col(c) & 0xFFFF_FF00) | (alpha as u32)
+}
+
+#[inline(never)]
+fn scale_alpha(c: u32, factor: f32) -> u32 {
+    let r = resolve_col(c);
+    let a = (((r & 0xFF) as f32) * saturate(factor)).round() as u8;
+    (r & 0xFFFF_FF00) | (a as u32)
+}
+
+#[inline]
+fn marksman_scope_alpha(hud: &HudState) -> f32 {
+    if hud.game_phase == GamePhase::Playing
+        && !hud.in_ship
+        && !hud.in_tank
+        && !hud.map_expanded
+        && hud.player_class == InfantryClass::Marksman
+        && hud.ads_factor > 0.30
+    {
+        smoothstep(0.30, 0.80, hud.ads_factor)
+    } else {
+        0.0
+    }
 }
 
 #[inline(never)]
@@ -937,7 +959,8 @@ pub fn build_hud_quads(
     let mut b = HudBuilder::new(out, width, height, time);
     let s = b.s;
 
-    if !matches!(hud.game_phase, GamePhase::Title | GamePhase::Lobby) {
+    let scope_alpha = marksman_scope_alpha(hud);
+    if !matches!(hud.game_phase, GamePhase::Title | GamePhase::Lobby) && scope_alpha <= 0.001 {
         draw_top_conquest_bar(&mut b, hud, accent);
     }
     match hud.game_phase {
@@ -946,6 +969,10 @@ pub fn build_hud_quads(
         GamePhase::Playing => {
             draw_world_markers(&mut b, hud, camera_eye);
             draw_mp_nametags(&mut b, hud);
+            if scope_alpha > 0.001 {
+                draw_marksman_scope_overlay(&mut b, hud, accent, scope_alpha);
+                draw_top_conquest_bar(&mut b, hud, accent);
+            }
             draw_compass_tape(&mut b, hud, camera_eye, accent);
             draw_altitude_ribbon(&mut b, hud, accent);
             if !hud.map_expanded {
@@ -1382,6 +1409,11 @@ fn draw_world_markers(b: &mut HudBuilder<'_>, hud: &HudState, camera_eye: Vec3) 
         None
     };
     let card_active = !hud.in_ship && !manual_lock_active && hud.target_info.is_some();
+    let card_y0 = if marksman_scope_alpha(hud) > 0.50 {
+        vh * 0.5 + (vh * 0.415) * 0.67
+    } else {
+        vh * 0.5 + 48.0
+    };
     for m in &hud.iff_markers {
         let Some((px, py)) = b.on_screen(m.screen_pos.x, m.screen_pos.y, 0.03, 0.14) else {
             continue;
@@ -1393,8 +1425,8 @@ fn draw_world_markers(b: &mut HudBuilder<'_>, hud: &HudState, camera_eye: Vec3) 
             lock_px.is_some_and(|(lx, ly)| (px - lx).abs() < 24.0 && (py - ly).abs() < 24.0);
         let in_card = card_active
             && (px - vw * 0.5).abs() < 152.0
-            && py > vh * 0.5 + 38.0
-            && py < vh * 0.5 + 84.0;
+            && py > card_y0 - 10.0
+            && py < card_y0 + 36.0;
         if near_cp || near_lock || in_card {
             continue;
         }
@@ -1701,7 +1733,12 @@ fn draw_center_avionics(b: &mut HudBuilder<'_>, hud: &HudState, accent: u32) {
     } else if !hud.in_ship
         && let Some(ti) = &hud.target_info
     {
-        draw_target_card(b, ti, hud.player_faction, -1.0, 0.0, -1.0);
+        let card_y = if marksman_scope_alpha(hud) > 0.50 {
+            b.vh * 0.5 + (b.vh * 0.415) * 0.67
+        } else {
+            0.0
+        };
+        draw_target_card(b, ti, hud.player_faction, -1.0, card_y, -1.0);
     }
 
     if let Some((lx, ly)) = lead_px {
@@ -1898,6 +1935,310 @@ fn draw_starfighter_horizon_and_arcs(
     );
 }
 
+/// Tactical circular Marksman optical scope overlay (PRD 054).
+/// Uses a single square `HUD_MODE_RECT` circular cutout (`r = outer_r`, `th = outer_r - lens_r`)
+/// for exact `0.75 px` subpixel AA on both Metal and WebGL2 with zero seams or corner leaks.
+#[inline(never)]
+fn draw_marksman_scope_overlay(
+    b: &mut HudBuilder<'_>,
+    hud: &HudState,
+    accent: u32,
+    scope_alpha: f32,
+) {
+    let sa = saturate(scope_alpha);
+    if sa <= 0.001 {
+        return;
+    }
+    let ab = |base: f32| (base * sa).round() as u8;
+    let (cx, cy) = (b.vw * 0.5, b.vh * 0.5);
+    let r = b.vh * 0.415;
+
+    let aim_faction = hud.target_info.map(|ti| ti.faction);
+    let is_hostile = aim_faction.is_some_and(|f| is_enemy(hud, f));
+    let is_ally = aim_faction.is_some_and(|f| is_friendly(hud, f));
+
+    // 1. Single-quad seamless circular matte outer housing mask covering 100% of any viewport
+    let outer_r = (cx * cx + cy * cy).sqrt() + 8.0;
+    let mask_col = ca(0x0508_0DFF, ab(245.0));
+    b.rbox(
+        cx - outer_r,
+        cy - outer_r,
+        outer_r * 2.0,
+        outer_r * 2.0,
+        mask_col,
+        outer_r,
+        outer_r - r,
+    );
+
+    // 2. Subtle internal optical glass rim shadow (strictly contained inside radius r)
+    b.circle(cx, cy, r * 0.98, ca(0x0204_08FF, ab(108.0)), 0.92);
+
+    // 3. Crisp machined bezel ring, illuminated inner optical rim & faint rangefinder ring
+    let bezel_r = r + 3.5;
+    b.rbox(
+        cx - bezel_r,
+        cy - bezel_r,
+        bezel_r * 2.0,
+        bezel_r * 2.0,
+        ca(0x1624_36FF, ab(235.0)),
+        bezel_r,
+        3.5,
+    );
+    b.rbox(
+        cx - r,
+        cy - r,
+        r * 2.0,
+        r * 2.0,
+        ca(accent, ab(188.0)),
+        r,
+        1.5,
+    );
+    let r_mid = r * 0.48;
+    b.rbox(
+        cx - r_mid,
+        cy - r_mid,
+        r_mid * 2.0,
+        r_mid * 2.0,
+        ca(accent, ab(52.0)),
+        r_mid,
+        1.0,
+    );
+
+    // Radial bezel degree index ticks (every 30 deg, skipping cardinal posts)
+    let tick_col = ca(accent, ab(120.0));
+    for step in 0..12u32 {
+        if step.is_multiple_of(3) {
+            continue;
+        }
+        let ang = (step as f32) * (TAU / 12.0);
+        let (sx, sy) = (ang.sin(), -ang.cos());
+        b.line(
+            cx + sx * (r - 8.0),
+            cy + sy * (r - 8.0),
+            cx + sx * (r - 2.0),
+            cy + sy * (r - 2.0),
+            1.25,
+            tick_col,
+        );
+    }
+
+    // 4. Precision illuminated stadia posts, fine hairlines, windage/BDC ticks & center micro-dot
+    let post_bg = ca(0x050A_12FF, ab(218.0));
+    let post_fg = ca(accent, ab(175.0));
+    let hair_bg = ca(0x0408_0FFF, ab(120.0));
+    let hair_fg = ca(accent, ab(205.0));
+    let post_in = r * 0.28;
+    let top_in = r * 0.36;
+    let gap = (r * 0.032).max(8.5);
+
+    // Outer thick stadia posts (left, right, bottom, shorter top)
+    for k in 0..2u8 {
+        let s = if k == 0 { -1.0 } else { 1.0 };
+        b.line(cx + s * r, cy, cx + s * post_in, cy, 4.0, post_bg);
+        b.line(cx + s * r, cy, cx + s * post_in, cy, 1.6, post_fg);
+        // Razor-thin horizontal inner hairlines
+        b.line(cx + s * post_in, cy, cx + s * gap, cy, 1.8, hair_bg);
+        b.line(cx + s * post_in, cy, cx + s * gap, cy, 0.9, hair_fg);
+    }
+    // Bottom vertical post & hairline
+    b.line(cx, cy + r, cx, cy + post_in, 4.0, post_bg);
+    b.line(cx, cy + r, cx, cy + post_in, 1.6, post_fg);
+    b.line(cx, cy + post_in, cx, cy + gap, 1.8, hair_bg);
+    b.line(cx, cy + post_in, cx, cy + gap, 0.9, hair_fg);
+    // Top vertical post & hairline
+    b.line(cx, cy - r, cx, cy - top_in, 4.0, post_bg);
+    b.line(cx, cy - r, cx, cy - top_in, 1.6, post_fg);
+    b.line(cx, cy - top_in, cx, cy - gap, 1.8, hair_bg);
+    b.line(cx, cy - top_in, cx, cy - gap, 0.9, hair_fg);
+
+    // Horizontal windage / lead mil-dot ticks (4 per side)
+    for i in 1..=4u32 {
+        let dist = r * (0.04 + (i as f32) * 0.056);
+        let h = if i.is_multiple_of(2) { 5.5 } else { 3.5 };
+        for k in 0..2u8 {
+            let x = cx + if k == 0 { -dist } else { dist };
+            b.line(x, cy - h, x, cy + h, 1.8, hair_bg);
+            b.line(x, cy - h, x, cy + h, 0.95, hair_fg);
+        }
+    }
+
+    // Vertical BDC elevation drop stadia bars (4 lower progressive ticks + 2 upper mil ticks)
+    for i in 1..=4u32 {
+        let y = cy + r * (0.04 + (i as f32) * 0.056);
+        let hw = 3.5 + (i as f32) * 2.2;
+        b.line(cx - hw, y, cx + hw, y, 1.8, hair_bg);
+        b.line(cx - hw, y, cx + hw, y, 0.95, hair_fg);
+    }
+    for i in 1..=2u32 {
+        let y = cy - r * (0.09 * (i as f32));
+        let hw = 4.0;
+        b.line(cx - hw, y, cx + hw, y, 1.8, hair_bg);
+        b.line(cx - hw, y, cx + hw, y, 0.95, hair_fg);
+    }
+
+    // Illuminated center micro-dot (shifts crimson on hostile aim, teal on friendly aim)
+    let dot_col = if hud.weapon_overheated {
+        RED_ACCENT
+    } else if is_hostile {
+        HOSTILE_RED
+    } else if is_ally {
+        ALLY_TEAL
+    } else {
+        CYAN_ACCENT
+    };
+    b.circle(cx, cy, 3.2, ca(0x0408_0FFF, ab(155.0)), 0.0);
+    b.circle(
+        cx,
+        cy,
+        if is_hostile { 2.35 } else { 1.85 },
+        ca(dot_col, ab(252.0)),
+        0.0,
+    );
+    if is_hostile {
+        let hc = ca(HOSTILE_RED, ab(230.0));
+        for sx in [-1.0f32, 1.0] {
+            for sy in [-1.0f32, 1.0] {
+                b.line(
+                    cx + sx * 6.5,
+                    cy + sy * 6.5,
+                    cx + sx * 10.5,
+                    cy + sy * 10.5,
+                    1.35,
+                    hc,
+                );
+            }
+        }
+    }
+
+    // 5. Compact optical telemetry readouts tucked inside lower lens bezel (pure uppercase ASCII)
+    let y1 = cy + r * 0.50;
+    let y2 = y1 + 14.5;
+    let chip_bg = ca(DARK_PILL, ab(158.0));
+    let chip_bd = ca(accent, ab(92.0));
+
+    // Left optical block: 3.0X OPTIC + weapon short label
+    let wep_short =
+        crate::sim::weapons::weapon_spec(InfantryClass::Marksman, hud.weapon_variant).short_name;
+    let lw = b.measure_n(wep_short.len().max(10), 1.125) + 14.0;
+    let lx0 = cx - 18.0 - lw;
+    b.rbox(lx0, y1 - 4.5, lw, 30.5, chip_bg, 2.5, 0.0);
+    b.rbox(lx0, y1 - 4.5, lw, 30.5, chip_bd, 2.5, 1.0);
+    b.txt(
+        cx - 24.0,
+        y1,
+        ca(accent, ab(240.0)),
+        "3.0X OPTIC",
+        S11 | ALIGN_RIGHT,
+    );
+    b.txt(
+        cx - 24.0,
+        y2,
+        ca(TEXT_WHITE, ab(224.0)),
+        wep_short,
+        S10 | ALIGN_RIGHT,
+    );
+
+    // Right optical block: live laser rangefinder + charge/heat/overcharge status
+    let chg = saturate(hud.weapon_charge);
+    let show_chg_bar = chg > 0.01 && !hud.weapon_charge_is_spool;
+    let rw = 104.0;
+    let rx0 = cx + 18.0;
+    let rh = if show_chg_bar { 36.5 } else { 30.5 };
+    b.rbox(rx0, y1 - 4.5, rw, rh, chip_bg, 2.5, 0.0);
+    b.rbox(
+        rx0,
+        y1 - 4.5,
+        rw,
+        rh,
+        if is_hostile {
+            ca(HOSTILE_RED, ab(165.0))
+        } else {
+            chip_bd
+        },
+        2.5,
+        1.0,
+    );
+    if hud.scope_range_m > 0.5 && hud.scope_range_m.is_finite() {
+        b.num1(
+            cx + 24.0,
+            y1,
+            ca(if is_hostile { HOSTILE_RED } else { TEXT_WHITE }, ab(248.0)),
+            S11 | ALIGN_LEFT,
+            "RNG ~00M",
+            hud.scope_range_m,
+        );
+    } else {
+        b.txt(
+            cx + 24.0,
+            y1,
+            ca(TEXT_MUTED, ab(205.0)),
+            "RNG ---",
+            S11 | ALIGN_LEFT,
+        );
+    }
+
+    if hud.recon_overcharge_active {
+        b.txt(
+            cx + 24.0,
+            y2,
+            scale_alpha(b.pulse_col(0xFFD2_4DFA, false), sa),
+            "OVERCHARGE",
+            S10 | ALIGN_LEFT,
+        );
+    } else if hud.weapon_overheated {
+        b.txt(
+            cx + 24.0,
+            y2,
+            scale_alpha(b.pulse_col(RED_ACCENT, true), sa),
+            "OVERHEAT",
+            S10 | ALIGN_LEFT,
+        );
+    } else if show_chg_bar && chg >= 0.85 {
+        b.txt(
+            cx + 24.0,
+            y2,
+            ca(0xFFD2_4DFA, ab(248.0)),
+            "RAIL PIERCE",
+            S10 | ALIGN_LEFT,
+        );
+    } else if show_chg_bar {
+        b.num1(
+            cx + 24.0,
+            y2,
+            ca(CYAN_ACCENT, ab(238.0)),
+            S10 | ALIGN_LEFT,
+            "CHARGE ~00%",
+            chg * 100.0,
+        );
+    } else if hud.weapon_heat > 0.05 {
+        b.num1(
+            cx + 24.0,
+            y2,
+            scale_alpha(b.heat_col(hud), sa),
+            S10 | ALIGN_LEFT,
+            "HEAT ~00%",
+            saturate(hud.weapon_heat) * 100.0,
+        );
+    } else {
+        b.txt(
+            cx + 24.0,
+            y2,
+            ca(GREEN_ACCENT, ab(235.0)),
+            "READY",
+            S10 | ALIGN_LEFT,
+        );
+    }
+
+    if show_chg_bar {
+        let bar_col = if chg >= 0.85 {
+            ca(0xFFD2_4DFA, ab(245.0))
+        } else {
+            ca(CYAN_ACCENT, ab(235.0))
+        };
+        b.bar(cx + 24.0, y2 + 10.5, rw - 12.0, 3.0, chg, bar_col, 0);
+    }
+}
+
 fn draw_infantry_reticle_and_arcs(
     b: &mut HudBuilder<'_>,
     hud: &HudState,
@@ -1911,6 +2252,8 @@ fn draw_infantry_reticle_and_arcs(
         op_line(-24.0, -7.0, -24.0, 7.0, 1.25, 0, 0),
         op_line(24.0, -7.0, 24.0, 7.0, 1.25, 0, 0),
     ];
+    let scope_alpha = marksman_scope_alpha(hud);
+    let hip_alpha = 1.0 - scope_alpha;
     let ads = saturate(hud.ads_factor);
     let gap = lerp(8.0, 2.75, ads) + saturate(hud.fire_bloom) * 13.0 + hud.weapon_heat * 6.0;
     let is_hostile = aim_faction.is_some_and(|f| is_enemy(hud, f));
@@ -1961,36 +2304,45 @@ fn draw_infantry_reticle_and_arcs(
         if is_ally {
             b.diamond(cx, cy, 9.0, ALLY_TEAL, 0.76, false);
         }
-    } else {
+    } else if hip_alpha > 0.02 {
         let (len, thick) = (
             lerp(9.0, 6.5, ads),
             lerp(2.0, 1.5, ads) + if is_hostile { 0.4 } else { 0.0 },
         );
+        let rc = scale_alpha(ret_col, hip_alpha);
 
         for k in 0..2u8 {
             let s = if k == 0 { -1.0 } else { 1.0 };
-            b.line(cx + s * gap, cy, cx + s * (gap + len), cy, thick, ret_col);
-            b.line(cx, cy + s * gap, cx, cy + s * (gap + len), thick, ret_col);
+            b.line(cx + s * gap, cy, cx + s * (gap + len), cy, thick, rc);
+            b.line(cx, cy + s * gap, cx, cy + s * (gap + len), thick, rc);
         }
-        let dot_col = if is_hostile {
-            HOSTILE_RED
-        } else if is_ally {
-            ALLY_TEAL
-        } else {
-            TEXT_WHITE
-        };
+        let dot_col = scale_alpha(
+            if is_hostile {
+                HOSTILE_RED
+            } else if is_ally {
+                ALLY_TEAL
+            } else {
+                TEXT_WHITE
+            },
+            hip_alpha,
+        );
         b.circle(cx, cy, lerp(2.0, 1.5, ads), dot_col, 0.0);
         if is_ally {
-            b.diamond(cx, cy, 8.5, ALLY_TEAL, 0.76, false);
+            b.diamond(cx, cy, 8.5, scale_alpha(ALLY_TEAL, hip_alpha), 0.76, false);
         }
 
         if hud.player_class == InfantryClass::Marksman && ads > 0.25 {
-            b.run_ops(cx, cy, ca(accent, (ads * 166.0) as u8), &MARKSMAN_OPS);
+            b.run_ops(
+                cx,
+                cy,
+                ca(accent, (ads * hip_alpha * 166.0) as u8),
+                &MARKSMAN_OPS,
+            );
         }
 
         // Compact reticle Spool / Charge arc for Rotary Chaingun & Charge Rail Rifle (PRD 033)
         let chg = saturate(hud.weapon_charge);
-        if chg > 0.01 {
+        if chg > 0.01 && scope_alpha <= 0.50 {
             let (arc_col, lbl) = if hud.weapon_charge_is_spool {
                 (
                     if chg >= 0.99 {
@@ -2005,10 +2357,30 @@ fn draw_infantry_reticle_and_arcs(
             } else {
                 (CYAN_ACCENT, "CHARGE")
             };
-            b.flank_arc(34.0, 0.78, true, chg, arc_col, 240);
-            b.tc1(cx, cy - 38.0, arc_col, lbl);
+            b.flank_arc(
+                34.0,
+                0.78,
+                true,
+                chg,
+                arc_col,
+                (240.0 * hip_alpha).max(1.0) as u8,
+            );
+            b.tc1(cx, cy - 38.0, scale_alpha(arc_col, hip_alpha), lbl);
         }
     }
+
+    // Fade out reticle-flanking arcs cleanly while zoomed into the Marksman optical scope
+    if hip_alpha <= 0.02 {
+        return;
+    }
+    let arc_a = |base: u8| -> u8 {
+        if hip_alpha >= 0.99 {
+            base
+        } else {
+            let eff = if base == 0 { 245.0 } else { base as f32 };
+            (eff * hip_alpha).max(1.0) as u8
+        }
+    };
 
     let hp_frac = saturate(hud.player_health / hud.player_max_health.max(1.0));
     let sh_frac = saturate(hud.player_shield / hud.player_max_shield.max(1.0));
@@ -2019,10 +2391,12 @@ fn draw_infantry_reticle_and_arcs(
         false,
         sh_frac,
         CYAN_ACCENT,
-        if sh_frac > 0.01 { 235 } else { 80 },
+        arc_a(if sh_frac > 0.01 { 235 } else { 80 }),
     );
-    b.flank_arc(60.0, 0.89, false, hp_frac, b.hp_col(hp_frac), 0);
-    b.low_hp_badge(cx - 74.0, cy - 8.5, hud.player_health, hp_frac);
+    b.flank_arc(60.0, 0.89, false, hp_frac, b.hp_col(hp_frac), arc_a(0));
+    if scope_alpha <= 0.50 {
+        b.low_hp_badge(cx - 74.0, cy - 8.5, hud.player_health, hp_frac);
+    }
 
     let heat = saturate(hud.weapon_heat);
     if hud.in_tank {
@@ -2038,11 +2412,11 @@ fn draw_infantry_reticle_and_arcs(
             } else {
                 AMBER_ACCENT
             },
-            235,
+            arc_a(235),
         );
     } else if hud.cloak_frac > 0.01 {
         let cloak_col = 0x6EE0_FFF5;
-        b.flank_arc(68.0, 0.945, true, hud.cloak_frac, cloak_col, 235);
+        b.flank_arc(68.0, 0.945, true, hud.cloak_frac, cloak_col, arc_a(235));
         b.box_ui(
             cx - 46.0,
             cy + 27.0,
@@ -2065,7 +2439,7 @@ fn draw_infantry_reticle_and_arcs(
     } else if hud.player_class == InfantryClass::Jet || hud.jet_fuel < 0.99 {
         let jf = saturate(hud.jet_fuel);
         let jcol = if jf > 0.25 { CYAN_ACCENT } else { AMBER_ACCENT };
-        b.flank_arc(68.0, 0.945, true, jf, jcol, 225);
+        b.flank_arc(68.0, 0.945, true, jf, jcol, arc_a(225));
     }
     b.flank_arc(
         60.0,
@@ -2073,11 +2447,11 @@ fn draw_infantry_reticle_and_arcs(
         true,
         heat,
         b.heat_col(hud),
-        if hud.weapon_overheated || heat > 0.08 {
+        arc_a(if hud.weapon_overheated || heat > 0.08 {
             235
         } else {
             64
-        },
+        }),
     );
 }
 
@@ -2147,7 +2521,8 @@ fn draw_target_card(
         }
         (cx0, cy0, BOX_PANEL, fcol)
     } else {
-        (vw * 0.5 - 146.0, vh * 0.5 + 48.0, BOX_PANEL, fcol)
+        let y_inf = if ty > 0.0 { ty } else { vh * 0.5 + 48.0 };
+        (vw * 0.5 - 146.0, y_inf, BOX_PANEL, fcol)
     };
 
     let (w, h, pad) = (cfg[0], cfg[1], cfg[2]);
@@ -8112,6 +8487,180 @@ mod tests {
                 "expected [F] SWITCH TO DOMINION glyphs in header pill, got {sw_glyphs}"
             );
             assert!(sw.y + sw.h + 10.0 <= kc.y);
+        }
+    }
+
+    #[test]
+    fn prd054_marksman_scope_hud_overlay_parity_bounds_and_gating() {
+        let mut quads = Vec::new();
+        let has_scope_mask = |qs: &[HudQuad], w: f32, h: f32| -> bool {
+            let min_diag = (w * w + h * h).sqrt();
+            qs.iter().any(|q| {
+                q.params[0] == HUD_MODE_RECT
+                    && q.rect[2] >= min_diag
+                    && q.rect[3] >= min_diag
+                    && q.params[1] >= min_diag * 0.49
+                    && q.params[2] > h * 0.05
+                    && q.color[3] > 0.5
+            })
+        };
+
+        for &(w, h) in &[
+            (1280.0f32, 720.0f32),
+            (1920.0, 1080.0),
+            (2560.0, 1440.0),
+            (3024.0, 1964.0),
+        ] {
+            let s = clamp(h / 720.0, 0.75, 2.5);
+            let lens_r_px = h * 0.415;
+            let (cx_px, cy_px) = (w * 0.5, h * 0.5);
+
+            // 1. Marksman scoped (ads_factor = 1.0) across multiple telemetry states
+            for &(variant, range_m, heat, chg, oc, hostile) in &[
+                (
+                    WeaponVariant::PrimaryA,
+                    184.0f32,
+                    0.0f32,
+                    0.0f32,
+                    false,
+                    true,
+                ),
+                (WeaponVariant::PrimaryA, 248.0, 0.0, 0.92, false, true),
+                (WeaponVariant::PrimaryB, 0.0, 0.42, 0.0, false, false),
+                (WeaponVariant::PrimaryB, 312.0, 0.0, 0.0, true, false),
+            ] {
+                let hud = HudState {
+                    game_phase: GamePhase::Playing,
+                    player_class: InfantryClass::Marksman,
+                    weapon_variant: variant,
+                    weapon_name: crate::sim::weapons::weapon_spec(InfantryClass::Marksman, variant)
+                        .name,
+                    ads_factor: 1.0,
+                    scope_range_m: range_m,
+                    weapon_heat: heat,
+                    weapon_charge: chg,
+                    recon_overcharge_active: oc,
+                    target_info: hostile.then_some(TargetInfoHud {
+                        name: "DOMINION TROOPER",
+                        faction: Faction::Dominion,
+                        health_frac: 0.85,
+                        shield_frac: 0.50,
+                        distance_m: range_m,
+                        closing_speed: 0.0,
+                        is_subsystem: false,
+                    }),
+                    ..HudState::default()
+                };
+                build_hud_quads(&hud, Vec3::ZERO, w, h, 2.0, &mut quads);
+                assert!(
+                    has_scope_mask(&quads, w, h),
+                    "Marksman ads=1.0 must emit seamless circular scope mask at {w}x{h}"
+                );
+                // Every quad finite; all non-mask quads stay strictly within viewport bounds
+                let mut has_crimson_center = false;
+                let mut lower_lens_glyphs = 0usize;
+                for q in &quads {
+                    assert!(q.rect.iter().all(|v| v.is_finite()));
+                    assert!(q.uv_rect.iter().all(|v| v.is_finite()));
+                    assert!(q.color.iter().all(|v| v.is_finite()));
+                    assert!(q.params.iter().all(|v| v.is_finite()));
+                    let is_outer_mask = q.params[0] == HUD_MODE_RECT
+                        && q.rect[2] > w
+                        && q.params[1] >= q.rect[2] * 0.49;
+                    if !is_outer_mask && q.params[0] != HUD_MODE_LINE {
+                        assert!(
+                            q.rect[0] >= -4.0 * s
+                                && q.rect[1] >= -4.0 * s
+                                && q.rect[0] + q.rect[2] <= w + 4.0 * s
+                                && q.rect[1] + q.rect[3] <= h + 4.0 * s,
+                            "non-mask HUD quad {:?} out of viewport {w}x{h}",
+                            q.rect
+                        );
+                    }
+                    if q.params[0] == HUD_MODE_CIRCLE
+                        && ((q.rect[0] + q.rect[2] * 0.5) - cx_px).abs() < 2.0 * s
+                        && ((q.rect[1] + q.rect[3] * 0.5) - cy_px).abs() < 2.0 * s
+                        && q.color[0] > 0.90
+                        && q.color[1] < 0.35
+                    {
+                        has_crimson_center = true;
+                    }
+                    if q.params[0] == HUD_MODE_GLYPH
+                        && q.rect[1] >= cy_px + lens_r_px * 0.45
+                        && q.rect[1] <= cy_px + lens_r_px * 0.65
+                        && (q.rect[0] - cx_px).abs() < lens_r_px * 0.75
+                    {
+                        lower_lens_glyphs += 1;
+                    }
+                }
+                if hostile {
+                    assert!(
+                        has_crimson_center,
+                        "hostile aim in scope must illuminate crimson center dot at {w}x{h}"
+                    );
+                }
+                assert!(
+                    lower_lens_glyphs >= 24,
+                    "expected >= 24 optical telemetry glyphs inside lower lens bezel, got {lower_lens_glyphs}"
+                );
+            }
+
+            // 2. Hipfire (ads_factor = 0.0) emits ZERO scope mask quads
+            let hip = HudState {
+                game_phase: GamePhase::Playing,
+                player_class: InfantryClass::Marksman,
+                ads_factor: 0.0,
+                ..HudState::default()
+            };
+            build_hud_quads(&hip, Vec3::ZERO, w, h, 2.0, &mut quads);
+            assert!(
+                !has_scope_mask(&quads, w, h),
+                "Marksman hipfire must NOT emit scope mask at {w}x{h}"
+            );
+
+            // 3. Non-Marksman classes at ads_factor = 1.0 emit ZERO scope mask quads
+            for cls in [
+                InfantryClass::Trooper,
+                InfantryClass::Heavy,
+                InfantryClass::Engineer,
+                InfantryClass::Jet,
+                InfantryClass::Infiltrator,
+                InfantryClass::Aegis,
+            ] {
+                let other = HudState {
+                    game_phase: GamePhase::Playing,
+                    player_class: cls,
+                    ads_factor: 1.0,
+                    ..HudState::default()
+                };
+                build_hud_quads(&other, Vec3::ZERO, w, h, 2.0, &mut quads);
+                assert!(
+                    !has_scope_mask(&quads, w, h),
+                    "{cls:?} must NOT emit Marksman scope mask at {w}x{h}"
+                );
+            }
+
+            // 4. Marksman inside Starfighter, HoverTank, or Expanded Map emits ZERO scope mask
+            for (in_ship, in_tank, map_exp) in [
+                (true, false, false),
+                (false, true, false),
+                (false, false, true),
+            ] {
+                let gated = HudState {
+                    game_phase: GamePhase::Playing,
+                    player_class: InfantryClass::Marksman,
+                    ads_factor: 1.0,
+                    in_ship,
+                    in_tank,
+                    map_expanded: map_exp,
+                    ..HudState::default()
+                };
+                build_hud_quads(&gated, Vec3::ZERO, w, h, 2.0, &mut quads);
+                assert!(
+                    !has_scope_mask(&quads, w, h),
+                    "scope mask must be suppressed for ship={in_ship}/tank={in_tank}/map={map_exp}"
+                );
+            }
         }
     }
 }

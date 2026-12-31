@@ -327,3 +327,193 @@ fn capture_death_attribution_cards() {
     renderer.render_to_png(&s2, &p2).expect("render 02");
     eprintln!("[kill-card] {}", p2.display());
 }
+
+#[test]
+#[ignore = "opt-in 1080p Marksman sniper scope visual QA captures; set SCOPE_QA_DIR"]
+fn capture_marksman_sniper_scope() {
+    let Some(dir) = std::env::var_os("SCOPE_QA_DIR").map(PathBuf::from) else {
+        eprintln!("SCOPE_QA_DIR not set; skipping");
+        return;
+    };
+    std::fs::create_dir_all(&dir).expect("mkdir");
+    let w = env_u32("LOOKDEV_W", 1920);
+    let h = env_u32("LOOKDEV_H", 1080);
+    let aspect = w as f32 / h as f32;
+    let overrides = MapOverrides {
+        biome: Some(BiomeId::VerdantHigh),
+        building_density: Some(BuildingDensity::Mixed),
+        map_size: Some(MapSize::Medium),
+        weather: Some(WeatherKind::Clear),
+        ..MapOverrides::default()
+    };
+    let mut sim = Simulation::new_with_overrides(42, overrides);
+    let mut renderer = Renderer::new(w, h, true).expect("renderer");
+    renderer.upload_meshes(&crate::procgen::build_all_meshes(&sim.world.map));
+    sim.game_phase = GamePhase::Playing;
+    sim.first_person = false;
+    let idle = InputState::default();
+    for _ in 0..30 {
+        sim.step(1.0 / 60.0, &idle);
+    }
+
+    // Select Marksman with Charge Rail Rifle
+    sim.selected_class = crate::types::InfantryClass::Marksman;
+    sim.world
+        .player_mut()
+        .apply_class(crate::types::InfantryClass::Marksman);
+    sim.set_class_weapon(
+        crate::types::InfantryClass::Marksman,
+        crate::types::WeaponVariant::PrimaryA,
+    );
+
+    // Find a scenic open ridge vantage overlooking the central Command Post with 100% clear LOS
+    // to both the outpost AND an enemy Dominion trooper in the open courtyard
+    let center_cp = sim.world.command_posts[sim.world.map.center_cp_idx()].position;
+    let mut best_setup = (
+        Vec3::new(center_cp.x + 115.0, center_cp.y, center_cp.z),
+        center_cp + Vec3::new(10.0, 0.0, 0.0),
+        f32::MIN,
+    );
+    for k in 0..72 {
+        let ang = (k as f32) * (core::f32::consts::TAU / 72.0);
+        let (sa, ca) = ang.sin_cos();
+        for &dist in &[95.0f32, 115.0, 135.0, 155.0] {
+            let x = center_cp.x + ca * dist;
+            let z = center_cp.z + sa * dist;
+            let (y, n) = sim.world.terrain.sample(&sim.world.map, x, z);
+            if n.y < 0.90 || sim.world.arch.overlaps_footprint(x, z, 8.0) {
+                continue;
+            }
+            if sim.world.map.liquid_level.is_some_and(|l| y < l + 2.0) {
+                continue;
+            }
+            let eye = Vec3::new(x, y + 1.62, z);
+            // Place target on open ground slightly beside the CP beacon so it isn't blocked by trees
+            let side = Vec3::new(-sa, 0.0, ca);
+            for &side_off in &[-8.0f32, 8.0, 14.0, -14.0] {
+                let ex = center_cp.x + ca * 14.0 + side.x * side_off;
+                let ez = center_cp.z + sa * 14.0 + side.z * side_off;
+                if sim.world.arch.overlaps_footprint(ex, ez, 2.5) {
+                    continue;
+                }
+                let ey = sim.world.ground_support_y(ex, ez);
+                let e_cand = Vec3::new(ex, ey, ez);
+                let aim_pt = e_cand + Vec3::Y * 1.15;
+                let ray = aim_pt - eye;
+                let rdist = ray.length();
+                let rdir = ray / rdist.max(1e-4);
+                if !sim.world.has_line_of_sight(eye, aim_pt) {
+                    continue;
+                }
+                if sim.world.raycast_solid_hit(eye, aim_pt).is_some() {
+                    continue;
+                }
+                // Require clean clearance above terrain lip/grass so the enemy stands fully visible
+                if sim
+                    .world
+                    .terrain
+                    .raycast(&sim.world.map, eye, rdir, (rdist - 1.0).max(1.0), 0.85)
+                    .is_some()
+                {
+                    continue;
+                }
+                let score = (y - ey) * 2.2 + n.y * 15.0 - (dist - 115.0).abs() * 0.1;
+                if score > best_setup.2 {
+                    best_setup = (Vec3::new(x, y, z), e_cand, score);
+                }
+            }
+        }
+    }
+    let (ppos, epos, _) = best_setup;
+    let aim_vec = (epos + Vec3::Y * 1.15) - (ppos + Vec3::Y * 1.62);
+    let aim_dir = aim_vec.normalize();
+    let yaw = (-aim_dir.x).atan2(-aim_dir.z);
+    let pitch = aim_dir.y.asin();
+
+    let foe_idx = sim
+        .world
+        .troopers
+        .iter()
+        .position(|t| !t.is_player && t.faction == crate::types::Faction::Dominion)
+        .expect("Dominion trooper");
+    let stage_units = |sim: &mut Simulation| {
+        {
+            let p = sim.world.player_mut();
+            p.alive = true;
+            p.in_ship_id = None;
+            p.in_tank_id = None;
+            p.position = ppos;
+            p.velocity = Vec3::ZERO;
+            p.grounded = true;
+            p.yaw = yaw;
+            p.legs_yaw = yaw;
+            p.pitch = pitch;
+            p.health = p.max_health;
+            p.shield = p.max_shield;
+            p.weapon_heat = 0.0;
+            p.overheated = false;
+            p.spawn_invuln_timer = 10.0;
+        }
+        {
+            let e = &mut sim.world.troopers[foe_idx];
+            e.alive = true;
+            e.in_ship_id = None;
+            e.in_tank_id = None;
+            e.apply_class(crate::types::InfantryClass::Heavy);
+            e.position = epos;
+            e.velocity = Vec3::ZERO;
+            e.grounded = true;
+            e.health = e.max_health * 0.78;
+            e.shield = e.max_shield * 0.65;
+        }
+    };
+
+    // 1. Capture Marksman fully zoomed (ads_factor = 1.0) via live Zoom input
+    stage_units(&mut sim);
+    let mut zoom_in = InputState {
+        cursor_locked: true,
+        ..InputState::default()
+    };
+    zoom_in.set_key(crate::types::Key::Z, true);
+    for _ in 0..64 {
+        stage_units(&mut sim);
+        sim.step(1.0 / 60.0, &zoom_in);
+    }
+    stage_units(&mut sim);
+    sim.world.player_mut().charge_frac = 0.0;
+    let tel = TelemetrySnapshot::default();
+    let s1 = sim.build_snapshot(&tel, aspect);
+    renderer.update_grass(&sim.world, s1.camera_eye, s1.camera_altitude);
+    let p1 = dir.join("01_marksman_scope_active.png");
+    renderer.render_to_png(&s1, &p1).expect("render scope");
+    eprintln!(
+        "[scope-qa] {} (fov={:.1} deg, ads={:.2}, rng={:.1}m, target={:?})",
+        p1.display(),
+        s1.camera_fov_deg,
+        s1.hud.ads_factor,
+        s1.hud.scope_range_m,
+        s1.hud.target_info.map(|t| t.name),
+    );
+
+    // 2. Capture exact same position & aim at hipfire (ads_factor = 0.0)
+    let locked_idle = InputState {
+        cursor_locked: true,
+        ..InputState::default()
+    };
+    for _ in 0..64 {
+        stage_units(&mut sim);
+        sim.step(1.0 / 60.0, &locked_idle);
+    }
+    stage_units(&mut sim);
+    let s2 = sim.build_snapshot(&tel, aspect);
+    renderer.update_grass(&sim.world, s2.camera_eye, s2.camera_altitude);
+    let p2 = dir.join("02_marksman_hipfire_compare.png");
+    renderer.render_to_png(&s2, &p2).expect("render hipfire");
+    eprintln!(
+        "[scope-qa] {} (fov={:.1} deg, ads={:.2}, rng={:.1}m)",
+        p2.display(),
+        s2.camera_fov_deg,
+        s2.hud.ads_factor,
+        s2.hud.scope_range_m,
+    );
+}
