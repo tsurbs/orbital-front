@@ -2428,7 +2428,9 @@ impl Simulation {
             ],
             grass_pushers: self.collect_grass_pushers(cam.eye),
             opaque: Vec::with_capacity(
-                640 + self.world.arch.visuals.len() + self.world.natural_visuals.len().min(960),
+                760 + self.world.arch.visuals.len()
+                    + self.world.natural_visuals.len().min(960)
+                    + self.world.dressing.visuals.len().min(480),
             ),
             additive: Vec::with_capacity(240),
             lights: Vec::with_capacity(32),
@@ -2621,7 +2623,7 @@ impl Simulation {
             );
         }
 
-        // 5b. Procedural Walk-In Architecture, Distance-Culled Foliage/Rocks, Blast Doors & Lights
+        // 5b. Procedural Walk-In Architecture, Distance-Culled Foliage/Rocks/Dressing, Blast Doors & Lights
         snap.opaque.extend_from_slice(&self.world.arch.visuals);
         if eye.y <= 1400.0 {
             let elevated = eye.y > 90.0;
@@ -2643,6 +2645,63 @@ impl Simulation {
                 let mut out = *inst;
                 out.cast_shadow = out.cast_shadow && d2 <= meta.shadow_dist_sq;
                 snap.opaque.push(out);
+            }
+            for (inst, meta) in self
+                .world
+                .dressing
+                .visuals
+                .iter()
+                .zip(self.world.dressing.visual_meta.iter())
+            {
+                let d2 = (meta.center - eye).length_squared();
+                let max_d2 = if elevated {
+                    meta.overview_cull_sq
+                } else {
+                    meta.cull_dist_sq
+                };
+                if d2 > max_d2 {
+                    continue;
+                }
+                let mut out = *inst;
+                out.cast_shadow = out.cast_shadow && d2 <= meta.shadow_dist_sq;
+                snap.opaque.push(out);
+            }
+            for (inst, meta) in self
+                .world
+                .dressing
+                .additive_visuals
+                .iter()
+                .zip(self.world.dressing.additive_meta.iter())
+            {
+                let d2 = (meta.center - eye).length_squared();
+                let max_d2 = if elevated {
+                    meta.overview_cull_sq
+                } else {
+                    meta.cull_dist_sq
+                };
+                if d2 <= max_d2 {
+                    snap.additive.push(*inst);
+                }
+            }
+            for light in &self.world.dressing.lights {
+                let lp = Vec3::new(
+                    light.pos_radius[0],
+                    light.pos_radius[1],
+                    light.pos_radius[2],
+                );
+                if (lp - eye).length_squared() > 260.0 * 260.0 {
+                    continue;
+                }
+                push_light(
+                    &mut snap.lights,
+                    &mut light_scores,
+                    &eye,
+                    &lp,
+                    light.pos_radius[3],
+                    &light.color_intensity,
+                    light.color_intensity[3],
+                    0.95,
+                );
             }
         }
         emit_blast_door_and_hangar_visuals(
@@ -5245,6 +5304,41 @@ fn emit_cruiser_interior_instances(
             &door_mat,
             false,
         );
+    }
+
+    // 3b. Shipboard Interior Props (Crates, Fuel Barrels, Tactical Consoles, Floor Cable Runs)
+    // Tucked flush along Hangar Bay, Fore Corridor & Bridge/Engine chamber side bulkheads.
+    const CRUISER_PROPS: [(MeshId, [f32; 3], [f32; 3], f32, u8); 14] = [
+        // Hangar deck side cargo & drums
+        (MeshId::SupplyCrate, [-15.2, -15.5, 18.0], [1.6, 1.15, 1.2], 0.1, 0),
+        (MeshId::SupplyCrate, [-15.2, -15.5, 20.0], [1.4, 1.0, 1.1], -0.12, 0),
+        (MeshId::FuelBarrel, [15.4, -15.5, 16.0], [1.05, 1.15, 1.05], 0.0, 1),
+        (MeshId::FuelBarrel, [15.4, -15.5, 17.1], [1.05, 1.15, 1.05], 0.4, 1),
+        (MeshId::TechConsole, [-15.0, -15.5, -6.0], [1.0, 1.0, 1.0], -core::f32::consts::FRAC_PI_2, 2),
+        (MeshId::TechConsole, [15.0, -15.5, -6.0], [1.0, 1.0, 1.0], core::f32::consts::FRAC_PI_2, 2),
+        // Fore corridor & Bridge chamber alcoves
+        (MeshId::TechConsole, [-8.3, -15.5, -42.0], [1.0, 1.0, 1.0], -core::f32::consts::FRAC_PI_2, 2),
+        (MeshId::SupplyCrate, [8.2, -15.5, -42.0], [1.45, 1.05, 1.15], 0.0, 0),
+        (MeshId::TechConsole, [-13.2, -15.5, -96.0], [1.0, 1.0, 1.0], -core::f32::consts::FRAC_PI_2, 2),
+        (MeshId::TechConsole, [13.2, -15.5, -96.0], [1.0, 1.0, 1.0], core::f32::consts::FRAC_PI_2, 2),
+        // Aft Engine bay supplies & cables
+        (MeshId::FuelBarrel, [-13.4, -15.5, 92.0], [1.05, 1.15, 1.05], 0.2, 1),
+        (MeshId::SupplyCrate, [13.2, -15.5, 92.0], [1.5, 1.1, 1.2], 0.15, 0),
+        (MeshId::Cube, [-7.6, -15.46, -48.0], [0.22, 0.07, 14.0], 0.0, 3),
+        (MeshId::Cube, [7.6, -15.46, 82.0], [0.22, 0.07, 12.0], 0.0, 3),
+    ];
+    let prop_tint = [fc[0] * 0.65 + 0.30, fc[1] * 0.65 + 0.30, fc[2] * 0.65 + 0.30, 1.0];
+    let cable_col = [0.14, 0.16, 0.20, 1.0];
+    for &(mesh, lp, ls, yaw, style) in &CRUISER_PROPS {
+        let wp = ship.local_to_world(Vec3::from_array(lp));
+        let prot = rot * Quat::from_rotation_y(yaw);
+        let (col, mat) = match style {
+            0 => (prop_tint, MAT_WALL),
+            1 => ([0.78, 0.48, 0.22, 1.0], MAT_COVER),
+            2 => (prop_tint, MAT_COVER),
+            _ => (cable_col, MAT_WALL),
+        };
+        push_inst(opaque, mesh, &wp, &prot, &ls, &col, &mat, false);
     }
 
     // 4. Overhead Corridor Strip Lights & Ambient Interior Point Lights
