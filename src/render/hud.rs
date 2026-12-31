@@ -3697,8 +3697,27 @@ fn draw_tactical_map_contents(
     b.chevron(ncx, mc.y + 4.0, 0.0, -1.0, 3.8, 1.35, AMBER_ACCENT);
     b.tc1(ncx, mc.y + 11.5, AMBER_ACCENT, "N");
 
-    // Procedural Indoor Base Floorplan Schematic OR Outdoor Buildings + Corridor Routes
-    if hud.is_indoor_base && !hud.respawn_floorplan.is_empty() {
+    // Procedural Floorplan Schematics (Indoor Base OR Outdoor/Mixed Enterable Compounds)
+    // + Outdoor Standalone Buildings & Corridor Routes
+    if !hud.is_indoor_base {
+        let cn = hud.respawn_corridor_count.min(hud.respawn_corridors.len());
+        for &(a, b_pt) in &hud.respawn_corridors[..cn] {
+            if (b_pt - a).length_squared() > 1e-4 {
+                let (ax, ay) = pt(a);
+                let (bx, by) = pt(b_pt);
+                b.line(ax, ay, bx, by, 4.5, ca(CYAN_ACCENT, 34));
+                b.line(ax, ay, bx, by, 1.5, ca(CYAN_ACCENT, 102));
+            }
+        }
+        for r in &hud.map_buildings {
+            let (x0, y0) = pt(crate::math::Vec2::new(r.min_x, r.min_z));
+            let (x1, y1) = pt(crate::math::Vec2::new(r.max_x, r.max_z));
+            let (w, h) = ((x1 - x0).max(2.5), (y1 - y0).max(2.5));
+            b.rect(x0, y0, w, h, 0x1632_4CA8, 0.8);
+            b.rbox(x0, y0, w, h, ca(CYAN_ACCENT, 130), 0.8, 0.9);
+        }
+    }
+    if !hud.respawn_floorplan.is_empty() {
         for r in &hud.respawn_floorplan {
             let (x0, y0) = pt(crate::math::Vec2::new(r.min_x, r.min_z));
             let (x1, y1) = pt(crate::math::Vec2::new(r.max_x, r.max_z));
@@ -3709,19 +3728,21 @@ fn draw_tactical_map_contents(
         }
 
         // Launch Hangar Bay mouths (glowing mag-con portal bars + launch direction chevron)
-        for &(p0, p1, fac) in hud.hangar_mouths.iter().flatten() {
-            let (ax, ay) = pt(p0);
-            let (bx, by) = pt(p1);
-            let mcol = if fac == Faction::Vanguard {
-                CYAN_ACCENT
-            } else {
-                DOMINION_RED
-            };
-            b.line(ax, ay, bx, by, 4.5, ca(mcol, 90));
-            b.line(ax, ay, bx, by, 2.0, mcol);
-            let dy = if p0.y < 0.5 { -1.0 } else { 1.0 };
-            let (mx, my) = ((ax + bx) * 0.5, (ay + by) * 0.5);
-            b.chevron(mx, my + dy * 5.5, 0.0, dy, 4.8, 1.5, mcol);
+        if hud.is_indoor_base {
+            for &(p0, p1, fac) in hud.hangar_mouths.iter().flatten() {
+                let (ax, ay) = pt(p0);
+                let (bx, by) = pt(p1);
+                let mcol = if fac == Faction::Vanguard {
+                    CYAN_ACCENT
+                } else {
+                    DOMINION_RED
+                };
+                b.line(ax, ay, bx, by, 4.5, ca(mcol, 90));
+                b.line(ax, ay, bx, by, 2.0, mcol);
+                let dy = if p0.y < 0.5 { -1.0 } else { 1.0 };
+                let (mx, my) = ((ax + bx) * 0.5, (ay + by) * 0.5);
+                b.chevron(mx, my + dy * 5.5, 0.0, dy, 4.8, 1.5, mcol);
+            }
         }
 
         // Live Timed Blast Doors: Red (closed), Amber (cycling), Cyan (open)
@@ -3744,23 +3765,6 @@ fn draw_tactical_map_contents(
             let (bx, by) = pt(n1);
             let col = blast_door_col(b, d.status);
             b.line(ax, ay, bx, by, if d.status == 2 { 2.0 } else { 3.0 }, col);
-        }
-    } else {
-        for r in &hud.map_buildings {
-            let (x0, y0) = pt(crate::math::Vec2::new(r.min_x, r.min_z));
-            let (x1, y1) = pt(crate::math::Vec2::new(r.max_x, r.max_z));
-            let (w, h) = ((x1 - x0).max(2.5), (y1 - y0).max(2.5));
-            b.rect(x0, y0, w, h, 0x1632_4CA8, 0.8);
-            b.rbox(x0, y0, w, h, ca(CYAN_ACCENT, 130), 0.8, 0.9);
-        }
-        let cn = hud.respawn_corridor_count.min(hud.respawn_corridors.len());
-        for &(a, b_pt) in &hud.respawn_corridors[..cn] {
-            if (b_pt - a).length_squared() > 1e-4 {
-                let (ax, ay) = pt(a);
-                let (bx, by) = pt(b_pt);
-                b.line(ax, ay, bx, by, 4.5, ca(CYAN_ACCENT, 34));
-                b.line(ax, ay, bx, by, 1.5, ca(CYAN_ACCENT, 102));
-            }
         }
     }
 

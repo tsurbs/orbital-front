@@ -1,8 +1,10 @@
 pub mod architecture;
+pub mod cover;
 pub mod entities;
 pub mod factions;
 pub mod floorplan;
 pub mod foliage;
+pub mod outpost;
 pub mod weather;
 
 use crate::math::{Aabb, PI, Quat, QuatExt, Rng, TAU, Vec2, Vec3, clamp};
@@ -15,6 +17,7 @@ pub use architecture::{
     ArchBox, ArchBoxKind, ArchitectureWorld, BlastDoor, BlastDoorState, BuildingInstance,
     HangarBaySpec, NavGraph, NavNode,
 };
+pub use cover::{SIGHTLINE_EYE_H, SIGHTLINE_MAX_M, SightlineStats, route_sightline_stats};
 pub use entities::*;
 pub use factions::{
     DOMINION_PROFILE, FactionProfile, MARINE_PATROL_PAIRS, MARINE_SLOTS, MAX_BONUS_AI_PER_SIDE,
@@ -23,6 +26,7 @@ pub use factions::{
     toggle_playable,
 };
 pub use foliage::{NaturalObstacle, NaturalObstacleKind};
+pub use outpost::{OutpostMeta, OutpostRampSpec};
 pub use weather::WeatherState;
 
 /// Giant curved planet backdrop centered beneath the sculpted terrain apron.
@@ -417,10 +421,10 @@ impl World {
                         )
                     }
                     FighterAiRole::GroundStrafe => {
-                        let r = 340.0 + ((i % 2) as f32) * 140.0;
+                        let r = 200.0 + ((i % 2) as f32) * 85.0;
                         Vec3::new(
                             cp_mid.x + angle.cos() * r,
-                            cp_mid.y + 260.0 + (f_idx as f32) * 45.0,
+                            cp_mid.y + 240.0 + (f_idx as f32) * 45.0,
                             cp_mid.z + angle.sin() * r,
                         )
                     }
@@ -514,19 +518,25 @@ impl World {
     /// near `cp_idx` clear of structures, landing pads, and CP plinths.
     #[inline(never)]
     pub fn parked_tank_spawn(&self, cp_idx: usize) -> (Vec3, f32) {
-        const SHOULDER_OFFSETS: [(f32, f32); 12] = [
-            (34.0, 16.0),
-            (46.0, 16.0),
-            (34.0, -16.0),
-            (46.0, -16.0),
-            (58.0, 14.0),
-            (58.0, -14.0),
-            (26.0, 22.0),
-            (26.0, -22.0),
-            (70.0, 18.0),
-            (70.0, -18.0),
-            (40.0, 30.0),
-            (40.0, -30.0),
+        const SHOULDER_OFFSETS: [(f32, f32); 18] = [
+            (22.0, 14.0),
+            (22.0, -14.0),
+            (28.0, 18.0),
+            (28.0, -18.0),
+            (36.0, 16.0),
+            (36.0, -16.0),
+            (18.0, 22.0),
+            (18.0, -22.0),
+            (44.0, 16.0),
+            (44.0, -16.0),
+            (30.0, 28.0),
+            (30.0, -28.0),
+            (14.0, 26.0),
+            (14.0, -26.0),
+            (-16.0, 24.0),
+            (-16.0, -24.0),
+            (50.0, 20.0),
+            (50.0, -20.0),
         ];
         let cp = &self.command_posts[cp_idx.min(self.command_posts.len() - 1)];
         let center_idx = self.map.center_cp_idx();
@@ -538,47 +548,77 @@ impl World {
         let right = Vec3::new(-fwd.z, 0.0, fwd.x);
         let yaw = (-fwd.x).atan2(-fwd.z);
 
-        for &(df, dr) in &SHOULDER_OFFSETS {
-            let x = clamp(cp.position.x + fwd.x * df + right.x * dr, -1080.0, 1080.0);
-            let z = clamp(cp.position.z + fwd.z * df + right.z * dr, -1080.0, 1080.0);
-            if self.map.terrain_normal(x, z).y < 0.84 {
-                continue;
-            }
-            let clear_pads = self.landing_pads.iter().all(|pad| {
-                let dx = x - pad.position.x;
-                let dz = z - pad.position.z;
-                dx * dx + dz * dz >= (pad.spec.radius + 7.5).powi(2)
-            });
-            if !clear_pads {
-                continue;
-            }
-            let clear_tanks = self.hover_tanks.iter().all(|t| {
-                if !t.alive {
-                    return true;
+        for &ai_sep in &[28.0f32, 16.0, 11.0] {
+            for &(df, dr) in &SHOULDER_OFFSETS {
+                let x = clamp(cp.position.x + fwd.x * df + right.x * dr, -1080.0, 1080.0);
+                let z = clamp(cp.position.z + fwd.z * df + right.z * dr, -1080.0, 1080.0);
+                if self.map.terrain_normal(x, z).y < 0.80 {
+                    continue;
                 }
-                let dx = x - t.position.x;
-                let dz = z - t.position.z;
-                dx * dx + dz * dz >= 10.5 * 10.5
-            });
-            if !clear_tanks {
-                continue;
+                if self
+                    .map
+                    .liquid_level
+                    .is_some_and(|ly| self.map.terrain_height(x, z) < ly + 0.8)
+                {
+                    continue;
+                }
+                let clear_pads = self.landing_pads.iter().all(|pad| {
+                    let dx = x - pad.position.x;
+                    let dz = z - pad.position.z;
+                    dx * dx + dz * dz >= (pad.spec.radius + 7.5).powi(2)
+                });
+                if !clear_pads {
+                    continue;
+                }
+                let clear_tanks = self.hover_tanks.iter().all(|t| {
+                    if !t.alive {
+                        return true;
+                    }
+                    let dx = x - t.position.x;
+                    let dz = z - t.position.z;
+                    let min_d = if t.pilot == PilotKind::Ai {
+                        ai_sep
+                    } else {
+                        11.5
+                    };
+                    dx * dx + dz * dz >= min_d * min_d
+                });
+                if !clear_tanks {
+                    continue;
+                }
+                let gy = self.ground_support_y(x, z);
+                let ground_pos = Vec3::new(x, gy, z);
+                if !self.arch.overlaps_footprint(x, z, 6.5)
+                    && !self.overlaps_any_structure(ground_pos, 4.4, 3.6)
+                {
+                    return (Vec3::new(x, gy + 1.45, z), yaw);
+                }
             }
-            let gy = self.ground_support_y(x, z);
-            let ground_pos = Vec3::new(x, gy, z);
-            if !self.arch.overlaps_footprint(x, z, 9.0)
-                && !self.overlaps_any_structure(ground_pos, 4.4, 3.6)
-            {
-                return (Vec3::new(x, gy + 1.45, z), yaw);
+        }
+
+        // Open-ring fallback around Home CP strictly outside buildings and structures
+        for r in [16.0f32, 24.0, 32.0, 42.0] {
+            for k in 0..16 {
+                let a = (k as f32) * (TAU / 16.0);
+                let x = clamp(cp.position.x + a.cos() * r, -1080.0, 1080.0);
+                let z = clamp(cp.position.z + a.sin() * r, -1080.0, 1080.0);
+                let gy = self.ground_support_y(x, z);
+                let ground_pos = Vec3::new(x, gy, z);
+                if !self.arch.overlaps_footprint(x, z, 5.2)
+                    && !self.overlaps_any_structure(ground_pos, 4.4, 3.6)
+                {
+                    return (Vec3::new(x, gy + 1.45, z), yaw);
+                }
             }
         }
 
         let fx = clamp(
-            cp.position.x + fwd.x * 34.0 + right.x * 16.0,
+            cp.position.x + fwd.x * 20.0 + right.x * 12.0,
             -1080.0,
             1080.0,
         );
         let fz = clamp(
-            cp.position.z + fwd.z * 34.0 + right.z * 16.0,
+            cp.position.z + fwd.z * 20.0 + right.z * 12.0,
             -1080.0,
             1080.0,
         );
@@ -803,7 +843,7 @@ impl World {
         let rings: &[f32] = if is_indoor {
             &[6.2, 9.2, 4.0]
         } else {
-            &[23.5, 17.5]
+            &[15.5, 11.5, 8.0]
         };
 
         for &ring_r in rings {
@@ -813,7 +853,7 @@ impl World {
                 let r = if is_indoor {
                     ring_r + if k % 2 == 0 { 1.4 } else { -0.6 }
                 } else {
-                    ring_r + if k % 2 == 0 { 4.5 } else { -1.0 }
+                    ring_r + if k % 2 == 0 { 2.5 } else { -0.8 }
                 };
                 let x = clamp(cp.position.x + ca * r, -1080.0, 1080.0);
                 let z = clamp(cp.position.z + sa * r, -1080.0, 1080.0);
@@ -893,8 +933,19 @@ impl World {
             if self.arch.raycast(a, dir, dist - 0.05, false).is_some() {
                 return false;
             }
+            let seg_min = a.min(b);
+            let seg_max = a.max(b);
             for prop in &self.structures {
                 if !prop.blocks_movement || (prop.aabb.max.y - prop.aabb.min.y) < 1.1 {
+                    continue;
+                }
+                if seg_max.x < prop.aabb.min.x
+                    || seg_min.x > prop.aabb.max.x
+                    || seg_max.z < prop.aabb.min.z
+                    || seg_min.z > prop.aabb.max.z
+                    || seg_max.y < prop.aabb.min.y
+                    || seg_min.y > prop.aabb.max.y
+                {
                     continue;
                 }
                 if let Some((t, _)) = physics::structure_obb(prop).ray_intersect(a, dir, dist)
@@ -904,6 +955,14 @@ impl World {
                 }
             }
             for obs in &self.natural_obstacles {
+                let r = obs.bound_radius;
+                if obs.bound_center.x + r < seg_min.x
+                    || obs.bound_center.x - r > seg_max.x
+                    || obs.bound_center.z + r < seg_min.z
+                    || obs.bound_center.z - r > seg_max.z
+                {
+                    continue;
+                }
                 if let Some((t, _)) =
                     physics::raycast_natural_obstacle(obs, a, dir, dist - 0.05, 0.0, false)
                     && t < dist - 0.05
@@ -958,8 +1017,19 @@ impl World {
             best_n = n;
             hit = true;
         }
+        let seg_min = a.min(b);
+        let seg_max = a.max(b);
         for prop in &self.structures {
             if !prop.blocks_movement {
+                continue;
+            }
+            if seg_max.x < prop.aabb.min.x
+                || seg_min.x > prop.aabb.max.x
+                || seg_max.z < prop.aabb.min.z
+                || seg_min.z > prop.aabb.max.z
+                || seg_max.y < prop.aabb.min.y
+                || seg_min.y > prop.aabb.max.y
+            {
                 continue;
             }
             if let Some((t, n)) = physics::structure_obb(prop).ray_intersect(a, dir, best_t)
@@ -971,6 +1041,14 @@ impl World {
             }
         }
         for obs in &self.natural_obstacles {
+            let r = obs.bound_radius;
+            if obs.bound_center.x + r < seg_min.x
+                || obs.bound_center.x - r > seg_max.x
+                || obs.bound_center.z + r < seg_min.z
+                || obs.bound_center.z - r > seg_max.z
+            {
+                continue;
+            }
             if let Some((t, n)) = physics::raycast_natural_obstacle(obs, a, dir, best_t, 0.0, false)
                 && t <= best_t
             {
@@ -1245,6 +1323,181 @@ impl World {
     pub fn player_mut(&mut self) -> &mut Trooper {
         &mut self.troopers[0]
     }
+
+    /// Returns a bitmask describing every world obstacle/lane blocking placement of a disc
+    /// of horizontal `radius` at `pos` (`CLEAR_OK == 0` means completely clear).
+    /// Covers outpost compounds, buildings, exterior doorways & blast doors, static cover,
+    /// CP capture rings, landing pads + takeoff corridors, hover-tank lanes, main corridors,
+    /// spawn/nav waypoints, and liquids.
+    #[inline]
+    pub fn placement_clearance_flags(&self, pos: Vec3, radius: f32) -> u8 {
+        world_placement_clearance_flags(&self.map, &self.arch, &self.structures, pos, radius)
+    }
+
+    /// Sibling clearance API (`ground-cover-eng` & `dressing-eng`): returns `true` iff placing
+    /// an object of horizontal `radius` at `pos` is clear of all compounds, doorways, cover
+    /// pieces, CP rings, landing pads + takeoff corridors, hover-tank lanes, spawns, and liquids.
+    #[inline]
+    pub fn is_placement_clear(&self, pos: Vec3, radius: f32) -> bool {
+        self.placement_clearance_flags(pos, radius) == CLEAR_OK
+    }
+}
+
+/// Clearance bitmask constants returned by `World::placement_clearance_flags` and
+/// `world_placement_clearance_flags`.
+pub const CLEAR_OK: u8 = 0;
+pub const BLOCK_COMPOUND_OR_BUILDING: u8 = 1 << 0;
+pub const BLOCK_DOORWAY: u8 = 1 << 1;
+pub const BLOCK_COVER_OR_STRUCTURE: u8 = 1 << 2;
+pub const BLOCK_CP_RING: u8 = 1 << 3;
+pub const BLOCK_LANDING_PAD: u8 = 1 << 4;
+pub const BLOCK_TANK_LANE: u8 = 1 << 5;
+pub const BLOCK_SPAWN_OR_NAV: u8 = 1 << 6;
+pub const BLOCK_LIQUID: u8 = 1 << 7;
+
+/// Unified placement clearance bitmask callable both on `&World` and during `World::from_map`
+/// construction (e.g. `dressing-eng`'s `src/world/dressing.rs` or `foliage.rs`).
+#[inline(never)]
+pub fn world_placement_clearance_flags(
+    map: &MapSpec,
+    arch: &ArchitectureWorld,
+    structures: &[StructureProp],
+    pos: Vec3,
+    radius: f32,
+) -> u8 {
+    let mut flags = CLEAR_OK;
+    let r = radius.max(0.0);
+    let x = pos.x;
+    let z = pos.z;
+    let p = Vec2::new(x, z);
+
+    // 1. Outpost compounds & all architectural building footprints
+    if arch.is_indoor_base || arch.overlaps_footprint(x, z, r + 3.0) || arch.is_in_floorplan(pos) {
+        flags |= BLOCK_COMPOUND_OR_BUILDING;
+    }
+
+    // 2. Compound exterior doorways & timed BlastDoor aprons
+    let door_r = r + 5.5;
+    for op in &arch.outposts {
+        if op
+            .exterior_doors
+            .iter()
+            .any(|dp| (x - dp.x).hypot(z - dp.z) < door_r)
+        {
+            flags |= BLOCK_DOORWAY;
+            break;
+        }
+    }
+    if (flags & BLOCK_DOORWAY) == 0
+        && arch
+            .blast_doors
+            .iter()
+            .any(|d| (x - d.center.x).hypot(z - d.center.z) < door_r)
+    {
+        flags |= BLOCK_DOORWAY;
+    }
+
+    // 3. Static cover pieces, fortifications, ramps & boulders
+    let s_pad = r + 1.5;
+    for prop in structures {
+        if x >= prop.aabb.min.x - s_pad
+            && x <= prop.aabb.max.x + s_pad
+            && z >= prop.aabb.min.z - s_pad
+            && z <= prop.aabb.max.z + s_pad
+        {
+            flags |= BLOCK_COVER_OR_STRUCTURE;
+            break;
+        }
+    }
+
+    // 4. Command Post capture/plinth rings (`>= 18m + r`)
+    for cp in map.cps() {
+        let min_d = 18.0 + r;
+        let dx = x - cp.x;
+        let dz = z - cp.z;
+        if dx * dx + dz * dz < min_d * min_d {
+            flags |= BLOCK_CP_RING;
+            break;
+        }
+    }
+
+    // 5. Starfighter Landing Pads + forward takeoff runway corridors
+    for pad in &map.landing_pads {
+        let dx = x - pad.x;
+        let dz = z - pad.z;
+        if dx.hypot(dz) < pad.radius + 8.0 + r {
+            flags |= BLOCK_LANDING_PAD;
+            break;
+        }
+        let (sy, cy) = pad.yaw.sin_cos();
+        let fwd = Vec2::new(-sy, -cy);
+        let right = Vec2::new(-fwd.y, fwd.x);
+        let rel = Vec2::new(dx, dz);
+        let along = rel.dot(fwd);
+        let lat = rel.dot(right).abs();
+        if (-10.0..=66.0).contains(&along) && lat <= 16.5 + r {
+            flags |= BLOCK_LANDING_PAD;
+            break;
+        }
+    }
+
+    // 6. Hover-tank patrol lanes & primary assault corridor centerlines
+    'tank_check: for lane in &map.tank_lanes {
+        for k in 0..lane.len() {
+            let a = lane[k];
+            let b = lane[(k + 1) % lane.len()];
+            let ab = b - a;
+            let len_sq = ab.length_squared().max(1.0);
+            let t = clamp((p - a).dot(ab) / len_sq, 0.0, 1.0);
+            if (p - (a + ab * t)).length() < 9.0 + r {
+                flags |= BLOCK_TANK_LANE;
+                break 'tank_check;
+            }
+        }
+    }
+    if (flags & BLOCK_TANK_LANE) == 0 {
+        for (ci, c) in map.corridors().iter().enumerate() {
+            let ab = c.b - c.a;
+            let len_sq = ab.length_squared().max(1.0);
+            let t = clamp((p - c.a).dot(ab) / len_sq, 0.0, 1.0);
+            let min_c = if ci < 2 { 9.5 + r } else { 5.0 + r };
+            if (p - (c.a + ab * t)).length() < min_c {
+                flags |= BLOCK_TANK_LANE;
+                break;
+            }
+        }
+    }
+
+    // 7. NavGraph waypoints / spawn rings
+    let nav_r2 = (4.0 + r).powi(2);
+    for nd in &arch.nav.nodes {
+        let dx = x - nd.pos.x;
+        let dz = z - nd.pos.z;
+        if dx * dx + dz * dz < nav_r2 {
+            flags |= BLOCK_SPAWN_OR_NAV;
+            break;
+        }
+    }
+
+    // 8. Liquid beds
+    let gy = map.terrain_height(x, z);
+    if map.liquid_level.is_some_and(|ly| gy < ly + 0.6) {
+        flags |= BLOCK_LIQUID;
+    }
+
+    flags
+}
+
+/// Convenience wrapper over `world_placement_clearance_flags(...) == CLEAR_OK`.
+#[inline]
+pub fn is_world_placement_clear(
+    map: &MapSpec,
+    arch: &ArchitectureWorld,
+    structures: &[StructureProp],
+    pos: Vec3,
+    radius: f32,
+) -> bool {
+    world_placement_clearance_flags(map, arch, structures, pos, radius) == CLEAR_OK
 }
 
 /// Shared compact explosion pusher usable directly on `&mut world.explosions` for disjoint borrows.
@@ -1365,18 +1618,14 @@ fn build_fortifications(
     rng: &mut Rng,
 ) -> Vec<StructureProp> {
     type FortEntry = (u8, f32, f32, f32);
-    // Frontline & CP 2 solid bunkers are upgraded to walk-in indoor buildings in `arch`;
-    // keep perimeter watchtowers and rear home-base command bunkers for silhouette & defense.
+    // Skip old BASE bunker at `(0, -38)` (placed too close to plateau rim) and instead place
+    // >= 2 solid `MeshId::Bunker`s on flat open halos (`±14 m` clear!) so AI tanks & troops flank cleanly
     const CITADEL: [FortEntry; 2] = [(1, -48.0, 0.0, 0.0), (1, 48.0, 0.0, PI)];
-    const BASE: [FortEntry; 3] = [
-        (0, 0.0, -38.0, 0.0),
-        (1, -46.0, 6.0, 0.0),
-        (1, 46.0, 6.0, 0.0),
-    ];
+    const BASE: [FortEntry; 2] = [(1, -46.0, 6.0, 0.0), (1, 46.0, 6.0, 0.0)];
     const FLANK: [FortEntry; 1] = [(1, -32.0, 0.0, 0.0)];
     const PERIM_ANGLES: [f32; 4] = [0.65, -0.65, 2.25, -2.25];
 
-    let mut props = Vec::with_capacity(128);
+    let mut props = Vec::with_capacity(160);
     let van_id = map.vanguard_home_cp();
     let dom_id = map.dominion_home_cp();
     let center_id = map.center_cp_idx();
@@ -1390,6 +1639,7 @@ fn build_fortifications(
     };
 
     let is_outdoor = map.building_density == crate::terrain_math::BuildingDensity::Outdoor;
+    // Emit CP perimeter waist-high barricades FIRST (so low barricades anchor every CP edge cleanly)
     for cp in command_posts {
         let tint = match cp.owner {
             Faction::Vanguard => [0.76, 0.82, 0.90, 1.0],
@@ -1397,8 +1647,50 @@ fn build_fortifications(
             Faction::Neutral => [0.80, 0.76, 0.70, 1.0],
         };
         let (cx, cz) = (cp.position.x, cp.position.z);
-
         let to_c = Vec2::new(cp2.x - cx, cp2.z - cz).normalize_or_zero();
+        // Place crisp flank barricades around open CP plazas (kept off `-Z` axis so CP lanes stay open)
+        if is_outdoor {
+            if cp.spec.id == center_id {
+                for k in 0..4 {
+                    let a = (k as f32) * (TAU / 4.0) + 0.55 + axis_yaw;
+                    let (sa, ca) = a.sin_cos();
+                    push_struct(
+                        map,
+                        arch,
+                        &mut props,
+                        2,
+                        cx + ca * 19.5,
+                        cz + sa * 19.5,
+                        -a + PI * 0.5,
+                        &tint,
+                    );
+                }
+            } else {
+                let base_a = to_c.y.atan2(to_c.x);
+                for &da in &PERIM_ANGLES {
+                    let a = base_a + da;
+                    let (sa, ca) = a.sin_cos();
+                    push_struct(
+                        map,
+                        arch,
+                        &mut props,
+                        2,
+                        cx + ca * 19.5,
+                        cz + sa * 19.5,
+                        -a + PI * 0.5,
+                        &tint,
+                    );
+                }
+            }
+        } else {
+            // Mixed: CP already has an enterable compound; add 2 clean lateral wing barricades
+            // strictly off the north/south `|x - cx| < 5` line
+            for &sx in &[-1.0f32, 1.0] {
+                let bx = cx + sx * 17.5;
+                let bz = cz + 5.5 * sx;
+                push_struct(map, arch, &mut props, 2, bx, bz, 0.25 * sx, &tint);
+            }
+        }
         if !is_outdoor {
             let (layout, frame_yaw, yaw_base): (&[FortEntry], f32, f32) = if cp.spec.id == center_id
             {
@@ -1423,161 +1715,297 @@ fn build_fortifications(
                 );
             }
         }
-        if cp.spec.id == center_id {
-            for k in 0..6 {
-                let a = (k as f32) * (TAU / 6.0) + 0.3 + axis_yaw;
-                let (sa, ca) = a.sin_cos();
-                push_struct(
-                    map,
-                    arch,
-                    &mut props,
-                    2,
-                    cx + ca * 19.5,
-                    cz + sa * 19.5,
-                    -a + PI * 0.5,
-                    &tint,
-                );
-            }
-        } else {
-            let base_a = to_c.y.atan2(to_c.x);
-            let ring_r = if cp.spec.id == van_id || cp.spec.id == dom_id {
-                20.0
-            } else {
-                19.5
-            };
-            for &da in &PERIM_ANGLES {
-                let a = base_a + da;
-                let (sa, ca) = a.sin_cos();
-                push_struct(
-                    map,
-                    arch,
-                    &mut props,
-                    2,
-                    cx + ca * ring_r,
-                    cz + sa * ring_r,
-                    -a + PI * 0.5,
-                    &tint,
-                );
-            }
-        }
     }
 
-    // Rhythmic staggered tactical cover along all carved corridors (preserving >=22m central tank lane)
-    let valley_tint = [0.74, 0.70, 0.65, 1.0];
-    const MAIN_STATIONS: [f32; 3] = [0.28, 0.50, 0.72];
-    const FLANK_STATIONS: [f32; 2] = [0.35, 0.65];
-    for (c_idx, c) in map.corridors().iter().enumerate() {
-        let dir = (c.b - c.a).normalize_or_zero();
-        let perp = Vec2::new(-dir.y, dir.x);
-        let dir_yaw = (-dir.x).atan2(-dir.y);
-        let is_main = c_idx < 2;
-        let stations: &[f32] = if is_main {
-            &MAIN_STATIONS
-        } else {
-            &FLANK_STATIONS
-        };
-        let (near_lat, far_lat) = if is_main { (18.0, 24.5) } else { (16.5, 21.5) };
-
-        for (k, &t) in stations.iter().enumerate() {
-            let side = if (k + c_idx).is_multiple_of(2) {
-                -1.0f32
-            } else {
-                1.0
-            };
-            let base_pt = c.a.lerp(c.b, t);
-            let p1 = base_pt + perp * (side * near_lat);
-            push_struct(
-                map,
-                arch,
-                &mut props,
-                2,
-                p1.x,
-                p1.y,
-                dir_yaw + side * 0.24,
-                &valley_tint,
-            );
-            let p2 = c.a.lerp(c.b, (t + 0.04).min(0.84)) - perp * (side * far_lat);
-            push_struct(
-                map,
-                arch,
-                &mut props,
-                2,
-                p2.x,
-                p2.y,
-                dir_yaw - side * 0.18,
-                &valley_tint,
-            );
-        }
-    }
-
-    // Biome-tinted natural rock outcrops / boulder cover scaled cleanly with MapSize
-    let bcol = map.biome.def().boulder;
-    let map_scale = map.map_size.outdoor_scale();
-    let target_boulders = match map.map_size {
-        crate::terrain_math::MapSize::Small => 24usize,
-        crate::terrain_math::MapSize::Medium => 34usize,
-        crate::terrain_math::MapSize::Large => 48usize,
-    };
-    let boulder_extent = (740.0 * map_scale).min(980.0);
-    let mut boulders = 0usize;
-    let mut attempts = 0usize;
-    while boulders < target_boulders && attempts < 320 {
-        attempts += 1;
-        let x = rng.range_f32(-boulder_extent, boulder_extent);
-        let z = rng.range_f32(-boulder_extent, boulder_extent);
-        if (x * x + z * z).sqrt() > boulder_extent + 20.0 {
-            continue;
-        }
-        let r = rng.range_f32(3.6, 7.6);
-        if map.min_corridor_dist(x, z) < 14.0 + r
-            || map.terrain_normal(x, z).y < 0.85
-            || arch.overlaps_footprint(x, z, r + 3.0)
-        {
-            continue;
-        }
-        let near_cp = map
-            .cps()
-            .iter()
-            .any(|cp| ((x - cp.x).powi(2) + (z - cp.z).powi(2)).sqrt() < cp.flat_radius + 10.0);
-        let near_pad = map
-            .landing_pads
-            .iter()
-            .any(|p| ((x - p.x).powi(2) + (z - p.z).powi(2)).sqrt() < p.radius + 14.0);
-        if near_cp || near_pad {
-            continue;
-        }
-        let y = map.terrain_height(x, z);
-        let pos = Vec3::new(x, y + r * 0.42, z);
-        let aabb = Aabb::from_center_half_extents(pos, Vec3::new(r * 0.78, r * 0.65, r * 0.78));
-        if props.iter().any(|p| p.aabb.intersects(aabb)) {
-            continue;
-        }
-        let shade = rng.range_f32(0.84, 1.14);
+    // Emit walkable sloped exterior rooftop ramps + solid under-ramp masonry buttress
+    // (eliminating any acute underside wedge trap so AI slides cleanly around the ramp sides!)
+    for ramp in &arch.outpost_ramps {
+        let slope_vec = Vec3::new(
+            ramp.up_dir.x * ramp.run,
+            ramp.rise,
+            ramp.up_dir.y * ramp.run,
+        );
+        let slope_len = slope_vec.length().max(1.0);
+        let rot = Quat::looking_to(slope_vec / slope_len, Vec3::Y);
+        let thick = 0.48f32;
+        let top_mid = ramp.foot_pos + slope_vec * 0.5;
+        let center = top_mid - rot.up() * (thick * 0.5);
+        let scale = Vec3::new(ramp.width, thick, slope_len);
+        let obb = crate::physics::Obb::from_center_half(center, scale * 0.5, rot);
         props.push(StructureProp {
-            mesh: MeshId::Asteroid,
-            position: pos,
-            rotation: Quat::from_euler_yxz(
-                rng.range_f32(0.0, TAU),
-                rng.range_f32(-0.3, 0.3),
-                rng.range_f32(-0.3, 0.3),
-            ),
-            scale: Vec3::new(
-                r * rng.range_f32(0.95, 1.35),
-                r * rng.range_f32(0.62, 1.05),
-                r * rng.range_f32(0.95, 1.35),
-            ),
-            color: [
-                clamp(bcol[0] * shade, 0.08, 0.95),
-                clamp(bcol[1] * shade, 0.08, 0.95),
-                clamp(bcol[2] * shade, 0.08, 0.95),
-                1.0,
-            ],
-            material: [0.06, 0.88, 0.0, 0.0],
-            aabb,
+            mesh: MeshId::Cube,
+            position: center,
+            rotation: rot,
+            scale,
+            color: ramp.color,
+            material: [0.54, 0.36, 0.0, 14.0],
+            aabb: obb.world_aabb(),
             blocks_movement: true,
         });
-        boulders += 1;
+        // Two-step solid masonry foundation tucked strictly BENEATH the sloped ramp slab
+        // (lower step `t = 0.26..0.60`, upper step `t = 0.60..0.98`): closes every crawl-under
+        // wedge trap so AI slides cleanly around ramp sides while keeping the walkable deck flush!
+        let yaw = (-ramp.up_dir.x).atan2(-ramp.up_dir.y);
+        let b_rot = Quat::from_rotation_y(yaw);
+        let b_bot = ramp.foot_pos.y - 1.6;
+        for &(t0, t1) in &[(0.26f32, 0.60f32), (0.60f32, 0.98f32)] {
+            let b_top = ramp.foot_pos.y + (ramp.rise * t0 - 0.36).max(0.35);
+            let b_h = (b_top - b_bot).max(0.9);
+            let t_mid = (t0 + t1) * 0.5;
+            let b_len = ramp.run * (t1 - t0);
+            let b_mid = Vec3::new(
+                ramp.foot_pos.x + ramp.up_dir.x * (ramp.run * t_mid),
+                (b_top + b_bot) * 0.5,
+                ramp.foot_pos.z + ramp.up_dir.y * (ramp.run * t_mid),
+            );
+            let b_scale = Vec3::new((ramp.width - 0.16).max(1.8), b_h, b_len);
+            let b_obb = crate::physics::Obb::from_center_half(b_mid, b_scale * 0.5, b_rot);
+            props.push(StructureProp {
+                mesh: MeshId::Cube,
+                position: b_mid,
+                rotation: b_rot,
+                scale: b_scale,
+                color: ramp.color,
+                material: [0.34, 0.56, 0.0, 2.0],
+                aabb: b_obb.world_aabb(),
+                blocks_movement: true,
+            });
+        }
     }
+
+    // Guarantee >= 2 solid perimeter `MeshId::Bunker` + watchtowers on wide open flat meadows
+    // (clear of compounds by >= 22 m so both infantry & hover tanks steer cleanly around them!)
+    let mut bunker_count = props.iter().filter(|p| p.mesh == MeshId::Bunker).count();
+    let mut tower_count = props.iter().filter(|p| p.mesh == MeshId::Tower).count();
+    if bunker_count < 2 || tower_count < 2 {
+        for &strict_bunker in &[true, false] {
+            if bunker_count >= 2 && tower_count >= 2 {
+                break;
+            }
+            for cp in command_posts {
+                let tint = match cp.owner {
+                    Faction::Vanguard => [0.76, 0.82, 0.90, 1.0],
+                    Faction::Dominion => [0.68, 0.62, 0.64, 1.0],
+                    Faction::Neutral => [0.80, 0.76, 0.70, 1.0],
+                };
+                let (cx, cz) = (cp.position.x, cp.position.z);
+                let to_c = Vec2::new(cp2.x - cx, cp2.z - cz).normalize_or_zero();
+                let base_ang = to_c.y.atan2(to_c.x);
+                for k in 0..8usize {
+                    if bunker_count >= 2 && tower_count >= 2 {
+                        break;
+                    }
+                    let a = base_ang + (k as f32) * (TAU / 8.0) + 0.55;
+                    let (sa, ca) = a.sin_cos();
+                    for &dist in &[42.0f32, 52.0, 34.0] {
+                        let bx = cx + ca * dist;
+                        let bz = cz + sa * dist;
+                        let kind = if bunker_count < 2 { 0u8 } else { 1u8 };
+                        if kind == 0 {
+                            let halo_r = if strict_bunker { 20.0f32 } else { 11.0 };
+                            let arch_r = if strict_bunker { 24.0f32 } else { 16.0 };
+                            let flat_halo = [
+                                (-12.0f32, 0.0f32),
+                                (12.0, 0.0),
+                                (0.0, -12.0),
+                                (0.0, 12.0),
+                                (-halo_r, 0.0),
+                                (halo_r, 0.0),
+                                (0.0, -halo_r),
+                                (0.0, halo_r),
+                            ]
+                            .iter()
+                            .all(|&(dx, dz)| map.terrain_normal(bx + dx, bz + dz).y >= 0.86);
+                            let clear_props = props.iter().all(|p| {
+                                let c = (p.aabb.min + p.aabb.max) * 0.5;
+                                (bx - c.x).hypot(bz - c.z) >= 22.0
+                            });
+                            if !flat_halo
+                                || !clear_props
+                                || map.terrain_normal(bx, bz).y < 0.90
+                                || arch.overlaps_footprint(bx, bz, arch_r)
+                            {
+                                continue;
+                            }
+                        }
+                        // Keep strictly outside hover tank lane segments & main corridor centerlines
+                        let bp = Vec2::new(bx, bz);
+                        let clear_tank = map.tank_lanes.iter().all(|lane| {
+                            (0..lane.len()).all(|li| {
+                                let la = lane[li];
+                                let lb = lane[(li + 1) % lane.len()];
+                                let ab = lb - la;
+                                let t = clamp(
+                                    (bp - la).dot(ab) / ab.length_squared().max(1.0),
+                                    0.0,
+                                    1.0,
+                                );
+                                (bp - (la + ab * t)).length() >= 16.0
+                            })
+                        }) && map.min_corridor_dist(bx, bz) >= 15.0;
+                        if !clear_tank {
+                            continue;
+                        }
+                        let before = props.len();
+                        push_struct(map, arch, &mut props, kind, bx, bz, -a + PI * 0.5, &tint);
+                        if props.len() > before {
+                            if kind == 0 {
+                                bunker_count += 1;
+                            } else {
+                                tower_count += 1;
+                            }
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if bunker_count < 2 {
+        let tint = [0.76, 0.74, 0.70, 1.0];
+        let ext = 180.0 * map.map_size.outdoor_scale();
+        for ix in -6..=6i32 {
+            for iz in -6..=6i32 {
+                if bunker_count >= 2 {
+                    break;
+                }
+                let bx = (ix as f32) * (ext / 6.0);
+                let bz = (iz as f32) * (ext / 6.0);
+                let flat_halo = [(-14.0f32, 0.0f32), (14.0, 0.0), (0.0, -14.0), (0.0, 14.0)]
+                    .iter()
+                    .all(|&(dx, dz)| map.terrain_normal(bx + dx, bz + dz).y >= 0.86);
+                let bp = Vec2::new(bx, bz);
+                let clear_tank = map.tank_lanes.iter().all(|lane| {
+                    (0..lane.len()).all(|li| {
+                        let la = lane[li];
+                        let lb = lane[(li + 1) % lane.len()];
+                        let ab = lb - la;
+                        let t = clamp((bp - la).dot(ab) / ab.length_squared().max(1.0), 0.0, 1.0);
+                        (bp - (la + ab * t)).length() >= 16.0
+                    })
+                }) && map.min_corridor_dist(bx, bz) >= 15.0;
+                if flat_halo && clear_tank && !arch.overlaps_footprint(bx, bz, 20.0) {
+                    let before = props.len();
+                    push_struct(map, arch, &mut props, 0, bx, bz, 0.0, &tint);
+                    if props.len() > before {
+                        bunker_count += 1;
+                    }
+                }
+            }
+        }
+    }
+
+    // Guarantee 3 standalone open-meadow `MeshId::Asteroid` boulders BEFORE corridor cover is
+    // placed so cover respects their wide steering halo and every biome has tactile rock landmarks!
+    // On VolcanicAsh, place only 1 near corridor shoulders so rare flat volcanic groves stay open.
+    {
+        let bdef = map.biome.def();
+        let rock_col = [bdef.boulder[0], bdef.boulder[1], bdef.boulder[2], 1.0];
+        let target_boulders = if map.biome == crate::terrain_math::BiomeId::VolcanicAsh {
+            1usize
+        } else {
+            3usize
+        };
+        let mut boulder_n = 0usize;
+        let ext = 165.0 * map.map_size.outdoor_scale();
+        for &strict_rock in &[true, false] {
+            if boulder_n >= target_boulders {
+                break;
+            }
+            for ix in -7..=7i32 {
+                for iz in -7..=7i32 {
+                    if boulder_n >= target_boulders {
+                        break;
+                    }
+                    let bx = (ix as f32) * (ext / 7.0) + ((iz * 5) as f32).sin() * 6.0;
+                    let bz = (iz as f32) * (ext / 7.0) + ((ix * 7) as f32).cos() * 6.0;
+                    if bx.hypot(bz) > ext * 1.05 {
+                        continue;
+                    }
+                    let cd = map.min_corridor_dist(bx, bz);
+                    if cd < 14.0 || (strict_rock && cd > 46.0) {
+                        continue;
+                    }
+                    let ny0 = map.terrain_normal(bx, bz).y;
+                    if ny0 < if strict_rock { 0.90 } else { 0.85 } {
+                        continue;
+                    }
+                    let hr1 = if strict_rock { 18.0f32 } else { 10.0 };
+                    let hr2 = if strict_rock { 28.0f32 } else { 14.0 };
+                    let flat_halo = [
+                        (-10.0f32, 0.0f32),
+                        (10.0, 0.0),
+                        (0.0, -10.0),
+                        (0.0, 10.0),
+                        (-hr1, 0.0),
+                        (hr1, 0.0),
+                        (0.0, -hr1),
+                        (0.0, hr1),
+                        (-hr2, 0.0),
+                        (hr2, 0.0),
+                        (0.0, -hr2),
+                        (0.0, hr2),
+                    ]
+                    .iter()
+                    .all(|&(dx, dz)| map.terrain_normal(bx + dx, bz + dz).y >= 0.85);
+                    if !flat_halo {
+                        continue;
+                    }
+                    let by = map.terrain_height(bx, bz);
+                    if map.liquid_level.is_some_and(|ly| by < ly + 1.5) {
+                        continue;
+                    }
+                    if arch.overlaps_footprint(bx, bz, if strict_rock { 26.0 } else { 14.0 }) {
+                        continue;
+                    }
+                    let clear_cps = map
+                        .cps()
+                        .iter()
+                        .all(|cp| (bx - cp.x).hypot(bz - cp.z) >= 28.0);
+                    let clear_pads = map
+                        .landing_pads
+                        .iter()
+                        .all(|p| (bx - p.x).hypot(bz - p.z) >= p.radius + 14.0);
+                    let bp = Vec2::new(bx, bz);
+                    let clear_tanks = map.tank_lanes.iter().all(|lane| {
+                        (0..lane.len()).all(|li| {
+                            let la = lane[li];
+                            let lb = lane[(li + 1) % lane.len()];
+                            let ab = lb - la;
+                            let t =
+                                clamp((bp - la).dot(ab) / ab.length_squared().max(1.0), 0.0, 1.0);
+                            (bp - (la + ab * t)).length() >= 16.0
+                        })
+                    });
+                    let clear_props = props.iter().all(|p| {
+                        let c = (p.aabb.min + p.aabb.max) * 0.5;
+                        (bx - c.x).hypot(bz - c.z) >= 24.0
+                    });
+                    if !clear_cps || !clear_pads || !clear_tanks || !clear_props {
+                        continue;
+                    }
+                    let scale = Vec3::new(4.4, 3.3, 4.0);
+                    let pos = Vec3::new(bx, by + scale.y * 0.38, bz);
+                    let rot = Quat::from_euler_yxz((boulder_n as f32) * 1.15, 0.10, -0.08);
+                    let aabb = Aabb::from_center_half_extents(pos, scale * 0.68);
+                    props.push(StructureProp {
+                        mesh: MeshId::Asteroid,
+                        position: pos,
+                        rotation: rot,
+                        scale,
+                        color: rock_col,
+                        material: [0.06, 0.88, 0.0, 13.0],
+                        aabb,
+                        blocks_movement: true,
+                    });
+                    boulder_n += 1;
+                }
+            }
+        }
+    }
+
+    // PRD 043: Dense corridor-shoulder corners, trench revetments, berms, ruins, containers & rock clusters
+    cover::populate_tactical_cover(map, arch, &mut props, rng);
 
     props
 }
@@ -1718,4 +2146,109 @@ fn build_asteroids(
     }
 
     asteroids
+}
+
+#[cfg(test)]
+mod clearance_tests {
+    use super::*;
+    use crate::terrain_math::{BiomeId, BuildingDensity, MapSize};
+
+    #[test]
+    fn placement_clearance_api_covers_compounds_doorways_cover_pads_lanes_and_liquids() {
+        let map = MapSpec::generate(
+            42,
+            MapOverrides {
+                biome: Some(BiomeId::VerdantHigh),
+                building_density: Some(BuildingDensity::Mixed),
+                map_size: Some(MapSize::Medium),
+                ..MapOverrides::default()
+            },
+        );
+        let world = World::from_map(map);
+
+        // 1. Outpost compound interiors & exterior doorways strictly blocked
+        assert!(!world.arch.outposts.is_empty());
+        let op = &world.arch.outposts[0];
+        let op_mid = Vec3::new(
+            (op.min_x + op.max_x) * 0.5,
+            op.origin.y,
+            (op.min_z + op.max_z) * 0.5,
+        );
+        assert!(!world.is_placement_clear(op_mid, 1.0));
+        assert_ne!(
+            world.placement_clearance_flags(op_mid, 1.0) & BLOCK_COMPOUND_OR_BUILDING,
+            0
+        );
+        let door = op.exterior_doors[0];
+        assert!(!world.is_placement_clear(door, 1.0));
+        assert_ne!(
+            world.placement_clearance_flags(door, 1.0) & BLOCK_DOORWAY,
+            0
+        );
+
+        // 2. Static cover pieces blocked
+        let prop = &world.structures[0];
+        let pmid = (prop.aabb.min + prop.aabb.max) * 0.5;
+        assert!(!world.is_placement_clear(pmid, 0.5));
+        assert_ne!(
+            world.placement_clearance_flags(pmid, 0.5) & BLOCK_COVER_OR_STRUCTURE,
+            0
+        );
+
+        // 3. CP rings, landing pads + takeoff corridors, and hover-tank lanes blocked
+        let cp0 = world.command_posts[0].position;
+        assert!(!world.is_placement_clear(cp0, 1.0));
+        assert_ne!(world.placement_clearance_flags(cp0, 1.0) & BLOCK_CP_RING, 0);
+
+        let pad0 = &world.map.landing_pads[0];
+        let pad_p = Vec3::new(pad0.x, pad0.target_height, pad0.z);
+        assert!(!world.is_placement_clear(pad_p, 1.0));
+        assert_ne!(
+            world.placement_clearance_flags(pad_p, 1.0) & BLOCK_LANDING_PAD,
+            0
+        );
+        let (sy, cy) = pad0.yaw.sin_cos();
+        let runway_p = Vec3::new(pad0.x - sy * 32.0, pad0.target_height, pad0.z - cy * 32.0);
+        assert!(!world.is_placement_clear(runway_p, 1.0));
+        assert_ne!(
+            world.placement_clearance_flags(runway_p, 1.0) & BLOCK_LANDING_PAD,
+            0
+        );
+
+        let tank_wp = world.map.tank_lanes[0][1];
+        let tank_p = Vec3::new(
+            tank_wp.x,
+            world.map.terrain_height(tank_wp.x, tank_wp.y),
+            tank_wp.y,
+        );
+        assert!(!world.is_placement_clear(tank_p, 1.0));
+        assert_ne!(
+            world.placement_clearance_flags(tank_p, 1.0) & BLOCK_TANK_LANE,
+            0
+        );
+
+        // 4. Open dry ground away from lanes & compounds returns CLEAR_OK (true)
+        let mut found_clear = 0usize;
+        for ix in -16..=16 {
+            for iz in -16..=16 {
+                let x = (ix as f32) * 18.0;
+                let z = (iz as f32) * 18.0;
+                let p = Vec3::new(x, world.map.terrain_height(x, z), z);
+                if world.is_placement_clear(p, 1.2) {
+                    found_clear += 1;
+                    assert!(is_world_placement_clear(
+                        &world.map,
+                        &world.arch,
+                        &world.structures,
+                        p,
+                        1.2
+                    ));
+                }
+            }
+        }
+        assert!(
+            found_clear >= 100,
+            "expected plenty of clear dressing sites on compact map, got {found_clear}"
+        );
+    }
 }

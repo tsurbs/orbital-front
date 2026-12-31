@@ -1962,6 +1962,7 @@ impl<'a> ChunkEmitter<'a> {
             box_start: self.box_start as u16,
             box_len,
             is_roofed: self.is_roofed,
+            is_compound: false,
         });
     }
 }

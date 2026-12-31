@@ -2098,7 +2098,7 @@ impl Simulation {
         for cp in self.world.map.cps() {
             max_abs = max_abs.max(cp.x.abs()).max(cp.z.abs());
         }
-        (max_abs * 1.30).max(320.0 * self.world.map.map_size.outdoor_scale())
+        (max_abs * 1.35).max(175.0 * self.world.map.map_size.outdoor_scale())
     }
 
     #[inline]
@@ -3228,11 +3228,11 @@ impl Simulation {
             }
             let focus_y = self.world.map.terrain_height(hero.x, hero.y);
             let a = self.time * 0.14 - 2.25 + self.world.map.axis_yaw;
-            let orbit_r = 340.0 * self.world.map.map_size.outdoor_scale().clamp(0.76, 1.24);
+            let orbit_r = 185.0 * self.world.map.map_size.outdoor_scale().clamp(0.75, 1.35);
             let ex = hero.x + a.cos() * orbit_r;
             let ez = hero.y + a.sin() * orbit_r;
-            let ground_clear = self.world.map.terrain_height(ex, ez) + 54.0;
-            let ey = (focus_y + 82.0 + (self.time * 0.3).sin() * 14.0).max(ground_clear);
+            let ground_clear = self.world.map.terrain_height(ex, ez) + 46.0;
+            let ey = (focus_y + 72.0 + (self.time * 0.3).sin() * 10.0).max(ground_clear);
             return CameraOverride {
                 eye: Vec3::new(ex, ey, ez),
                 target: Vec3::new(hero.x, focus_y + 28.0, hero.y),
@@ -3576,7 +3576,7 @@ impl Simulation {
         hud.respawn_corridor_count = self.world.map.corridor_count.min(MAX_CORRIDORS);
         if self.game_phase == GamePhase::Respawn || expanded_live {
             hud.respawn_cp_map_pos = self.compute_respawn_cp_map_pos();
-            if self.world.arch.is_indoor_base {
+            if !self.world.arch.floorplan_rects.is_empty() {
                 for r in &self.world.arch.floorplan_rects {
                     let p0 = Self::project_world_to_map(r.min_x, r.min_z, ext);
                     let p1 = Self::project_world_to_map(r.max_x, r.max_z, ext);
@@ -3588,6 +3588,8 @@ impl Simulation {
                         kind: r.kind,
                     });
                 }
+            }
+            if self.world.arch.is_indoor_base {
                 for (slot, bay_opt) in hud
                     .hangar_mouths
                     .iter_mut()
@@ -3605,6 +3607,9 @@ impl Simulation {
                 }
             } else {
                 for b in &self.world.arch.buildings {
+                    if b.is_compound {
+                        continue;
+                    }
                     let p0 =
                         Self::project_world_to_map(b.world_aabb.min.x, b.world_aabb.min.z, ext);
                     let p1 =
@@ -4370,12 +4375,16 @@ impl Simulation {
                 }
             }
         } else {
-            if self.world.arch.is_indoor_base {
+            if !self.world.arch.floorplan_rects.is_empty() {
                 hud.floorplan_rects
                     .extend_from_slice(&self.world.arch.floorplan_rects);
-            } else {
+            }
+            if !self.world.arch.is_indoor_base {
                 let b_max_sq = (radar_range + 42.0).powi(2);
                 for b in &self.world.arch.buildings {
+                    if b.is_compound {
+                        continue;
+                    }
                     let dx0 = b.origin.x - ref_pos.x;
                     let dz0 = b.origin.z - ref_pos.z;
                     if dx0 * dx0 + dz0 * dz0 > b_max_sq {
@@ -11269,7 +11278,13 @@ mod tests {
 
     #[test]
     fn respawn_map_mouse_hover_click_select_double_click_class_and_cycle_work() {
-        let mut sim = Simulation::new(42);
+        let mut sim = Simulation::new_with_overrides(
+            42,
+            MapOverrides {
+                cp_count: Some(5),
+                ..MapOverrides::default()
+            },
+        );
         sim.game_phase = GamePhase::Respawn;
         sim.world.player_mut().alive = false;
         sim.world.player_mut().respawn_timer = 1.2;
@@ -14231,7 +14246,14 @@ mod tests {
         out_sim.game_phase = GamePhase::Playing;
         out_sim.map_expanded = true;
         let snap_out = out_sim.build_snapshot(&tel, 16.0 / 9.0);
-        assert!(snap_out.hud.floorplan_rects.is_empty());
+        assert!(
+            !snap_out.hud.floorplan_rects.is_empty(),
+            "mixed corner minimap must show outpost compound floorplan rects"
+        );
+        assert!(
+            !snap_out.hud.respawn_floorplan.is_empty(),
+            "mixed expanded map must show outpost compound floorplan rects"
+        );
         assert!(
             snap_out.hud.minimap_boxes.iter().any(|b| b.kind == 5),
             "outdoor corner minimap must include nearby building footprints"
@@ -16348,31 +16370,35 @@ mod tests {
             let cp = sim_inf.world.command_posts[2].position;
             let py = sim_inf.world.ground_support_y(cp.x, cp.z);
             let p_eye = Vec3::new(cp.x, py + 1.5, cp.z);
-            let (tank_pos, aim_yaw) = (0..16)
+            let (tank_pos, aim_yaw, aim_pitch) = (0..24)
                 .find_map(|k| {
-                    let a = (k as f32) * (TAU / 16.0);
+                    let a = (k as f32) * (TAU / 24.0);
                     let dx = -a.sin();
                     let dz = -a.cos();
                     let tx = cp.x + dx * 42.0;
                     let tz = cp.z + dz * 42.0;
                     let ty = sim_inf.world.ground_support_y(tx, tz) + 1.45;
                     let cand = Vec3::new(tx, ty, tz);
-                    if sim_inf.world.has_line_of_sight(p_eye, cand + Vec3::Y * 0.8) {
-                        Some((cand, a))
+                    if (ty - py).abs() < 8.0
+                        && !sim_inf.world.arch.overlaps_solid(cand, 3.8, 3.0)
+                        && sim_inf.world.has_line_of_sight(p_eye, cand + Vec3::Y * 1.4)
+                    {
+                        let pitch = ((cand.y + 1.4 - p_eye.y) / 42.0).atan().clamp(-0.5, 0.5);
+                        Some((cand, a, pitch))
                     } else {
                         None
                     }
                 })
                 .unwrap_or_else(|| {
                     let ey = sim_inf.world.ground_support_y(cp.x, cp.z - 42.0) + 1.45;
-                    (Vec3::new(cp.x, ey, cp.z - 42.0), 0.0)
+                    (Vec3::new(cp.x, ey, cp.z - 42.0), 0.0, 0.0)
                 });
             {
                 let p = sim_inf.world.player_mut();
                 p.apply_class(cls);
                 p.position = Vec3::new(cp.x, py, cp.z);
                 p.yaw = aim_yaw;
-                p.pitch = 0.0;
+                p.pitch = aim_pitch;
             }
             let dti = sim_inf
                 .world
@@ -16828,6 +16854,14 @@ mod tests {
             f.alive = false;
             f.respawn_timer = 999.0;
         }
+        for t in sim_h.world.troopers.iter_mut().skip(1) {
+            t.alive = false;
+            t.respawn_timer = 999.0;
+        }
+        for tank in &mut sim_h.world.hover_tanks {
+            tank.alive = false;
+            tank.respawn_timer = 999.0;
+        }
         for c in &mut sim_h.world.capital_ships {
             c.broadside_cooldown = 999.0;
             c.flak_cooldown = 999.0;
@@ -17199,6 +17233,14 @@ mod tests {
         for t in &mut sim.world.capital_ships[1].turrets {
             t.cooldown = 0.0;
         }
+        for t in sim.world.troopers.iter_mut().skip(1) {
+            t.alive = false;
+            t.respawn_timer = 999.0;
+        }
+        for tank in &mut sim.world.hover_tanks {
+            tank.alive = false;
+            tank.respawn_timer = 999.0;
+        }
         sim.world.projectiles.clear();
         for _ in 0..120 {
             sim.world.starfighters[0].position = hover_pos;
@@ -17498,6 +17540,10 @@ mod tests {
         );
 
         // Verify live asymmetric shield regeneration rates (52/s vs 28/s)
+        for f in &mut sim.world.starfighters {
+            f.alive = false;
+            f.respawn_timer = 999.0;
+        }
         for c in &mut sim.world.capital_ships {
             c.shield = 100.0;
             c.shield_regen_delay = 0.0;
@@ -17920,6 +17966,10 @@ mod tests {
         for t in sim.world.troopers.iter_mut().skip(1) {
             t.alive = false;
             t.respawn_timer = 999.0;
+        }
+        for tank in &mut sim.world.hover_tanks {
+            tank.alive = false;
+            tank.respawn_timer = 999.0;
         }
         sim.world.projectiles.clear();
         for _ in 0..90 {
@@ -18775,6 +18825,157 @@ mod tests {
             renderer
                 .render_to_png(&snap, &dir_path.join("dome_shield_cp.png"))
                 .unwrap();
+        }
+    }
+
+    #[test]
+    fn prd043_ai_enters_compounds_reaches_cps_and_walks_rooftop_ramp_with_zero_pinning() {
+        use crate::terrain_math::{BiomeId, BuildingDensity, MapOverrides, MapSize};
+        use crate::world::InfantryAiState;
+
+        let cases = [(42u64, BiomeId::VerdantHigh), (77u64, BiomeId::RedCanyon)];
+        let idle = InputState::default();
+        let dt = 1.0 / 60.0;
+
+        for (seed, biome) in cases {
+            let mut sim = Simulation::new_with_overrides(
+                seed,
+                MapOverrides {
+                    biome: Some(biome),
+                    building_density: Some(BuildingDensity::Mixed),
+                    map_size: Some(MapSize::Medium),
+                    ..MapOverrides::default()
+                },
+            );
+            sim.game_phase = GamePhase::Playing;
+            sim.world.player_mut().alive = false;
+            sim.world.player_mut().respawn_timer = 999.0;
+
+            // 1. Zero initial ground troopers spawned inside solid walls or cover
+            for t in sim.world.troopers.iter().skip(1) {
+                if t.alive && t.cruiser_home.is_none() {
+                    assert!(
+                        !sim.world.overlaps_any_structure(t.position, 0.42, 1.80),
+                        "seed {seed} ({biome:?}): initial trooper {} spawned inside solid at {:?}",
+                        t.id,
+                        t.position
+                    );
+                }
+            }
+
+            // 2. Verify walkable exterior rooftop ramp climbs cleanly onto the compound roof deck
+            if let Some(&ramp) = sim.world.arch.outpost_ramps.first() {
+                let mut pos =
+                    ramp.foot_pos - Vec3::new(ramp.up_dir.x * 1.4, 0.0, ramp.up_dir.y * 1.4);
+                pos.y = sim.world.ground_support_y(pos.x, pos.z);
+                let mut vel = Vec3::ZERO;
+                let mut grounded = true;
+                let mut max_y = pos.y;
+                for _ in 0..160 {
+                    let wish = Vec3::new(ramp.up_dir.x * 6.5, vel.y, ramp.up_dir.y * 6.5);
+                    let mv = crate::physics::move_and_slide_infantry(
+                        &sim.world, pos, wish, dt, 0.55, 1.85, grounded, 1080.0,
+                    );
+                    pos = mv.position;
+                    vel = mv.velocity;
+                    grounded = mv.grounded;
+                    max_y = max_y.max(pos.y);
+                }
+                assert!(
+                    max_y >= ramp.foot_pos.y + ramp.rise - 0.65,
+                    "seed {seed} ({biome:?}): trooper failed to walk up rooftop ramp (max_y={max_y:.2}, target>={:.2})",
+                    ramp.foot_pos.y + ramp.rise - 0.65
+                );
+            }
+
+            // 3. 25 s live combat sim: verify AI enters compounds, reaches CPs, never respawns in walls,
+            //    and never suffers prolonged wall pinning!
+            let n = sim.world.troopers.len();
+            let mut prev_alive = vec![false; n];
+            let mut anchor: Vec<Vec3> = sim.world.troopers.iter().map(|t| t.position).collect();
+            let mut stall_ticks = vec![0u32; n];
+            let mut max_stall_s = 0.0f32;
+            let mut ever_indoor = vec![false; n];
+            let mut ever_reached_cp = vec![false; n];
+            let mut ever_entered_compound_cp = 0usize;
+            for (i, t) in sim.world.troopers.iter().enumerate() {
+                prev_alive[i] = t.alive;
+            }
+
+            let van_home = sim.world.map.vanguard_home_cp();
+            let dom_home = sim.world.map.dominion_home_cp();
+            for _step in 0..1500 {
+                sim.step(dt, &idle);
+                for (i, t) in sim.world.troopers.iter().enumerate().skip(1) {
+                    if t.cruiser_home.is_some() || t.in_vehicle() {
+                        continue;
+                    }
+                    if t.alive && !prev_alive[i] {
+                        assert!(
+                            !sim.world.overlaps_any_structure(t.position, 0.42, 1.80),
+                            "seed {seed} ({biome:?}): respawned trooper {} inside wall at {:?}",
+                            t.id,
+                            t.position
+                        );
+                        anchor[i] = t.position;
+                        stall_ticks[i] = 0;
+                    }
+                    prev_alive[i] = t.alive;
+                    if !t.alive {
+                        continue;
+                    }
+                    if sim.world.arch.is_in_floorplan(t.position) {
+                        ever_indoor[i] = true;
+                    }
+                    let own_home = if t.faction == Faction::Vanguard {
+                        van_home
+                    } else {
+                        dom_home
+                    };
+                    for cp in &sim.world.command_posts {
+                        if cp.spec.id == own_home {
+                            continue;
+                        }
+                        let d_xz =
+                            (t.position.x - cp.position.x).hypot(t.position.z - cp.position.z);
+                        if d_xz <= 28.0 {
+                            ever_reached_cp[i] = true;
+                            if sim.world.arch.is_in_floorplan(t.position) {
+                                ever_entered_compound_cp += 1;
+                            }
+                        }
+                    }
+                    if (t.position - anchor[i]).xz().length() >= 1.2 {
+                        anchor[i] = t.position;
+                        stall_ticks[i] = 0;
+                    } else if t.ai_state == InfantryAiState::AdvanceToObjective {
+                        stall_ticks[i] += 1;
+                        max_stall_s = max_stall_s.max((stall_ticks[i] as f32) * dt);
+                    } else {
+                        stall_ticks[i] = 0;
+                        anchor[i] = t.position;
+                    }
+                }
+            }
+
+            let indoor_ai = ever_indoor.iter().filter(|&&v| v).count();
+            let cp_ai = ever_reached_cp.iter().filter(|&&v| v).count();
+            assert!(
+                indoor_ai >= 4,
+                "seed {seed} ({biome:?}): expected >= 4 AI troopers entering compounds in 25s, got {indoor_ai}"
+            );
+            assert!(
+                cp_ai >= 6,
+                "seed {seed} ({biome:?}): expected >= 6 AI troopers reaching non-home CPs in 25s, got {cp_ai}"
+            );
+            assert!(
+                ever_entered_compound_cp >= 10,
+                "seed {seed} ({biome:?}): expected sustained indoor CP compound presence, got {ever_entered_compound_cp} ticks"
+            );
+            assert!(
+                max_stall_s < 3.5,
+                "seed {seed} ({biome:?}): prolonged wall pinning detected ({max_stall_s:.2}s)"
+            );
         }
     }
 }
