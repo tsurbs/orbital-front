@@ -2,6 +2,7 @@ pub mod capture;
 pub mod combat;
 pub mod cruiser_ops;
 pub mod flight;
+pub mod multiplayer;
 pub mod shields;
 pub mod tank;
 pub mod vehicle_specs;
@@ -182,6 +183,7 @@ pub struct Simulation {
     match_end_sound_played: bool,
     suppress_lmb_until_release: bool,
     turret_rng: Rng,
+    pub mp: multiplayer::MultiplayerSession,
 }
 
 impl Simulation {
@@ -256,6 +258,97 @@ impl Simulation {
             match_end_sound_played: false,
             suppress_lmb_until_release: false,
             turret_rng: Rng::from_seed(seed ^ 0x5455_5252_4554_5331),
+            mp: multiplayer::MultiplayerSession::default(),
+        }
+    }
+
+    /// Starts connecting to a multiplayer room and enters `GamePhase::Lobby` until `Welcome` arrives.
+    #[inline(never)]
+    pub fn start_multiplayer_room(&mut self, room_code: &str) {
+        self.game_phase = GamePhase::Lobby;
+        self.mp.enter_lobby();
+        self.mp
+            .connect_room(room_code, multiplayer::class_to_wire(self.selected_class));
+    }
+
+    /// Suppresses local AI infantry & AI-piloted vehicles for pure human PvP (`--mp-no-bots`).
+    #[inline(never)]
+    fn suppress_local_ai_bots(&mut self) {
+        if self.world.troopers.len() > 1 {
+            self.world.troopers.truncate(1);
+        }
+        for f in &mut self.world.starfighters {
+            if f.pilot == PilotKind::Ai {
+                f.alive = false;
+            }
+        }
+        for k in &mut self.world.hover_tanks {
+            if k.pilot == PilotKind::Ai {
+                k.alive = false;
+            }
+        }
+    }
+
+    #[inline(never)]
+    fn step_multiplayer_network(&mut self, dt: f32, sounds: &mut Vec<AudioCue>) {
+        if self.game_phase == GamePhase::Lobby || self.mp.active {
+            self.mp.poll_lobby(
+                dt,
+                multiplayer::class_to_wire(self.selected_class),
+                self.game_phase == GamePhase::Lobby,
+            );
+        }
+        if !self.mp.active {
+            return;
+        }
+        let (listener_pos, listener_right) = self.listener_frame();
+        let mut mp_haptic: Option<HapticCue> = None;
+        {
+            let mut hooks = multiplayer::MpSimHooks {
+                world: &mut self.world,
+                game_phase: &mut self.game_phase,
+                vanguard_tickets: &mut self.vanguard_tickets,
+                dominion_tickets: &mut self.dominion_tickets,
+                player_kills: &mut self.player_kills,
+                player_score: &mut self.player_score,
+                hit_marker: &mut self.hit_marker,
+                kill_marker: &mut self.kill_marker,
+                damage_flash: &mut self.damage_flash,
+                kill_feed: &mut self.kill_feed,
+                damage_sources: &mut self.damage_sources,
+                score_popups: &mut self.score_popups,
+                listener_pos,
+                listener_right,
+                sounds,
+                pending_haptic: &mut mp_haptic,
+            };
+            self.mp.step_inbound(dt, &mut hooks);
+        }
+        if let Some(cue) = mp_haptic {
+            self.push_haptic(cue);
+        }
+
+        if let Some(w) = self.mp.pending_welcome.take() {
+            let ovr = multiplayer::wire_map_overrides(
+                w.biome,
+                w.archetype,
+                w.density,
+                w.map_size,
+                w.weather,
+                w.assigned_faction,
+            );
+            self.rebuild_map(w.seed, ovr, GamePhase::Playing);
+            if self.mp.mp_no_bots {
+                self.suppress_local_ai_bots();
+            }
+            self.apply_resume_fire_guard(0.15);
+        } else if let Some(new_seed) = self.mp.pending_match_reset.take() {
+            let ovr = self.map_overrides;
+            self.rebuild_map(new_seed as u64, ovr, GamePhase::Playing);
+            if self.mp.mp_no_bots {
+                self.suppress_local_ai_bots();
+            }
+            self.apply_resume_fire_guard(0.15);
         }
     }
 
@@ -321,7 +414,9 @@ impl Simulation {
         let haptics_enabled = self.haptics_enabled;
         let gp_conn = self.gamepad_connected;
         let using_gp = self.using_gamepad;
+        let mp = core::mem::take(&mut self.mp);
         *self = Self::new_with_overrides(seed, overrides);
+        self.mp = mp;
         self.map_generation_rev = rev;
         self.show_telemetry = show_tel;
         self.sens_step = sens_step;
@@ -587,6 +682,48 @@ impl Simulation {
                 self.map_expanded = false;
                 self.interact_prompt = None;
                 self.hovered_menu_btn = None;
+            } else if self.mp.is_online_match() {
+                // Keep online socket alive while paused!
+                let mut pause_sounds = Vec::new();
+                let safe_dt = clamp(dt, 0.0001, 0.05);
+                self.step_multiplayer_network(safe_dt, &mut pause_sounds);
+                self.mp
+                    .step_outbound(safe_dt, &self.world, GamePhase::Paused);
+                let layout = menu_layout::OnlinePauseLayout::from_screen(
+                    input.window_width as f32,
+                    input.window_height as f32,
+                );
+                let hovered = layout.hit_test(layout.to_logical(input.mouse_pos));
+                self.hovered_menu_btn = hovered.map(|b| b as u8);
+                if input.just_pressed(Key::H)
+                    || gp.pressed(GamepadButton::Lb)
+                    || (input.mouse_left_pressed
+                        && hovered == Some(menu_layout::OnlinePauseButton::Haptics))
+                {
+                    let next = !self.haptics_enabled;
+                    self.set_haptics_enabled(next);
+                    if next {
+                        self.push_haptic(HapticCue::UiSelect);
+                    }
+                } else if input.just_pressed(Key::L)
+                    || gp.pressed(GamepadButton::Y)
+                    || (input.mouse_left_pressed
+                        && hovered == Some(menu_layout::OnlinePauseButton::LeaveMatch))
+                {
+                    self.mp.disconnect();
+                    self.return_to_title();
+                } else if pause_key
+                    || input.just_pressed(Key::Enter)
+                    || gp.pressed(GamepadButton::A)
+                    || gp.pressed(GamepadButton::B)
+                    || (input.mouse_left_pressed
+                        && hovered == Some(menu_layout::OnlinePauseButton::Resume))
+                {
+                    self.game_phase = GamePhase::Playing;
+                    self.hovered_menu_btn = None;
+                    self.suppress_lmb_until_release = input.mouse_left_down;
+                    self.apply_resume_fire_guard(0.15);
+                }
             } else {
                 let layout = menu_layout::PauseMenuLayout::from_screen(
                     input.window_width as f32,
@@ -644,6 +781,7 @@ impl Simulation {
         let prev_score = self.player_score;
 
         let mut sounds: Vec<AudioCue> = Vec::with_capacity(8);
+        self.step_multiplayer_network(dt, &mut sounds);
 
         let on_foot_playing =
             self.game_phase == GamePhase::Playing && !self.world.player().in_vehicle();
@@ -728,10 +866,12 @@ impl Simulation {
             rock.rotation = (delta * rock.rotation).normalize();
         }
 
-        // Check score-driven unlocks and handle class selection keys 1..6
+        // Check score-driven unlocks and handle class selection keys 1..6 (not in Online Lobby)
         self.sync_class_mastery(prev_score, &mut sounds);
         self.check_bonus_unlocks(&mut sounds);
-        if let Some(new_class) = read_class_hotkey(input, self.world.player().faction) {
+        if self.game_phase != GamePhase::Lobby
+            && let Some(new_class) = read_class_hotkey(input, self.world.player().faction)
+        {
             self.try_select_class(new_class, true);
         }
 
@@ -741,7 +881,20 @@ impl Simulation {
                 let mut reroll: Option<(u64, MapOverrides, GamePhase, bool)> = None;
                 let mut ovr = self.map_overrides;
                 let seed = self.world.seed;
-                if input.just_pressed(Key::N) || gp.pressed(GamepadButton::X) {
+                let hover_online = menu_layout::hit_test_title_online(
+                    input.window_width as f32,
+                    input.window_height as f32,
+                    input.mouse_pos,
+                );
+                self.hovered_menu_btn = if hover_online { Some(0) } else { None };
+                if (input.just_pressed(Key::P) && !esc_key)
+                    || (input.mouse_left_pressed && hover_online)
+                {
+                    self.game_phase = GamePhase::Lobby;
+                    self.hovered_menu_btn = None;
+                    self.mp.enter_lobby();
+                    return (Vec::new(), self.build_engine_audio_state());
+                } else if input.just_pressed(Key::N) || gp.pressed(GamepadButton::X) {
                     let next_seed = seed
                         .wrapping_mul(6_364_136_223_846_793_005)
                         .wrapping_add(1_442_695_040_888_963_407)
@@ -802,6 +955,117 @@ impl Simulation {
                     return (sounds, self.build_engine_audio_state());
                 }
             }
+            GamePhase::Lobby => {
+                let layout = menu_layout::LobbyLayout::from_screen(
+                    input.window_width as f32,
+                    input.window_height as f32,
+                );
+                let mp_log = layout.to_logical(input.mouse_pos);
+                let hov_btn = layout.hit_test_button(mp_log);
+                let hov_room = layout.hit_test_room(mp_log, self.mp.lobby.rooms.len());
+                self.mp.lobby.hovered_btn = hov_btn.map(|b| b as u8);
+                self.mp.lobby.hovered_room = hov_room;
+                let cls_wire = multiplayer::class_to_wire(self.selected_class);
+
+                if esc_key || gp.pressed(GamepadButton::B) {
+                    if self.mp.lobby.code_focused {
+                        self.mp.lobby.code_focused = false;
+                    } else {
+                        self.mp.disconnect();
+                        self.game_phase = GamePhase::Title;
+                        return (Vec::new(), self.build_engine_audio_state());
+                    }
+                } else if input.mouse_left_pressed {
+                    if let Some(btn) = hov_btn {
+                        match btn {
+                            menu_layout::LobbyButton::QuickPlay => {
+                                self.mp.lobby.code_focused = false;
+                                self.mp.connect_room("QUICK", cls_wire);
+                            }
+                            menu_layout::LobbyButton::HostRoom => {
+                                self.mp.lobby.code_focused = false;
+                                self.mp.host_room(crate::net::RoomCreateParams {
+                                    seed: (self.world.seed as u32).max(1),
+                                    biome: self.world.map.biome as u8,
+                                    archetype: self.world.map.archetype as u8,
+                                    density: self.world.map.building_density as u8,
+                                    map_size: self.world.map.map_size as u8,
+                                    weather: self.world.map.weather as u8,
+                                });
+                            }
+                            menu_layout::LobbyButton::CodeInput => {
+                                self.mp.lobby.code_focused = true;
+                            }
+                            menu_layout::LobbyButton::JoinCode => {
+                                let code = self.mp.code_input_str();
+                                if code.len() >= 2 {
+                                    self.mp.lobby.code_focused = false;
+                                    self.mp.connect_room(&code, cls_wire);
+                                } else {
+                                    self.mp.lobby.code_focused = true;
+                                }
+                            }
+                            menu_layout::LobbyButton::Faction => {
+                                self.mp.cycle_faction_pref();
+                            }
+                            menu_layout::LobbyButton::Refresh => {
+                                self.mp.refresh_lobby();
+                            }
+                            menu_layout::LobbyButton::Back => {
+                                self.mp.disconnect();
+                                self.game_phase = GamePhase::Title;
+                                return (Vec::new(), self.build_engine_audio_state());
+                            }
+                        }
+                    } else if let Some(ri) = hov_room
+                        && let Some(row) = self.mp.lobby.rooms.get(ri).copied()
+                    {
+                        let code = crate::net::protocol::decode_ascii_str(&row.code);
+                        self.mp.lobby.code_focused = false;
+                        self.mp.connect_room(&code, cls_wire);
+                    } else {
+                        self.mp.lobby.code_focused = false;
+                    }
+                } else if self.mp.lobby.code_focused {
+                    if input.backspace_pressed {
+                        self.mp.pop_code_char();
+                    }
+                    for &ch in input.typed_slice() {
+                        self.mp.push_code_char(ch);
+                    }
+                    if input.just_pressed(Key::Enter) {
+                        let code = self.mp.code_input_str();
+                        if code.len() >= 2 {
+                            self.mp.lobby.code_focused = false;
+                            self.mp.connect_room(&code, cls_wire);
+                        }
+                    }
+                } else if input.just_pressed(Key::Num1) || gp.pressed(GamepadButton::A) {
+                    self.mp.connect_room("QUICK", cls_wire);
+                } else if input.just_pressed(Key::Num2) || gp.pressed(GamepadButton::Y) {
+                    self.mp.host_room(crate::net::RoomCreateParams {
+                        seed: (self.world.seed as u32).max(1),
+                        biome: self.world.map.biome as u8,
+                        archetype: self.world.map.archetype as u8,
+                        density: self.world.map.building_density as u8,
+                        map_size: self.world.map.map_size as u8,
+                        weather: self.world.map.weather as u8,
+                    });
+                } else if input.just_pressed(Key::Num3) {
+                    self.mp.lobby.code_focused = true;
+                } else if input.just_pressed(Key::F) || gp.pressed(GamepadButton::Lb) {
+                    self.mp.cycle_faction_pref();
+                } else if input.just_pressed(Key::R) || gp.pressed(GamepadButton::X) {
+                    self.mp.refresh_lobby();
+                } else if input.just_pressed(Key::Enter) {
+                    let code = self.mp.code_input_str();
+                    if code.len() >= 2 {
+                        self.mp.connect_room(&code, cls_wire);
+                    } else {
+                        self.mp.connect_room("QUICK", cls_wire);
+                    }
+                }
+            }
             GamePhase::Paused => {}
             GamePhase::Victory | GamePhase::Defeat => {
                 let layout = menu_layout::EndgameLayout::from_screen(
@@ -817,6 +1081,9 @@ impl Simulation {
                     || (input.mouse_left_pressed
                         && hovered == Some(menu_layout::EndgameButton::MainMenu))
                 {
+                    if self.mp.active {
+                        self.mp.disconnect();
+                    }
                     self.return_to_title();
                     return (Vec::new(), self.build_engine_audio_state());
                 } else if input.just_pressed(Key::R)
@@ -943,6 +1210,13 @@ impl Simulation {
                 {
                     self.map_expanded = !self.map_expanded;
                 }
+                if self.mp.is_online_match() && input.just_pressed(Key::B) {
+                    let callout = self.mp.send_next_chat_ping();
+                    self.control_alert_text = callout;
+                    self.control_alert_timer = 2.0;
+                    AudioCue::push_ui_pitched(&mut sounds, SoundEvent::CaptureTick, 1.24);
+                }
+                let prev_proj_len = self.world.projectiles.len();
                 if let Some(ship_id) = self.world.player().in_ship_id {
                     self.ads_factor = lerp(self.ads_factor, 0.0, clamp(dt * 12.0, 0.0, 1.0));
                     self.stamina = (self.stamina + 0.34 * dt).min(1.0);
@@ -1000,6 +1274,10 @@ impl Simulation {
                 } else if self.world.player().alive {
                     self.step_player_infantry(dt, input, kb_axis, &mut sounds);
                 }
+                if self.mp.is_online_match() && self.world.projectiles.len() > prev_proj_len {
+                    self.mp
+                        .emit_local_fire_events(&self.world.projectiles[prev_proj_len..]);
+                }
 
                 // Trigger transient "ORBIT ACHIEVED" banner when crossing upward into Low Orbit (>=3000m)
                 let cur_regime = AltitudeRegime::from_altitude(self.world.player().position.y);
@@ -1013,7 +1291,9 @@ impl Simulation {
                 // Transition to Respawn if player died this tick (default cursor to frontline CP!)
                 if !self.world.player().alive {
                     self.ground_lock.clear();
-                    self.deduct_player_ticket();
+                    if !self.mp.is_online_match() {
+                        self.deduct_player_ticket();
+                    }
                     self.game_phase = GamePhase::Respawn;
                     self.map_expanded = false;
                     self.interact_prompt = None;
@@ -1050,40 +1330,47 @@ impl Simulation {
             }
         }
 
-        // Step autonomous combined-arms AI (runs even during Title for living background battle!)
-        let ai_outcome = self.ai.tick(
-            dt,
-            &mut self.world,
-            self.vanguard_tickets,
-            self.dominion_tickets,
-            self.unlocked_jet || self.unlocked_infiltrator,
-        );
-        if self.game_phase == GamePhase::Playing || self.game_phase == GamePhase::Respawn {
-            self.vanguard_tickets = (self.vanguard_tickets - ai_outcome.vanguard_spawns).max(0);
-            self.dominion_tickets = (self.dominion_tickets - ai_outcome.dominion_spawns).max(0);
+        // Step autonomous combined-arms AI (runs even during Title for living background battle;
+        // optionally suppressed in online PvP when `--mp-no-bots` is set).
+        let online_match = self.mp.is_online_match();
+        let run_local_ai = !(online_match && self.mp.mp_no_bots);
+        if run_local_ai {
+            let ai_outcome = self.ai.tick(
+                dt,
+                &mut self.world,
+                self.vanguard_tickets,
+                self.dominion_tickets,
+                self.unlocked_jet || self.unlocked_infiltrator,
+            );
+            if !online_match
+                && (self.game_phase == GamePhase::Playing || self.game_phase == GamePhase::Respawn)
+            {
+                self.vanguard_tickets = (self.vanguard_tickets - ai_outcome.vanguard_spawns).max(0);
+                self.dominion_tickets = (self.dominion_tickets - ai_outcome.dominion_spawns).max(0);
+            }
+            sounds.extend(ai_outcome.sounds);
+
+            // Step interior Cruiser Marine Defenders (patrol doorways/chambers, engage boarders)
+            let (ml_pos, ml_right) = self.listener_frame();
+            step_cruiser_marines(
+                dt,
+                self.time,
+                &mut self.world,
+                ml_pos,
+                ml_right,
+                &mut sounds,
+            );
+
+            // Step Capital Cruiser 10-turret exterior auto-turret defense network (PRD 037)
+            step_cruiser_exterior_turrets(
+                dt,
+                &mut self.world,
+                &mut self.turret_rng,
+                ml_pos,
+                ml_right,
+                &mut sounds,
+            );
         }
-        sounds.extend(ai_outcome.sounds);
-
-        // Step interior Cruiser Marine Defenders (patrol doorways/chambers, engage boarders)
-        let (ml_pos, ml_right) = self.listener_frame();
-        step_cruiser_marines(
-            dt,
-            self.time,
-            &mut self.world,
-            ml_pos,
-            ml_right,
-            &mut sounds,
-        );
-
-        // Step Capital Cruiser 10-turret exterior auto-turret defense network (PRD 037)
-        step_cruiser_exterior_turrets(
-            dt,
-            &mut self.world,
-            &mut self.turret_rng,
-            ml_pos,
-            ml_right,
-            &mut sounds,
-        );
 
         // Sync procedural animation timers & facing for AI troopers, AI starfighters, and hover tanks
         self.sync_ai_animations(dt);
@@ -1104,8 +1391,14 @@ impl Simulation {
         self.tick_parked_ship_respawns(dt);
         shields::tick_dome_shields(&mut self.world, dt);
 
+        // Check local player projectiles against remote enemy human hitboxes before stepping
+        if online_match {
+            self.mp
+                .check_local_projectiles_against_remotes(dt, &mut self.world);
+        }
+
         // Step projectiles, collisions, explosions, subsystem destruction, cruiser dynamics,
-        // and Conquest capture/bleed.
+        // and Conquest capture/bleed (server owns CP/tickets during online matches).
         let apply_match_shock = matches!(self.game_phase, GamePhase::Playing | GamePhase::Respawn);
         let mut match_haptic: Option<HapticCue> = None;
         let cruiser_alert = {
@@ -1132,12 +1425,12 @@ impl Simulation {
             let c_alert = step_capital_ship_dynamics(
                 dt,
                 self.time,
-                apply_match_shock,
+                apply_match_shock && !online_match,
                 &mut self.world,
                 &mut self.turret_rng,
                 &mut match_state,
             );
-            if apply_match_shock {
+            if apply_match_shock && !online_match {
                 step_conquest(
                     dt,
                     &mut self.world,
@@ -1191,6 +1484,11 @@ impl Simulation {
                     AudioCue::push_ui(&mut sounds, SoundEvent::Defeat);
                 }
             }
+        }
+
+        // Send outbound 20 Hz PlayerState & CpAction packets while online
+        if online_match {
+            self.mp.step_outbound(dt, &self.world, self.game_phase);
         }
 
         // Update spring-damped camera state after movement & flight integration
@@ -2367,10 +2665,18 @@ impl Simulation {
         self.prev_altitude_regime = AltitudeRegime::from_altitude(spawn.y);
         self.game_phase = GamePhase::Playing;
         self.push_haptic(HapticCue::UiSelect);
+        if self.mp.is_online_match() {
+            let pf = self.world.player().faction;
+            self.mp
+                .send_respawn_req(self.selected_spawn_cp, self.selected_class, pf);
+        }
     }
 
     fn build_engine_audio_state(&self) -> EngineAudioState {
-        let muted = matches!(self.game_phase, GamePhase::Title | GamePhase::Paused);
+        let muted = matches!(
+            self.game_phase,
+            GamePhase::Title | GamePhase::Lobby | GamePhase::Paused
+        );
         if let Some(ship_id) = self.world.player().in_ship_id
             && let Some(ship) = self.world.fighter_by_id(ship_id)
         {
@@ -3151,6 +3457,16 @@ impl Simulation {
             emit_trooper_instances(t, self.time, &mut snap.opaque, &mut snap.additive);
         }
 
+        // 11b. Remote Human Multiplayer Troopers, Starfighters & Hover Tanks (PRD 048)
+        self.mp.emit_remote_instances(
+            self.time,
+            &eye,
+            &mut snap.opaque,
+            &mut snap.additive,
+            &mut snap.lights,
+            &mut light_scores,
+        );
+
         // 12. Active Glowing Blaster Bolts, Turbolasers, Plasma Mortars, Torpedoes & Missiles
         for proj in &self.world.projectiles {
             let rot = Quat::looking_to(proj.velocity.normalize_or_zero(), Vec3::Y);
@@ -3288,7 +3604,7 @@ impl Simulation {
         self.cam_rig.landing_dip = damp(self.cam_rig.landing_dip, 0.0, 11.0, dt);
         self.cam_rig.recoil_pitch = damp(self.cam_rig.recoil_pitch, 0.0, 12.0, dt);
 
-        if self.game_phase == GamePhase::Title {
+        if matches!(self.game_phase, GamePhase::Title | GamePhase::Lobby) {
             self.cam_rig.initialized = false;
             return;
         }
@@ -3430,7 +3746,7 @@ impl Simulation {
 
     #[inline(never)]
     fn compute_instant_camera(&self) -> CameraOverride {
-        if self.game_phase == GamePhase::Title {
+        if matches!(self.game_phase, GamePhase::Title | GamePhase::Lobby) {
             let hero = self.world.map.hero_focus_xz;
             if self.world.arch.is_indoor_base {
                 // Orbit smoothly inside the generated layout's largest non-hangar hero chamber
@@ -3679,7 +3995,9 @@ impl Simulation {
 
     fn compute_active_camera(&self) -> CameraOverride {
         let mut inst = self.compute_instant_camera();
-        if self.game_phase == GamePhase::Title || !self.cam_rig.initialized {
+        if matches!(self.game_phase, GamePhase::Title | GamePhase::Lobby)
+            || !self.cam_rig.initialized
+        {
             return inst;
         }
         let cam_mode = self.player_camera_mode();
@@ -4453,11 +4771,12 @@ impl Simulation {
         }
 
         // Dynamic auto-scaling Tactical Radar (`110m` indoor base, `140m` cruiser interior, `360m` ground, `2200m` orbit)
-        let ref_pos = if !hud.in_ship && self.game_phase == GamePhase::Title {
-            cam_eye
-        } else {
-            player.position
-        };
+        let ref_pos =
+            if !hud.in_ship && matches!(self.game_phase, GamePhase::Title | GamePhase::Lobby) {
+                cam_eye
+            } else {
+                player.position
+            };
         let interior_ci = if !hud.in_ship {
             player.on_cruiser_hangar
         } else {
@@ -4725,6 +5044,18 @@ impl Simulation {
                 }
             }
         }
+
+        // Populate Google Cloud Multiplayer HUD state, nametags, scoreboard & remote radar blips
+        self.mp.populate_hud(
+            hud,
+            view_proj,
+            cam_eye,
+            cam_fwd,
+            ref_pos,
+            fwd_xz,
+            right_xz,
+            player.faction,
+        );
 
         // Subtle pulsing low-health crimson heartbeat edge glow via damage_flash floor
         let hp_frac = snap.hud.player_health / snap.hud.player_max_health.max(1.0);
