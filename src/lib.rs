@@ -5,6 +5,7 @@
 
 pub mod ai;
 pub mod audio;
+pub mod controls;
 pub mod math;
 pub mod net;
 pub mod observability;

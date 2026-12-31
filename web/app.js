@@ -10,6 +10,7 @@ const WORKLET_URL = './audio-worklet.js';
 const MAX_DPR_HIGH = 2.0;
 const MAX_DPR_PERF = 1.25;
 const GFX_STORAGE_KEY = 'orbital_front_gfx';
+const CONTROLS_STORAGE_KEY = 'orbital_front_controls';
 const HTTP_TIMEOUT_MS = 10000;
 const AUDIO_CHUNK_FRAMES = 1024;
 const AUDIO_CHUNK_FLOATS = AUDIO_CHUNK_FRAMES * 2;
@@ -18,6 +19,7 @@ const AUDIO_CHUNK_BYTES = AUDIO_CHUNK_FLOATS * 4;
 const FLAG_MAP_MESHES_DIRTY = 1 << 0;
 const FLAG_CURSOR_LOCKED = 1 << 1;
 const FLAG_IN_LOBBY_TEXT_INPUT = 1 << 2;
+const FLAG_CONTROLS_DIRTY = 1 << 3;
 
 const MESH_ID_TERRAIN = 0;
 const MESH_ID_PLANET_SPHERE = 23;
@@ -538,6 +540,45 @@ function readStoredGfxMode() {
 function writeStoredGfxMode(mode) {
   try {
     window.localStorage.setItem(GFX_STORAGE_KEY, mode);
+  } catch {
+    // Ignore storage access errors in restricted/private browser contexts.
+  }
+}
+
+function loadStoredControlsIntoWasm() {
+  if (!state.exports || typeof state.exports.of_controls_import !== 'function') return;
+  let saved = null;
+  try {
+    saved = window.localStorage.getItem(CONTROLS_STORAGE_KEY);
+  } catch {
+    saved = null;
+  }
+  if (!saved || saved.length === 0) return;
+  withWasmString(saved, (ptr, len) => {
+    state.exports.of_controls_import(ptr, len);
+  });
+}
+
+function exportControlsFromWasm() {
+  if (!state.exports || !state.memory || typeof state.exports.of_controls_export !== 'function') {
+    return '';
+  }
+  const cap = 512;
+  const ptr = state.exports.of_alloc(cap);
+  if (!ptr) return '';
+  try {
+    const len = state.exports.of_controls_export(ptr, cap) >>> 0;
+    return len > 0 ? readUtf8(ptr, Math.min(len, cap)) : '';
+  } finally {
+    state.exports.of_free(ptr, cap);
+  }
+}
+
+function persistControlsFromWasm() {
+  const serialized = exportControlsFromWasm();
+  if (!serialized) return;
+  try {
+    window.localStorage.setItem(CONTROLS_STORAGE_KEY, serialized);
   } catch {
     // Ignore storage access errors in restricted/private browser contexts.
   }
@@ -1369,6 +1410,11 @@ function frameLoop(now) {
     state.exports.of_key(15, 0);
   }
 
+  // Persist remapped controls / tuning to localStorage whenever modified in-game
+  if ((flags & FLAG_CONTROLS_DIRTY) !== 0) {
+    persistControlsFromWasm();
+  }
+
   // Re-upload Terrain (0) and PlanetSphere (23) whenever a map swap/generation occurs
   if ((flags & FLAG_MAP_MESHES_DIRTY) !== 0) {
     state.exports.of_rebuild_map_meshes();
@@ -1404,6 +1450,16 @@ function frameLoop(now) {
 window.__orbitalFront = {
   setPerfMode(enabled) {
     setPerfMode(enabled, true);
+  },
+  exportControls() {
+    return exportControlsFromWasm();
+  },
+  importControls(text) {
+    if (!state.exports || typeof state.exports.of_controls_import !== 'function') return;
+    withWasmString(String(text || ''), (ptr, len) => {
+      state.exports.of_controls_import(ptr, len);
+    });
+    persistControlsFromWasm();
   },
   getStats() {
     return {
@@ -1456,6 +1512,7 @@ async function boot() {
     const seedParam = Number.parseInt(params.get('seed') || '', 10);
     const seed = Number.isFinite(seedParam) && seedParam > 0 ? (seedParam >>> 0) : 42;
     state.exports.of_init(seed, state.width, state.height);
+    loadStoredControlsIntoWasm();
     applyUrlParams();
 
     setProgress(84, 'BAKING PROCEDURAL PBR TEXTURES...');

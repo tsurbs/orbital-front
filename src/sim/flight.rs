@@ -1,3 +1,4 @@
+use crate::controls::{ControlBindings, GameAction, KeyOrMouse};
 use crate::math::{
     Mat4, PI, Quat, QuatExt, TAU, Vec2, Vec3, clamp, lerp, smoothstep, world_to_screen,
 };
@@ -33,6 +34,7 @@ pub struct FlightControlParams {
     pub invert_pitch: bool,
     pub has_precise_scroll: bool,
     pub engineer_pilot: bool,
+    pub controls: ControlBindings,
 }
 
 /// Boards a resolved starfighter candidate (`E`): parked friendly/neutral, empty enemy hijack,
@@ -288,7 +290,7 @@ pub fn step_player_starfighter(
         }
     });
 
-    if can_land && input.interact_pressed() {
+    if can_land && ctrl.controls.action_pressed(GameAction::Interact, input) {
         if disembark_starfighter(world, ship_id, hangar_opt, sounds) {
             HapticCue::merge_pending(pending_haptic, HapticCue::VehicleBoard);
         }
@@ -318,7 +320,8 @@ pub fn step_player_starfighter(
 
     // Crisp, direct mouse/trackpad + keyboard + Xbox right-stick flight steering with
     // zero aggressive nose-pulling or off-axis auto-snap (PRD 032 + PRD 034).
-    let gp_look = input.gamepad.look_stick;
+    let gp_move = ctrl.controls.move_stick(input);
+    let gp_look = ctrl.controls.look_stick(input);
     let mdx = if ctrl.has_precise_scroll && ctrl.mouse_delta.x.abs() < 0.15 {
         0.0
     } else {
@@ -346,11 +349,7 @@ pub fn step_player_starfighter(
     let key_strafe = (if input.is_down(Key::D) { 1.0 } else { 0.0 })
         - (if input.is_down(Key::A) { 1.0 } else { 0.0 });
     let scroll_strafe = clamp(input.scroll_delta_x * 0.35, -1.0, 1.0);
-    let strafe_input = clamp(
-        key_strafe + scroll_strafe + input.gamepad.move_stick.x,
-        -1.0,
-        1.0,
-    );
+    let strafe_input = clamp(key_strafe + scroll_strafe + gp_move.x, -1.0, 1.0);
 
     let mut fire_lasers = false;
     let mut fire_missile = false;
@@ -407,32 +406,27 @@ pub fn step_player_starfighter(
             ship.pitch_rate = damp(ship.pitch_rate, 0.0, 6.0, dt);
         }
 
-        // Barrel-roll dodge on Space/LB/B at cruising speed, or vertical VTOL lift near ground/hangar
-        let gp_vtol_up = input.gamepad.down(GamepadButton::A);
-        let gp_vtol_down = input.gamepad.down(GamepadButton::B);
-        let gp_roll_l = input.gamepad.pressed(GamepadButton::Lb);
-        let gp_roll_r = input.gamepad.pressed(GamepadButton::B);
+        // Barrel-roll dodge on JumpJet/DodgeRoll/LB at cruising speed, or vertical VTOL lift near ground/hangar
+        let vtol_up_down = ctrl.controls.action_down(GameAction::JumpJet, input);
+        let ctrl_vtol_down =
+            !ctrl.controls.kbm_uses(KeyOrMouse::Key(Key::Ctrl)) && input.is_down(Key::Ctrl);
+        let vtol_dn_down =
+            ctrl.controls.action_down(GameAction::DodgeRoll, input) || ctrl_vtol_down;
+        let gp_roll_l = !ctrl.controls.gamepad_uses(GamepadButton::Lb)
+            && input.gamepad.pressed(GamepadButton::Lb);
+        let roll_trigger = ctrl.controls.action_pressed(GameAction::JumpJet, input)
+            || ctrl.controls.action_pressed(GameAction::DodgeRoll, input)
+            || gp_roll_l;
         let vtol_vertical = if near_surface && ship.speed < 55.0 {
-            let up = if input.is_down(Key::Space) || gp_vtol_up {
-                1.0
-            } else {
-                0.0
-            };
-            let down = if input.is_down(Key::Ctrl) || input.is_down(Key::C) || gp_vtol_down {
-                1.0
-            } else {
-                0.0
-            };
+            let up = if vtol_up_down { 1.0 } else { 0.0 };
+            let down = if vtol_dn_down { 1.0 } else { 0.0 };
             up - down
         } else {
-            if (input.just_pressed(Key::Space) || gp_roll_l || gp_roll_r)
-                && ship.dodge_roll_timer <= 0.0
-                && ship.speed >= 55.0
-            {
+            if roll_trigger && ship.dodge_roll_timer <= 0.0 && ship.speed >= 55.0 {
                 ship.dodge_roll_timer = 0.65;
                 ship.dodge_roll_dir = if gp_roll_l {
                     -1.0
-                } else if gp_roll_r {
+                } else if ctrl.controls.gamepad_pressed(GameAction::DodgeRoll, input) {
                     1.0
                 } else if strafe_input < -0.1 {
                     -1.0
@@ -440,24 +434,20 @@ pub fn step_player_starfighter(
                     1.0
                 };
             }
-            let up = if (input.is_down(Key::Space) || gp_vtol_up) && ship.position.y > 2600.0 {
+            let up = if vtol_up_down && ship.position.y > 2600.0 {
                 0.65
             } else {
                 0.0
             };
-            let down = if input.is_down(Key::Ctrl) || input.is_down(Key::C) {
-                0.65
-            } else {
-                0.0
-            };
+            let down = if vtol_dn_down { 0.65 } else { 0.0 };
             up - down
         };
 
-        // Throttle (`W`/`S` + two-finger trackpad scroll + Xbox Left Stick Y) & Boost (`Shift`/`LT`/`L3`)
+        // Throttle (`W`/`S` + two-finger trackpad scroll + Xbox Left Stick Y) & Boost (`Sprint`/`ZoomAds` LT)
         if input.scroll_delta.abs() > 1e-4 {
             ship.throttle = clamp(ship.throttle + input.scroll_delta * 0.08, 0.0, 1.0);
         }
-        let gp_ly = input.gamepad.move_stick.y;
+        let gp_ly = gp_move.y;
         if input.is_down(Key::W) {
             ship.throttle = clamp(ship.throttle + 0.95 * dt, 0.0, 1.0);
         } else if input.is_down(Key::S) {
@@ -471,9 +461,8 @@ pub fn step_player_starfighter(
             ship.throttle = damp(ship.throttle, 0.35, 0.6, dt);
         }
 
-        let wants_boost = (input.is_down(Key::Shift)
-            || input.gamepad.down(GamepadButton::Lt)
-            || input.gamepad.down(GamepadButton::L3))
+        let wants_boost = (ctrl.controls.action_down(GameAction::Sprint, input)
+            || ctrl.controls.gamepad_down(GameAction::ZoomAds, input))
             && ship.boost > 0.04;
         if wants_boost {
             // Auto-spool throttle immediately even from hover/parked!
@@ -547,8 +536,11 @@ pub fn step_player_starfighter(
             ship.velocity.y = damp(ship.velocity.y, 0.0, 6.5, dt);
         }
 
-        // Primary twin converging lasers (LMB or clickless F) scaled by class & faction doctrine
-        if input.primary_fire_down() && !ship.overheated && ship.fire_cooldown <= 0.0 {
+        // Primary twin converging lasers (mapped Fire + trackpad F fallback) scaled by class & faction doctrine
+        if ctrl.controls.action_down(GameAction::Fire, input)
+            && !ship.overheated
+            && ship.fire_cooldown <= 0.0
+        {
             fire_lasers = true;
             ship.fire_cooldown = stats.laser_cd;
             ship.muzzle_flash_timer = 0.055;
@@ -559,8 +551,12 @@ pub fn step_player_starfighter(
             }
         }
 
-        // Secondary ordnance (RMB or clickless Q/G): Concussion Missile or Twin Proton Torpedo Salvo!
-        if input.secondary_missile_pressed() && ship.missile_cooldown <= 0.0 {
+        // Secondary ordnance (mapped Secondary or default RMB): Concussion Missile or Twin Proton Torpedo Salvo!
+        let rmb_missile = ctrl.controls.kbm_binding(GameAction::ZoomAds) == KeyOrMouse::MouseRight
+            && input.mouse_right_pressed;
+        if (ctrl.controls.action_pressed(GameAction::Secondary, input) || rmb_missile)
+            && ship.missile_cooldown <= 0.0
+        {
             fire_missile = true;
             ship.missile_cooldown = stats.ordnance_cd;
         }
@@ -674,7 +670,7 @@ pub fn step_player_starfighter(
         ship_fwd,
         ship_fac,
         LockMode::Starfighter { ship_idx },
-        input.target_lock_pressed(),
+        ctrl.controls.action_pressed(GameAction::TargetLock, input),
         &mut lock_state,
         sounds,
     ) {

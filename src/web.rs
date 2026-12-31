@@ -41,6 +41,7 @@ const MAX_MOUSE_EVENT_DELTA: f32 = 120.0;
 pub const FLAG_MAP_MESHES_DIRTY: u32 = 1 << 0;
 pub const FLAG_CURSOR_LOCKED: u32 = 1 << 1;
 pub const FLAG_IN_LOBBY_TEXT_INPUT: u32 = 1 << 2;
+pub const FLAG_CONTROLS_DIRTY: u32 = 1 << 3;
 
 /// Pass indices for `of_instances_*` and `of_batch_*`.
 pub const PASS_SHADOW: u32 = 0;
@@ -479,7 +480,7 @@ pub extern "C" fn of_mouse_move(x: f32, y: f32, dx: f32, dy: f32) {
     }
 }
 
-/// Mouse button state matching DOM `MouseEvent.button` (`0 = left`, `2 = right`).
+/// Mouse button state matching DOM `MouseEvent.button` (`0 = left`, `1 = middle`, `2 = right`).
 #[unsafe(no_mangle)]
 pub extern "C" fn of_mouse_button(btn: u32, down: u32) {
     let mut guard = lock_engine();
@@ -488,8 +489,52 @@ pub extern "C" fn of_mouse_button(btn: u32, down: u32) {
     };
     match btn {
         0 => eng.input.set_mouse_left(down != 0),
+        1 => eng.input.set_mouse_middle(down != 0),
         2 => eng.input.set_mouse_right(down != 0),
         _ => {}
+    }
+}
+
+/// Serializes active `ControlBindings` into `out_ptr` (up to `cap` bytes) as pure ASCII.
+/// Returns the byte length written (or required length if `out_ptr` is null / `cap == 0`).
+///
+/// # Safety
+/// If `cap > 0` and `!out_ptr.is_null()`, `out_ptr` must be valid for `cap` byte writes.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn of_controls_export(out_ptr: *mut u8, cap: usize) -> usize {
+    let guard = lock_engine();
+    let Some(eng) = guard.as_deref() else {
+        return 0;
+    };
+    let mut buf = [0u8; 512];
+    let len = crate::controls::serialize_bindings_into(&eng.sim.controls, &mut buf);
+    if out_ptr.is_null() || cap == 0 {
+        return len;
+    }
+    let copy_len = len.min(cap);
+    unsafe {
+        ptr::copy_nonoverlapping(buf.as_ptr(), out_ptr, copy_len);
+    }
+    copy_len
+}
+
+/// Imports a serialized ASCII `ControlBindings` config string (e.g. from `localStorage`).
+///
+/// # Safety
+/// If `len > 0`, `ptr` must point to `len` valid readable bytes.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn of_controls_import(ptr: *const u8, len: usize) {
+    if ptr.is_null() || len == 0 {
+        return;
+    }
+    let bytes = unsafe { core::slice::from_raw_parts(ptr, len) };
+    let Ok(text) = core::str::from_utf8(bytes) else {
+        return;
+    };
+    let parsed = crate::controls::parse_bindings(text);
+    let mut guard = lock_engine();
+    if let Some(eng) = guard.as_deref_mut() {
+        eng.sim.set_controls(parsed);
     }
 }
 
@@ -683,6 +728,9 @@ pub extern "C" fn of_frame(dt_sec: f32) -> u32 {
     }
     if snapshot.hud.game_phase == GamePhase::Lobby && eng.sim.mp.lobby.code_focused {
         flags |= FLAG_IN_LOBBY_TEXT_INPUT;
+    }
+    if eng.sim.take_controls_dirty() {
+        flags |= FLAG_CONTROLS_DIRTY;
     }
     flags
 }

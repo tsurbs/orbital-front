@@ -817,9 +817,10 @@ pub mod menu_layout {
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
     pub enum PauseButton {
         Resume = 0,
-        Haptics = 1,
-        Restart = 2,
-        MainMenu = 3,
+        Controls = 1,
+        Haptics = 2,
+        Restart = 3,
+        MainMenu = 4,
     }
 
     #[derive(Debug, Clone, Copy)]
@@ -827,6 +828,7 @@ pub mod menu_layout {
         pub scale: f32,
         pub card: UiRect,
         pub resume_btn: UiRect,
+        pub controls_btn: UiRect,
         pub haptics_btn: UiRect,
         pub restart_btn: UiRect,
         pub main_menu_btn: UiRect,
@@ -837,17 +839,18 @@ pub mod menu_layout {
         pub fn from_logical(vw: f32, vh: f32, scale: f32) -> Self {
             let cx = vw * 0.5;
             let cw = 620.0;
-            let ch = 322.0;
-            let py = vh * 0.5 - ch * 0.5;
+            let ch = 370.0;
+            let py = ((vh - ch) * 0.5).max(108.0);
             let bw = 360.0;
             let bx = cx - bw * 0.5;
             Self {
                 scale,
                 card: UiRect::new(cx - cw * 0.5, py, cw, ch),
                 resume_btn: UiRect::new(bx, py + 76.0, bw, 42.0),
-                haptics_btn: UiRect::new(bx, py + 128.0, bw, 38.0),
-                restart_btn: UiRect::new(bx, py + 176.0, bw, 38.0),
-                main_menu_btn: UiRect::new(bx, py + 224.0, bw, 38.0),
+                controls_btn: UiRect::new(bx, py + 128.0, bw, 38.0),
+                haptics_btn: UiRect::new(bx, py + 176.0, bw, 38.0),
+                restart_btn: UiRect::new(bx, py + 224.0, bw, 38.0),
+                main_menu_btn: UiRect::new(bx, py + 272.0, bw, 38.0),
             }
         }
 
@@ -866,6 +869,7 @@ pub mod menu_layout {
         pub fn button_rect(&self, btn: PauseButton) -> UiRect {
             match btn {
                 PauseButton::Resume => self.resume_btn,
+                PauseButton::Controls => self.controls_btn,
                 PauseButton::Haptics => self.haptics_btn,
                 PauseButton::Restart => self.restart_btn,
                 PauseButton::MainMenu => self.main_menu_btn,
@@ -881,6 +885,8 @@ pub mod menu_layout {
         pub fn hit_test(&self, mp_logical: Vec2) -> Option<PauseButton> {
             if self.resume_btn.contains(mp_logical) {
                 Some(PauseButton::Resume)
+            } else if self.controls_btn.contains(mp_logical) {
+                Some(PauseButton::Controls)
             } else if self.haptics_btn.contains(mp_logical) {
                 Some(PauseButton::Haptics)
             } else if self.restart_btn.contains(mp_logical) {
@@ -972,6 +978,172 @@ pub mod menu_layout {
         let (vw, _vh, s) = screen_metrics(width_px, height_px);
         let mp = mouse_px / s.max(0.01);
         title_online_rect(vw).contains(mp)
+    }
+
+    /// Top-left clickable `[K] CONTROLS` button on `GamePhase::Title` (cleanly below `SIDE:` & `[F] SWITCH SIDE`).
+    #[inline]
+    pub fn title_controls_rect(_vw: f32, _vh: f32) -> UiRect {
+        UiRect::new(16.0, 96.0, 176.0, 32.0)
+    }
+
+    #[inline(never)]
+    pub fn hit_test_title_controls(width_px: f32, height_px: f32, mouse_px: Vec2) -> bool {
+        let (vw, vh, s) = screen_metrics(width_px, height_px);
+        let mp = mouse_px / s.max(0.01);
+        title_controls_rect(vw, vh).contains(mp)
+    }
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub enum ControlsHit {
+        Tab(u8),
+        Row(u8),
+        SensMinus,
+        SensPlus,
+        DeadzoneMinus,
+        DeadzonePlus,
+        InvertYToggle,
+        ResetDefaults,
+        Back,
+    }
+
+    impl ControlsHit {
+        #[inline]
+        pub const fn as_u8(self) -> u8 {
+            match self {
+                Self::Tab(i) => i,
+                Self::Row(i) => 10 + i,
+                Self::SensMinus => 20,
+                Self::SensPlus => 21,
+                Self::DeadzoneMinus => 22,
+                Self::DeadzonePlus => 23,
+                Self::InvertYToggle => 24,
+                Self::ResetDefaults => 30,
+                Self::Back => 31,
+            }
+        }
+    }
+
+    /// Pure-math layout and hit-testing for the GPU Controls Remapping Overlay (PRD 055).
+    #[derive(Debug, Clone, Copy)]
+    pub struct ControlsLayout {
+        pub scale: f32,
+        pub modal: UiRect,
+        pub tabs: [UiRect; 3],
+        pub action_rows: [UiRect; 10],
+        pub tuning_cards: [UiRect; 3],
+        pub sens_minus: UiRect,
+        pub sens_plus: UiRect,
+        pub deadzone_minus: UiRect,
+        pub deadzone_plus: UiRect,
+        pub invert_toggle: UiRect,
+        pub reset_btn: UiRect,
+        pub back_btn: UiRect,
+    }
+
+    impl ControlsLayout {
+        #[inline(never)]
+        pub fn from_logical(vw: f32, vh: f32, scale: f32) -> Self {
+            let mw = 760.0;
+            let mh = 544.0;
+            let mx = (vw - mw) * 0.5;
+            let my = ((vh + 104.0 - mh) * 0.5).max(106.0);
+            let inner_x = mx + 22.0;
+            let inner_w = mw - 44.0; // 716.0
+
+            let tab_w = 232.0;
+            let tab_gap = 10.0;
+            let tab_y = my + 62.0;
+            let tabs = core::array::from_fn(|i| {
+                UiRect::new(inner_x + (i as f32) * (tab_w + tab_gap), tab_y, tab_w, 34.0)
+            });
+
+            let row_y0 = my + 110.0;
+            let action_rows = core::array::from_fn(|i| {
+                UiRect::new(inner_x, row_y0 + (i as f32) * 36.0, inner_w, 32.0)
+            });
+
+            let tuning_cards = core::array::from_fn(|i| {
+                UiRect::new(inner_x, my + 132.0 + (i as f32) * 88.0, inner_w, 72.0)
+            });
+            let ctrl_right = inner_x + inner_w - 16.0;
+            let sens_plus = UiRect::new(ctrl_right - 44.0, tuning_cards[0].y + 18.0, 44.0, 36.0);
+            let sens_minus = UiRect::new(ctrl_right - 188.0, tuning_cards[0].y + 18.0, 44.0, 36.0);
+            let deadzone_plus =
+                UiRect::new(ctrl_right - 44.0, tuning_cards[1].y + 18.0, 44.0, 36.0);
+            let deadzone_minus =
+                UiRect::new(ctrl_right - 188.0, tuning_cards[1].y + 18.0, 44.0, 36.0);
+            let invert_toggle =
+                UiRect::new(ctrl_right - 188.0, tuning_cards[2].y + 18.0, 188.0, 36.0);
+
+            let footer_y = my + 490.0;
+            let reset_btn = UiRect::new(inner_x, footer_y, 196.0, 36.0);
+            let back_btn = UiRect::new(mx + mw - 170.0, footer_y, 148.0, 36.0);
+
+            Self {
+                scale,
+                modal: UiRect::new(mx, my, mw, mh),
+                tabs,
+                action_rows,
+                tuning_cards,
+                sens_minus,
+                sens_plus,
+                deadzone_minus,
+                deadzone_plus,
+                invert_toggle,
+                reset_btn,
+                back_btn,
+            }
+        }
+
+        #[inline(never)]
+        pub fn from_screen(width_px: f32, height_px: f32) -> Self {
+            let (vw, vh, s) = screen_metrics(width_px, height_px);
+            Self::from_logical(vw, vh, s)
+        }
+
+        #[inline]
+        pub fn to_logical(&self, mouse_px: Vec2) -> Vec2 {
+            mouse_px / self.scale.max(0.01)
+        }
+
+        #[inline(never)]
+        pub fn hit_test(&self, mp_logical: Vec2, tab: u8) -> Option<ControlsHit> {
+            for (i, r) in self.tabs.iter().enumerate() {
+                if r.contains(mp_logical) {
+                    return Some(ControlsHit::Tab(i as u8));
+                }
+            }
+            if self.reset_btn.contains(mp_logical) {
+                return Some(ControlsHit::ResetDefaults);
+            }
+            if self.back_btn.contains(mp_logical) {
+                return Some(ControlsHit::Back);
+            }
+            if tab == 2 {
+                if self.sens_minus.contains(mp_logical) {
+                    return Some(ControlsHit::SensMinus);
+                }
+                if self.sens_plus.contains(mp_logical) {
+                    return Some(ControlsHit::SensPlus);
+                }
+                if self.deadzone_minus.contains(mp_logical) {
+                    return Some(ControlsHit::DeadzoneMinus);
+                }
+                if self.deadzone_plus.contains(mp_logical) {
+                    return Some(ControlsHit::DeadzonePlus);
+                }
+                if self.invert_toggle.contains(mp_logical) {
+                    return Some(ControlsHit::InvertYToggle);
+                }
+            } else {
+                for (i, r) in self.action_rows.iter().enumerate() {
+                    if r.contains(mp_logical) {
+                        return Some(ControlsHit::Row(i as u8));
+                    }
+                }
+            }
+            None
+        }
     }
 
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1089,8 +1261,9 @@ pub mod menu_layout {
     pub enum OnlinePauseButton {
         Resume = 0,
         SwitchSide = 1,
-        Haptics = 2,
-        LeaveMatch = 3,
+        Controls = 2,
+        Haptics = 3,
+        LeaveMatch = 4,
     }
 
     /// Pure-math layout and hit-testing for `GamePhase::Paused` while online (PRD 048 & PRD 053).
@@ -1100,6 +1273,7 @@ pub mod menu_layout {
         pub card: UiRect,
         pub resume_btn: UiRect,
         pub switch_side_btn: UiRect,
+        pub controls_btn: UiRect,
         pub haptics_btn: UiRect,
         pub leave_btn: UiRect,
         pub map_lock_note: UiRect,
@@ -1110,7 +1284,7 @@ pub mod menu_layout {
         #[inline(never)]
         pub fn from_logical(vw: f32, vh: f32, scale: f32) -> Self {
             let cw = 840.0;
-            let ch = 406.0;
+            let ch = 446.0;
             let cx = (vw - cw) * 0.5;
             let py = ((vh - ch) * 0.5).max(108.0);
             let lx = cx + 24.0;
@@ -1118,12 +1292,13 @@ pub mod menu_layout {
             Self {
                 scale,
                 card: UiRect::new(cx, py, cw, ch),
-                resume_btn: UiRect::new(lx, py + 76.0, lw, 42.0),
-                switch_side_btn: UiRect::new(lx, py + 128.0, lw, 42.0),
-                haptics_btn: UiRect::new(lx, py + 180.0, lw, 38.0),
-                leave_btn: UiRect::new(lx, py + 228.0, lw, 42.0),
-                map_lock_note: UiRect::new(lx, py + 282.0, lw, 68.0),
-                roster_panel: UiRect::new(cx + 324.0, py + 76.0, 492.0, 274.0),
+                resume_btn: UiRect::new(lx, py + 74.0, lw, 40.0),
+                switch_side_btn: UiRect::new(lx, py + 122.0, lw, 40.0),
+                controls_btn: UiRect::new(lx, py + 170.0, lw, 38.0),
+                haptics_btn: UiRect::new(lx, py + 216.0, lw, 36.0),
+                leave_btn: UiRect::new(lx, py + 260.0, lw, 40.0),
+                map_lock_note: UiRect::new(lx, py + 310.0, lw, 68.0),
+                roster_panel: UiRect::new(cx + 324.0, py + 74.0, 492.0, 304.0),
             }
         }
 
@@ -1144,6 +1319,8 @@ pub mod menu_layout {
                 Some(OnlinePauseButton::Resume)
             } else if self.switch_side_btn.contains(mp_logical) {
                 Some(OnlinePauseButton::SwitchSide)
+            } else if self.controls_btn.contains(mp_logical) {
+                Some(OnlinePauseButton::Controls)
             } else if self.haptics_btn.contains(mp_logical) {
                 Some(OnlinePauseButton::Haptics)
             } else if self.leave_btn.contains(mp_logical) {
@@ -1855,6 +2032,14 @@ pub struct HudState {
     pub lobby: LobbyHudState,
     // Redeployment killer attribution card state (PRD 049)
     pub death_info: DeathAttribution,
+    // Mappable controls & live remapping overlay state (PRD 055)
+    pub controls: crate::controls::ControlBindings,
+    pub controls_open: bool,
+    pub controls_tab: u8,
+    pub controls_selected_row: u8,
+    pub controls_listening: Option<u8>,
+    pub controls_hovered: Option<u8>,
+    pub controls_notice: &'static str,
 }
 
 impl Default for HudState {
@@ -1999,6 +2184,13 @@ impl Default for HudState {
             mp_notice_active: false,
             lobby: LobbyHudState::default(),
             death_info: DeathAttribution::default(),
+            controls: crate::controls::ControlBindings::defaults(),
+            controls_open: false,
+            controls_tab: 0,
+            controls_selected_row: 0,
+            controls_listening: None,
+            controls_hovered: None,
+            controls_notice: "",
         }
     }
 }
@@ -2111,6 +2303,52 @@ pub enum Key {
 impl Key {
     pub const COUNT: usize = 43;
 
+    pub const ALL: [Self; Self::COUNT] = [
+        Self::W,
+        Self::A,
+        Self::S,
+        Self::D,
+        Self::Q,
+        Self::E,
+        Self::R,
+        Self::V,
+        Self::C,
+        Self::G,
+        Self::Space,
+        Self::Shift,
+        Self::Ctrl,
+        Self::Tab,
+        Self::Enter,
+        Self::Escape,
+        Self::F3,
+        Self::Num1,
+        Self::Num2,
+        Self::Num3,
+        Self::Num4,
+        Self::Left,
+        Self::Right,
+        Self::Up,
+        Self::Down,
+        Self::F,
+        Self::I,
+        Self::J,
+        Self::K,
+        Self::L,
+        Self::Z,
+        Self::Alt,
+        Self::BracketLeft,
+        Self::BracketRight,
+        Self::T,
+        Self::P,
+        Self::N,
+        Self::B,
+        Self::M,
+        Self::Num5,
+        Self::Num6,
+        Self::H,
+        Self::X,
+    ];
+
     #[inline]
     pub const fn index(self) -> usize {
         self as usize
@@ -2127,6 +2365,8 @@ pub struct InputState {
     pub mouse_left_pressed: bool,
     pub mouse_right_down: bool,
     pub mouse_right_pressed: bool,
+    pub mouse_middle_down: bool,
+    pub mouse_middle_pressed: bool,
     pub scroll_delta: f32,
     #[allow(dead_code)]
     pub scroll_delta_x: f32,
@@ -2155,6 +2395,8 @@ impl Default for InputState {
             mouse_left_pressed: false,
             mouse_right_down: false,
             mouse_right_pressed: false,
+            mouse_middle_down: false,
+            mouse_middle_pressed: false,
             scroll_delta: 0.0,
             scroll_delta_x: 0.0,
             has_precise_scroll: false,
@@ -2179,6 +2421,7 @@ impl InputState {
         self.mouse_delta = Vec2::ZERO;
         self.mouse_left_pressed = false;
         self.mouse_right_pressed = false;
+        self.mouse_middle_pressed = false;
         self.scroll_delta = 0.0;
         self.scroll_delta_x = 0.0;
         self.gamepad.clear_edges();
@@ -2213,6 +2456,7 @@ impl InputState {
         self.keys_down = [false; Key::COUNT];
         self.mouse_left_down = false;
         self.mouse_right_down = false;
+        self.mouse_middle_down = false;
         self.gamepad.clear_held();
     }
 
@@ -2260,6 +2504,17 @@ impl InputState {
             self.using_gamepad = false;
         }
         self.mouse_right_down = down;
+    }
+
+    #[inline]
+    pub fn set_mouse_middle(&mut self, down: bool) {
+        if down && !self.mouse_middle_down {
+            self.mouse_middle_pressed = true;
+        }
+        if down {
+            self.using_gamepad = false;
+        }
+        self.mouse_middle_down = down;
     }
 
     #[inline]
@@ -2650,12 +2905,14 @@ mod tests {
             (3024.0, 1964.0),
         ] {
             let pl = PauseMenuLayout::from_screen(w, h);
-            assert!(pl.resume_btn.y + pl.resume_btn.h < pl.haptics_btn.y);
+            assert!(pl.resume_btn.y + pl.resume_btn.h < pl.controls_btn.y);
+            assert!(pl.controls_btn.y + pl.controls_btn.h < pl.haptics_btn.y);
             assert!(pl.haptics_btn.y + pl.haptics_btn.h < pl.restart_btn.y);
             assert!(pl.restart_btn.y + pl.restart_btn.h < pl.main_menu_btn.y);
             assert!(pl.main_menu_btn.y + pl.main_menu_btn.h < pl.card.y + pl.card.h);
             for btn in [
                 PauseButton::Resume,
+                PauseButton::Controls,
                 PauseButton::Haptics,
                 PauseButton::Restart,
                 PauseButton::MainMenu,
@@ -2664,6 +2921,74 @@ mod tests {
                 assert_eq!(pl.hit_test(mp), Some(btn));
             }
             assert_eq!(pl.hit_test(Vec2::new(4.0, 4.0)), None);
+
+            // Controls overlay layout non-overlap and hit-testing across all 3 tabs
+            let cl = menu_layout::ControlsLayout::from_screen(w, h);
+            let vw = w / cl.scale;
+            let vh = h / cl.scale;
+            assert!(cl.modal.x >= 0.0 && cl.modal.x + cl.modal.w <= vw);
+            assert!(cl.modal.y >= 106.0 && cl.modal.y + cl.modal.h <= vh);
+            for t in 0..3 {
+                let mp = cl.to_logical(cl.tabs[t].center() * cl.scale);
+                assert_eq!(
+                    cl.hit_test(mp, 0),
+                    Some(menu_layout::ControlsHit::Tab(t as u8))
+                );
+            }
+            for r in 0..10 {
+                let mp = cl.to_logical(cl.action_rows[r].center() * cl.scale);
+                assert_eq!(
+                    cl.hit_test(mp, 0),
+                    Some(menu_layout::ControlsHit::Row(r as u8))
+                );
+                assert_eq!(
+                    cl.hit_test(mp, 1),
+                    Some(menu_layout::ControlsHit::Row(r as u8))
+                );
+                if r + 1 < 10 {
+                    assert!(cl.action_rows[r].y + cl.action_rows[r].h < cl.action_rows[r + 1].y);
+                }
+            }
+            assert!(cl.tabs[0].y + cl.tabs[0].h < cl.action_rows[0].y);
+            assert!(cl.action_rows[9].y + cl.action_rows[9].h < cl.reset_btn.y);
+            assert!(cl.reset_btn.x + cl.reset_btn.w < cl.back_btn.x);
+            assert_eq!(
+                cl.hit_test(cl.to_logical(cl.sens_minus.center() * cl.scale), 2),
+                Some(menu_layout::ControlsHit::SensMinus)
+            );
+            assert_eq!(
+                cl.hit_test(cl.to_logical(cl.sens_plus.center() * cl.scale), 2),
+                Some(menu_layout::ControlsHit::SensPlus)
+            );
+            assert_eq!(
+                cl.hit_test(cl.to_logical(cl.deadzone_minus.center() * cl.scale), 2),
+                Some(menu_layout::ControlsHit::DeadzoneMinus)
+            );
+            assert_eq!(
+                cl.hit_test(cl.to_logical(cl.deadzone_plus.center() * cl.scale), 2),
+                Some(menu_layout::ControlsHit::DeadzonePlus)
+            );
+            assert_eq!(
+                cl.hit_test(cl.to_logical(cl.invert_toggle.center() * cl.scale), 2),
+                Some(menu_layout::ControlsHit::InvertYToggle)
+            );
+            assert_eq!(
+                cl.hit_test(cl.to_logical(cl.reset_btn.center() * cl.scale), 0),
+                Some(menu_layout::ControlsHit::ResetDefaults)
+            );
+            assert_eq!(
+                cl.hit_test(cl.to_logical(cl.back_btn.center() * cl.scale), 0),
+                Some(menu_layout::ControlsHit::Back)
+            );
+
+            // Title [K] CONTROLS pill clears top [P] ONLINE and stays inside viewport
+            let tc = menu_layout::title_controls_rect(vw, vh);
+            assert!(tc.x >= 0.0 && tc.x + tc.w <= vw && tc.y >= 0.0 && tc.y + tc.h <= vh);
+            assert!(menu_layout::hit_test_title_controls(
+                w,
+                h,
+                tc.center() * cl.scale
+            ));
 
             let el = EndgameLayout::from_screen(w, h);
             assert!(el.rematch_btn.x + el.rematch_btn.w < el.main_menu_btn.x);
@@ -2729,6 +3054,7 @@ mod tests {
             let op_rects = [
                 op.resume_btn,
                 op.switch_side_btn,
+                op.controls_btn,
                 op.haptics_btn,
                 op.leave_btn,
                 op.map_lock_note,
@@ -2745,6 +3071,7 @@ mod tests {
             for (r, btn) in [
                 (op.resume_btn, OnlinePauseButton::Resume),
                 (op.switch_side_btn, OnlinePauseButton::SwitchSide),
+                (op.controls_btn, OnlinePauseButton::Controls),
                 (op.haptics_btn, OnlinePauseButton::Haptics),
                 (op.leave_btn, OnlinePauseButton::LeaveMatch),
             ] {

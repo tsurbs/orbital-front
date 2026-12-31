@@ -517,3 +517,61 @@ fn capture_marksman_sniper_scope() {
         s2.hud.scope_range_m,
     );
 }
+
+#[test]
+#[ignore = "opt-in 1080p Controls Remapping Overlay visual QA captures; set CONTROLS_QA_DIR"]
+fn capture_controls_overlay() {
+    let Some(dir) = std::env::var_os("CONTROLS_QA_DIR").map(PathBuf::from) else {
+        eprintln!("CONTROLS_QA_DIR not set; skipping");
+        return;
+    };
+    std::fs::create_dir_all(&dir).expect("mkdir");
+    let w = env_u32("LOOKDEV_W", 1920);
+    let h = env_u32("LOOKDEV_H", 1080);
+    let aspect = w as f32 / h as f32;
+    let overrides = MapOverrides {
+        biome: Some(BiomeId::VerdantHigh),
+        building_density: Some(BuildingDensity::Mixed),
+        map_size: Some(MapSize::Medium),
+        weather: Some(WeatherKind::Clear),
+        ..MapOverrides::default()
+    };
+    let mut sim = Simulation::new_with_overrides(42, overrides);
+    let mut renderer = Renderer::new(w, h, true).expect("renderer");
+    renderer.upload_meshes(&crate::procgen::build_all_meshes(&sim.world.map));
+    sim.game_phase = GamePhase::Playing;
+    let idle = InputState::default();
+    for _ in 0..45 {
+        sim.step(1.0 / 60.0, &idle);
+    }
+
+    // 1. Controls overlay — Controller tab with live listen-to-rebind hint on Primary Fire
+    sim.game_phase = GamePhase::Paused;
+    sim.gamepad_connected = true;
+    sim.using_gamepad = true;
+    sim.controls_open = true;
+    sim.controls_tab = 0;
+    sim.controls_selected_row = 0;
+    sim.controls_listening = Some(crate::controls::GameAction::Fire);
+    let s1 = sim.build_snapshot(&TelemetrySnapshot::default(), aspect);
+    renderer.update_grass(&sim.world, s1.camera_eye, s1.camera_altitude);
+    let p1 = dir.join("01_controls_controller_tab.png");
+    renderer
+        .render_to_png(&s1, &p1)
+        .expect("render controller tab");
+    eprintln!("[controls-qa] {}", p1.display());
+
+    // 2. Controls overlay — Keyboard & Mouse tab with fallback hints and hover highlight
+    sim.gamepad_connected = false;
+    sim.using_gamepad = false;
+    sim.controls_open = true;
+    sim.controls_tab = 1;
+    sim.controls_selected_row = 1;
+    sim.controls_listening = None;
+    sim.controls_hovered = Some(crate::types::menu_layout::ControlsHit::Row(1).as_u8());
+    let s2 = sim.build_snapshot(&TelemetrySnapshot::default(), aspect);
+    renderer.update_grass(&sim.world, s2.camera_eye, s2.camera_altitude);
+    let p2 = dir.join("02_controls_kbm_tab.png");
+    renderer.render_to_png(&s2, &p2).expect("render kbm tab");
+    eprintln!("[controls-qa] {}", p2.display());
+}
