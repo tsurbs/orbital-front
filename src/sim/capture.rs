@@ -925,6 +925,7 @@ fn spawn_fx_bolt(sim: &mut Simulation, position: Vec3, velocity: Vec3, is_van: b
         },
         kind,
         owner_is_player: false,
+        source: crate::world::ProjectileSource::Inferred,
         damage: 18.0,
         splash_radius: 0.0,
         ttl: 1.5,

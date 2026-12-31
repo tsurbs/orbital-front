@@ -3,7 +3,7 @@
 
 use crate::math::{Vec3, clamp, lerp};
 use crate::types::{AudioCue, AwardTier, Faction, InfantryClass, SoundEvent, WeaponVariant};
-use crate::world::{Projectile, ProjectileKind, World};
+use crate::world::{Projectile, ProjectileKind, ProjectileSource, World};
 
 pub const WEAPON_COUNT: usize = 14;
 
@@ -1118,6 +1118,11 @@ pub fn spawn_weapon_shots(
             faction,
             kind,
             owner_is_player,
+            source: if owner_is_player {
+                ProjectileSource::SelfPlayer
+            } else {
+                ProjectileSource::from_infantry_class(spec.class)
+            },
             damage: dmg,
             splash_radius: splash,
             ttl: spec.ttl,

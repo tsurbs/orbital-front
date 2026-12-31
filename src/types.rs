@@ -616,6 +616,7 @@ pub mod respawn_layout {
     pub struct RespawnLayout {
         pub scale: f32,
         pub modal: UiRect,
+        pub killer_card: Option<UiRect>,
         pub map_panel: UiRect,
         pub map_canvas: UiRect,
         pub orbital_badge: UiRect,
@@ -631,12 +632,27 @@ pub mod respawn_layout {
         /// Computes exact logical 720p coordinates matching `HudBuilder`'s scaling.
         #[inline(never)]
         pub fn from_logical(vw: f32, vh: f32, scale: f32) -> Self {
+            Self::from_logical_for(vw, vh, scale, false)
+        }
+
+        /// Computes exact logical 720p coordinates with optional top "ELIMINATED BY" banner card (PRD 049).
+        #[inline(never)]
+        pub fn from_logical_for(vw: f32, vh: f32, scale: f32, has_killer: bool) -> Self {
             let mw = 760.0;
-            let mh = 476.0;
+            let (mh, col_off) = if has_killer {
+                (534.0, 108.0)
+            } else {
+                (476.0, 50.0)
+            };
             let mx = (vw - mw) * 0.5;
             let my = ((vh + 104.0 - mh) * 0.5).max(110.0);
+            let killer_card = if has_killer {
+                Some(UiRect::new(mx + 16.0, my + 50.0, mw - 32.0, 48.0))
+            } else {
+                None
+            };
 
-            let col_y = my + 50.0;
+            let col_y = my + col_off;
             let map_panel = UiRect::new(mx + 16.0, col_y, 420.0, 410.0);
             let map_canvas = UiRect::new(map_panel.x + 8.0, map_panel.y + 24.0, 404.0, 360.0);
             let orbital_badge = UiRect::new(
@@ -668,6 +684,7 @@ pub mod respawn_layout {
             Self {
                 scale,
                 modal: UiRect::new(mx, my, mw, mh),
+                killer_card,
                 map_panel,
                 map_canvas,
                 orbital_badge,
@@ -683,10 +700,16 @@ pub mod respawn_layout {
         /// Builds the layout directly from drawable device-pixel dimensions.
         #[inline(never)]
         pub fn from_screen(width_px: f32, height_px: f32) -> Self {
+            Self::from_screen_for(width_px, height_px, false)
+        }
+
+        /// Builds the layout from drawable device-pixel dimensions with optional killer banner card.
+        #[inline(never)]
+        pub fn from_screen_for(width_px: f32, height_px: f32, has_killer: bool) -> Self {
             let w = if width_px > 64.0 { width_px } else { 1280.0 };
             let h = if height_px > 64.0 { height_px } else { 720.0 };
             let s = clamp(h / 720.0, 0.75, 2.5);
-            Self::from_logical(w / s, h / s, s)
+            Self::from_logical_for(w / s, h / s, s, has_killer)
         }
 
         #[inline]
@@ -1348,6 +1371,187 @@ impl Default for LobbyHudState {
     }
 }
 
+/// Zero-allocation fixed-size death killer attribution displayed on the Redeployment overlay (PRD 049).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DeathAttribution {
+    pub active: bool,
+    pub killer_name: [u8; 32],
+    pub killer_len: u8,
+    pub cause_label: [u8; 28],
+    pub cause_len: u8,
+    pub killer_faction: Faction,
+    pub headshot: bool,
+    pub is_human_player: bool,
+}
+
+impl Default for DeathAttribution {
+    fn default() -> Self {
+        Self {
+            active: false,
+            killer_name: [0; 32],
+            killer_len: 0,
+            cause_label: [0; 28],
+            cause_len: 0,
+            killer_faction: Faction::Neutral,
+            headshot: false,
+            is_human_player: false,
+        }
+    }
+}
+
+#[inline]
+const fn sanitize_death_ascii_byte(b: u8) -> Option<u8> {
+    if b >= b'a' && b <= b'z' {
+        Some(b - 32)
+    } else if b >= 32 && b <= 95 {
+        Some(b)
+    } else if b == b'\t' {
+        Some(b' ')
+    } else {
+        None
+    }
+}
+
+#[inline(never)]
+fn encode_death_ascii_slices<const N: usize>(parts: &[&[u8]]) -> ([u8; N], u8) {
+    let mut out = [0u8; N];
+    let mut len = 0usize;
+    let mut started = false;
+    for &part in parts {
+        for &b in part {
+            if b == 0 {
+                break;
+            }
+            let Some(clean) = sanitize_death_ascii_byte(b) else {
+                continue;
+            };
+            if !started && clean == b' ' {
+                continue;
+            }
+            started = true;
+            if len >= N {
+                break;
+            }
+            out[len] = clean;
+            len += 1;
+        }
+        if len >= N {
+            break;
+        }
+    }
+    while len > 0 && out[len - 1] == b' ' {
+        len -= 1;
+        out[len] = 0;
+    }
+    (out, len as u8)
+}
+
+impl DeathAttribution {
+    /// Builds an active killer attribution from plain strings, sanitized to pure uppercase ASCII (`32..=95`).
+    #[inline(never)]
+    pub fn new(
+        killer: &str,
+        cause: &str,
+        faction: Faction,
+        headshot: bool,
+        is_human: bool,
+    ) -> Self {
+        Self::from_byte_slices(
+            &[killer.as_bytes()],
+            &[cause.as_bytes()],
+            faction,
+            headshot,
+            is_human,
+        )
+    }
+
+    /// Builds an active killer attribution by concatenating slices directly into fixed ASCII buffers (zero heap alloc).
+    #[inline(never)]
+    pub fn from_parts(
+        killer_parts: &[&str],
+        cause_parts: &[&str],
+        faction: Faction,
+        headshot: bool,
+        is_human: bool,
+    ) -> Self {
+        let mut kb: [&[u8]; 4] = [&[]; 4];
+        let kn = killer_parts.len().min(4);
+        for i in 0..kn {
+            kb[i] = killer_parts[i].as_bytes();
+        }
+        let mut cb: [&[u8]; 4] = [&[]; 4];
+        let cn = cause_parts.len().min(4);
+        for i in 0..cn {
+            cb[i] = cause_parts[i].as_bytes();
+        }
+        Self::from_byte_slices(&kb[..kn], &cb[..cn], faction, headshot, is_human)
+    }
+
+    /// Builds an active killer attribution from a zero-padded wire callsign slice + cause parts (zero heap alloc).
+    #[inline(never)]
+    pub fn from_fixed_killer(
+        killer_raw: &[u8],
+        cause_parts: &[&str],
+        faction: Faction,
+        headshot: bool,
+        is_human: bool,
+    ) -> Self {
+        let mut cb: [&[u8]; 4] = [&[]; 4];
+        let cn = cause_parts.len().min(4);
+        for i in 0..cn {
+            cb[i] = cause_parts[i].as_bytes();
+        }
+        Self::from_byte_slices(&[killer_raw], &cb[..cn], faction, headshot, is_human)
+    }
+
+    #[inline(never)]
+    fn from_byte_slices(
+        killer_parts: &[&[u8]],
+        cause_parts: &[&[u8]],
+        faction: Faction,
+        headshot: bool,
+        is_human: bool,
+    ) -> Self {
+        let (killer_name, killer_len) = encode_death_ascii_slices::<32>(killer_parts);
+        let (cause_label, cause_len) = encode_death_ascii_slices::<28>(cause_parts);
+        Self {
+            active: true,
+            killer_name,
+            killer_len,
+            cause_label,
+            cause_len,
+            killer_faction: faction,
+            headshot,
+            is_human_player: is_human,
+        }
+    }
+
+    #[inline]
+    pub fn clear(&mut self) {
+        *self = Self::default();
+    }
+
+    #[inline]
+    pub fn killer_bytes(&self) -> &[u8] {
+        &self.killer_name[..(self.killer_len as usize).min(self.killer_name.len())]
+    }
+
+    #[inline]
+    pub fn cause_bytes(&self) -> &[u8] {
+        &self.cause_label[..(self.cause_len as usize).min(self.cause_label.len())]
+    }
+
+    #[inline]
+    pub fn killer_str(&self) -> &str {
+        core::str::from_utf8(self.killer_bytes()).unwrap_or("")
+    }
+
+    #[inline]
+    pub fn cause_str(&self) -> &str {
+        core::str::from_utf8(self.cause_bytes()).unwrap_or("")
+    }
+}
+
 impl Default for ScorePopup {
     fn default() -> Self {
         Self {
@@ -1495,6 +1699,8 @@ pub struct HudState {
     pub mp_nametags: Vec<RemoteNametag>,
     pub mp_roster: Vec<MpRosterRow>,
     pub lobby: LobbyHudState,
+    // Redeployment killer attribution card state (PRD 049)
+    pub death_info: DeathAttribution,
 }
 
 impl Default for HudState {
@@ -1632,6 +1838,7 @@ impl Default for HudState {
             mp_nametags: Vec::new(),
             mp_roster: Vec::new(),
             lobby: LobbyHudState::default(),
+            death_info: DeathAttribution::default(),
         }
     }
 }
@@ -2369,6 +2576,149 @@ mod tests {
                 let mp = op.to_logical(r.center() * op.scale);
                 assert_eq!(op.hit_test(mp), Some(btn));
             }
+        }
+    }
+
+    #[test]
+    fn death_attribution_ascii_sanitization_truncation_and_clear() {
+        let def = DeathAttribution::default();
+        assert!(!def.active);
+        assert_eq!(def.killer_len, 0);
+        assert_eq!(def.cause_len, 0);
+        assert_eq!(def.killer_str(), "");
+        assert_eq!(def.cause_str(), "");
+        assert!(!def.headshot);
+        assert!(!def.is_human_player);
+        assert_eq!(def.killer_faction, Faction::Neutral);
+
+        // Lowercase folding, tab -> space, stripping non-ASCII / control / >95 bytes, trim ends
+        let mut da = DeathAttribution::new(
+            "  red_baron\t\x07{ACE}~  ",
+            "  longshot\x1f rifle | mk3  ",
+            Faction::Dominion,
+            true,
+            true,
+        );
+        assert!(da.active);
+        assert_eq!(da.killer_str(), "RED_BARON ACE");
+        assert_eq!(da.cause_str(), "LONGSHOT RIFLE  MK3");
+        assert!(da.killer_bytes().iter().all(|b| (32..=95).contains(b)));
+        assert!(da.cause_bytes().iter().all(|b| (32..=95).contains(b)));
+        assert_eq!(da.killer_faction, Faction::Dominion);
+        assert!(da.headshot);
+        assert!(da.is_human_player);
+
+        // Exact buffer truncation at 32 (killer) and 28 (cause) with trailing space trim
+        let long_killer = "DOMINION SUPER HEAVY COMMANDER EXTRA LONG NAME";
+        let long_cause = "EXPERIMENTAL PLASMA CANNON OVERCHARGE";
+        let trunc = DeathAttribution::new(long_killer, long_cause, Faction::Vanguard, false, false);
+        assert!(trunc.killer_len <= 32);
+        assert!(trunc.cause_len <= 28);
+        assert_eq!(trunc.killer_str(), "DOMINION SUPER HEAVY COMMANDER E");
+        assert_eq!(trunc.cause_str(), "EXPERIMENTAL PLASMA CANNON O");
+        assert!(trunc.killer_bytes().iter().all(|b| (32..=95).contains(b)));
+        assert!(trunc.cause_bytes().iter().all(|b| (32..=95).contains(b)));
+
+        // Zero-padded fixed wire callsign stops cleanly at NUL
+        let mut raw_wire = [0u8; 16];
+        raw_wire[..9].copy_from_slice(b"red_baron");
+        raw_wire[10..16].copy_from_slice(b"IGNORE");
+        let wire_da = DeathAttribution::from_fixed_killer(
+            &raw_wire,
+            &["DOMINION", " ", "STARFIGHTER"],
+            Faction::Dominion,
+            true,
+            true,
+        );
+        assert_eq!(wire_da.killer_str(), "RED_BARON");
+        assert_eq!(wire_da.cause_str(), "DOMINION STARFIGHTER");
+
+        da.clear();
+        assert!(!da.active);
+        assert_eq!(da.killer_len, 0);
+        assert_eq!(da.cause_len, 0);
+    }
+
+    #[test]
+    fn respawn_layout_with_killer_card_is_non_overlapping_and_hit_tests_cleanly() {
+        let rects_overlap = |a: respawn_layout::UiRect, b: respawn_layout::UiRect| {
+            a.x < b.x + b.w && a.x + a.w > b.x && a.y < b.y + b.h && a.y + a.h > b.y
+        };
+        let cp_norm = [
+            Vec2::new(0.50, 0.18),
+            Vec2::new(0.22, 0.42),
+            Vec2::new(0.50, 0.50),
+            Vec2::new(0.78, 0.58),
+            Vec2::new(0.50, 0.82),
+        ];
+
+        for &(w, h) in &[
+            (1280.0f32, 720.0f32),
+            (1920.0, 1080.0),
+            (2560.0, 1440.0),
+            (3024.0, 1964.0),
+        ] {
+            let l = respawn_layout::RespawnLayout::from_screen_for(w, h, true);
+            let vw = w / l.scale;
+            let vh = h / l.scale;
+            let kc = l.killer_card.expect("killer card rect must be present");
+
+            // Strictly inside viewport and below Top Conquest bar (bottom = 99)
+            assert!(
+                l.modal.y >= 110.0,
+                "modal must clear top Conquest bar at {w}x{h}"
+            );
+            assert!(l.modal.x >= 0.0 && l.modal.x + l.modal.w <= vw);
+            assert!(l.modal.y + l.modal.h <= vh);
+
+            // Strictly below REDEPLOYMENT header divider (modal.y + 42) and above columns
+            assert!(kc.y >= l.modal.y + 46.0);
+            assert!(kc.x >= l.modal.x + 12.0 && kc.x + kc.w <= l.modal.x + l.modal.w - 12.0);
+            assert!(kc.y + kc.h + 6.0 <= l.map_panel.y);
+            assert!(kc.y + kc.h + 6.0 <= l.zone_info.y);
+
+            // Pairwise non-overlap across every child region
+            let all_rects = [
+                kc,
+                l.map_panel,
+                l.zone_info,
+                l.class_cards[0],
+                l.class_cards[1],
+                l.class_cards[2],
+                l.class_cards[3],
+                l.class_cards[4],
+                l.class_cards[5],
+                l.weapon_strip,
+                l.deploy_btn,
+            ];
+            for i in 0..all_rects.len() {
+                let r = all_rects[i];
+                assert!(
+                    r.x >= l.modal.x && r.x + r.w <= l.modal.x + l.modal.w,
+                    "rect {i} overflowed modal X at {w}x{h}"
+                );
+                assert!(
+                    r.y >= l.modal.y && r.y + r.h <= l.modal.y + l.modal.h,
+                    "rect {i} overflowed modal Y at {w}x{h}"
+                );
+                for j in (i + 1)..all_rects.len() {
+                    assert!(
+                        !rects_overlap(all_rects[i], all_rects[j]),
+                        "respawn rects {i} and {j} overlap at {w}x{h}"
+                    );
+                }
+            }
+
+            // Hit-testing stays pixel-accurate when killer card shifts columns down
+            for (i, &n) in cp_norm.iter().enumerate() {
+                let mp = l.to_logical(l.cp_center_px(n));
+                assert_eq!(l.hit_test_spawn(mp, &cp_norm, true), Some(i));
+            }
+            for (i, rect) in l.class_cards.iter().enumerate() {
+                let mp = l.to_logical(rect.center() * l.scale);
+                assert_eq!(l.hit_test_class(mp), Some(i));
+            }
+            assert!(l.hit_test_deploy(l.to_logical(l.deploy_btn.center() * l.scale)));
         }
     }
 }
