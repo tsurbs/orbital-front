@@ -3591,56 +3591,67 @@ fn draw_pause_overlay(b: &mut HudBuilder<'_>, hud: &HudState) {
             -310.0,
             0.0,
             620.0,
-            274.0,
+            322.0,
             GLASS_DARK,
             CYAN_ACCENT,
             0,
             BOX_PANEL,
         ),
         op_rect(0, -180.0, 60.0, 360.0, 2.0, CYAN_ACCENT, 180, 1.0),
-        op_rect(0, -280.0, 228.0, 560.0, 1.0, GLASS_BORDER, 110, 0.0),
+        op_rect(0, -280.0, 276.0, 560.0, 1.0, GLASS_BORDER, 110, 0.0),
     ];
     b.run_ops(cx, py, 0, &OPS);
     b.txt(cx, py + 20.0, TEXT_WHITE, "PAUSED", S45 | ALIGN_CENTER);
 
+    const BTN_SPEC: [([&str; 2], [u32; 4]); 5] = [
+        (
+            ["[ESC / P] RESUME", "[MENU / A / B] RESUME"],
+            [0x143D_6BE6, 0x1D58_96F2, CYAN_ACCENT, TEXT_WHITE],
+        ),
+        (
+            ["[H] HAPTICS: ON", "[LB] HAPTICS: ON"],
+            [0x0C30_26E0, 0x144A_3AF0, GREEN_ACCENT, GREEN_ACCENT],
+        ),
+        (
+            ["[H] HAPTICS: OFF", "[LB] HAPTICS: OFF"],
+            [0x1018_26E0, 0x1A26_3CF0, GLASS_BORDER, TEXT_MUTED],
+        ),
+        (
+            ["[R] RESTART MATCH", "[X] RESTART MATCH"],
+            [0x2B21_0DE0, 0x4433_12F0, AMBER_ACCENT, AMBER_ACCENT],
+        ),
+        (
+            ["[M] MAIN MENU", "[Y] MAIN MENU"],
+            [0x0C1C_30E0, 0x1735_57F0, GLASS_BORDER, VANGUARD_LABEL],
+        ),
+    ];
     let hov = hud.hovered_menu_btn;
-    draw_menu_button(
-        b,
+    let gp = usize::from(hud.using_gamepad);
+    let rects = [
         layout.resume_btn,
-        gp_str(hud, "[MENU / A / B] RESUME", "[ESC / P] RESUME"),
-        0x143D_6BE6,
-        0x1D58_96F2,
-        CYAN_ACCENT,
-        TEXT_WHITE,
-        S13,
-        hov == Some(menu_layout::PauseButton::Resume as u8),
-    );
-    draw_menu_button(
-        b,
+        layout.haptics_btn,
         layout.restart_btn,
-        gp_str(hud, "[X] RESTART MATCH", "[R] RESTART MATCH"),
-        0x2B21_0DE0,
-        0x4433_12F0,
-        AMBER_ACCENT,
-        AMBER_ACCENT,
-        S13,
-        hov == Some(menu_layout::PauseButton::Restart as u8),
-    );
-    draw_menu_button(
-        b,
         layout.main_menu_btn,
-        gp_str(hud, "[Y] MAIN MENU", "[M] MAIN MENU"),
-        0x0C1C_30E0,
-        0x1735_57F0,
-        GLASS_BORDER,
-        VANGUARD_LABEL,
-        S13,
-        hov == Some(menu_layout::PauseButton::MainMenu as u8),
-    );
+    ];
+    let spec_idx = [0usize, if hud.haptics_enabled { 1 } else { 2 }, 3, 4];
+    for i in 0..4 {
+        let (lbls, c) = BTN_SPEC[spec_idx[i]];
+        draw_menu_button(
+            b,
+            rects[i],
+            lbls[gp],
+            c[0],
+            c[1],
+            c[2],
+            c[3],
+            S13,
+            hov == Some(i as u8),
+        );
+    }
 
     b.txt(
         cx,
-        py + 244.0,
+        py + 292.0,
         TEXT_MUTED,
         gp_str(
             hud,
@@ -4817,9 +4828,79 @@ mod tests {
                 }
             }
             assert!(
-                card_glyphs >= 90,
-                "expected PAUSED title + 3 buttons + controls glyphs, got {card_glyphs}"
+                card_glyphs >= 105,
+                "expected PAUSED title + 4 buttons + controls glyphs, got {card_glyphs}"
             );
+        }
+    }
+
+    #[test]
+    fn pause_overlay_haptics_toggle_is_pure_ascii_and_fits_cleanly() {
+        for label in [
+            "[H] HAPTICS: ON",
+            "[H] HAPTICS: OFF",
+            "[LB] HAPTICS: ON",
+            "[LB] HAPTICS: OFF",
+        ] {
+            assert!(
+                label.bytes().all(|b| (32..=95).contains(&b)),
+                "pause haptics label {label:?} must be pure uppercase ASCII 32..=95"
+            );
+        }
+
+        for &(w, h) in &[(1280.0f32, 720.0f32), (1920.0f32, 1080.0f32)] {
+            let s = clamp(h / 720.0, 0.75, 2.5);
+            let layout = menu_layout::PauseMenuLayout::from_screen(w, h);
+            let mut q_on = Vec::new();
+            let mut q_off = Vec::new();
+            build_hud_quads(
+                &HudState {
+                    game_phase: GamePhase::Paused,
+                    haptics_enabled: true,
+                    hovered_menu_btn: Some(menu_layout::PauseButton::Haptics as u8),
+                    ..HudState::default()
+                },
+                Vec3::ZERO,
+                w,
+                h,
+                1.0,
+                &mut q_on,
+            );
+            build_hud_quads(
+                &HudState {
+                    game_phase: GamePhase::Paused,
+                    haptics_enabled: false,
+                    ..HudState::default()
+                },
+                Vec3::ZERO,
+                w,
+                h,
+                1.0,
+                &mut q_off,
+            );
+            // OFF label has 1 more glyph ("OFF" vs "ON") and no hover outline box
+            let hb_x0 = layout.haptics_btn.x * s;
+            let hb_y0 = layout.haptics_btn.y * s;
+            let hb_x1 = (layout.haptics_btn.x + layout.haptics_btn.w) * s;
+            let hb_y1 = (layout.haptics_btn.y + layout.haptics_btn.h) * s;
+            let count_btn_glyphs = |qs: &[HudQuad]| {
+                qs.iter()
+                    .filter(|q| {
+                        q.params[0] == HUD_MODE_GLYPH
+                            && q.rect[0] >= hb_x0
+                            && q.rect[0] + q.rect[2] <= hb_x1
+                            && q.rect[1] >= hb_y0
+                            && q.rect[1] + q.rect[3] <= hb_y1
+                    })
+                    .count()
+            };
+            let g_on = count_btn_glyphs(&q_on);
+            let g_off = count_btn_glyphs(&q_off);
+            assert!(
+                g_on >= 12,
+                "expected HAPTICS: ON glyphs inside button, got {g_on}"
+            );
+            assert_eq!(g_off, g_on + 1, "HAPTICS: OFF should render 1 extra glyph");
         }
     }
 

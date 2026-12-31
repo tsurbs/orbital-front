@@ -2914,6 +2914,7 @@ mod tests {
         let (mut pk, mut pc, mut ps, mut psc) = (0, 0, 0, 0);
         let (mut hm, mut km, mut df) = (0.0, 0.0, 0.0);
         let (mut kf, mut ds, mut sp, mut snd) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+        let mut pending_haptic = None;
         let mut mstate = MatchState {
             vanguard_tickets: &mut vt,
             dominion_tickets: &mut dt_t,
@@ -2930,6 +2931,7 @@ mod tests {
             listener_pos: a_rock,
             listener_right: Vec3::X,
             sounds: &mut snd,
+            pending_haptic: &mut pending_haptic,
         };
         let mut grenade_banked = false;
         let mut bolt_blocked = false;

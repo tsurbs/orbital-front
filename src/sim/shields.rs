@@ -813,6 +813,7 @@ mod tests {
         let mut dmg_src = Vec::new();
         let mut popups: Vec<ScorePopup> = Vec::new();
         let mut sounds = Vec::new();
+        let mut pending_haptic = None;
         let mut state = MatchState {
             vanguard_tickets: &mut vt,
             dominion_tickets: &mut dt_t,
@@ -829,6 +830,7 @@ mod tests {
             listener_pos: center,
             listener_right: Vec3::X,
             sounds: &mut sounds,
+            pending_haptic: &mut pending_haptic,
         };
 
         // 1. Friendly Dominion bolt fired inside -> passes cleanly out!

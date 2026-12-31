@@ -81,6 +81,21 @@ pub struct WeaponSpec {
     pub sound_pitch: f32,
 }
 
+impl WeaponSpec {
+    /// True only for heavy / single-shot ordnance primaries (railgun, sniper DMR,
+    /// hand-cannon, scattergun/shotgun, mortar) — never automatic or rapid-burst primaries.
+    #[inline]
+    pub const fn is_heavy_shot(&self) -> bool {
+        matches!(
+            self.behavior,
+            FireBehavior::ChargeRail
+                | FireBehavior::ScatterPellet
+                | FireBehavior::ArcMortar
+                | FireBehavior::SemiAuto
+        )
+    }
+}
+
 pub const WEAPON_SPECS: [WeaponSpec; WEAPON_COUNT] = [
     // 0: Trooper Primary A — PULSE RIFLE
     WeaponSpec {

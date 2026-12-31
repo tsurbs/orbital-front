@@ -784,8 +784,9 @@ pub mod menu_layout {
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
     pub enum PauseButton {
         Resume = 0,
-        Restart = 1,
-        MainMenu = 2,
+        Haptics = 1,
+        Restart = 2,
+        MainMenu = 3,
     }
 
     #[derive(Debug, Clone, Copy)]
@@ -793,6 +794,7 @@ pub mod menu_layout {
         pub scale: f32,
         pub card: UiRect,
         pub resume_btn: UiRect,
+        pub haptics_btn: UiRect,
         pub restart_btn: UiRect,
         pub main_menu_btn: UiRect,
     }
@@ -802,7 +804,7 @@ pub mod menu_layout {
         pub fn from_logical(vw: f32, vh: f32, scale: f32) -> Self {
             let cx = vw * 0.5;
             let cw = 620.0;
-            let ch = 274.0;
+            let ch = 322.0;
             let py = vh * 0.5 - ch * 0.5;
             let bw = 360.0;
             let bx = cx - bw * 0.5;
@@ -810,8 +812,9 @@ pub mod menu_layout {
                 scale,
                 card: UiRect::new(cx - cw * 0.5, py, cw, ch),
                 resume_btn: UiRect::new(bx, py + 76.0, bw, 42.0),
-                restart_btn: UiRect::new(bx, py + 128.0, bw, 38.0),
-                main_menu_btn: UiRect::new(bx, py + 176.0, bw, 38.0),
+                haptics_btn: UiRect::new(bx, py + 128.0, bw, 38.0),
+                restart_btn: UiRect::new(bx, py + 176.0, bw, 38.0),
+                main_menu_btn: UiRect::new(bx, py + 224.0, bw, 38.0),
             }
         }
 
@@ -830,6 +833,7 @@ pub mod menu_layout {
         pub fn button_rect(&self, btn: PauseButton) -> UiRect {
             match btn {
                 PauseButton::Resume => self.resume_btn,
+                PauseButton::Haptics => self.haptics_btn,
                 PauseButton::Restart => self.restart_btn,
                 PauseButton::MainMenu => self.main_menu_btn,
             }
@@ -840,10 +844,12 @@ pub mod menu_layout {
             self.button_rect(btn).center() * self.scale
         }
 
-        #[inline]
+        #[inline(never)]
         pub fn hit_test(&self, mp_logical: Vec2) -> Option<PauseButton> {
             if self.resume_btn.contains(mp_logical) {
                 Some(PauseButton::Resume)
+            } else if self.haptics_btn.contains(mp_logical) {
+                Some(PauseButton::Haptics)
             } else if self.restart_btn.contains(mp_logical) {
                 Some(PauseButton::Restart)
             } else if self.main_menu_btn.contains(mp_logical) {
@@ -1212,6 +1218,8 @@ pub struct HudState {
     pub dome_shield_max_hp: f32,
     pub dome_shield_ttl: f32,
     pub dome_shield_max_ttl: f32,
+    // macOS Force Touch trackpad haptics toggle state (PRD 046)
+    pub haptics_enabled: bool,
 }
 
 impl Default for HudState {
@@ -1341,6 +1349,7 @@ impl Default for HudState {
             dome_shield_max_hp: 0.0,
             dome_shield_ttl: 0.0,
             dome_shield_max_ttl: 0.0,
+            haptics_enabled: true,
         }
     }
 }
@@ -1726,7 +1735,7 @@ impl AudioCue {
         }
     }
 
-    #[inline]
+    #[inline(never)]
     pub fn push_ui(out: &mut Vec<Self>, event: SoundEvent) {
         Self::push_ui_pitched(out, event, 1.0);
     }
@@ -1961,11 +1970,13 @@ mod tests {
             (3024.0, 1964.0),
         ] {
             let pl = PauseMenuLayout::from_screen(w, h);
-            assert!(pl.resume_btn.y + pl.resume_btn.h < pl.restart_btn.y);
+            assert!(pl.resume_btn.y + pl.resume_btn.h < pl.haptics_btn.y);
+            assert!(pl.haptics_btn.y + pl.haptics_btn.h < pl.restart_btn.y);
             assert!(pl.restart_btn.y + pl.restart_btn.h < pl.main_menu_btn.y);
             assert!(pl.main_menu_btn.y + pl.main_menu_btn.h < pl.card.y + pl.card.h);
             for btn in [
                 PauseButton::Resume,
+                PauseButton::Haptics,
                 PauseButton::Restart,
                 PauseButton::MainMenu,
             ] {

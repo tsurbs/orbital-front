@@ -20,6 +20,7 @@ pub struct Config {
     pub map_overrides: MapOverrides,
     pub width: u32,
     pub height: u32,
+    pub no_haptics: bool,
     pub show_help: bool,
 }
 
@@ -33,6 +34,7 @@ impl Default for Config {
             map_overrides: MapOverrides::default(),
             width: 1280,
             height: 720,
+            no_haptics: false,
             show_help: false,
         }
     }
@@ -62,6 +64,7 @@ impl Config {
            --symmetry <mode>       Override symmetry: rotational|mirror|asymmetric\n\
            --width <u32>           Viewport / capture width in pixels (default: 1280)\n\
            --height <u32>          Viewport / capture height in pixels (default: 720)\n\
+           --no-haptics            Disable macOS Force Touch trackpad haptic feedback\n\
            -h, --help              Print this help text and exit"
     }
 
@@ -121,6 +124,35 @@ fn opt_flag_value(
 }
 
 #[inline(never)]
+fn err_invalid(flag: &str, detail: &str) -> String {
+    let mut s = String::with_capacity(16 + flag.len() + detail.len());
+    s.push_str("invalid ");
+    s.push_str(flag);
+    s.push_str(" value: ");
+    s.push_str(detail);
+    s
+}
+
+#[inline(never)]
+fn parse_u32_opt(
+    pargs: &mut pico_args::Arguments,
+    flag: &'static str,
+    min: u32,
+    max: u32,
+) -> Result<Option<u32>, String> {
+    let Some(val) = opt_flag_value(pargs, flag)? else {
+        return Ok(None);
+    };
+    let parsed = parse_u64_decimal(&val)
+        .and_then(|v| u32::try_from(v).ok())
+        .ok_or_else(|| err_invalid(flag, &val))?;
+    if !(min..=max).contains(&parsed) {
+        return Err(err_invalid(flag, &val));
+    }
+    Ok(Some(parsed))
+}
+
+#[inline(never)]
 fn parse_args_slice(args: &[String]) -> Result<Config, String> {
     let mut cfg = Config::default();
     let mut pargs = pico_args::Arguments::from_vec(args.iter().map(OsString::from).collect());
@@ -131,27 +163,24 @@ fn parse_args_slice(args: &[String]) -> Result<Config, String> {
     if pargs.contains("--indoor-base") {
         cfg.map_overrides.building_density = Some(BuildingDensity::Indoor);
     }
+    if pargs.contains("--no-haptics") {
+        cfg.no_haptics = true;
+    }
     if let Some(val) = opt_flag_value(&mut pargs, "--capture-dir")? {
         cfg.capture_dir = Some(PathBuf::from(val));
     }
     if let Some(val) = opt_flag_value(&mut pargs, "--telemetry-log")? {
         cfg.telemetry_log = Some(PathBuf::from(val));
     }
-    if let Some(val) = opt_flag_value(&mut pargs, "--bench-frames")? {
-        let parsed = parse_u64_decimal(&val)
-            .and_then(|v| u32::try_from(v).ok())
-            .ok_or_else(|| err_msg("invalid --bench-frames value: ", &val))?;
-        if parsed == 0 {
-            return Err("--bench-frames must be >= 1".to_string());
-        }
+    if let Some(parsed) = parse_u32_opt(&mut pargs, "--bench-frames", 1, u32::MAX)? {
         cfg.bench_frames = Some(parsed);
     }
     if let Some(val) = opt_flag_value(&mut pargs, "--seed")? {
-        cfg.seed = parse_seed_str(&val).ok_or_else(|| err_msg("invalid --seed value: ", &val))?;
+        cfg.seed = parse_seed_str(&val).ok_or_else(|| err_invalid("--seed", &val))?;
     }
     if let Some(val) = opt_flag_value(&mut pargs, "--biome")? {
         cfg.map_overrides.biome =
-            Some(BiomeId::from_cli(&val).ok_or_else(|| err_msg("invalid --biome value: ", &val))?);
+            Some(BiomeId::from_cli(&val).ok_or_else(|| err_invalid("--biome", &val))?);
     }
     if let Some(val) = opt_flag_value(&mut pargs, "--archetype")? {
         if val.eq_ignore_ascii_case("indoor")
@@ -162,80 +191,55 @@ fn parse_args_slice(args: &[String]) -> Result<Config, String> {
             cfg.map_overrides.building_density = Some(BuildingDensity::Indoor);
         } else {
             cfg.map_overrides.archetype = Some(
-                MapArchetype::from_cli_str(&val)
-                    .ok_or_else(|| err_msg("invalid --archetype value: ", &val))?,
+                MapArchetype::from_cli_str(&val).ok_or_else(|| err_invalid("--archetype", &val))?,
             );
         }
     }
     if let Some(val) = opt_flag_value(&mut pargs, "--indoor-layout")? {
-        if val.eq_ignore_ascii_case("auto") {
-            cfg.map_overrides.indoor_layout = None;
+        cfg.map_overrides.indoor_layout = if val.eq_ignore_ascii_case("auto") {
+            None
         } else {
-            cfg.map_overrides.indoor_layout = Some(
+            Some(
                 IndoorLayoutKind::from_cli_str(&val)
-                    .ok_or_else(|| err_msg("invalid --indoor-layout value: ", &val))?,
-            );
-        }
+                    .ok_or_else(|| err_invalid("--indoor-layout", &val))?,
+            )
+        };
     }
-    if let Some(val) = opt_flag_value(&mut pargs, "--cps")? {
-        let n = parse_u64_decimal(&val)
-            .and_then(|v| usize::try_from(v).ok())
-            .ok_or_else(|| err_msg("invalid --cps value: ", &val))?;
-        if !(MIN_CPS..=MAX_CPS).contains(&n) {
-            return Err(err_msg("--cps out of range (3..=9): ", &val));
-        }
-        cfg.map_overrides.cp_count = Some(n);
+    if let Some(n) = parse_u32_opt(&mut pargs, "--cps", MIN_CPS as u32, MAX_CPS as u32)? {
+        cfg.map_overrides.cp_count = Some(n as usize);
     }
     if let Some(val) = opt_flag_value(&mut pargs, "--weather")? {
-        cfg.map_overrides.weather = Some(
-            WeatherKind::from_cli(&val)
-                .ok_or_else(|| err_msg("invalid --weather value: ", &val))?,
-        );
+        cfg.map_overrides.weather =
+            Some(WeatherKind::from_cli(&val).ok_or_else(|| err_invalid("--weather", &val))?);
     }
     for flag in ["--density", "--building-density"] {
         if let Some(val) = opt_flag_value(&mut pargs, flag)? {
             cfg.map_overrides.building_density = Some(
                 BuildingDensity::from_cli_str(&val)
-                    .ok_or_else(|| err_msg("invalid --density value: ", &val))?,
+                    .ok_or_else(|| err_invalid("--density", &val))?,
             );
         }
     }
     for flag in ["--map-size", "--size"] {
         if let Some(val) = opt_flag_value(&mut pargs, flag)? {
-            cfg.map_overrides.map_size = Some(
-                MapSize::from_cli_str(&val)
-                    .ok_or_else(|| err_msg("invalid --map-size value: ", &val))?,
-            );
+            cfg.map_overrides.map_size =
+                Some(MapSize::from_cli_str(&val).ok_or_else(|| err_invalid("--map-size", &val))?);
         }
     }
     if let Some(val) = opt_flag_value(&mut pargs, "--symmetry")? {
-        cfg.map_overrides.symmetry = Some(
-            SymmetryMode::from_cli(&val)
-                .ok_or_else(|| err_msg("invalid --symmetry value: ", &val))?,
-        );
+        cfg.map_overrides.symmetry =
+            Some(SymmetryMode::from_cli(&val).ok_or_else(|| err_invalid("--symmetry", &val))?);
     }
     if let Some(val) = opt_flag_value(&mut pargs, "--faction")? {
         cfg.map_overrides.player_faction = Some(
             crate::world::factions::parse_faction_cli(&val)
-                .ok_or_else(|| err_msg("invalid --faction value: ", &val))?,
+                .ok_or_else(|| err_invalid("--faction", &val))?,
         );
     }
-    if let Some(val) = opt_flag_value(&mut pargs, "--width")? {
-        let w = parse_u64_decimal(&val)
-            .and_then(|v| u32::try_from(v).ok())
-            .ok_or_else(|| err_msg("invalid --width value: ", &val))?;
-        if !(64..=7680).contains(&w) {
-            return Err(err_msg("--width out of range (64..=7680): ", &val));
-        }
+    if let Some(w) = parse_u32_opt(&mut pargs, "--width", 64, 7680)? {
         cfg.width = w;
     }
-    if let Some(val) = opt_flag_value(&mut pargs, "--height")? {
-        let h = parse_u64_decimal(&val)
-            .and_then(|v| u32::try_from(v).ok())
-            .ok_or_else(|| err_msg("invalid --height value: ", &val))?;
-        if !(64..=4320).contains(&h) {
-            return Err(err_msg("--height out of range (64..=4320): ", &val));
-        }
+    if let Some(h) = parse_u32_opt(&mut pargs, "--height", 64, 4320)? {
         cfg.height = h;
     }
 
@@ -439,6 +443,18 @@ fn push_fixed(out: &mut String, val: f32, decimals: u8) {
     }
 }
 
+#[inline(never)]
+fn push_kv_u64(out: &mut String, key: &str, val: u64) {
+    out.push_str(key);
+    push_u64(out, val);
+}
+
+#[inline(never)]
+fn push_kv_fixed(out: &mut String, key: &str, val: f32, decimals: u8) {
+    out.push_str(key);
+    push_fixed(out, val, decimals);
+}
+
 /// Structured JSONL telemetry logger and live HUD telemetry provider.
 pub struct Telemetry {
     writer: Option<File>,
@@ -506,24 +522,15 @@ impl Telemetry {
                 0.0
             };
             let b = &mut self.out_buf;
-            b.push_str("{\"kind\":\"frame\",\"seq\":");
-            push_u64(b, self.frame_seq);
-            b.push_str(",\"t\":");
-            push_fixed(b, sim_time, 3);
-            b.push_str(",\"frame_ms\":");
-            push_fixed(b, metrics.frame_ms, 3);
-            b.push_str(",\"sim_ms\":");
-            push_fixed(b, metrics.sim_ms, 3);
-            b.push_str(",\"render_ms\":");
-            push_fixed(b, metrics.render_ms, 3);
-            b.push_str(",\"fps\":");
-            push_fixed(b, fps, 1);
-            b.push_str(",\"draw_calls\":");
-            push_u64(b, metrics.draw_calls as u64);
-            b.push_str(",\"instances\":");
-            push_u64(b, metrics.instances as u64);
-            b.push_str(",\"altitude_m\":");
-            push_fixed(b, metrics.altitude_m, 1);
+            push_kv_u64(b, "{\"kind\":\"frame\",\"seq\":", self.frame_seq);
+            push_kv_fixed(b, ",\"t\":", sim_time, 3);
+            push_kv_fixed(b, ",\"frame_ms\":", metrics.frame_ms, 3);
+            push_kv_fixed(b, ",\"sim_ms\":", metrics.sim_ms, 3);
+            push_kv_fixed(b, ",\"render_ms\":", metrics.render_ms, 3);
+            push_kv_fixed(b, ",\"fps\":", fps, 1);
+            push_kv_u64(b, ",\"draw_calls\":", metrics.draw_calls as u64);
+            push_kv_u64(b, ",\"instances\":", metrics.instances as u64);
+            push_kv_fixed(b, ",\"altitude_m\":", metrics.altitude_m, 1);
             b.push_str(",\"regime\":\"");
             b.push_str(metrics.regime.telemetry_key());
             b.push_str("\"}\n");
@@ -571,20 +578,31 @@ impl Telemetry {
     pub fn summary_json(&self) -> String {
         let (p50, p95, p99) = self.histogram.percentiles();
         let mut s = String::with_capacity(160);
-        s.push_str("{\"kind\":\"summary\",\"frames\":");
-        push_u64(&mut s, self.histogram.total_frames());
-        s.push_str(",\"p50_ms\":");
-        push_fixed(&mut s, p50, 3);
-        s.push_str(",\"p95_ms\":");
-        push_fixed(&mut s, p95, 3);
-        s.push_str(",\"p99_ms\":");
-        push_fixed(&mut s, p99, 3);
-        s.push_str(",\"avg_fps\":");
-        push_fixed(&mut s, self.histogram.lifetime_avg_fps(), 1);
-        s.push_str(",\"max_instances\":");
-        push_u64(&mut s, self.histogram.max_instances() as u64);
-        s.push_str(",\"avg_draw_calls\":");
-        push_fixed(&mut s, self.histogram.avg_draw_calls(), 1);
+        push_kv_u64(
+            &mut s,
+            "{\"kind\":\"summary\",\"frames\":",
+            self.histogram.total_frames(),
+        );
+        push_kv_fixed(&mut s, ",\"p50_ms\":", p50, 3);
+        push_kv_fixed(&mut s, ",\"p95_ms\":", p95, 3);
+        push_kv_fixed(&mut s, ",\"p99_ms\":", p99, 3);
+        push_kv_fixed(
+            &mut s,
+            ",\"avg_fps\":",
+            self.histogram.lifetime_avg_fps(),
+            1,
+        );
+        push_kv_u64(
+            &mut s,
+            ",\"max_instances\":",
+            self.histogram.max_instances() as u64,
+        );
+        push_kv_fixed(
+            &mut s,
+            ",\"avg_draw_calls\":",
+            self.histogram.avg_draw_calls(),
+            1,
+        );
         s.push('}');
         s
     }
@@ -807,5 +825,11 @@ mod tests {
         assert!(Config::from_args(["--indoor-layout", "spiral"]).is_err());
         assert!(Config::usage().contains("--cps"));
         assert!(Config::usage().contains("--indoor-layout"));
+        assert!(Config::usage().contains("--no-haptics"));
+
+        let default_cfg = Config::from_args(Vec::<String>::new()).expect("default args");
+        assert!(!default_cfg.no_haptics);
+        let no_hap = Config::from_args(["--no-haptics"]).expect("no-haptics flag");
+        assert!(no_hap.no_haptics);
     }
 }

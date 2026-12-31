@@ -12,11 +12,12 @@ pub const GLOBAL_COOLDOWN_SEC: f32 = 0.125;
 const COOLDOWN_EPS: f32 = 1e-5;
 
 /// Platform-agnostic mapping of Apple's three `NSHapticFeedbackPattern` detents.
+#[repr(u8)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum HapticPattern {
-    Generic,
-    Alignment,
-    LevelChange,
+    Generic = 0,
+    Alignment = 1,
+    LevelChange = 2,
 }
 
 /// Same-frame cue preemption priority (`High` always wins over `Medium` and `Low`).
@@ -44,6 +45,24 @@ pub enum HapticCue {
     UiSelect = 10,
 }
 
+const fn pack_meta(p: HapticPriority, pat: HapticPattern, cd_cs: u8) -> u16 {
+    ((p as u16) << 10) | ((pat as u16) << 8) | (cd_cs as u16)
+}
+
+const CUE_META: [u16; HapticCue::COUNT] = [
+    pack_meta(HapticPriority::High, HapticPattern::LevelChange, 14), // KillConfirm
+    pack_meta(HapticPriority::High, HapticPattern::LevelChange, 50), // ShieldBreak
+    pack_meta(HapticPriority::High, HapticPattern::LevelChange, 50), // CpCapture
+    pack_meta(HapticPriority::High, HapticPattern::LevelChange, 25), // VehicleBoard
+    pack_meta(HapticPriority::Medium, HapticPattern::Generic, 26),   // HeavyDamage
+    pack_meta(HapticPriority::Medium, HapticPattern::Alignment, 22), // HeavyShot
+    pack_meta(HapticPriority::Medium, HapticPattern::Alignment, 20), // TargetLock
+    pack_meta(HapticPriority::Medium, HapticPattern::Alignment, 45), // WeaponOverheat
+    pack_meta(HapticPriority::Medium, HapticPattern::Generic, 30),   // HardLanding
+    pack_meta(HapticPriority::Low, HapticPattern::Alignment, 18),    // HitConfirm
+    pack_meta(HapticPriority::Low, HapticPattern::Alignment, 10),    // UiSelect
+];
+
 impl HapticCue {
     pub const COUNT: usize = 11;
 
@@ -54,54 +73,30 @@ impl HapticCue {
 
     #[inline]
     pub const fn priority(self) -> HapticPriority {
-        match self {
-            Self::KillConfirm | Self::ShieldBreak | Self::CpCapture | Self::VehicleBoard => {
-                HapticPriority::High
-            }
-            Self::HeavyDamage
-            | Self::HeavyShot
-            | Self::TargetLock
-            | Self::WeaponOverheat
-            | Self::HardLanding => HapticPriority::Medium,
-            Self::HitConfirm | Self::UiSelect => HapticPriority::Low,
+        match (CUE_META[self as usize] >> 10) & 3 {
+            2 => HapticPriority::High,
+            1 => HapticPriority::Medium,
+            _ => HapticPriority::Low,
         }
     }
 
     #[inline]
     pub const fn pattern(self) -> HapticPattern {
-        match self {
-            Self::KillConfirm | Self::ShieldBreak | Self::CpCapture | Self::VehicleBoard => {
-                HapticPattern::LevelChange
-            }
-            Self::HeavyDamage | Self::HardLanding => HapticPattern::Generic,
-            Self::HeavyShot
-            | Self::TargetLock
-            | Self::WeaponOverheat
-            | Self::HitConfirm
-            | Self::UiSelect => HapticPattern::Alignment,
+        match (CUE_META[self as usize] >> 8) & 3 {
+            2 => HapticPattern::LevelChange,
+            1 => HapticPattern::Alignment,
+            _ => HapticPattern::Generic,
         }
     }
 
     #[inline]
     pub const fn cooldown_sec(self) -> f32 {
-        match self {
-            Self::KillConfirm => 0.14,
-            Self::ShieldBreak => 0.50,
-            Self::CpCapture => 0.50,
-            Self::VehicleBoard => 0.25,
-            Self::HeavyDamage => 0.26,
-            Self::HeavyShot => 0.22,
-            Self::TargetLock => 0.20,
-            Self::WeaponOverheat => 0.45,
-            Self::HardLanding => 0.30,
-            Self::HitConfirm => 0.18,
-            Self::UiSelect => 0.10,
-        }
+        ((CUE_META[self as usize] & 0xFF) as f32) * 0.01
     }
 
     /// Merges `cue` into a single-slot per-tick/per-frame pending cue, keeping the
     /// highest-priority event (zero heap allocations).
-    #[inline]
+    #[inline(never)]
     pub fn merge_pending(slot: &mut Option<Self>, cue: Self) {
         if slot.is_none_or(|cur| cue.priority() > cur.priority()) {
             *slot = Some(cue);
@@ -156,7 +151,6 @@ impl HapticsThrottle {
 
     /// Advances wall-clock cooldowns by `dt` seconds and resolves at most one
     /// pattern to actuate for this frame.
-    #[inline(never)]
     pub fn resolve(&mut self, dt: f32) -> Option<HapticPattern> {
         let step = if dt.is_finite() && dt > 0.0 { dt } else { 0.0 };
         self.global_cooldown = (self.global_cooldown - step).max(0.0);
@@ -234,11 +228,7 @@ fn actuate_platform(pattern: HapticPattern) {
         NSHapticFeedbackPerformer,
     };
 
-    let ns_pattern = match pattern {
-        HapticPattern::Generic => NSHapticFeedbackPattern::Generic,
-        HapticPattern::Alignment => NSHapticFeedbackPattern::Alignment,
-        HapticPattern::LevelChange => NSHapticFeedbackPattern::LevelChange,
-    };
+    let ns_pattern = NSHapticFeedbackPattern(pattern as isize);
 
     autoreleasepool(|_| {
         let performer = NSHapticFeedbackManager::defaultPerformer();

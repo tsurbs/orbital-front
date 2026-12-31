@@ -1,4 +1,5 @@
 use crate::math::{PI, Quat, QuatExt, TAU, Vec3, Vec3Swizzles, clamp};
+use crate::platform::HapticCue;
 use crate::platform::gamepad::GamepadButton;
 use crate::types::{AudioCue, Faction, InputState, Key, SoundEvent};
 use crate::world::{
@@ -184,6 +185,7 @@ pub fn step_player_hover_tank(
     sounds: &mut Vec<AudioCue>,
     fire_bloom: &mut f32,
     recoil_pitch: &mut f32,
+    pending_haptic: &mut Option<HapticCue>,
 ) {
     if handle_destroyed_player_tank(world) {
         ground_lock.clear();
@@ -197,7 +199,9 @@ pub fn step_player_hover_tank(
 
     if input.interact_pressed() {
         ground_lock.clear();
-        disembark_hover_tank(world, tank_id, sounds);
+        if disembark_hover_tank(world, tank_id, sounds) {
+            HapticCue::merge_pending(pending_haptic, HapticCue::VehicleBoard);
+        }
         return;
     }
 
@@ -356,6 +360,7 @@ pub fn step_player_hover_tank(
             t.weapon_heat = (t.weapon_heat + spec.coax_heat).min(1.0);
             if t.weapon_heat >= 0.99 {
                 t.overheated = true;
+                HapticCue::merge_pending(pending_haptic, HapticCue::WeaponOverheat);
             }
         }
 
@@ -399,7 +404,7 @@ pub fn step_player_hover_tank(
     let pivot = final_pos + Vec3::new(0.0, 2.52, 0.0);
 
     // Explicit manual [X] target lock & calibrated progression for Hover Tank (PRD 032)
-    step_manual_target_lock(
+    if step_manual_target_lock(
         dt,
         world,
         pivot,
@@ -409,7 +414,9 @@ pub fn step_player_hover_tank(
         input.target_lock_pressed(),
         ground_lock,
         sounds,
-    );
+    ) {
+        HapticCue::merge_pending(pending_haptic, HapticCue::TargetLock);
+    }
 
     let converge_pt = pivot + cannon_dir * 140.0;
 
@@ -435,6 +442,7 @@ pub fn step_player_hover_tank(
         *fire_bloom = (*fire_bloom + 0.42).min(1.0);
         *recoil_pitch = (*recoil_pitch + 0.032).min(0.085);
         AudioCue::push_ui(sounds, SoundEvent::HeavyFire);
+        HapticCue::merge_pending(pending_haptic, HapticCue::HeavyShot);
     }
 
     if fire_guided_missile {
@@ -456,6 +464,7 @@ pub fn step_player_hover_tank(
         );
         *fire_bloom = (*fire_bloom + 0.28).min(1.0);
         AudioCue::push_ui(sounds, SoundEvent::MissileLaunch);
+        HapticCue::merge_pending(pending_haptic, HapticCue::HeavyShot);
     }
 
     if fire_coax {

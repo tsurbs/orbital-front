@@ -12,6 +12,7 @@ use crate::math::{
     FRAC_PI_2, Mat4, Mat4Ext, PI, Quat, QuatExt, Rng, TAU, Vec2, Vec3, Vec3Swizzles, clamp,
     deg_to_rad, lerp, smoothstep, world_to_screen,
 };
+use crate::platform::HapticCue;
 use crate::platform::gamepad::{GamepadButton, ads_sensitivity_scale};
 use crate::terrain_math::{MAX_CORRIDORS, MAX_CPS, MapOverrides, MapSpec};
 use crate::types::{
@@ -159,6 +160,8 @@ pub struct Simulation {
     gamepad_sprint_latched: bool,
     pub look_sensitivity: f32,
     pub invert_flight_pitch: bool,
+    pub haptics_enabled: bool,
+    pending_haptic: Option<HapticCue>,
     pub cam_zoom_offset: f32,
     pub ground_lock: TargetLockState,
     sens_step: i8,
@@ -231,6 +234,8 @@ impl Simulation {
             gamepad_sprint_latched: false,
             look_sensitivity: 1.0,
             invert_flight_pitch: false,
+            haptics_enabled: true,
+            pending_haptic: None,
             cam_zoom_offset: 0.0,
             ground_lock: TargetLockState::default(),
             sens_step: 3,
@@ -251,6 +256,34 @@ impl Simulation {
             match_end_sound_played: false,
             suppress_lmb_until_release: false,
             turret_rng: Rng::from_seed(seed ^ 0x5455_5252_4554_5331),
+        }
+    }
+
+    /// Queues a player-only haptic cue for this tick using priority preemption (zero heap alloc).
+    #[inline(never)]
+    pub fn push_haptic(&mut self, cue: HapticCue) {
+        if self.haptics_enabled {
+            HapticCue::merge_pending(&mut self.pending_haptic, cue);
+        }
+    }
+
+    /// Drains the highest-priority pending haptic cue queued by the simulation.
+    #[inline(never)]
+    pub fn take_haptic(&mut self) -> Option<HapticCue> {
+        if self.haptics_enabled {
+            self.pending_haptic.take()
+        } else {
+            self.pending_haptic = None;
+            None
+        }
+    }
+
+    /// Enables or disables haptics, immediately clearing any queued cue when turned OFF.
+    #[inline(never)]
+    pub fn set_haptics_enabled(&mut self, enabled: bool) {
+        self.haptics_enabled = enabled;
+        if !enabled {
+            self.pending_haptic = None;
         }
     }
 
@@ -285,6 +318,7 @@ impl Simulation {
         let sens_step = self.sens_step;
         let look_sens = self.look_sensitivity;
         let invert_pitch = self.invert_flight_pitch;
+        let haptics_enabled = self.haptics_enabled;
         let gp_conn = self.gamepad_connected;
         let using_gp = self.using_gamepad;
         *self = Self::new_with_overrides(seed, overrides);
@@ -293,6 +327,7 @@ impl Simulation {
         self.sens_step = sens_step;
         self.look_sensitivity = look_sens;
         self.invert_flight_pitch = invert_pitch;
+        self.haptics_enabled = haptics_enabled;
         self.gamepad_connected = gp_conn;
         self.using_gamepad = using_gp;
         self.game_phase = phase;
@@ -434,6 +469,7 @@ impl Simulation {
             self.control_alert_timer = 2.0;
             return;
         }
+        let prev_class = self.selected_class;
         self.selected_class = new_class;
         if apply_live && self.world.player().alive && !self.world.player().in_vehicle() {
             let var = self.selected_weapon_variant[new_class.slot_index()];
@@ -441,11 +477,15 @@ impl Simulation {
             p.apply_class(new_class);
             p.weapon_variant = var;
         }
+        if new_class != prev_class {
+            self.push_haptic(HapticCue::UiSelect);
+        }
     }
 
     #[inline(never)]
     fn cycle_unlocked_class(&mut self, step_dir: i32, apply_live: bool) {
         let faction = self.world.player().faction;
+        let prev_class = self.selected_class;
         let idx = self.selected_class.slot_index() as i32;
         let n = 6i32;
         for k in 1..=n {
@@ -458,6 +498,9 @@ impl Simulation {
                     let p = self.world.player_mut();
                     p.apply_class(cand);
                     p.weapon_variant = var;
+                }
+                if cand != prev_class {
+                    self.push_haptic(HapticCue::UiSelect);
                 }
                 break;
             }
@@ -551,7 +594,17 @@ impl Simulation {
                 );
                 let hovered = layout.hit_test(layout.to_logical(input.mouse_pos));
                 self.hovered_menu_btn = hovered.map(|b| b as u8);
-                if input.just_pressed(Key::M)
+                if input.just_pressed(Key::H)
+                    || gp.pressed(GamepadButton::Lb)
+                    || (input.mouse_left_pressed
+                        && hovered == Some(menu_layout::PauseButton::Haptics))
+                {
+                    let next = !self.haptics_enabled;
+                    self.set_haptics_enabled(next);
+                    if next {
+                        self.push_haptic(HapticCue::UiSelect);
+                    }
+                } else if input.just_pressed(Key::M)
                     || gp.pressed(GamepadButton::Y)
                     || (input.mouse_left_pressed
                         && hovered == Some(menu_layout::PauseButton::MainMenu))
@@ -685,79 +738,68 @@ impl Simulation {
         // Phase state machine
         match self.game_phase {
             GamePhase::Title => {
+                let mut reroll: Option<(u64, MapOverrides, GamePhase, bool)> = None;
+                let mut ovr = self.map_overrides;
+                let seed = self.world.seed;
                 if input.just_pressed(Key::N) || gp.pressed(GamepadButton::X) {
-                    let next_seed = self
-                        .world
-                        .seed
+                    let next_seed = seed
                         .wrapping_mul(6_364_136_223_846_793_005)
                         .wrapping_add(1_442_695_040_888_963_407)
                         % 99_999
                         + 1;
-                    let ovr = MapOverrides {
-                        symmetry: self.map_overrides.symmetry,
-                        building_density: self.map_overrides.building_density,
-                        map_size: self.map_overrides.map_size,
-                        player_faction: self.map_overrides.player_faction,
+                    let base_ovr = MapOverrides {
+                        symmetry: ovr.symmetry,
+                        building_density: ovr.building_density,
+                        map_size: ovr.map_size,
+                        player_faction: ovr.player_faction,
                         ..MapOverrides::default()
                     };
-                    self.rebuild_map(next_seed, ovr, GamePhase::Title);
-                    return (sounds, self.build_engine_audio_state());
+                    reroll = Some((next_seed, base_ovr, GamePhase::Title, false));
                 } else if input.just_pressed(Key::F) || gp.pressed(GamepadButton::Lb) {
-                    let mut ovr = self.map_overrides;
                     ovr.player_faction =
                         Some(crate::world::toggle_playable(self.world.map.player_faction));
-                    self.rebuild_map(self.world.seed, ovr, GamePhase::Title);
-                    return (sounds, self.build_engine_audio_state());
+                    reroll = Some((seed, ovr, GamePhase::Title, false));
                 } else if input.just_pressed(Key::B) || gp.pressed(GamepadButton::Y) {
-                    let mut ovr = self.map_overrides;
                     ovr.biome = Some(self.world.map.biome.next());
-                    self.rebuild_map(self.world.seed, ovr, GamePhase::Title);
-                    return (sounds, self.build_engine_audio_state());
+                    reroll = Some((seed, ovr, GamePhase::Title, false));
                 } else if input.just_pressed(Key::M) || gp.pressed(GamepadButton::DpadUp) {
-                    let mut ovr = self.map_overrides;
                     ovr.archetype = Some(self.world.map.archetype.next());
                     if self.world.map.is_indoor() {
                         ovr.building_density = Some(crate::terrain_math::BuildingDensity::Mixed);
                     }
-                    self.rebuild_map(self.world.seed, ovr, GamePhase::Title);
-                    return (sounds, self.build_engine_audio_state());
+                    reroll = Some((seed, ovr, GamePhase::Title, false));
                 } else if input.just_pressed(Key::W) || gp.pressed(GamepadButton::Rb) {
-                    let mut ovr = self.map_overrides;
                     ovr.weather = Some(self.world.map.weather.next());
-                    self.rebuild_map(self.world.seed, ovr, GamePhase::Title);
-                    return (sounds, self.build_engine_audio_state());
+                    reroll = Some((seed, ovr, GamePhase::Title, false));
                 } else if input.just_pressed(Key::D) || gp.pressed(GamepadButton::DpadRight) {
-                    let mut ovr = self.map_overrides;
                     ovr.building_density = Some(self.world.map.building_density.next());
-                    self.rebuild_map(self.world.seed, ovr, GamePhase::Title);
-                    return (sounds, self.build_engine_audio_state());
+                    reroll = Some((seed, ovr, GamePhase::Title, false));
                 } else if input.just_pressed(Key::S) || gp.pressed(GamepadButton::DpadLeft) {
-                    let mut ovr = self.map_overrides;
                     ovr.map_size = Some(self.world.map.map_size.next());
-                    self.rebuild_map(self.world.seed, ovr, GamePhase::Title);
-                    return (sounds, self.build_engine_audio_state());
+                    reroll = Some((seed, ovr, GamePhase::Title, false));
                 } else if input.just_pressed(Key::L) || gp.pressed(GamepadButton::DpadDown) {
-                    let mut ovr = self.map_overrides;
                     if self.world.map.is_indoor() {
                         ovr.indoor_layout = Some(self.world.map.indoor_layout.next());
                     }
                     ovr.building_density = Some(crate::terrain_math::BuildingDensity::Indoor);
-                    self.rebuild_map(self.world.seed, ovr, GamePhase::Title);
-                    return (sounds, self.build_engine_audio_state());
+                    reroll = Some((seed, ovr, GamePhase::Title, false));
                 } else if input.just_pressed(Key::Enter)
                     || input.primary_fire_pressed()
                     || input.just_pressed(Key::Space)
                     || gp.pressed(GamepadButton::A)
                 {
-                    let clicked = input.mouse_left_pressed;
-                    let seed = self.world.seed;
-                    let ovr = self.map_overrides;
-                    self.rebuild_map(seed, ovr, GamePhase::Playing);
-                    if clicked {
-                        self.suppress_lmb_until_release = input.mouse_left_down;
+                    reroll = Some((seed, ovr, GamePhase::Playing, true));
+                }
+                if let Some((next_seed, next_ovr, next_phase, starting)) = reroll {
+                    self.rebuild_map(next_seed, next_ovr, next_phase);
+                    if starting {
+                        if input.mouse_left_pressed {
+                            self.suppress_lmb_until_release = input.mouse_left_down;
+                        }
+                        self.apply_resume_fire_guard(0.15);
+                        return (Vec::new(), self.build_engine_audio_state());
                     }
-                    self.apply_resume_fire_guard(0.15);
-                    return (Vec::new(), self.build_engine_audio_state());
+                    return (sounds, self.build_engine_audio_state());
                 }
             }
             GamePhase::Paused => {}
@@ -856,6 +898,7 @@ impl Simulation {
                 if input.just_pressed(Key::R) || gp.pressed(GamepadButton::Y) {
                     self.toggle_class_weapon(self.selected_class);
                     AudioCue::push_ui(&mut sounds, SoundEvent::CaptureTick);
+                    self.push_haptic(HapticCue::UiSelect);
                 }
 
                 let mut trigger_deploy = timer <= 0.0
@@ -872,6 +915,7 @@ impl Simulation {
                     } else if let Some(var) = layout.hit_test_weapon(mp) {
                         self.set_class_weapon(self.selected_class, var);
                         AudioCue::push_ui(&mut sounds, SoundEvent::CaptureTick);
+                        self.push_haptic(HapticCue::UiSelect);
                     } else if let Some(cls_idx) = layout.hit_test_class(mp) {
                         if cls_idx < 6 {
                             let cls = shields::class_for_slot(self.world.player().faction, cls_idx);
@@ -910,6 +954,7 @@ impl Simulation {
                         has_precise_scroll: input.has_precise_scroll,
                         engineer_pilot: self.selected_class == InfantryClass::Engineer,
                     };
+                    let mut ship_haptic = None;
                     self.interact_prompt = step_player_starfighter(
                         dt,
                         &mut self.world,
@@ -919,7 +964,11 @@ impl Simulation {
                         &mut sounds,
                         &mut self.reentry_sound_cooldown,
                         &mut self.fire_bloom,
+                        &mut ship_haptic,
                     );
+                    if let Some(cue) = ship_haptic {
+                        self.push_haptic(cue);
+                    }
                 } else if let Some(tank_id) = self.world.player().in_tank_id {
                     self.ads_factor = lerp(self.ads_factor, 0.0, clamp(dt * 12.0, 0.0, 1.0));
                     self.stamina = (self.stamina + 0.34 * dt).min(1.0);
@@ -932,6 +981,7 @@ impl Simulation {
                         has_precise_scroll: input.has_precise_scroll,
                         engineer_pilot: self.selected_class == InfantryClass::Engineer,
                     };
+                    let mut tank_haptic = None;
                     step_player_hover_tank(
                         dt,
                         &mut self.world,
@@ -942,7 +992,11 @@ impl Simulation {
                         &mut sounds,
                         &mut self.fire_bloom,
                         &mut self.cam_rig.recoil_pitch,
+                        &mut tank_haptic,
                     );
+                    if let Some(cue) = tank_haptic {
+                        self.push_haptic(cue);
+                    }
                 } else if self.world.player().alive {
                     self.step_player_infantry(dt, input, kb_axis, &mut sounds);
                 }
@@ -1053,6 +1107,7 @@ impl Simulation {
         // Step projectiles, collisions, explosions, subsystem destruction, cruiser dynamics,
         // and Conquest capture/bleed.
         let apply_match_shock = matches!(self.game_phase, GamePhase::Playing | GamePhase::Respawn);
+        let mut match_haptic: Option<HapticCue> = None;
         let cruiser_alert = {
             let (listener_pos, listener_right) = self.listener_frame();
             let mut match_state = MatchState {
@@ -1071,6 +1126,7 @@ impl Simulation {
                 listener_pos,
                 listener_right,
                 sounds: &mut sounds,
+                pending_haptic: &mut match_haptic,
             };
             step_projectiles_and_explosions(dt, &mut self.world, &mut match_state);
             let c_alert = step_capital_ship_dynamics(
@@ -1091,6 +1147,11 @@ impl Simulation {
             }
             c_alert
         };
+        if self.game_phase == GamePhase::Playing
+            && let Some(cue) = match_haptic
+        {
+            self.push_haptic(cue);
+        }
         self.sync_class_mastery(prev_score, &mut sounds);
         self.check_bonus_unlocks(&mut sounds);
         if let Some(ca) = cruiser_alert {
@@ -1203,6 +1264,7 @@ impl Simulation {
                 }
                 self.gamepad_sprint_latched = false;
                 self.interact_prompt = None;
+                self.push_haptic(HapticCue::VehicleBoard);
                 return;
             } else if !pick_tank
                 && let Some(cand) = ship_cand
@@ -1216,6 +1278,7 @@ impl Simulation {
                 }
                 self.gamepad_sprint_latched = false;
                 self.interact_prompt = None;
+                self.push_haptic(HapticCue::VehicleBoard);
                 return;
             } else if let Some(d_idx) = self
                 .world
@@ -1289,6 +1352,7 @@ impl Simulation {
         let mut fire_charge = 0.0f32;
         let mut ambush_shot = false;
         let mut fire_secondary = false;
+        let mut just_overheated = false;
         let mut did_dodge = false;
         let mut did_jet_dash = false;
         let mut landing_impact = 0.0f32;
@@ -1331,6 +1395,7 @@ impl Simulation {
                 self.control_alert_text = weapons::weapon_spec(cls, next_var).name;
                 self.control_alert_timer = 1.8;
                 AudioCue::push_ui(sounds, SoundEvent::CaptureTick);
+                self.push_haptic(HapticCue::UiSelect);
             }
         }
 
@@ -1541,8 +1606,9 @@ impl Simulation {
                 p.recoil_timer = 0.12;
                 p.muzzle_flash_timer = 0.055;
                 p.weapon_heat = (p.weapon_heat + active_spec.heat).min(1.0);
-                if p.weapon_heat >= 0.99 {
+                if !p.overheated && p.weapon_heat >= 0.99 {
                     p.overheated = true;
+                    just_overheated = true;
                 }
             }
 
@@ -1570,6 +1636,10 @@ impl Simulation {
             prev_grounded,
             1150.0,
         );
+        if just_overheated {
+            self.push_haptic(HapticCue::WeaponOverheat);
+        }
+        let mut hard_landing = false;
         {
             let p = self.world.player_mut();
             p.position = mv.position;
@@ -1579,6 +1649,9 @@ impl Simulation {
                 if !prev_grounded && pre_land_vy < -3.5 {
                     landing_impact = clamp((-pre_land_vy - 3.5) / 14.0, 0.15, 1.0);
                     p.landing_squash = p.landing_squash.max(landing_impact);
+                    if pre_land_vy <= -11.0 {
+                        hard_landing = true;
+                    }
                 }
                 p.grounded = true;
                 p.air_time = 0.0;
@@ -1591,6 +1664,9 @@ impl Simulation {
                 p.walk_phase += horiz_speed * dt * 1.15;
             }
             update_trooper_legs_yaw(p, dt);
+        }
+        if hard_landing {
+            self.push_haptic(HapticCue::HardLanding);
         }
 
         // One-shot CombatAlert upon boarding the enemy Capital Cruiser (PRD 024)
@@ -1625,10 +1701,15 @@ impl Simulation {
                 p.alive && !p.in_vehicle() && p.position.y < liq_y + 0.35
             };
             if in_lava {
+                let prev_shield = self.world.player().shield;
                 let (shield_hit, killed) = self.world.player_mut().take_damage(28.0 * dt);
+                let shield_broke = prev_shield > 0.0 && self.world.player().shield <= 0.0;
                 self.damage_flash = self.damage_flash.max(0.28);
                 if shield_hit {
                     AudioCue::push_ui(sounds, SoundEvent::ShieldHit);
+                }
+                if shield_broke {
+                    self.push_haptic(HapticCue::ShieldBreak);
                 }
                 if killed {
                     self.world.player_mut().respawn_timer = 3.5;
@@ -1678,7 +1759,7 @@ impl Simulation {
                 let p = self.world.player();
                 (p.eye_pos(), p.aim_dir(), p.faction, p.on_cruiser_hangar)
             };
-            step_manual_target_lock(
+            if step_manual_target_lock(
                 dt,
                 &self.world,
                 eye,
@@ -1688,7 +1769,9 @@ impl Simulation {
                 input.target_lock_pressed(),
                 &mut self.ground_lock,
                 sounds,
-            );
+            ) {
+                self.push_haptic(HapticCue::TargetLock);
+            }
         }
 
         if fire_primary {
@@ -1727,6 +1810,9 @@ impl Simulation {
                 seed_bits,
             );
             sounds.push(cue);
+            if active_spec.is_heavy_shot() {
+                self.push_haptic(HapticCue::HeavyShot);
+            }
         }
 
         if fire_secondary {
@@ -1780,16 +1866,7 @@ impl Simulation {
                     }
                 }
                 if let Some(cpos) = repaired_core {
-                    self.player_score = self.player_score.saturating_add(50);
-                    self.score_popups.push(ScorePopup {
-                        text: "CORE REPAIRED",
-                        points: 50,
-                        age_sec: 0.0,
-                        faction,
-                    });
-                    while self.score_popups.len() > 5 {
-                        self.score_popups.remove(0);
-                    }
+                    self.push_player_score_popup("CORE REPAIRED", 50, faction);
                     self.world
                         .spawn_explosion(cpos, 5.5, [0.22, 1.0, 0.78, 1.0], 0.55);
                     AudioCue::push_ui_pitched(sounds, SoundEvent::CaptureComplete, 1.26);
@@ -1857,7 +1934,22 @@ impl Simulation {
                     homing,
                 );
                 AudioCue::push_ui(sounds, spec.sound);
+                self.push_haptic(HapticCue::HeavyShot);
             }
+        }
+    }
+
+    #[inline(never)]
+    fn push_player_score_popup(&mut self, text: &'static str, points: i32, faction: Faction) {
+        self.player_score = self.player_score.saturating_add(points as u32);
+        self.score_popups.push(ScorePopup {
+            text,
+            points,
+            age_sec: 0.0,
+            faction,
+        });
+        while self.score_popups.len() > 5 {
+            self.score_popups.remove(0);
         }
     }
 
@@ -1868,20 +1960,15 @@ impl Simulation {
         chassis_faction: Faction,
         is_tank: bool,
     ) {
-        self.player_score = self.player_score.saturating_add(75);
-        self.score_popups.push(ScorePopup {
-            text: if is_tank {
+        self.push_player_score_popup(
+            if is_tank {
                 "TANK HIJACKED"
             } else {
                 "SHIP HIJACKED"
             },
-            points: 75,
-            age_sec: 0.0,
-            faction: player_faction,
-        });
-        while self.score_popups.len() > 5 {
-            self.score_popups.remove(0);
-        }
+            75,
+            player_faction,
+        );
         let mut text = String::with_capacity(42);
         text.push_str("PLAYER HIJACKED ");
         text.push_str(chassis_faction.name());
@@ -2279,6 +2366,7 @@ impl Simulation {
         self.orbit_achieved_timer = 0.0;
         self.prev_altitude_regime = AltitudeRegime::from_altitude(spawn.y);
         self.game_phase = GamePhase::Playing;
+        self.push_haptic(HapticCue::UiSelect);
     }
 
     fn build_engine_audio_state(&self) -> EngineAudioState {
@@ -3672,6 +3760,7 @@ impl Simulation {
         hud.unlocked_infiltrator = self.unlocked_infiltrator;
         hud.interact_prompt = self.interact_prompt.clone();
         hud.show_telemetry = self.show_telemetry;
+        hud.haptics_enabled = self.haptics_enabled;
         hud.telemetry_snapshot = *telemetry;
         hud.camera_yaw_rad = fwd_xz.x.atan2(-fwd_xz.z);
         hud.fire_bloom = self.fire_bloom;
@@ -19256,6 +19345,528 @@ mod tests {
                 max_stall_s < 3.5,
                 "seed {seed} ({biome:?}): prolonged wall pinning detected ({max_stall_s:.2}s)"
             );
+        }
+    }
+
+    #[test]
+    fn prd046_pause_menu_haptics_toggle_and_persistence() {
+        let mut sim = Simulation::new(4601);
+        assert!(sim.haptics_enabled);
+        sim.game_phase = GamePhase::Playing;
+        let idle = InputState::default();
+        sim.step(1.0 / 60.0, &idle);
+        let _ = sim.take_haptic();
+
+        // Enter Pause menu
+        let mut pause_in = InputState::default();
+        pause_in.set_key(Key::P, true);
+        sim.step(1.0 / 60.0, &pause_in);
+        assert_eq!(sim.game_phase, GamePhase::Paused);
+        let frozen_t = sim.time;
+
+        // Press [H] while Paused: ON -> OFF (silent, stays paused, time frozen)
+        let mut press_h = InputState::default();
+        press_h.set_key(Key::H, true);
+        let (ev_off, eng_off) = sim.step(1.0 / 60.0, &press_h);
+        assert_eq!(sim.game_phase, GamePhase::Paused);
+        assert_eq!(sim.time, frozen_t);
+        assert!(!sim.haptics_enabled);
+        assert!(ev_off.is_empty());
+        assert!(eng_off.muted);
+        assert_eq!(
+            sim.take_haptic(),
+            None,
+            "toggling haptics OFF must emit zero pulse"
+        );
+        let snap_off = sim.build_snapshot(&TelemetrySnapshot::default(), 16.0 / 9.0);
+        assert!(!snap_off.hud.haptics_enabled);
+
+        // Click HAPTICS button at 1920x1080: OFF -> ON (emits single UiSelect tick)
+        let pl = menu_layout::PauseMenuLayout::from_screen(1920.0, 1080.0);
+        let mut click_h = InputState {
+            window_width: 1920,
+            window_height: 1080,
+            mouse_pos: pl.button_center_px(menu_layout::PauseButton::Haptics),
+            ..InputState::default()
+        };
+        click_h.set_mouse_left(true);
+        sim.step(1.0 / 60.0, &click_h);
+        assert_eq!(sim.game_phase, GamePhase::Paused);
+        assert_eq!(sim.time, frozen_t);
+        assert!(sim.haptics_enabled);
+        assert_eq!(
+            sim.take_haptic(),
+            Some(HapticCue::UiSelect),
+            "toggling haptics ON must emit immediate UiSelect detent"
+        );
+        let snap_on = sim.build_snapshot(&TelemetrySnapshot::default(), 16.0 / 9.0);
+        assert!(snap_on.hud.haptics_enabled);
+
+        // Preference persists across reset_match() and return_to_title()
+        sim.set_haptics_enabled(false);
+        sim.reset_match();
+        assert!(!sim.haptics_enabled);
+        sim.return_to_title();
+        assert!(!sim.haptics_enabled);
+    }
+
+    #[test]
+    fn prd046_weapons_automatic_never_emit_heavy_shot_while_ordnance_does() {
+        // Silence AI troopers/fighters so only player weapon cues are observed
+        let make_quiet_sim = || {
+            let mut sim = Simulation::new(4602);
+            sim.game_phase = GamePhase::Playing;
+            for t in sim.world.troopers.iter_mut().skip(1) {
+                t.alive = false;
+            }
+            for s in &mut sim.world.starfighters {
+                if s.pilot == PilotKind::Ai {
+                    s.alive = false;
+                }
+            }
+            for tk in &mut sim.world.hover_tanks {
+                if tk.pilot == PilotKind::Ai {
+                    tk.alive = false;
+                }
+            }
+            sim.world.projectiles.clear();
+            let _ = sim.take_haptic();
+            sim
+        };
+
+        // 1. Automatic / rapid-fire primaries MUST NOT emit HeavyShot
+        for (class, variant) in [
+            (InfantryClass::Trooper, WeaponVariant::PrimaryA),
+            (InfantryClass::Trooper, WeaponVariant::PrimaryB),
+            (InfantryClass::Engineer, WeaponVariant::PrimaryB),
+            (InfantryClass::Jet, WeaponVariant::PrimaryA),
+            (InfantryClass::Infiltrator, WeaponVariant::PrimaryA),
+            (InfantryClass::Aegis, WeaponVariant::PrimaryA),
+        ] {
+            let mut sim = make_quiet_sim();
+            sim.selected_class = class;
+            sim.set_class_weapon(class, variant);
+            {
+                let p = sim.world.player_mut();
+                p.apply_class(class);
+                p.weapon_variant = variant;
+                p.pitch = 0.35; // aim cleanly into open sky so no splash/hit
+                p.fire_cooldown = 0.0;
+            }
+            let mut fire = InputState::default();
+            fire.set_key(Key::F, true);
+            for _ in 0..8 {
+                sim.step(1.0 / 60.0, &fire);
+                let cue = sim.take_haptic();
+                assert_ne!(
+                    cue,
+                    Some(HapticCue::HeavyShot),
+                    "automatic weapon {:?}/{:?} must never emit HeavyShot",
+                    class,
+                    variant
+                );
+                fire.begin_frame();
+            }
+        }
+
+        // 2. Heavy single-shot primaries (Rail Rifle, Scattergun, Plasma Mortar) DO emit HeavyShot
+        for (class, variant) in [
+            (InfantryClass::Marksman, WeaponVariant::PrimaryA),
+            (InfantryClass::Engineer, WeaponVariant::PrimaryA),
+            (InfantryClass::Heavy, WeaponVariant::PrimaryB),
+        ] {
+            let mut sim = make_quiet_sim();
+            sim.selected_class = class;
+            sim.set_class_weapon(class, variant);
+            {
+                let p = sim.world.player_mut();
+                p.apply_class(class);
+                p.weapon_variant = variant;
+                p.pitch = 0.35;
+                p.fire_cooldown = 0.0;
+            }
+            let mut fire = InputState::default();
+            fire.set_key(Key::F, true);
+            sim.step(1.0 / 60.0, &fire);
+            assert_eq!(
+                sim.take_haptic(),
+                Some(HapticCue::HeavyShot),
+                "heavy primary {:?}/{:?} must emit HeavyShot",
+                class,
+                variant
+            );
+        }
+
+        // 3. Heavy AV Rocket secondary emits HeavyShot
+        {
+            let mut sim = make_quiet_sim();
+            sim.selected_class = InfantryClass::Heavy;
+            {
+                let p = sim.world.player_mut();
+                p.apply_class(InfantryClass::Heavy);
+                p.pitch = 0.35;
+                p.secondary_cooldown = 0.0;
+                p.ammo = 4;
+            }
+            let mut sec = InputState::default();
+            sec.set_key(Key::Q, true);
+            sim.step(1.0 / 60.0, &sec);
+            assert_eq!(sim.take_haptic(), Some(HapticCue::HeavyShot));
+        }
+
+        // 4. Starfighter rapid lasers MUST NOT emit HeavyShot, while Missile launch DOES emit HeavyShot
+        {
+            let mut sim = make_quiet_sim();
+            let s_idx = sim
+                .world
+                .starfighters
+                .iter()
+                .position(|s| s.faction == Faction::Vanguard && s.pilot == PilotKind::Parked)
+                .unwrap();
+            let s_id = sim.world.starfighters[s_idx].id;
+            sim.world.starfighters[s_idx].pilot = PilotKind::Player;
+            sim.world.starfighters[s_idx].alive = true;
+            sim.world.starfighters[s_idx].position.y += 180.0;
+            sim.world.starfighters[s_idx].fire_cooldown = 0.0;
+            sim.world.starfighters[s_idx].missile_cooldown = 0.0;
+            sim.world.player_mut().in_ship_id = Some(s_id);
+            let _ = sim.take_haptic();
+
+            let mut laser_in = InputState::default();
+            laser_in.set_key(Key::F, true);
+            sim.step(1.0 / 60.0, &laser_in);
+            assert_ne!(
+                sim.take_haptic(),
+                Some(HapticCue::HeavyShot),
+                "starfighter rapid lasers must never emit HeavyShot"
+            );
+
+            let mut msl_in = InputState::default();
+            msl_in.set_key(Key::Q, true);
+            sim.step(1.0 / 60.0, &msl_in);
+            assert_eq!(
+                sim.take_haptic(),
+                Some(HapticCue::HeavyShot),
+                "starfighter missile/torpedo launch must emit HeavyShot"
+            );
+        }
+
+        // 5. Hover Tank main cannon DOES emit HeavyShot; rapid coax blasters do NOT
+        {
+            let mut sim = make_quiet_sim();
+            let t_idx = sim
+                .world
+                .hover_tanks
+                .iter()
+                .position(|t| t.faction == Faction::Vanguard && t.pilot == PilotKind::Parked)
+                .unwrap();
+            let t_id = sim.world.hover_tanks[t_idx].id;
+            sim.world.hover_tanks[t_idx].pilot = PilotKind::Player;
+            sim.world.hover_tanks[t_idx].alive = true;
+            sim.world.hover_tanks[t_idx].fire_cooldown = 0.0;
+            sim.world.hover_tanks[t_idx].coax_cooldown = 0.0;
+            sim.world.player_mut().in_tank_id = Some(t_id);
+            let _ = sim.take_haptic();
+
+            let mut coax_in = InputState::default();
+            coax_in.set_key(Key::Q, true);
+            sim.step(1.0 / 60.0, &coax_in);
+            assert_ne!(
+                sim.take_haptic(),
+                Some(HapticCue::HeavyShot),
+                "tank rapid coax blasters must never emit HeavyShot"
+            );
+
+            let mut cannon_in = InputState::default();
+            cannon_in.set_key(Key::F, true);
+            sim.step(1.0 / 60.0, &cannon_in);
+            assert_eq!(
+                sim.take_haptic(),
+                Some(HapticCue::HeavyShot),
+                "tank main cannon must emit HeavyShot"
+            );
+        }
+    }
+
+    #[test]
+    fn prd046_combat_lock_shield_board_overheat_landing_and_cp_cues() {
+        let make_quiet_sim = || {
+            let mut sim = Simulation::new(4603);
+            sim.game_phase = GamePhase::Playing;
+            for t in sim.world.troopers.iter_mut().skip(1) {
+                t.alive = false;
+            }
+            for s in &mut sim.world.starfighters {
+                if s.pilot == PilotKind::Ai {
+                    s.alive = false;
+                }
+            }
+            for tk in &mut sim.world.hover_tanks {
+                if tk.pilot == PilotKind::Ai {
+                    tk.alive = false;
+                }
+            }
+            sim.world.projectiles.clear();
+            let _ = sim.take_haptic();
+            sim
+        };
+
+        // 1. Manual [X] target lock acquisition -> TargetLock
+        {
+            let mut sim = make_quiet_sim();
+            let p_pos = sim.world.player().position;
+            let p_fwd = sim.world.player().forward_horizontal();
+            let e_pos = Vec3::new(
+                p_pos.x + p_fwd.x * 16.0,
+                sim.world
+                    .ground_support_y(p_pos.x + p_fwd.x * 16.0, p_pos.z + p_fwd.z * 16.0),
+                p_pos.z + p_fwd.z * 16.0,
+            );
+            let enemy = sim
+                .world
+                .troopers
+                .iter_mut()
+                .find(|t| !t.is_player && t.faction == Faction::Dominion)
+                .unwrap();
+            enemy.alive = true;
+            enemy.in_ship_id = None;
+            enemy.in_tank_id = None;
+            enemy.position = e_pos;
+            enemy.cloak_timer = 0.0;
+            sim.world.player_mut().pitch = 0.0;
+
+            let mut lock_in = InputState::default();
+            lock_in.set_key(Key::X, true);
+            sim.step(1.0 / 60.0, &lock_in);
+            assert_eq!(sim.take_haptic(), Some(HapticCue::TargetLock));
+        }
+
+        // 2. HitConfirm (non-lethal) and KillConfirm preemption over HitConfirm (lethal)
+        {
+            let mut sim = make_quiet_sim();
+            let p_pos = sim.world.player().position;
+            let enemy_idx = sim
+                .world
+                .troopers
+                .iter()
+                .position(|t| !t.is_player && t.faction == Faction::Dominion)
+                .unwrap();
+            let e_pos = p_pos + Vec3::new(12.0, 0.0, 0.0);
+            {
+                let e = &mut sim.world.troopers[enemy_idx];
+                e.alive = true;
+                e.in_ship_id = None;
+                e.in_tank_id = None;
+                e.spawn_invuln_timer = 0.0;
+                e.riot_shield_max_hp = 0.0;
+                e.riot_shield_hp = 0.0;
+                e.position = e_pos;
+                e.health = 100.0;
+                e.shield = 40.0;
+            }
+            // Non-lethal player bolt -> HitConfirm
+            sim.world.spawn_projectile(Projectile {
+                position: e_pos + Vec3::new(-1.0, 1.05, 0.0),
+                origin: e_pos + Vec3::new(-1.0, 1.05, 0.0),
+                velocity: Vec3::new(240.0, 0.0, 0.0),
+                faction: Faction::Vanguard,
+                kind: ProjectileKind::InfantryBlaster,
+                owner_is_player: true,
+                damage: 20.0,
+                splash_radius: 0.0,
+                ttl: 1.0,
+                max_ttl: 1.0,
+                scale: Vec3::ONE,
+                color: [0.2, 0.9, 1.0, 1.0],
+                homing_target: None,
+            });
+            sim.step(1.0 / 60.0, &InputState::default());
+            assert_eq!(sim.take_haptic(), Some(HapticCue::HitConfirm));
+
+            // Lethal player bolt -> HitConfirm + KillConfirm on same tick => KillConfirm wins!
+            sim.world.troopers[enemy_idx].health = 10.0;
+            sim.world.troopers[enemy_idx].shield = 0.0;
+            sim.world.spawn_projectile(Projectile {
+                position: e_pos + Vec3::new(-1.0, 1.05, 0.0),
+                origin: e_pos + Vec3::new(-1.0, 1.05, 0.0),
+                velocity: Vec3::new(240.0, 0.0, 0.0),
+                faction: Faction::Vanguard,
+                kind: ProjectileKind::InfantryBlaster,
+                owner_is_player: true,
+                damage: 50.0,
+                splash_radius: 0.0,
+                ttl: 1.0,
+                max_ttl: 1.0,
+                scale: Vec3::ONE,
+                color: [0.2, 0.9, 1.0, 1.0],
+                homing_target: None,
+            });
+            sim.step(1.0 / 60.0, &InputState::default());
+            assert_eq!(sim.take_haptic(), Some(HapticCue::KillConfirm));
+        }
+
+        // 3. Player ShieldBreak (shield > 0 -> 0) and HeavyDamage (>= 24 dmg when shield = 0)
+        {
+            let mut sim = make_quiet_sim();
+            let p_pos = sim.world.player().position;
+            {
+                let p = sim.world.player_mut();
+                p.spawn_invuln_timer = 0.0;
+                p.riot_shield_max_hp = 0.0;
+                p.riot_shield_hp = 0.0;
+                p.shield = 15.0;
+                p.health = 100.0;
+            }
+            sim.world.spawn_projectile(Projectile {
+                position: p_pos + Vec3::new(1.0, 1.05, 0.0),
+                origin: p_pos + Vec3::new(1.0, 1.05, 0.0),
+                velocity: Vec3::new(-240.0, 0.0, 0.0),
+                faction: Faction::Dominion,
+                kind: ProjectileKind::InfantryBlaster,
+                owner_is_player: false,
+                damage: 30.0,
+                splash_radius: 0.0,
+                ttl: 1.0,
+                max_ttl: 1.0,
+                scale: Vec3::ONE,
+                color: [1.0, 0.2, 0.2, 1.0],
+                homing_target: None,
+            });
+            sim.step(1.0 / 60.0, &InputState::default());
+            assert_eq!(
+                sim.take_haptic(),
+                Some(HapticCue::ShieldBreak),
+                "shield drop >0 -> 0 must emit ShieldBreak"
+            );
+
+            // Shield is now 0: heavy hit (>= 24 dmg) emits HeavyDamage
+            sim.world.spawn_projectile(Projectile {
+                position: p_pos + Vec3::new(1.0, 1.05, 0.0),
+                origin: p_pos + Vec3::new(1.0, 1.05, 0.0),
+                velocity: Vec3::new(-240.0, 0.0, 0.0),
+                faction: Faction::Dominion,
+                kind: ProjectileKind::InfantryBlaster,
+                owner_is_player: false,
+                damage: 28.0,
+                splash_radius: 0.0,
+                ttl: 1.0,
+                max_ttl: 1.0,
+                scale: Vec3::ONE,
+                color: [1.0, 0.2, 0.2, 1.0],
+                homing_target: None,
+            });
+            sim.step(1.0 / 60.0, &InputState::default());
+            assert_eq!(sim.take_haptic(), Some(HapticCue::HeavyDamage));
+
+            // Shield is 0: light chip hit (< 24 dmg, non-explosive) emits None
+            sim.world.spawn_projectile(Projectile {
+                position: p_pos + Vec3::new(1.0, 1.05, 0.0),
+                origin: p_pos + Vec3::new(1.0, 1.05, 0.0),
+                velocity: Vec3::new(-240.0, 0.0, 0.0),
+                faction: Faction::Dominion,
+                kind: ProjectileKind::InfantryBlaster,
+                owner_is_player: false,
+                damage: 12.0,
+                splash_radius: 0.0,
+                ttl: 1.0,
+                max_ttl: 1.0,
+                scale: Vec3::ONE,
+                color: [1.0, 0.2, 0.2, 1.0],
+                homing_target: None,
+            });
+            sim.step(1.0 / 60.0, &InputState::default());
+            assert_eq!(sim.take_haptic(), None);
+        }
+
+        // 4. VehicleBoard (boarding & disembarking Starfighter)
+        {
+            let mut sim = make_quiet_sim();
+            let s_idx = sim
+                .world
+                .starfighters
+                .iter()
+                .position(|s| s.faction == Faction::Vanguard && s.pilot == PilotKind::Parked)
+                .unwrap();
+            let s_pos = sim.world.starfighters[s_idx].position;
+            sim.world.player_mut().position = Vec3::new(
+                s_pos.x + 2.0,
+                sim.world.ground_support_y(s_pos.x + 2.0, s_pos.z),
+                s_pos.z,
+            );
+            let mut press_e = InputState::default();
+            press_e.set_key(Key::E, true);
+            sim.step(1.0 / 60.0, &press_e);
+            assert!(sim.world.player().in_ship_id.is_some());
+            assert_eq!(sim.take_haptic(), Some(HapticCue::VehicleBoard));
+
+            // Disembark while parked/slow near ground -> VehicleBoard
+            let mut exit_e = InputState::default();
+            exit_e.set_key(Key::E, true);
+            sim.step(1.0 / 60.0, &exit_e);
+            assert!(sim.world.player().in_ship_id.is_none());
+            assert_eq!(sim.take_haptic(), Some(HapticCue::VehicleBoard));
+        }
+
+        // 5. WeaponOverheat rising edge
+        {
+            let mut sim = make_quiet_sim();
+            {
+                let p = sim.world.player_mut();
+                p.weapon_heat = 0.96;
+                p.overheated = false;
+                p.fire_cooldown = 0.0;
+                p.pitch = 0.35;
+            }
+            let mut fire = InputState::default();
+            fire.set_key(Key::F, true);
+            sim.step(1.0 / 60.0, &fire);
+            assert!(sim.world.player().overheated);
+            assert_eq!(sim.take_haptic(), Some(HapticCue::WeaponOverheat));
+        }
+
+        // 6. HardLanding (vy <= -11.0 triggers; soft landing does not)
+        {
+            let mut sim = make_quiet_sim();
+            let p_pos = sim.world.player().position;
+            let gy = sim.world.ground_support_y(p_pos.x, p_pos.z);
+            {
+                let p = sim.world.player_mut();
+                p.position = Vec3::new(p_pos.x, gy + 0.08, p_pos.z);
+                p.velocity = Vec3::new(0.0, -12.5, 0.0);
+                p.grounded = false;
+            }
+            sim.step(1.0 / 60.0, &InputState::default());
+            assert!(sim.world.player().grounded);
+            assert_eq!(sim.take_haptic(), Some(HapticCue::HardLanding));
+
+            {
+                let p = sim.world.player_mut();
+                p.position = Vec3::new(p_pos.x, gy + 0.05, p_pos.z);
+                p.velocity = Vec3::new(0.0, -5.0, 0.0);
+                p.grounded = false;
+            }
+            sim.step(1.0 / 60.0, &InputState::default());
+            assert_eq!(sim.take_haptic(), None);
+        }
+
+        // 7. Player CP Capture emits CpCapture; disabled haptics suppresses it
+        {
+            let mut sim = make_quiet_sim();
+            let cp_idx = sim.world.map.center_cp_idx();
+            let cp_pos = sim.world.command_posts[cp_idx].position;
+            sim.world.command_posts[cp_idx].owner = Faction::Neutral;
+            sim.world.command_posts[cp_idx].capture_progress = 0.998;
+            sim.world.player_mut().position = cp_pos;
+            sim.step(1.0 / 60.0, &InputState::default());
+            assert_eq!(sim.world.command_posts[cp_idx].owner, Faction::Vanguard);
+            assert_eq!(sim.take_haptic(), Some(HapticCue::CpCapture));
+
+            // When haptics disabled (--no-haptics / Pause OFF), CP capture emits None
+            sim.set_haptics_enabled(false);
+            sim.world.command_posts[cp_idx].owner = Faction::Neutral;
+            sim.world.command_posts[cp_idx].capture_progress = 0.998;
+            sim.step(1.0 / 60.0, &InputState::default());
+            assert_eq!(sim.take_haptic(), None);
         }
     }
 }

@@ -21,7 +21,7 @@ use std::time::Instant;
 
 use crate::audio::AudioEngine;
 use crate::observability::{Config, FrameMetrics, Telemetry};
-use crate::platform::{PlatformWindow, probe_metal_device};
+use crate::platform::{HapticsEngine, PlatformWindow, probe_metal_device};
 use crate::render::Renderer;
 use crate::sim::Simulation;
 use crate::types::{AltitudeRegime, GamePhase, InputState};
@@ -200,6 +200,7 @@ fn run_interactive_mode(
 ) -> Result<(), String> {
     let mut window = PlatformWindow::new("ORBITAL FRONT", config.width, config.height)?;
     renderer.attach_metal_layer(window.metal_layer());
+    let mut haptics = HapticsEngine::new(!config.no_haptics, config.is_headless());
     let mut input = InputState {
         window_width: config.width,
         window_height: config.height,
@@ -222,9 +223,14 @@ fn run_interactive_mode(
             let (cues, engine_state) = sim.step(FIXED_DT, &input);
             audio.push_cues(&cues);
             audio.update_engine(&engine_state);
+            haptics.set_enabled(sim.haptics_enabled);
+            if let Some(cue) = sim.take_haptic() {
+                haptics.queue(cue);
+            }
             input.begin_frame();
             accumulator -= FIXED_DT;
         }
+        let _ = haptics.flush(raw_dt);
 
         // Live < 5 ms GPU hot-swap of Terrain & PlanetSphere on Title reroll (N/B/M) or Rematch (R)
         if sim.map_generation_rev != uploaded_map_rev {
@@ -281,6 +287,7 @@ fn run_with_args(args: Vec<String>) -> Result<(), String> {
     telemetry.record_event(0.0, "system", "metal_device", &gpu_name);
 
     let mut sim = Simulation::new_with_overrides(config.seed, config.map_overrides);
+    sim.set_haptics_enabled(!config.no_haptics);
     telemetry.record_event(0.0, "map", "generated", sim.world.map.biome.cli_key());
 
     let meshes = procgen::build_all_meshes(&sim.world.map);

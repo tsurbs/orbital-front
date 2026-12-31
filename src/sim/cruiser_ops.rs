@@ -6,6 +6,7 @@
 //! `-45` ticket shock with multi-stage hull breakup explosions.
 
 use crate::math::{Quat, QuatExt, Rng, Vec3, clamp, lerp};
+use crate::platform::HapticCue;
 use crate::types::{AudioCue, Faction, SoundEvent};
 use crate::world::{
     CapitalShip, EXTERIOR_TURRET_COUNT, ExteriorTurretKind, FighterAiRole, PilotKind, Projectile,
@@ -416,6 +417,7 @@ pub fn step_capital_ship_dynamics(
             if ship.player_contributed {
                 *state.kill_marker = (*state.kill_marker).max(0.85);
                 state.push_score("CRUISER CRIPPLED", CRIPPLE_PLAYER_SCORE, ship_fac.enemy());
+                state.push_haptic(HapticCue::KillConfirm);
             }
             state.push_feed_parts(&[ship_name, " CRIPPLED (-45 TICKETS)"], ship_fac.enemy());
             push_fx(ship_pos, 88.0, BREAKUP_ORANGE, 2.4);

@@ -1,4 +1,5 @@
 use crate::math::{Rng, Vec2, Vec3, clamp};
+use crate::platform::HapticCue;
 use crate::sim::weapons::{
     FLAG_AMBUSH, FLAG_MK3_AERIAL_SURGE, FLAG_MK3_PHANTOM_RESET, FLAG_MK3_RAPID_VENT,
     FLAG_MK3_SPARK_SPLASH, FLAG_SHIELD_BYPASS_HS,
@@ -60,6 +61,25 @@ pub fn spatialize_cue(
     Some(AudioCue::spatial(event, atten, pan))
 }
 
+const HEAVY_DAMAGE_THRESHOLD: f32 = 24.0;
+
+#[inline]
+fn is_heavy_projectile(proj: &Projectile) -> bool {
+    proj.splash_radius >= 3.5
+        || matches!(
+            proj.kind,
+            ProjectileKind::TankShell
+                | ProjectileKind::Missile
+                | ProjectileKind::ProtonTorpedo
+                | ProjectileKind::Rocket
+                | ProjectileKind::EmpRocket
+                | ProjectileKind::Grenade
+                | ProjectileKind::Turbolaser
+                | ProjectileKind::FighterLaser
+                | ProjectileKind::SniperBolt
+        )
+}
+
 /// Mutable match-level scoring & feedback passed into combat & conquest updates.
 pub struct MatchState<'a> {
     pub vanguard_tickets: &'a mut i32,
@@ -77,6 +97,7 @@ pub struct MatchState<'a> {
     pub listener_pos: Vec3,
     pub listener_right: Vec3,
     pub sounds: &'a mut Vec<AudioCue>,
+    pub pending_haptic: &'a mut Option<HapticCue>,
 }
 
 impl MatchState<'_> {
@@ -162,6 +183,11 @@ impl MatchState<'_> {
         AudioCue::push_ui(self.sounds, event);
     }
 
+    #[inline(never)]
+    pub fn push_haptic(&mut self, cue: HapticCue) {
+        HapticCue::merge_pending(self.pending_haptic, cue);
+    }
+
     #[inline]
     pub fn push_spatial_sound(
         &mut self,
@@ -170,19 +196,10 @@ impl MatchState<'_> {
         ref_dist: f32,
         max_dist: f32,
     ) {
-        if let Some(cue) = spatialize_cue(
-            event,
-            world_pos,
-            self.listener_pos,
-            self.listener_right,
-            ref_dist,
-            max_dist,
-        ) {
-            self.sounds.push(cue);
-        }
+        self.push_spatial_sound_pitched(event, world_pos, ref_dist, max_dist, 1.0);
     }
 
-    #[inline]
+    #[inline(never)]
     pub fn push_spatial_sound_pitched(
         &mut self,
         event: SoundEvent,
@@ -237,14 +254,30 @@ impl MatchState<'_> {
             SoundEvent::HitConfirm
         };
         AudioCue::push_ui_pitched(self.sounds, event, pitch);
+        self.push_haptic(HapticCue::HitConfirm);
     }
 
     #[inline(never)]
-    fn on_player_damaged(&mut self, flash: f32, from_dir: Vec3, shield_hit: bool) {
+    #[allow(clippy::too_many_arguments)]
+    fn on_player_damaged(
+        &mut self,
+        flash: f32,
+        from_dir: Vec3,
+        shield_hit: bool,
+        prev_shield: f32,
+        cur_shield: f32,
+        dmg: f32,
+        proj: &Projectile,
+    ) {
         *self.damage_flash = flash;
         self.push_damage_direction(from_dir);
         if shield_hit {
             self.push_ui_sound(SoundEvent::ShieldHit);
+        }
+        if prev_shield > 0.0 && cur_shield <= 0.0 {
+            self.push_haptic(HapticCue::ShieldBreak);
+        } else if dmg >= HEAVY_DAMAGE_THRESHOLD || is_heavy_projectile(proj) {
+            self.push_haptic(HapticCue::HeavyDamage);
         }
     }
 
@@ -253,6 +286,7 @@ impl MatchState<'_> {
         *self.player_kills += 1;
         *self.kill_marker = marker;
         self.push_score(score_lbl, pts, faction);
+        self.push_haptic(HapticCue::KillConfirm);
     }
 }
 
@@ -587,10 +621,19 @@ pub fn step_projectiles_and_explosions(dt: f32, world: &mut World, state: &mut M
                 let victim_fac = ship.faction;
                 let ship_pos = ship.position;
                 let ship_dmg = proj.effective_damage(next_pos) * proj.armor_multiplier_ship();
+                let prev_shield = ship.shield;
                 let (shield_hit, killed) = ship.take_damage(ship_dmg);
 
                 if is_player_ship {
-                    state.on_player_damaged(0.42, -proj.velocity, shield_hit);
+                    state.on_player_damaged(
+                        0.42,
+                        -proj.velocity,
+                        shield_hit,
+                        prev_shield,
+                        ship.shield,
+                        ship_dmg,
+                        &proj,
+                    );
                 }
                 if proj.owner_is_player {
                     state.on_player_hit(
@@ -652,13 +695,22 @@ pub fn step_projectiles_and_explosions(dt: f32, world: &mut World, state: &mut M
                     tank_mul *= 1.35;
                 }
                 let tank_dmg = proj.effective_damage(center) * tank_mul;
+                let prev_shield = tank.shield;
                 let (shield_hit, killed) = tank.take_damage(tank_dmg);
                 if proj.emp_stall_sec() > 0.0 {
                     tank.shield_regen_delay =
                         tank.shield_regen_delay.max(4.0 + proj.emp_stall_sec());
                 }
                 if is_player_tank {
-                    state.on_player_damaged(0.42, -proj.velocity, shield_hit);
+                    state.on_player_damaged(
+                        0.42,
+                        -proj.velocity,
+                        shield_hit,
+                        prev_shield,
+                        tank.shield,
+                        tank_dmg,
+                        &proj,
+                    );
                 }
                 if proj.owner_is_player {
                     state.on_player_hit(
@@ -796,6 +848,9 @@ pub fn step_projectiles_and_explosions(dt: f32, world: &mut World, state: &mut M
                     );
                     if is_player_victim {
                         state.push_damage_direction(-proj.velocity);
+                        if broke {
+                            state.push_haptic(HapticCue::ShieldBreak);
+                        }
                     }
                     if proj.owner_is_player {
                         state.on_player_hit(
@@ -815,6 +870,7 @@ pub fn step_projectiles_and_explosions(dt: f32, world: &mut World, state: &mut M
                         == (FLAG_AMBUSH | FLAG_SHIELD_BYPASS_HS);
                 let victim_fac = t.faction;
                 let victim_class = t.class.name();
+                let prev_shield = t.shield;
                 let (shield_hit, killed) =
                     t.take_damage_with_effects(dmg, shield_mul, bypass_shield, emp_stall);
                 last_hit_id = t.id as u8;
@@ -825,6 +881,10 @@ pub fn step_projectiles_and_explosions(dt: f32, world: &mut World, state: &mut M
                             if headshot { 0.48 } else { 0.36 },
                             -proj.velocity,
                             shield_hit,
+                            prev_shield,
+                            t.shield,
+                            dmg,
+                            &proj,
                         );
                     }
                     if proj.owner_is_player {
@@ -1214,6 +1274,7 @@ fn damage_cruiser_subsystem_at(
             *state.player_subsystems_destroyed += 1;
             *state.kill_marker = 0.65;
             state.push_score("SUBSYSTEM DESTROYED", 250, ship_faction.enemy());
+            state.push_haptic(HapticCue::KillConfirm);
         }
         state.push_feed_parts(
             &[ship_name, " ", sub_label, " DESTROYED (-25)"],
@@ -1303,11 +1364,20 @@ fn detonate_splash(
             let victim_pos = t.position;
             let victim_fac = t.faction;
             let was_protected = t.spawn_invuln_timer > 0.0;
+            let prev_shield = t.shield;
             let (shield_hit, killed) =
                 t.take_damage_with_effects(dmg, proj.shield_multiplier(), false, emp_stall);
             if !was_protected {
                 if is_player_victim {
-                    state.on_player_damaged(0.35, center - victim_pos, shield_hit);
+                    state.on_player_damaged(
+                        0.35,
+                        center - victim_pos,
+                        shield_hit,
+                        prev_shield,
+                        t.shield,
+                        dmg,
+                        proj,
+                    );
                 }
                 if by_player {
                     best_hit(
@@ -1345,9 +1415,19 @@ fn detonate_splash(
             let tank_pos = tank.position;
             let victim_fac = tank.faction;
             let falloff = 1.0 - (d / (radius + 4.0)) * 0.6;
-            let (shield_hit, killed) = tank.take_damage(max_damage * falloff * tank_mul);
+            let splash_dmg = max_damage * falloff * tank_mul;
+            let prev_shield = tank.shield;
+            let (shield_hit, killed) = tank.take_damage(splash_dmg);
             if is_player_tank {
-                state.on_player_damaged(0.36, center - tank_pos, shield_hit);
+                state.on_player_damaged(
+                    0.36,
+                    center - tank_pos,
+                    shield_hit,
+                    prev_shield,
+                    tank.shield,
+                    splash_dmg,
+                    proj,
+                );
             }
             if by_player {
                 best_hit(
@@ -1445,6 +1525,7 @@ fn detonate_splash(
     if best_pitch > 0.0 {
         *state.hit_marker = (*state.hit_marker).max(0.25);
         AudioCue::push_ui_pitched(state.sounds, best_event, best_pitch);
+        state.push_haptic(HapticCue::HitConfirm);
     }
     push_exp(&mut world.explosions, &center, exp_radius, &ORANGE, exp_dur);
     if emit_sound {
@@ -1485,6 +1566,7 @@ pub fn step_conquest(
     state: &mut MatchState<'_>,
 ) {
     let capture_radius = 28.0;
+    let player_fac = world.player().faction;
 
     for cp in &mut world.command_posts {
         let cp_pos = cp.position;
@@ -1500,13 +1582,11 @@ pub fn step_conquest(
             let dz = pos.z - cp_pos.z;
             let dy = (pos.y - cp_pos.y).abs();
             if dx * dx + dz * dz <= capture_radius * capture_radius && dy < 14.0 {
+                if t.is_player {
+                    player_inside = true;
+                }
                 match t.faction {
-                    Faction::Vanguard => {
-                        van_count += 1;
-                        if t.is_player {
-                            player_inside = true;
-                        }
-                    }
+                    Faction::Vanguard => van_count += 1,
                     Faction::Dominion => dom_count += 1,
                     Faction::Neutral => {}
                 }
@@ -1546,9 +1626,10 @@ pub fn step_conquest(
 
             if cp.owner != prev_owner && cp.owner != Faction::Neutral {
                 state.push_ui_sound(SoundEvent::CaptureComplete);
-                if player_inside && cp.owner == Faction::Vanguard {
+                if player_inside && cp.owner == player_fac {
                     *state.player_captures += 1;
-                    state.push_score("CP CAPTURED", 150, Faction::Vanguard);
+                    state.push_score("CP CAPTURED", 150, player_fac);
+                    state.push_haptic(HapticCue::CpCapture);
                 }
                 state.push_feed_parts(&[cp.owner.name(), " CAPTURED ", cp.spec.name], cp.owner);
             }
@@ -1674,6 +1755,7 @@ pub fn damage_cruiser_turret(
         if by_player {
             *state.kill_marker = 0.48;
             state.push_score("AUTO-TURRET DESTROYED", 75, ship_faction.enemy());
+            state.push_haptic(HapticCue::KillConfirm);
             state.push_feed_parts(
                 &["PLAYER DESTROYED ", ship_name, " AUTO-TURRET"],
                 ship_faction.enemy(),
