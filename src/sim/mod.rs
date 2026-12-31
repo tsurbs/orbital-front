@@ -2382,8 +2382,8 @@ impl Simulation {
         const MAT_PAD: [f32; 4] = [0.42, 0.48, 0.0, 2.0];
         const MAT_CLOUD: [f32; 4] = [0.0, 0.95, 0.12, 5.0];
         const MAT_CRUISER: [f32; 4] = [0.65, 0.36, 0.0, 4.0];
-        const MAT_ROCK: [f32; 4] = [0.08, 0.88, 0.0, 0.0];
-        const MAT_SHIP: [f32; 4] = [0.60, 0.30, 0.0, 2.0];
+        const MAT_ROCK: [f32; 4] = [0.08, 0.88, 0.0, 13.0];
+        const MAT_SHIP: [f32; 4] = [0.66, 0.26, 0.0, 15.0];
         const PAD_TINTS: [[f32; 4]; 3] = [
             [0.76, 0.84, 0.94, 1.0],
             [0.72, 0.64, 0.66, 1.0],
@@ -2420,16 +2420,16 @@ impl Simulation {
             let shimmer = 0.5 + 0.5 * (self.time * 2.2).sin();
             let (col, mat) = match self.world.map.liquid_kind {
                 crate::terrain_math::LiquidKind::Water => (
-                    [0.09, 0.38 + shimmer * 0.03, 0.56 + shimmer * 0.03, 1.0],
-                    [0.24, 0.14, 0.03, 0.0],
+                    [0.09, 0.38 + shimmer * 0.02, 0.54 + shimmer * 0.02, 1.0],
+                    [0.08, 0.08, 0.0, 8.0],
                 ),
                 crate::terrain_math::LiquidKind::IceWater => (
-                    [0.44, 0.70 + shimmer * 0.03, 0.86, 1.0],
-                    [0.20, 0.12, 0.05, 0.0],
+                    [0.44, 0.70 + shimmer * 0.02, 0.86, 1.0],
+                    [0.10, 0.14, 0.0, 9.0],
                 ),
                 crate::terrain_math::LiquidKind::Lava => (
-                    [1.0, 0.30 + shimmer * 0.06, 0.04, 1.0],
-                    [0.0, 0.34, 1.45 + shimmer * 0.40, 0.0],
+                    [1.0, 0.30 + shimmer * 0.05, 0.04, 1.0],
+                    [0.08, 0.42, 0.0, 10.0],
                 ),
                 crate::terrain_math::LiquidKind::None => ([0.0; 4], [0.0; 4]),
             };
@@ -5056,9 +5056,9 @@ fn emit_cruiser_interior_instances(
     if eye.distance_squared(ship.position) > 320.0 * 320.0 {
         return;
     }
-    const MAT_FLOOR: [f32; 4] = [0.58, 0.36, 0.0, 2.0];
-    const MAT_WALL: [f32; 4] = [0.46, 0.44, 0.0, 2.0];
-    const MAT_COVER: [f32; 4] = [0.54, 0.38, 0.0, 2.0];
+    const MAT_FLOOR: [f32; 4] = [0.62, 0.28, 0.0, 14.0];
+    const MAT_WALL: [f32; 4] = [0.48, 0.42, 0.0, 2.0];
+    const MAT_COVER: [f32; 4] = [0.58, 0.34, 0.0, 15.0];
     const FLOOR_COL: [f32; 4] = [0.16, 0.19, 0.24, 1.0];
     const CEIL_COL: [f32; 4] = [0.13, 0.16, 0.20, 1.0];
     const WALL_COL: [f32; 4] = [0.24, 0.28, 0.34, 1.0];
@@ -5664,8 +5664,8 @@ fn emit_hover_tank_instances(
     lights: &mut Vec<PointLight>,
     light_scores: &mut [f32; 32],
 ) {
-    const MAT_TANK: [f32; 4] = [0.54, 0.38, 0.0, 2.0];
-    const MAT_METAL: [f32; 4] = [0.64, 0.34, 0.0, 2.0];
+    const MAT_TANK: [f32; 4] = [0.58, 0.34, 0.0, 15.0];
+    const MAT_METAL: [f32; 4] = [0.68, 0.28, 0.0, 15.0];
     const TANK_TINTS: [[f32; 4]; 3] = [
         [0.70, 0.84, 0.98, 1.0],
         [0.58, 0.44, 0.46, 1.0],
@@ -5964,8 +5964,8 @@ fn emit_trooper_instances(
     opaque: &mut Vec<RenderInstance>,
     additive: &mut Vec<RenderInstance>,
 ) {
-    const MAT_ARMOR: [f32; 4] = [0.28, 0.48, 0.0, 0.0];
-    const MAT_RIFLE: [f32; 4] = [0.55, 0.36, 0.0, 2.0];
+    const MAT_ARMOR: [f32; 4] = [0.26, 0.40, 0.0, 15.0];
+    const MAT_RIFLE: [f32; 4] = [0.62, 0.30, 0.0, 15.0];
     const RIFLE_COL: [f32; 4] = [0.42, 0.45, 0.50, 1.0];
     const PACK_COL: [f32; 4] = [0.78, 0.84, 0.92, 1.0];
     const JET_COL: [f32; 4] = [0.22, 0.92, 1.0, 0.90];

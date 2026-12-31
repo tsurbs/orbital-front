@@ -368,9 +368,9 @@ fn build_tree_obstacle(
     let visual_start = visuals.len() as u16;
     let yaw = rng.range_f32(0.0, TAU);
     let shade = rng.range_f32(0.84, 1.16);
-    let mat_bark = [0.04, 0.90, 0.0, 0.0];
-    let mat_leaf = [0.02, 0.84, 0.0, 0.0];
-    let mat_rock = [0.06, 0.86, 0.0, 0.0];
+    let mat_bark = [0.03, 0.92, 0.0, 11.0];
+    let mat_leaf = [0.02, 0.78, 0.0, 12.0];
+    let mat_rock = [0.06, 0.86, 0.0, 13.0];
 
     let (trunk_r, trunk_h, canopy_c, canopy_r, footprint_r) = match biome {
         BiomeId::VerdantHigh => {
@@ -513,7 +513,7 @@ fn build_tree_obstacle(
                     Quat::from_rotation_y(yaw + h_frac * 2.5),
                     Vec3::new(rad * 2.0 * scale_w, cone_h, rad * 2.0 * scale_w),
                     shade_rgb(rgb, shade),
-                    [0.02, rgh, 0.0, 0.0],
+                    [0.02, rgh, 0.0, 12.0],
                 );
             }
             (
@@ -674,7 +674,7 @@ fn build_tree_obstacle(
                 let th = rng.range_f32(8.4, 12.8);
                 let embed = 1.2f32;
                 let ry = Quat::from_rotation_y(yaw);
-                let obs_mat = [0.22, 0.34, 0.0, 0.0];
+                let obs_mat = [0.26, 0.32, 0.0, 13.0];
                 let obs_col = shade_rgb([0.14, 0.13, 0.16], shade);
                 push_vis(
                     visuals,
@@ -769,9 +769,9 @@ fn build_rock_formation(
     let visual_start = visuals.len() as u16;
     let bdef = map.biome.def();
     let rock_mat = match map.biome {
-        BiomeId::CryoTundra => [0.08, 0.62, 0.0, 0.0],
-        BiomeId::VolcanicAsh => [0.16, 0.58, 0.0, 0.0],
-        _ => [0.06, 0.88, 0.0, 0.0],
+        BiomeId::CryoTundra => [0.08, 0.60, 0.0, 13.0],
+        BiomeId::VolcanicAsh => [0.16, 0.56, 0.0, 13.0],
+        _ => [0.06, 0.86, 0.0, 13.0],
     };
     // Compensate for MeshId::Asteroid's ~0.43 average vertex albedo so sunlit rock crags match
     // each biome's sandstone / limestone / glacier / volcanic palette cleanly.

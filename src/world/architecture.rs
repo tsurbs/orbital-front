@@ -1227,7 +1227,7 @@ impl<'a> BuildingBuilder<'a> {
             max,
             Some(ArchBoxKind::FloorDeck),
             col,
-            [0.34, 0.54, 0.0, 2.0],
+            [0.52, 0.34, 0.0, 14.0],
             true,
         );
     }
