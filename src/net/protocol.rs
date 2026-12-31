@@ -52,6 +52,8 @@ pub const ERR_ROOM_NOT_FOUND: u8 = 3;
 pub const ERR_INVALID_MSG: u8 = 4;
 pub const ERR_NOT_JOINED: u8 = 5;
 pub const ERR_RATE_LIMITED: u8 = 6;
+pub const ERR_MAP_LOCKED: u8 = 7;
+pub const ERR_TEAM_FULL: u8 = 8;
 
 /// Preset tactical radio ping strings (pure uppercase ASCII `32..=95`).
 pub const CHAT_PRESETS: [&str; 5] = [
@@ -81,6 +83,9 @@ const C2S_CP_ACTION: u8 = 5;
 const C2S_RESPAWN_REQ: u8 = 6;
 const C2S_CHAT_PING: u8 = 7;
 const C2S_PING: u8 = 8;
+const C2S_ROOM_CONFIG_REQ: u8 = 9;
+const C2S_SWITCH_SIDE_REQ: u8 = 10;
+const C2S_INTERMISSION_READY: u8 = 11;
 
 // ServerMsg wire tags
 const S2C_WELCOME: u8 = 1;
@@ -94,6 +99,8 @@ const S2C_TACTICAL_PING: u8 = 8;
 const S2C_PONG: u8 = 9;
 const S2C_MATCH_RESET: u8 = 10;
 const S2C_ERROR: u8 = 11;
+const S2C_ROOM_CONFIG_STATE: u8 = 12;
+const S2C_SIDE_CHANGED: u8 = 13;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ProtocolError {
@@ -347,6 +354,21 @@ pub enum ClientMsg {
     Ping {
         client_time_ms: u32,
     },
+    RoomConfigReq {
+        seed: u32,
+        biome: u8,
+        archetype: u8,
+        density: u8,
+        map_size: u8,
+        weather: u8,
+    },
+    SwitchSideReq {
+        /// `0 = Vanguard`, `1 = Dominion`.
+        target_faction: u8,
+    },
+    IntermissionReady {
+        ready: bool,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -421,11 +443,32 @@ pub enum ServerMsg {
     },
     MatchReset {
         new_seed: u32,
+        biome: u8,
+        archetype: u8,
+        density: u8,
+        map_size: u8,
+        weather: u8,
         winner_faction: u8,
     },
     Error {
         code: u8,
         message: [u8; ERROR_MSG_LEN],
+    },
+    RoomConfigState {
+        seed: u32,
+        biome: u8,
+        archetype: u8,
+        density: u8,
+        map_size: u8,
+        weather: u8,
+        map_locked: bool,
+        intermission_secs: u8,
+        ready_count: u8,
+        total_players: u8,
+    },
+    SideChanged {
+        player_id: u16,
+        new_faction: u8,
     },
 }
 
@@ -682,6 +725,30 @@ impl ClientMsg {
                 let mut w = Writer::new(out, C2S_PING);
                 w.u32(client_time_ms);
             }
+            Self::RoomConfigReq {
+                seed,
+                biome,
+                archetype,
+                density,
+                map_size,
+                weather,
+            } => {
+                let mut w = Writer::new(out, C2S_ROOM_CONFIG_REQ);
+                w.u32(seed);
+                w.u8(biome);
+                w.u8(archetype);
+                w.u8(density);
+                w.u8(map_size);
+                w.u8(weather);
+            }
+            Self::SwitchSideReq { target_faction } => {
+                let mut w = Writer::new(out, C2S_SWITCH_SIDE_REQ);
+                w.u8(target_faction);
+            }
+            Self::IntermissionReady { ready } => {
+                let mut w = Writer::new(out, C2S_INTERMISSION_READY);
+                w.bool(ready);
+            }
         }
     }
 
@@ -742,6 +809,18 @@ impl ClientMsg {
             C2S_PING => Self::Ping {
                 client_time_ms: r.u32()?,
             },
+            C2S_ROOM_CONFIG_REQ => Self::RoomConfigReq {
+                seed: r.u32()?,
+                biome: r.u8()?,
+                archetype: r.u8()?,
+                density: r.u8()?,
+                map_size: r.u8()?,
+                weather: r.u8()?,
+            },
+            C2S_SWITCH_SIDE_REQ => Self::SwitchSideReq {
+                target_faction: r.u8()?,
+            },
+            C2S_INTERMISSION_READY => Self::IntermissionReady { ready: r.bool()? },
             other => return Err(ProtocolError::UnknownTag(other)),
         };
         r.finish()?;
@@ -926,16 +1005,58 @@ impl ServerMsg {
             }
             Self::MatchReset {
                 new_seed,
+                biome,
+                archetype,
+                density,
+                map_size,
+                weather,
                 winner_faction,
             } => {
                 let mut w = Writer::new(out, S2C_MATCH_RESET);
                 w.u32(*new_seed);
+                w.u8(*biome);
+                w.u8(*archetype);
+                w.u8(*density);
+                w.u8(*map_size);
+                w.u8(*weather);
                 w.u8(*winner_faction);
             }
             Self::Error { code, message } => {
                 let mut w = Writer::new(out, S2C_ERROR);
                 w.u8(*code);
                 w.bytes(&sanitize_ascii_array(*message));
+            }
+            Self::RoomConfigState {
+                seed,
+                biome,
+                archetype,
+                density,
+                map_size,
+                weather,
+                map_locked,
+                intermission_secs,
+                ready_count,
+                total_players,
+            } => {
+                let mut w = Writer::new(out, S2C_ROOM_CONFIG_STATE);
+                w.u32(*seed);
+                w.u8(*biome);
+                w.u8(*archetype);
+                w.u8(*density);
+                w.u8(*map_size);
+                w.u8(*weather);
+                w.bool(*map_locked);
+                w.u8(*intermission_secs);
+                w.u8(*ready_count);
+                w.u8(*total_players);
+            }
+            Self::SideChanged {
+                player_id,
+                new_faction,
+            } => {
+                let mut w = Writer::new(out, S2C_SIDE_CHANGED);
+                w.u16(*player_id);
+                w.u8(*new_faction);
             }
         }
     }
@@ -1063,11 +1184,32 @@ impl ServerMsg {
             },
             S2C_MATCH_RESET => Self::MatchReset {
                 new_seed: r.u32()?,
+                biome: r.u8()?,
+                archetype: r.u8()?,
+                density: r.u8()?,
+                map_size: r.u8()?,
+                weather: r.u8()?,
                 winner_faction: r.u8()?,
             },
             S2C_ERROR => Self::Error {
                 code: r.u8()?,
                 message: sanitize_ascii_array(r.fixed::<ERROR_MSG_LEN>()?),
+            },
+            S2C_ROOM_CONFIG_STATE => Self::RoomConfigState {
+                seed: r.u32()?,
+                biome: r.u8()?,
+                archetype: r.u8()?,
+                density: r.u8()?,
+                map_size: r.u8()?,
+                weather: r.u8()?,
+                map_locked: r.bool()?,
+                intermission_secs: r.u8()?,
+                ready_count: r.u8()?,
+                total_players: r.u8()?,
+            },
+            S2C_SIDE_CHANGED => Self::SideChanged {
+                player_id: r.u16()?,
+                new_faction: r.u8()?,
             },
             other => return Err(ProtocolError::UnknownTag(other)),
         };
@@ -1180,6 +1322,18 @@ mod tests {
             ClientMsg::Ping {
                 client_time_ms: 987_654,
             },
+            ClientMsg::RoomConfigReq {
+                seed: 43,
+                biome: 3,
+                archetype: 4,
+                density: 1,
+                map_size: 1,
+                weather: 0,
+            },
+            ClientMsg::SwitchSideReq {
+                target_faction: FACTION_DOMINION,
+            },
+            ClientMsg::IntermissionReady { ready: true },
         ];
 
         for msg in msgs {
@@ -1338,11 +1492,32 @@ mod tests {
             },
             ServerMsg::MatchReset {
                 new_seed: 777_777,
+                biome: 3,
+                archetype: 4,
+                density: 1,
+                map_size: 2,
+                weather: 1,
                 winner_faction: FACTION_VANGUARD,
             },
             ServerMsg::Error {
                 code: ERR_ROOM_FULL,
                 message: encode_ascii_fixed("ROOM IS FULL"),
+            },
+            ServerMsg::RoomConfigState {
+                seed: 43,
+                biome: 3,
+                archetype: 4,
+                density: 1,
+                map_size: 1,
+                weather: 0,
+                map_locked: false,
+                intermission_secs: 15,
+                ready_count: 1,
+                total_players: 2,
+            },
+            ServerMsg::SideChanged {
+                player_id: 2,
+                new_faction: FACTION_VANGUARD,
             },
         ];
 
@@ -1410,6 +1585,32 @@ mod tests {
             Err(ProtocolError::InvalidBool(2))
         );
 
+        let mut bad_ready = ClientMsg::IntermissionReady { ready: true }.encode();
+        bad_ready[2] = 7;
+        assert_eq!(
+            ClientMsg::decode(&bad_ready),
+            Err(ProtocolError::InvalidBool(7))
+        );
+
+        let mut bad_cfg = ServerMsg::RoomConfigState {
+            seed: 42,
+            biome: 1,
+            archetype: 2,
+            density: 1,
+            map_size: 1,
+            weather: 0,
+            map_locked: false,
+            intermission_secs: 12,
+            ready_count: 1,
+            total_players: 2,
+        }
+        .encode();
+        bad_cfg[11] = 3;
+        assert_eq!(
+            ServerMsg::decode(&bad_cfg),
+            Err(ProtocolError::InvalidBool(3))
+        );
+
         // Deterministic fuzzing across 512 pseudo-random buffers (must never panic)
         let mut state: u64 = 0x5EED_F022_C0DE_CAFE;
         let mut buf = Vec::new();
@@ -1421,7 +1622,7 @@ mod tests {
             buf.clear();
             if i % 2 == 0 {
                 buf.push(PROTOCOL_VERSION);
-                buf.push(((state >> 8) as u8) % 14);
+                buf.push(((state >> 8) as u8) % 16);
             }
             while buf.len() < len {
                 state = state.wrapping_mul(6364136223846793005).wrapping_add(1);

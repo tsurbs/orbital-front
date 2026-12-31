@@ -616,6 +616,7 @@ pub mod respawn_layout {
     pub struct RespawnLayout {
         pub scale: f32,
         pub modal: UiRect,
+        pub switch_side_btn: UiRect,
         pub killer_card: Option<UiRect>,
         pub map_panel: UiRect,
         pub map_canvas: UiRect,
@@ -646,6 +647,7 @@ pub mod respawn_layout {
             };
             let mx = (vw - mw) * 0.5;
             let my = ((vh + 104.0 - mh) * 0.5).max(110.0);
+            let switch_side_btn = UiRect::new(mx + mw - 228.0, my + 8.0, 210.0, 28.0);
             let killer_card = if has_killer {
                 Some(UiRect::new(mx + 16.0, my + 50.0, mw - 32.0, 48.0))
             } else {
@@ -684,6 +686,7 @@ pub mod respawn_layout {
             Self {
                 scale,
                 modal: UiRect::new(mx, my, mw, mh),
+                switch_side_btn,
                 killer_card,
                 map_panel,
                 map_canvas,
@@ -787,6 +790,12 @@ pub mod respawn_layout {
         #[inline]
         pub fn hit_test_deploy(&self, mp_logical: Vec2) -> bool {
             self.deploy_btn.contains(mp_logical)
+        }
+
+        /// Hit-tests `mp_logical` against the online header `[F] SWITCH SIDE` pill (PRD 053).
+        #[inline]
+        pub fn hit_test_switch_side(&self, mp_logical: Vec2) -> bool {
+            self.switch_side_btn.contains(mp_logical)
         }
     }
 }
@@ -1079,18 +1088,21 @@ pub mod menu_layout {
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
     pub enum OnlinePauseButton {
         Resume = 0,
-        Haptics = 1,
-        LeaveMatch = 2,
+        SwitchSide = 1,
+        Haptics = 2,
+        LeaveMatch = 3,
     }
 
-    /// Pure-math layout and hit-testing for `GamePhase::Paused` while online (PRD 048).
+    /// Pure-math layout and hit-testing for `GamePhase::Paused` while online (PRD 048 & PRD 053).
     #[derive(Debug, Clone, Copy)]
     pub struct OnlinePauseLayout {
         pub scale: f32,
         pub card: UiRect,
         pub resume_btn: UiRect,
+        pub switch_side_btn: UiRect,
         pub haptics_btn: UiRect,
         pub leave_btn: UiRect,
+        pub map_lock_note: UiRect,
         pub roster_panel: UiRect,
     }
 
@@ -1098,7 +1110,7 @@ pub mod menu_layout {
         #[inline(never)]
         pub fn from_logical(vw: f32, vh: f32, scale: f32) -> Self {
             let cw = 840.0;
-            let ch = 368.0;
+            let ch = 406.0;
             let cx = (vw - cw) * 0.5;
             let py = ((vh - ch) * 0.5).max(108.0);
             let lx = cx + 24.0;
@@ -1106,10 +1118,12 @@ pub mod menu_layout {
             Self {
                 scale,
                 card: UiRect::new(cx, py, cw, ch),
-                resume_btn: UiRect::new(lx, py + 84.0, lw, 44.0),
-                haptics_btn: UiRect::new(lx, py + 142.0, lw, 40.0),
-                leave_btn: UiRect::new(lx, py + 196.0, lw, 44.0),
-                roster_panel: UiRect::new(cx + 324.0, py + 76.0, 492.0, 246.0),
+                resume_btn: UiRect::new(lx, py + 76.0, lw, 42.0),
+                switch_side_btn: UiRect::new(lx, py + 128.0, lw, 42.0),
+                haptics_btn: UiRect::new(lx, py + 180.0, lw, 38.0),
+                leave_btn: UiRect::new(lx, py + 228.0, lw, 42.0),
+                map_lock_note: UiRect::new(lx, py + 282.0, lw, 68.0),
+                roster_panel: UiRect::new(cx + 324.0, py + 76.0, 492.0, 274.0),
             }
         }
 
@@ -1128,6 +1142,8 @@ pub mod menu_layout {
         pub fn hit_test(&self, mp_logical: Vec2) -> Option<OnlinePauseButton> {
             if self.resume_btn.contains(mp_logical) {
                 Some(OnlinePauseButton::Resume)
+            } else if self.switch_side_btn.contains(mp_logical) {
+                Some(OnlinePauseButton::SwitchSide)
             } else if self.haptics_btn.contains(mp_logical) {
                 Some(OnlinePauseButton::Haptics)
             } else if self.leave_btn.contains(mp_logical) {
@@ -1135,6 +1151,102 @@ pub mod menu_layout {
             } else {
                 None
             }
+        }
+    }
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub enum IntermissionButton {
+        Mode = 0,
+        Size = 1,
+        Terrain = 2,
+        Biome = 3,
+        Weather = 4,
+        Seed = 5,
+        SwitchSide = 6,
+        Ready = 7,
+        LeaveMatch = 8,
+    }
+
+    /// Pure-math layout and hit-testing for Online Between-Rounds Intermission (PRD 053).
+    #[derive(Debug, Clone, Copy)]
+    pub struct IntermissionLayout {
+        pub scale: f32,
+        pub modal: UiRect,
+        pub summary_bar: UiRect,
+        pub mode_btn: UiRect,
+        pub size_btn: UiRect,
+        pub terrain_btn: UiRect,
+        pub biome_btn: UiRect,
+        pub weather_btn: UiRect,
+        pub seed_btn: UiRect,
+        pub switch_side_btn: UiRect,
+        pub ready_btn: UiRect,
+        pub leave_btn: UiRect,
+        pub roster_panel: UiRect,
+        pub notice_bar: UiRect,
+    }
+
+    impl IntermissionLayout {
+        #[inline(never)]
+        pub fn from_logical(vw: f32, vh: f32, scale: f32) -> Self {
+            let mw = 920.0;
+            let mh = 520.0;
+            let mx = (vw - mw) * 0.5;
+            let my = ((vh + 104.0 - mh) * 0.5).max(108.0);
+            let lx = mx + 20.0;
+            let bw = 238.0;
+            let bh = 44.0;
+            let gx = 10.0;
+            let gy = 10.0;
+            let grid_y = my + 142.0;
+            Self {
+                scale,
+                modal: UiRect::new(mx, my, mw, mh),
+                summary_bar: UiRect::new(mx + 20.0, my + 82.0, mw - 40.0, 30.0),
+                mode_btn: UiRect::new(lx, grid_y, bw, bh),
+                size_btn: UiRect::new(lx + bw + gx, grid_y, bw, bh),
+                terrain_btn: UiRect::new(lx, grid_y + bh + gy, bw, bh),
+                biome_btn: UiRect::new(lx + bw + gx, grid_y + bh + gy, bw, bh),
+                weather_btn: UiRect::new(lx, grid_y + 2.0 * (bh + gy), bw, bh),
+                seed_btn: UiRect::new(lx + bw + gx, grid_y + 2.0 * (bh + gy), bw, bh),
+                switch_side_btn: UiRect::new(lx, my + 312.0, 486.0, 46.0),
+                ready_btn: UiRect::new(lx, my + 372.0, 310.0, 48.0),
+                leave_btn: UiRect::new(lx + 322.0, my + 372.0, 164.0, 48.0),
+                roster_panel: UiRect::new(mx + 524.0, my + 122.0, 376.0, 298.0),
+                notice_bar: UiRect::new(mx + 20.0, my + 434.0, mw - 40.0, 28.0),
+            }
+        }
+
+        #[inline(never)]
+        pub fn from_screen(width_px: f32, height_px: f32) -> Self {
+            let (vw, vh, s) = screen_metrics(width_px, height_px);
+            Self::from_logical(vw, vh, s)
+        }
+
+        #[inline]
+        pub fn to_logical(&self, mouse_px: Vec2) -> Vec2 {
+            mouse_px / self.scale.max(0.01)
+        }
+
+        #[inline(never)]
+        pub fn hit_test(&self, mp_logical: Vec2) -> Option<IntermissionButton> {
+            let items = [
+                (self.mode_btn, IntermissionButton::Mode),
+                (self.size_btn, IntermissionButton::Size),
+                (self.terrain_btn, IntermissionButton::Terrain),
+                (self.biome_btn, IntermissionButton::Biome),
+                (self.weather_btn, IntermissionButton::Weather),
+                (self.seed_btn, IntermissionButton::Seed),
+                (self.switch_side_btn, IntermissionButton::SwitchSide),
+                (self.ready_btn, IntermissionButton::Ready),
+                (self.leave_btn, IntermissionButton::LeaveMatch),
+            ];
+            for (rect, btn) in items {
+                if rect.contains(mp_logical) {
+                    return Some(btn);
+                }
+            }
+            None
         }
     }
 }
@@ -1311,6 +1423,40 @@ pub struct MpRosterRow {
     pub deaths: u16,
     pub ping_ms: u16,
     pub is_local: bool,
+}
+
+/// Authoritative online room map config, lock status, and intermission countdown (PRD 053).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MpRoomConfig {
+    pub seed: u32,
+    pub biome: u8,
+    pub archetype: u8,
+    pub density: u8,
+    pub map_size: u8,
+    pub weather: u8,
+    pub map_locked: bool,
+    pub intermission_secs: u8,
+    pub ready_count: u8,
+    pub total_players: u8,
+    pub local_ready: bool,
+}
+
+impl Default for MpRoomConfig {
+    fn default() -> Self {
+        Self {
+            seed: 42,
+            biome: 0,
+            archetype: 0,
+            density: 1,
+            map_size: 1,
+            weather: 0,
+            map_locked: false,
+            intermission_secs: 0,
+            ready_count: 0,
+            total_players: 0,
+            local_ready: false,
+        }
+    }
 }
 
 /// Zero-allocation Live Room Browser entry rendered in `GamePhase::Lobby` (PRD 048).
@@ -1691,13 +1837,17 @@ pub struct HudState {
     pub dome_shield_max_ttl: f32,
     // macOS Force Touch trackpad haptics toggle state (PRD 046)
     pub haptics_enabled: bool,
-    // Google Cloud Multiplayer HUD, Nametags, Roster & Online Lobby (PRD 048)
+    // Google Cloud Multiplayer HUD, Nametags, Roster & Online Lobby (PRD 048 & PRD 053)
     pub mp_online: bool,
     pub mp_room_code: [u8; 6],
     pub mp_player_count: u8,
     pub mp_ping_ms: u16,
     pub mp_nametags: Vec<RemoteNametag>,
     pub mp_roster: Vec<MpRosterRow>,
+    pub mp_room_config: MpRoomConfig,
+    pub mp_notice_text: [u8; 48],
+    pub mp_notice_is_error: bool,
+    pub mp_notice_active: bool,
     pub lobby: LobbyHudState,
     // Redeployment killer attribution card state (PRD 049)
     pub death_info: DeathAttribution,
@@ -1837,6 +1987,10 @@ impl Default for HudState {
             mp_ping_ms: 0,
             mp_nametags: Vec::new(),
             mp_roster: Vec::new(),
+            mp_room_config: MpRoomConfig::default(),
+            mp_notice_text: [0; 48],
+            mp_notice_is_error: false,
+            mp_notice_active: false,
             lobby: LobbyHudState::default(),
             death_info: DeathAttribution::default(),
         }
@@ -2564,18 +2718,98 @@ mod tests {
             }
 
             let op = OnlinePauseLayout::from_screen(w, h);
-            assert!(!rects_overlap(op.resume_btn, op.haptics_btn));
-            assert!(!rects_overlap(op.haptics_btn, op.leave_btn));
-            assert!(!rects_overlap(op.resume_btn, op.roster_panel));
-            assert!(!rects_overlap(op.leave_btn, op.roster_panel));
+            let op_rects = [
+                op.resume_btn,
+                op.switch_side_btn,
+                op.haptics_btn,
+                op.leave_btn,
+                op.map_lock_note,
+                op.roster_panel,
+            ];
+            for i in 0..op_rects.len() {
+                for j in (i + 1)..op_rects.len() {
+                    assert!(
+                        !rects_overlap(op_rects[i], op_rects[j]),
+                        "online pause rects {i} and {j} must not overlap at {w}x{h}"
+                    );
+                }
+            }
             for (r, btn) in [
                 (op.resume_btn, OnlinePauseButton::Resume),
+                (op.switch_side_btn, OnlinePauseButton::SwitchSide),
                 (op.haptics_btn, OnlinePauseButton::Haptics),
                 (op.leave_btn, OnlinePauseButton::LeaveMatch),
             ] {
                 let mp = op.to_logical(r.center() * op.scale);
                 assert_eq!(op.hit_test(mp), Some(btn));
             }
+
+            let il = menu_layout::IntermissionLayout::from_screen(w, h);
+            let vw = w / il.scale;
+            let vh = h / il.scale;
+            assert!(
+                il.modal.y >= 108.0,
+                "intermission modal must clear top Conquest bar at {w}x{h}"
+            );
+            assert!(il.modal.x >= 0.0 && il.modal.x + il.modal.w <= vw);
+            assert!(il.modal.y + il.modal.h <= vh);
+            let il_rects = [
+                il.summary_bar,
+                il.mode_btn,
+                il.size_btn,
+                il.terrain_btn,
+                il.biome_btn,
+                il.weather_btn,
+                il.seed_btn,
+                il.switch_side_btn,
+                il.ready_btn,
+                il.leave_btn,
+                il.roster_panel,
+                il.notice_bar,
+            ];
+            for i in 0..il_rects.len() {
+                let r = il_rects[i];
+                assert!(
+                    r.x >= il.modal.x && r.x + r.w <= il.modal.x + il.modal.w,
+                    "intermission rect {i} overflowed X at {w}x{h}"
+                );
+                assert!(
+                    r.y >= il.modal.y && r.y + r.h <= il.modal.y + il.modal.h,
+                    "intermission rect {i} overflowed Y at {w}x{h}"
+                );
+                for j in (i + 1)..il_rects.len() {
+                    assert!(
+                        !rects_overlap(il_rects[i], il_rects[j]),
+                        "intermission rects {i} and {j} overlap at {w}x{h}"
+                    );
+                }
+            }
+            for (r, btn) in [
+                (il.mode_btn, menu_layout::IntermissionButton::Mode),
+                (il.size_btn, menu_layout::IntermissionButton::Size),
+                (il.terrain_btn, menu_layout::IntermissionButton::Terrain),
+                (il.biome_btn, menu_layout::IntermissionButton::Biome),
+                (il.weather_btn, menu_layout::IntermissionButton::Weather),
+                (il.seed_btn, menu_layout::IntermissionButton::Seed),
+                (
+                    il.switch_side_btn,
+                    menu_layout::IntermissionButton::SwitchSide,
+                ),
+                (il.ready_btn, menu_layout::IntermissionButton::Ready),
+                (il.leave_btn, menu_layout::IntermissionButton::LeaveMatch),
+            ] {
+                let mp = il.to_logical(r.center() * il.scale);
+                assert_eq!(il.hit_test(mp), Some(btn));
+            }
+
+            // Online Respawn header [F] SWITCH SIDE pill clears killer card & all child panels
+            let rl = respawn_layout::RespawnLayout::from_screen_for(w, h, true);
+            let kc = rl.killer_card.expect("killer card");
+            assert!(!rects_overlap(rl.switch_side_btn, kc));
+            assert!(!rects_overlap(rl.switch_side_btn, rl.map_panel));
+            assert!(!rects_overlap(rl.switch_side_btn, rl.zone_info));
+            assert!(rl.switch_side_btn.y + rl.switch_side_btn.h < rl.modal.y + 42.0);
+            assert!(rl.hit_test_switch_side(rl.to_logical(rl.switch_side_btn.center() * rl.scale)));
         }
     }
 

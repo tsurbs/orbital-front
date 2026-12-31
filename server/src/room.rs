@@ -7,8 +7,9 @@
 //! - Rate-limited & clamped `DamageClaim` validation with shield-first absorption, kills,
 //!   deaths, score, and victim team ticket deduction.
 //! - Authoritative Command Post capture progress (`map_size` Small=4 / Medium=5 / Large=7),
-//!   ownership flips, contested detection, majority CP ticket bleed, match victory, and
-//!   automatic `8 s` rematch (`MatchReset`).
+//!   ownership flips, contested detection, majority CP ticket bleed, match victory,
+//!   `15 s` interactive Intermission (`RoomConfigReq` / `IntermissionReady` / `MatchReset`),
+//!   and always-available mid-match & intermission side switching (`SwitchSideReq`).
 //! - Cloud Run WebSocket keepalive (`Ping` every `15 s`, idle client drop after `20 s`).
 
 use std::collections::HashMap;
@@ -17,11 +18,12 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::protocol::{
-    CALLSIGN_LEN, ClientMsg, CpSnap, ERR_INVALID_MSG, ERR_NOT_JOINED, ERR_ROOM_FULL,
-    ERR_ROOM_NOT_FOUND, FACTION_AUTO, FACTION_DOMINION, FACTION_NEUTRAL, FACTION_VANGUARD,
-    MATCH_PHASE_DOMINION_WIN, MATCH_PHASE_PLAYING, MATCH_PHASE_VANGUARD_WIN, MAX_CPS,
-    PROTOCOL_VERSION, ROOM_CODE_LEN, RemotePlayerSnap, STATE_ALIVE, ServerMsg, VEHICLE_FOOT,
-    decode_ascii_str, encode_ascii_fixed, sanitize_ascii_array,
+    CALLSIGN_LEN, ClientMsg, CpSnap, ERR_INVALID_MSG, ERR_MAP_LOCKED, ERR_NOT_JOINED,
+    ERR_RATE_LIMITED, ERR_ROOM_FULL, ERR_ROOM_NOT_FOUND, ERR_TEAM_FULL, FACTION_AUTO,
+    FACTION_DOMINION, FACTION_NEUTRAL, FACTION_VANGUARD, MATCH_PHASE_DOMINION_WIN,
+    MATCH_PHASE_PLAYING, MATCH_PHASE_VANGUARD_WIN, MAX_CPS, PROTOCOL_VERSION, ROOM_CODE_LEN,
+    RemotePlayerSnap, STATE_ALIVE, ServerMsg, VEHICLE_FOOT, decode_ascii_str, encode_ascii_fixed,
+    sanitize_ascii_array,
 };
 
 pub const MAX_PLAYERS_PER_ROOM: usize = 16;
@@ -53,6 +55,7 @@ pub struct BrokerConfig {
     pub room_create_grace: Duration,
     pub respawn_sec: f32,
     pub rematch_sec: f32,
+    pub side_switch_cooldown: Duration,
 }
 
 impl Default for BrokerConfig {
@@ -64,7 +67,8 @@ impl Default for BrokerConfig {
             empty_room_gc: Duration::from_secs(300),
             room_create_grace: Duration::from_secs(60),
             respawn_sec: 3.5,
-            rematch_sec: 8.0,
+            rematch_sec: 15.0,
+            side_switch_cooldown: Duration::from_secs(4),
         }
     }
 }
@@ -321,6 +325,9 @@ struct RoomPlayer {
     cp_window_start: Instant,
     cp_delta_in_window: f32,
     last_chat_ping: Option<Instant>,
+    has_spawned: bool,
+    intermission_ready: bool,
+    last_side_switch: Option<Instant>,
 }
 
 impl RoomPlayer {
@@ -367,6 +374,9 @@ impl RoomPlayer {
             cp_window_start: now,
             cp_delta_in_window: 0.0,
             last_chat_ping: None,
+            has_spawned: false,
+            intermission_ready: false,
+            last_side_switch: None,
         }
     }
 
@@ -424,6 +434,14 @@ struct Room {
     density: u8,
     map_size: u8,
     weather: u8,
+    next_seed: u32,
+    next_biome: u8,
+    next_archetype: u8,
+    next_density: u8,
+    next_map_size: u8,
+    next_weather: u8,
+    map_locked: bool,
+    last_intermission_secs: u8,
     tick: u32,
     sim_time_sec: f32,
     starting_tickets: u16,
@@ -441,12 +459,38 @@ struct Room {
 }
 
 impl Room {
+    fn sanitize_map_tuple(
+        seed: u32,
+        biome: u8,
+        archetype: u8,
+        density: u8,
+        map_size: u8,
+        weather: u8,
+    ) -> (u32, u8, u8, u8, u8, u8) {
+        let s = seed.max(1);
+        let b = biome.min(4);
+        let d = density.min(2);
+        let a = if d == 2 {
+            archetype.min(5)
+        } else {
+            archetype.min(4)
+        };
+        let ms = map_size.min(2);
+        let w = weather.min(4);
+        (s, b, a, d, ms, w)
+    }
+
     fn new(code: String, params: &RoomCreateParams, seed: u32, now: Instant) -> Self {
-        let map_size = params.map_size.unwrap_or(1).min(2);
-        let biome = params.biome.unwrap_or((seed % 5) as u8).min(4);
-        let archetype = params.archetype.unwrap_or(((seed >> 4) % 5) as u8).min(4);
-        let density = params.density.unwrap_or(1).min(2);
-        let weather = params.weather.unwrap_or(((seed >> 8) % 5) as u8).min(4);
+        let raw_density = params.density.unwrap_or(1);
+        let raw_arch = params.archetype.unwrap_or(((seed >> 4) % 5) as u8);
+        let (seed, biome, archetype, density, map_size, weather) = Self::sanitize_map_tuple(
+            seed,
+            params.biome.unwrap_or((seed % 5) as u8),
+            raw_arch,
+            raw_density,
+            params.map_size.unwrap_or(1),
+            params.weather.unwrap_or(((seed >> 8) % 5) as u8),
+        );
         let (cp_count, starting_tickets) = map_size_config(map_size);
         let code_wire = encode_ascii_fixed::<ROOM_CODE_LEN>(&code);
         let mut room = Self {
@@ -458,6 +502,14 @@ impl Room {
             density,
             map_size,
             weather,
+            next_seed: seed.wrapping_add(1).max(1),
+            next_biome: biome,
+            next_archetype: archetype,
+            next_density: density,
+            next_map_size: map_size,
+            next_weather: weather,
+            map_locked: false,
+            last_intermission_secs: 0,
             tick: 0,
             sim_time_sec: 0.0,
             starting_tickets,
@@ -475,6 +527,170 @@ impl Room {
         };
         room.reset_cps();
         room
+    }
+
+    fn spawned_player_count(&self) -> usize {
+        self.players.iter().filter(|p| p.has_spawned).count()
+    }
+
+    fn ready_count(&self) -> u8 {
+        self.players
+            .iter()
+            .filter(|p| p.intermission_ready)
+            .count()
+            .min(255) as u8
+    }
+
+    fn intermission_secs_u8(&self) -> u8 {
+        if self.match_phase == MATCH_PHASE_PLAYING {
+            0
+        } else {
+            self.rematch_timer.ceil().clamp(0.0, 255.0) as u8
+        }
+    }
+
+    fn build_room_config_state(&self) -> ServerMsg {
+        let total_players = self.players.len().min(255) as u8;
+        if self.match_phase == MATCH_PHASE_PLAYING {
+            ServerMsg::RoomConfigState {
+                seed: self.seed,
+                biome: self.biome,
+                archetype: self.archetype,
+                density: self.density,
+                map_size: self.map_size,
+                weather: self.weather,
+                map_locked: self.map_locked,
+                intermission_secs: 0,
+                ready_count: 0,
+                total_players,
+            }
+        } else {
+            ServerMsg::RoomConfigState {
+                seed: self.next_seed,
+                biome: self.next_biome,
+                archetype: self.next_archetype,
+                density: self.next_density,
+                map_size: self.next_map_size,
+                weather: self.next_weather,
+                map_locked: false,
+                intermission_secs: self.intermission_secs_u8(),
+                ready_count: self.ready_count(),
+                total_players,
+            }
+        }
+    }
+
+    fn mark_player_spawned(&mut self, player_id: u16) -> bool {
+        if self.match_phase != MATCH_PHASE_PLAYING {
+            return false;
+        }
+        if let Some(p) = self.players.iter_mut().find(|p| p.player_id == player_id) {
+            p.has_spawned = true;
+        }
+        if !self.map_locked && self.spawned_player_count() > 0 {
+            self.map_locked = true;
+            return true;
+        }
+        false
+    }
+
+    fn apply_pre_spawn_config(
+        &mut self,
+        seed: u32,
+        biome: u8,
+        archetype: u8,
+        density: u8,
+        map_size: u8,
+        weather: u8,
+    ) {
+        let (s, b, a, d, ms, w) =
+            Self::sanitize_map_tuple(seed, biome, archetype, density, map_size, weather);
+        self.seed = s;
+        self.biome = b;
+        self.archetype = a;
+        self.density = d;
+        self.map_size = ms;
+        self.weather = w;
+        self.next_seed = s.wrapping_add(1).max(1);
+        self.next_biome = b;
+        self.next_archetype = a;
+        self.next_density = d;
+        self.next_map_size = ms;
+        self.next_weather = w;
+        let (cp_count, starting_tickets) = map_size_config(ms);
+        self.cp_count = cp_count;
+        self.starting_tickets = starting_tickets;
+        self.vanguard_tickets = starting_tickets;
+        self.dominion_tickets = starting_tickets;
+        self.bleed_accum = 0.0;
+        self.reset_cps();
+    }
+
+    fn enter_intermission(&mut self, rematch_sec: f32) {
+        self.rematch_timer = rematch_sec;
+        self.map_locked = false;
+        self.next_seed = self.seed.wrapping_add(1).max(1);
+        self.next_biome = self.biome;
+        self.next_archetype = self.archetype;
+        self.next_density = self.density;
+        self.next_map_size = self.map_size;
+        self.next_weather = self.weather;
+        self.last_intermission_secs = self.intermission_secs_u8();
+        for p in &mut self.players {
+            p.has_spawned = false;
+            p.intermission_ready = false;
+        }
+    }
+
+    fn launch_next_round(&mut self) -> ServerMsg {
+        let winner_faction = if self.match_phase == MATCH_PHASE_VANGUARD_WIN {
+            FACTION_VANGUARD
+        } else {
+            FACTION_DOMINION
+        };
+        let (s, b, a, d, ms, w) = Self::sanitize_map_tuple(
+            self.next_seed,
+            self.next_biome,
+            self.next_archetype,
+            self.next_density,
+            self.next_map_size,
+            self.next_weather,
+        );
+        self.seed = s;
+        self.biome = b;
+        self.archetype = a;
+        self.density = d;
+        self.map_size = ms;
+        self.weather = w;
+        let (cp_count, starting_tickets) = map_size_config(ms);
+        self.cp_count = cp_count;
+        self.starting_tickets = starting_tickets;
+        self.vanguard_tickets = starting_tickets;
+        self.dominion_tickets = starting_tickets;
+        self.bleed_accum = 0.0;
+        self.match_phase = MATCH_PHASE_PLAYING;
+        self.rematch_timer = 0.0;
+        self.last_intermission_secs = 0;
+        self.reset_cps();
+        for p in &mut self.players {
+            let cls = p.class_id;
+            p.kills = 0;
+            p.deaths = 0;
+            p.score = 0;
+            p.intermission_ready = false;
+            p.apply_class_and_respawn(cls);
+            p.has_spawned = true;
+        }
+        self.map_locked = !self.players.is_empty();
+        ServerMsg::MatchReset {
+            new_seed: self.seed,
+            biome: self.biome,
+            archetype: self.archetype,
+            density: self.density,
+            map_size: self.map_size,
+            weather: self.weather,
+            winner_faction,
+        }
     }
 
     fn reset_cps(&mut self) {
@@ -564,16 +780,20 @@ impl Room {
         }
     }
 
-    fn check_victory(&mut self, rematch_sec: f32) {
+    fn check_victory(&mut self, rematch_sec: f32) -> bool {
         if self.match_phase != MATCH_PHASE_PLAYING {
-            return;
+            return false;
         }
         if self.dominion_tickets == 0 {
             self.match_phase = MATCH_PHASE_VANGUARD_WIN;
-            self.rematch_timer = rematch_sec;
+            self.enter_intermission(rematch_sec);
+            true
         } else if self.vanguard_tickets == 0 {
             self.match_phase = MATCH_PHASE_DOMINION_WIN;
-            self.rematch_timer = rematch_sec;
+            self.enter_intermission(rematch_sec);
+            true
+        } else {
+            false
         }
     }
 }
@@ -826,23 +1046,36 @@ impl BrokerState {
                         anim_phase,
                         ..
                     } => {
-                        if let Some(room) = self.rooms.get_mut(&room_code)
-                            && let Some(p) =
+                        let lock_broadcast = self.rooms.get_mut(&room_code).and_then(|room| {
+                            let mut spawned_now = false;
+                            if let Some(p) =
                                 room.players.iter_mut().find(|p| p.player_id == player_id)
-                            && (!p.has_state_seq
-                                || seq.wrapping_sub(p.last_state_seq) < 0x8000_0000)
-                        {
-                            p.has_state_seq = true;
-                            p.last_state_seq = seq;
-                            p.pos = pos;
-                            p.vel = vel;
-                            p.yaw = yaw;
-                            p.pitch = pitch;
-                            p.vehicle_kind = vehicle_kind.min(2);
-                            p.anim_phase = anim_phase;
-                            // Preserve server-authoritative STATE_ALIVE bit
-                            let alive_bit = if p.alive { STATE_ALIVE } else { 0 };
-                            p.state_flags = (state_flags & !STATE_ALIVE) | alive_bit;
+                                && (!p.has_state_seq
+                                    || seq.wrapping_sub(p.last_state_seq) < 0x8000_0000)
+                            {
+                                p.has_state_seq = true;
+                                p.last_state_seq = seq;
+                                p.pos = pos;
+                                p.vel = vel;
+                                p.yaw = yaw;
+                                p.pitch = pitch;
+                                p.vehicle_kind = vehicle_kind.min(2);
+                                p.anim_phase = anim_phase;
+                                // Preserve server-authoritative STATE_ALIVE bit
+                                let alive_bit = if p.alive { STATE_ALIVE } else { 0 };
+                                p.state_flags = (state_flags & !STATE_ALIVE) | alive_bit;
+                                if p.alive && (state_flags & STATE_ALIVE) != 0 {
+                                    spawned_now = true;
+                                }
+                            }
+                            if spawned_now && room.mark_player_spawned(player_id) {
+                                Some(room.build_room_config_state())
+                            } else {
+                                None
+                            }
+                        });
+                        if let Some(cfg_msg) = lock_broadcast {
+                            self.broadcast_room(&room_code, &cfg_msg, None);
                         }
                     }
                     ClientMsg::FireEvent {
@@ -853,12 +1086,27 @@ impl BrokerState {
                         damage,
                         ..
                     } => {
-                        let shooter_info = self.rooms.get(&room_code).and_then(|room| {
-                            room.players
-                                .iter()
-                                .find(|p| p.player_id == player_id && p.alive)
-                                .map(|p| (p.player_id, p.faction))
-                        });
+                        let (shooter_info, lock_broadcast) = self
+                            .rooms
+                            .get_mut(&room_code)
+                            .map(|room| {
+                                let info = room
+                                    .players
+                                    .iter()
+                                    .find(|p| p.player_id == player_id && p.alive)
+                                    .map(|p| (p.player_id, p.faction));
+                                let lock_msg =
+                                    if info.is_some() && room.mark_player_spawned(player_id) {
+                                        Some(room.build_room_config_state())
+                                    } else {
+                                        None
+                                    };
+                                (info, lock_msg)
+                            })
+                            .unwrap_or((None, None));
+                        if let Some(cfg_msg) = lock_broadcast {
+                            self.broadcast_room(&room_code, &cfg_msg, None);
+                        }
                         if let Some((shooter_id, faction)) = shooter_info {
                             let remote = ServerMsg::RemoteFire {
                                 shooter_id,
@@ -897,20 +1145,33 @@ impl BrokerState {
                     ClientMsg::RespawnReq {
                         cp_index, class_id, ..
                     } => {
-                        if let Some(room) = self.rooms.get_mut(&room_code)
-                            && room.match_phase == MATCH_PHASE_PLAYING
-                            && let Some(p) =
-                                room.players.iter_mut().find(|p| p.player_id == player_id)
-                            && !p.alive
-                        {
-                            let valid_cp =
-                                (cp_index as usize).min(room.cp_count.saturating_sub(1)) as u8;
-                            let valid_class = class_id.min(6);
-                            if p.respawn_timer <= 0.0 {
-                                p.apply_class_and_respawn(valid_class);
-                            } else {
-                                p.pending_respawn = Some((valid_cp, valid_class));
+                        let lock_broadcast = self.rooms.get_mut(&room_code).and_then(|room| {
+                            if room.match_phase != MATCH_PHASE_PLAYING {
+                                return None;
                             }
+                            let mut respawned_now = false;
+                            if let Some(p) =
+                                room.players.iter_mut().find(|p| p.player_id == player_id)
+                                && !p.alive
+                            {
+                                let valid_cp =
+                                    (cp_index as usize).min(room.cp_count.saturating_sub(1)) as u8;
+                                let valid_class = class_id.min(6);
+                                if p.respawn_timer <= 0.0 {
+                                    p.apply_class_and_respawn(valid_class);
+                                    respawned_now = true;
+                                } else {
+                                    p.pending_respawn = Some((valid_cp, valid_class));
+                                }
+                            }
+                            if respawned_now && room.mark_player_spawned(player_id) {
+                                Some(room.build_room_config_state())
+                            } else {
+                                None
+                            }
+                        });
+                        if let Some(cfg_msg) = lock_broadcast {
+                            self.broadcast_room(&room_code, &cfg_msg, None);
                         }
                     }
                     ClientMsg::ChatPing { preset_id } => {
@@ -932,6 +1193,30 @@ impl BrokerState {
                         if let Some(m) = ping_msg {
                             self.broadcast_room(&room_code, &m, None);
                         }
+                    }
+                    ClientMsg::RoomConfigReq {
+                        seed,
+                        biome,
+                        archetype,
+                        density,
+                        map_size,
+                        weather,
+                    } => {
+                        self.handle_room_config_req(
+                            conn_id, &room_code, seed, biome, archetype, density, map_size, weather,
+                        );
+                    }
+                    ClientMsg::SwitchSideReq { target_faction } => {
+                        self.handle_switch_side_req(
+                            conn_id,
+                            &room_code,
+                            player_id,
+                            target_faction,
+                            now,
+                        );
+                    }
+                    ClientMsg::IntermissionReady { ready } => {
+                        self.handle_intermission_ready(&room_code, player_id, ready);
                     }
                     ClientMsg::Join { .. } | ClientMsg::Ping { .. } => unreachable!(),
                 }
@@ -1010,7 +1295,7 @@ impl BrokerState {
         };
 
         let server_time_ms = self.server_time_ms(now);
-        let (welcome, joined_msg, initial_snap, player_id) = {
+        let (welcome, joined_msg, initial_snap, room_cfg, in_intermission, player_id) = {
             let room = self
                 .rooms
                 .get_mut(&target_code)
@@ -1050,7 +1335,16 @@ impl BrokerState {
                 faction,
             };
             let initial_snap = room.build_snapshot();
-            (welcome, joined_msg, initial_snap, player_id)
+            let room_cfg = room.build_room_config_state();
+            let in_intermission = room.match_phase != MATCH_PHASE_PLAYING;
+            (
+                welcome,
+                joined_msg,
+                initial_snap,
+                room_cfg,
+                in_intermission,
+                player_id,
+            )
         };
 
         if let Some(conn) = self.conns.get_mut(&conn_id) {
@@ -1060,7 +1354,193 @@ impl BrokerState {
 
         let _ = self.send_msg(conn_id, &welcome);
         let _ = self.send_msg(conn_id, &initial_snap);
+        if in_intermission {
+            self.broadcast_room(&target_code, &room_cfg, None);
+        } else {
+            let _ = self.send_msg(conn_id, &room_cfg);
+        }
         self.broadcast_room(&target_code, &joined_msg, Some(conn_id));
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn handle_room_config_req(
+        &mut self,
+        conn_id: u64,
+        room_code: &str,
+        seed: u32,
+        biome: u8,
+        archetype: u8,
+        density: u8,
+        map_size: u8,
+        weather: u8,
+    ) {
+        let outcome = {
+            let Some(room) = self.rooms.get_mut(room_code) else {
+                return;
+            };
+            if room.match_phase != MATCH_PHASE_PLAYING {
+                let (s, b, a, d, ms, w) =
+                    Room::sanitize_map_tuple(seed, biome, archetype, density, map_size, weather);
+                room.next_seed = s;
+                room.next_biome = b;
+                room.next_archetype = a;
+                room.next_density = d;
+                room.next_map_size = ms;
+                room.next_weather = w;
+                Ok((room.build_room_config_state(), None))
+            } else if room.map_locked || room.spawned_player_count() > 0 {
+                room.map_locked = true;
+                Err(ERR_MAP_LOCKED)
+            } else {
+                room.apply_pre_spawn_config(seed, biome, archetype, density, map_size, weather);
+                Ok((room.build_room_config_state(), Some(room.build_snapshot())))
+            }
+        };
+
+        match outcome {
+            Ok((cfg_msg, snap_opt)) => {
+                self.broadcast_room(room_code, &cfg_msg, None);
+                if let Some(snap) = snap_opt {
+                    self.broadcast_room(room_code, &snap, None);
+                }
+            }
+            Err(code) => {
+                self.send_error(conn_id, code, "MAP LOCKED // MATCH IN PROGRESS");
+            }
+        }
+    }
+
+    fn handle_switch_side_req(
+        &mut self,
+        conn_id: u64,
+        room_code: &str,
+        player_id: u16,
+        target_faction: u8,
+        now: Instant,
+    ) {
+        if target_faction != FACTION_VANGUARD && target_faction != FACTION_DOMINION {
+            self.send_error(conn_id, ERR_INVALID_MSG, "INVALID FACTION");
+            return;
+        }
+        let cooldown = self.config.side_switch_cooldown;
+
+        let result = {
+            let Some(room) = self.rooms.get_mut(room_code) else {
+                return;
+            };
+            let Some(p_idx) = room.players.iter().position(|p| p.player_id == player_id) else {
+                return;
+            };
+            if room.players[p_idx].faction == target_faction {
+                Ok((
+                    ServerMsg::SideChanged {
+                        player_id,
+                        new_faction: target_faction,
+                    },
+                    None,
+                ))
+            } else if let Some(last) = room.players[p_idx].last_side_switch
+                && now.saturating_duration_since(last) < cooldown
+            {
+                Err((ERR_RATE_LIMITED, "SIDE SWITCH COOLDOWN"))
+            } else {
+                let total = room.players.len();
+                let target_cnt = room
+                    .players
+                    .iter()
+                    .filter(|p| p.faction == target_faction)
+                    .count();
+                let other_cnt = total.saturating_sub(target_cnt);
+                let half = MAX_PLAYERS_PER_ROOM / 2;
+                let allowed = if total <= 4 {
+                    target_cnt < half
+                } else {
+                    target_cnt < half && target_cnt <= other_cnt + 1
+                };
+                if !allowed {
+                    Err((ERR_TEAM_FULL, "TEAM FULL // BALANCE LOCK"))
+                } else {
+                    let in_playing = room.match_phase == MATCH_PHASE_PLAYING;
+                    let p = &mut room.players[p_idx];
+                    p.faction = target_faction;
+                    p.last_side_switch = Some(now);
+                    // Remap asymmetric faction-exclusive elite slot (Infiltrator 5 <-> Aegis 6)
+                    if target_faction == FACTION_VANGUARD && p.class_id == 5 {
+                        p.class_id = 6;
+                    } else if target_faction == FACTION_DOMINION && p.class_id == 6 {
+                        p.class_id = 5;
+                    }
+                    let (max_hp, max_shield) = class_vitality(p.class_id, p.faction);
+                    p.max_hp = max_hp;
+                    p.max_shield = max_shield;
+                    if in_playing {
+                        // Force clean redeploy on new team's Command Post (anti-teleport-backstab)
+                        if p.alive {
+                            p.alive = false;
+                            p.hp = 0.0;
+                            p.shield = 0.0;
+                            p.state_flags &= !STATE_ALIVE;
+                            p.vehicle_kind = VEHICLE_FOOT;
+                            p.respawn_timer = 0.0;
+                        }
+                        p.pending_respawn = None;
+                        p.time_since_damage = 0.0;
+                    }
+                    Ok((
+                        ServerMsg::SideChanged {
+                            player_id,
+                            new_faction: target_faction,
+                        },
+                        Some(room.build_snapshot()),
+                    ))
+                }
+            }
+        };
+
+        match result {
+            Ok((side_msg, snap_opt)) => {
+                if let Some(snap) = snap_opt {
+                    self.broadcast_room(room_code, &side_msg, None);
+                    self.broadcast_room(room_code, &snap, None);
+                } else {
+                    let _ = self.send_msg(conn_id, &side_msg);
+                }
+            }
+            Err((code, msg)) => {
+                self.send_error(conn_id, code, msg);
+            }
+        }
+    }
+
+    fn handle_intermission_ready(&mut self, room_code: &str, player_id: u16, ready: bool) {
+        let outcome = {
+            let Some(room) = self.rooms.get_mut(room_code) else {
+                return;
+            };
+            if room.match_phase == MATCH_PHASE_PLAYING {
+                return;
+            }
+            if let Some(p) = room.players.iter_mut().find(|p| p.player_id == player_id) {
+                p.intermission_ready = ready;
+            }
+            if !room.players.is_empty() && room.players.iter().all(|p| p.intermission_ready) {
+                let reset_msg = room.launch_next_round();
+                let cfg_msg = room.build_room_config_state();
+                let snap_msg = room.build_snapshot();
+                (Some(reset_msg), cfg_msg, Some(snap_msg))
+            } else {
+                (None, room.build_room_config_state(), None)
+            }
+        };
+
+        let (reset_opt, cfg_msg, snap_opt) = outcome;
+        if let Some(reset_msg) = reset_opt {
+            self.broadcast_room(room_code, &reset_msg, None);
+        }
+        self.broadcast_room(room_code, &cfg_msg, None);
+        if let Some(snap_msg) = snap_opt {
+            self.broadcast_room(room_code, &snap_msg, None);
+        }
     }
 
     fn handle_damage_claim(
@@ -1154,6 +1634,7 @@ impl BrokerState {
             let new_hp = vic.hp.ceil().clamp(0.0, u16::MAX as f32) as u16;
             let new_shield = vic.shield.ceil().clamp(0.0, u16::MAX as f32) as u16;
 
+            let mut cfg_broadcast = None;
             if killed {
                 let att = &mut room.players[att_idx];
                 att.kills = att.kills.saturating_add(1);
@@ -1163,7 +1644,12 @@ impl BrokerState {
                 } else {
                     room.dominion_tickets = room.dominion_tickets.saturating_sub(1);
                 }
-                room.check_victory(rematch_sec);
+                if room.check_victory(rematch_sec) {
+                    cfg_broadcast = Some(room.build_room_config_state());
+                }
+            }
+            if cfg_broadcast.is_none() && room.mark_player_spawned(attacker_id) {
+                cfg_broadcast = Some(room.build_room_config_state());
             }
 
             let hit_msg = ServerMsg::HitConfirm {
@@ -1187,14 +1673,17 @@ impl BrokerState {
             } else {
                 None
             };
-            (attacker_conn, victim_conn, hit_msg, kill_msg)
+            (attacker_conn, victim_conn, hit_msg, kill_msg, cfg_broadcast)
         };
 
-        let (attacker_conn, victim_conn, hit_msg, kill_msg) = outcome;
+        let (attacker_conn, victim_conn, hit_msg, kill_msg, cfg_broadcast) = outcome;
         let _ = self.send_msg(attacker_conn, &hit_msg);
         let _ = self.send_msg(victim_conn, &hit_msg);
         if let Some(km) = kill_msg {
             self.broadcast_room(room_code, &km, None);
+        }
+        if let Some(cfg_msg) = cfg_broadcast {
+            self.broadcast_room(room_code, &cfg_msg, None);
         }
     }
 
@@ -1276,6 +1765,14 @@ impl BrokerState {
         if awarded_capture {
             room.players[p_idx].score = room.players[p_idx].score.saturating_add(150);
         }
+        let lock_msg = if room.mark_player_spawned(player_id) {
+            Some(room.build_room_config_state())
+        } else {
+            None
+        };
+        if let Some(cfg_msg) = lock_msg {
+            self.broadcast_room(room_code, &cfg_msg, None);
+        }
     }
 
     fn leave_room_only(&mut self, conn_id: u64, now: Instant) {
@@ -1284,25 +1781,35 @@ impl BrokerState {
             None => return,
         };
         if let (Some(rc), Some(pid)) = (room_code, player_id) {
-            let left_msg = if let Some(room) = self.rooms.get_mut(&rc) {
+            let (left_msg, cfg_msg) = if let Some(room) = self.rooms.get_mut(&rc) {
                 let removed = room
                     .players
                     .iter()
                     .position(|p| p.player_id == pid)
                     .map(|idx| room.players.remove(idx));
-                if room.players.is_empty() {
+                let cfg_update = if room.players.is_empty() {
                     room.empty_since = Some(now);
-                }
-                removed.map(|p| ServerMsg::PlayerLeft {
+                    room.map_locked = false;
+                    None
+                } else if room.match_phase != MATCH_PHASE_PLAYING {
+                    Some(room.build_room_config_state())
+                } else {
+                    None
+                };
+                let lm = removed.map(|p| ServerMsg::PlayerLeft {
                     player_id: p.player_id,
                     callsign: p.callsign,
                     faction: p.faction,
-                })
+                });
+                (lm, cfg_update)
             } else {
-                None
+                (None, None)
             };
             if let Some(m) = left_msg {
                 self.broadcast_room(&rc, &m, Some(conn_id));
+            }
+            if let Some(cm) = cfg_msg {
+                self.broadcast_room(&rc, &cm, None);
             }
         }
     }
@@ -1346,13 +1853,13 @@ impl BrokerState {
 
         // 2. Step every active room at 20 Hz
         let mut resets: Vec<(String, ServerMsg)> = Vec::new();
+        let mut config_updates: Vec<(String, ServerMsg)> = Vec::new();
         let mut snapshots: Vec<(String, Vec<u8>)> = Vec::new();
         let mut gc_rooms: Vec<String> = Vec::new();
         let rematch_sec = self.config.rematch_sec;
 
         let room_keys: Vec<String> = self.rooms.keys().cloned().collect();
         for key in room_keys {
-            let next_seed = (self.next_rand() as u32).max(1);
             let Some(room) = self.rooms.get_mut(&key) else {
                 continue;
             };
@@ -1404,9 +1911,12 @@ impl BrokerState {
                 } else {
                     room.bleed_accum = 0.0;
                 }
-                room.check_victory(rematch_sec);
+                if room.check_victory(rematch_sec) {
+                    config_updates.push((key.clone(), room.build_room_config_state()));
+                }
 
                 // Player shield regen & respawn timers
+                let mut any_respawned = false;
                 for p in &mut room.players {
                     if p.alive {
                         p.time_since_damage += dt;
@@ -1424,38 +1934,30 @@ impl BrokerState {
                             && let Some((_cp, class_id)) = p.pending_respawn.take()
                         {
                             p.apply_class_and_respawn(class_id);
+                            p.has_spawned = true;
+                            any_respawned = true;
                         }
                     }
                 }
+                if any_respawned && !room.map_locked && room.match_phase == MATCH_PHASE_PLAYING {
+                    room.map_locked = true;
+                    config_updates.push((key.clone(), room.build_room_config_state()));
+                }
             } else {
-                // Post-match rematch countdown (8s)
+                // Post-match Intermission countdown (default 15s, or early launch when all ready)
                 room.rematch_timer = (room.rematch_timer - dt).max(0.0);
-                if room.rematch_timer <= 0.0 {
-                    let winner_faction = if room.match_phase == MATCH_PHASE_VANGUARD_WIN {
-                        FACTION_VANGUARD
-                    } else {
-                        FACTION_DOMINION
-                    };
-                    room.seed = next_seed;
-                    room.vanguard_tickets = room.starting_tickets;
-                    room.dominion_tickets = room.starting_tickets;
-                    room.bleed_accum = 0.0;
-                    room.match_phase = MATCH_PHASE_PLAYING;
-                    room.reset_cps();
-                    for p in &mut room.players {
-                        let cls = p.class_id;
-                        p.kills = 0;
-                        p.deaths = 0;
-                        p.score = 0;
-                        p.apply_class_and_respawn(cls);
+                let all_ready =
+                    !room.players.is_empty() && room.players.iter().all(|p| p.intermission_ready);
+                if room.rematch_timer <= 0.0 || all_ready {
+                    let reset_msg = room.launch_next_round();
+                    resets.push((key.clone(), reset_msg));
+                    config_updates.push((key.clone(), room.build_room_config_state()));
+                } else {
+                    let secs = room.intermission_secs_u8();
+                    if secs != room.last_intermission_secs {
+                        room.last_intermission_secs = secs;
+                        config_updates.push((key.clone(), room.build_room_config_state()));
                     }
-                    resets.push((
-                        key.clone(),
-                        ServerMsg::MatchReset {
-                            new_seed: room.seed,
-                            winner_faction,
-                        },
-                    ));
                 }
             }
 
@@ -1469,6 +1971,10 @@ impl BrokerState {
 
         for (code, reset_msg) in resets {
             self.broadcast_room(&code, &reset_msg, None);
+        }
+
+        for (code, cfg_msg) in config_updates {
+            self.broadcast_room(&code, &cfg_msg, None);
         }
 
         for (code, snap_bytes) in snapshots {
@@ -1951,5 +2457,564 @@ mod tests {
             broker.rooms["FULL"].dominion_tickets < dom_before,
             "majority Vanguard CPs must bleed Dominion tickets"
         );
+    }
+
+    #[test]
+    fn intermission_map_config_ready_launch_and_spawn_map_lock_enforced() {
+        let cfg = BrokerConfig {
+            rematch_sec: 15.0,
+            ..BrokerConfig::default()
+        };
+        let mut broker = BrokerState::new(cfg);
+        let t0 = Instant::now();
+
+        let created = broker
+            .create_room_inner(
+                RoomCreateParams {
+                    code: Some("INTR".into()),
+                    seed: Some(42),
+                    biome: Some(0),
+                    archetype: Some(0),
+                    density: Some(1),
+                    map_size: Some(1),
+                    weather: Some(0),
+                },
+                t0,
+            )
+            .expect("create room");
+        assert_eq!(created.seed, 42);
+
+        let (tx1, rx1) = mpsc::sync_channel(128);
+        let (tx2, rx2) = mpsc::sync_channel(128);
+        for (cid, tx, name) in [(1, tx1, "ALPHA"), (2, tx2, "BRAVO")] {
+            broker.handle_cmd(
+                BrokerCmd::RegisterConn {
+                    conn_id: cid,
+                    url_room: Some("INTR".into()),
+                    outbound: tx,
+                },
+                t0,
+            );
+            broker.handle_cmd(
+                BrokerCmd::ClientPacket {
+                    conn_id: cid,
+                    bytes: ClientMsg::Join {
+                        callsign: encode_ascii_fixed(name),
+                        room_code: encode_ascii_fixed("INTR"),
+                        faction_pref: FACTION_AUTO,
+                        class_id: 0,
+                    }
+                    .encode(),
+                },
+                t0,
+            );
+        }
+        let m1_init = drain_msgs(&rx1);
+        let m2_init = drain_msgs(&rx2);
+        // On join before anyone spawns into combat, map_locked is false!
+        assert!(m1_init.iter().any(|m| matches!(
+            m,
+            ServerMsg::RoomConfigState {
+                map_locked: false,
+                seed: 42,
+                ..
+            }
+        )));
+        assert!(m2_init.iter().any(|m| matches!(
+            m,
+            ServerMsg::RoomConfigState {
+                map_locked: false,
+                ..
+            }
+        )));
+
+        // 1. Pre-spawn RoomConfigReq SUCCEEDS before anyone spawns
+        broker.handle_cmd(
+            BrokerCmd::ClientPacket {
+                conn_id: 1,
+                bytes: ClientMsg::RoomConfigReq {
+                    seed: 100,
+                    biome: 1,
+                    archetype: 2,
+                    density: 0,
+                    map_size: 0,
+                    weather: 2,
+                }
+                .encode(),
+            },
+            t0,
+        );
+        let pre1 = drain_msgs(&rx1);
+        let pre2 = drain_msgs(&rx2);
+        assert!(pre1.iter().any(|m| matches!(
+            m,
+            ServerMsg::RoomConfigState {
+                seed: 100,
+                biome: 1,
+                archetype: 2,
+                density: 0,
+                map_size: 0,
+                weather: 2,
+                map_locked: false,
+                ..
+            }
+        )));
+        assert!(pre2.iter().any(|m| matches!(
+            m,
+            ServerMsg::RoomConfigState {
+                seed: 100,
+                biome: 1,
+                map_locked: false,
+                ..
+            }
+        )));
+        assert_eq!(broker.rooms["INTR"].cp_count, 4);
+        assert_eq!(broker.rooms["INTR"].vanguard_tickets, 150);
+
+        // 2. Player 1 spawns into active combat (PlayerState with STATE_ALIVE) -> map LOCKS!
+        broker.handle_cmd(
+            BrokerCmd::ClientPacket {
+                conn_id: 1,
+                bytes: ClientMsg::PlayerState {
+                    seq: 1,
+                    pos: [10.0, 2.0, -5.0],
+                    vel: [0.0; 3],
+                    yaw: 0.0,
+                    pitch: 0.0,
+                    state_flags: STATE_ALIVE,
+                    class_id: 0,
+                    hp: 100,
+                    shield: 50,
+                    vehicle_kind: VEHICLE_FOOT,
+                    anim_phase: 0,
+                }
+                .encode(),
+            },
+            t0,
+        );
+        let lock1 = drain_msgs(&rx1);
+        let lock2 = drain_msgs(&rx2);
+        assert!(lock1.iter().any(|m| matches!(
+            m,
+            ServerMsg::RoomConfigState {
+                map_locked: true,
+                ..
+            }
+        )));
+        assert!(lock2.iter().any(|m| matches!(
+            m,
+            ServerMsg::RoomConfigState {
+                map_locked: true,
+                ..
+            }
+        )));
+
+        // 3. Mid-match RoomConfigReq is REJECTED with ERR_MAP_LOCKED
+        broker.handle_cmd(
+            BrokerCmd::ClientPacket {
+                conn_id: 2,
+                bytes: ClientMsg::RoomConfigReq {
+                    seed: 999,
+                    biome: 4,
+                    archetype: 4,
+                    density: 2,
+                    map_size: 2,
+                    weather: 4,
+                }
+                .encode(),
+            },
+            t0,
+        );
+        let rej = drain_msgs(&rx2);
+        assert!(rej.iter().any(|m| matches!(
+            m,
+            ServerMsg::Error {
+                code: ERR_MAP_LOCKED,
+                message,
+            } if decode_ascii_str(message) == "MAP LOCKED // MATCH IN PROGRESS"
+        )));
+        assert_eq!(broker.rooms["INTR"].seed, 100);
+        let _ = drain_msgs(&rx1);
+
+        // 4. Match ends -> enters 15s Intermission, unlocks map_locked = false, proposes seed + 1
+        broker.rooms.get_mut("INTR").unwrap().dominion_tickets = 0;
+        broker.tick(t0 + Duration::from_millis(50));
+        assert_eq!(broker.rooms["INTR"].match_phase, MATCH_PHASE_VANGUARD_WIN);
+        assert!(!broker.rooms["INTR"].map_locked);
+        let int1 = drain_msgs(&rx1);
+        let int2 = drain_msgs(&rx2);
+        assert!(int1.iter().any(|m| matches!(
+            m,
+            ServerMsg::RoomConfigState {
+                seed: 101,
+                map_locked: false,
+                intermission_secs: 15,
+                ready_count: 0,
+                total_players: 2,
+                ..
+            }
+        )));
+        assert!(int2.iter().any(|m| matches!(
+            m,
+            ServerMsg::RoomConfigState {
+                seed: 101,
+                map_locked: false,
+                intermission_secs: 15,
+                ..
+            }
+        )));
+
+        // 5. During Intermission, Player 2 updates next-round map -> propagates to BOTH peers!
+        broker.handle_cmd(
+            BrokerCmd::ClientPacket {
+                conn_id: 2,
+                bytes: ClientMsg::RoomConfigReq {
+                    seed: 777,
+                    biome: 3,
+                    archetype: 4,
+                    density: 1,
+                    map_size: 2,
+                    weather: 1,
+                }
+                .encode(),
+            },
+            t0 + Duration::from_millis(100),
+        );
+        let upd1 = drain_msgs(&rx1);
+        let upd2 = drain_msgs(&rx2);
+        for msgs in [&upd1, &upd2] {
+            assert!(msgs.iter().any(|m| matches!(
+                m,
+                ServerMsg::RoomConfigState {
+                    seed: 777,
+                    biome: 3,
+                    archetype: 4,
+                    density: 1,
+                    map_size: 2,
+                    weather: 1,
+                    map_locked: false,
+                    ..
+                }
+            )));
+        }
+
+        // 6. Player 1 marks READY (1/2) -> does not launch yet, broadcasts ready_count = 1
+        broker.handle_cmd(
+            BrokerCmd::ClientPacket {
+                conn_id: 1,
+                bytes: ClientMsg::IntermissionReady { ready: true }.encode(),
+            },
+            t0 + Duration::from_millis(150),
+        );
+        let rdy1 = drain_msgs(&rx1);
+        let _ = drain_msgs(&rx2);
+        assert!(rdy1.iter().any(|m| matches!(
+            m,
+            ServerMsg::RoomConfigState {
+                ready_count: 1,
+                total_players: 2,
+                ..
+            }
+        )));
+        assert_eq!(broker.rooms["INTR"].match_phase, MATCH_PHASE_VANGUARD_WIN);
+
+        // 7. Player 2 marks READY (2/2) -> launches next round IMMEDIATELY with chosen config!
+        broker.handle_cmd(
+            BrokerCmd::ClientPacket {
+                conn_id: 2,
+                bytes: ClientMsg::IntermissionReady { ready: true }.encode(),
+            },
+            t0 + Duration::from_millis(200),
+        );
+        let go1 = drain_msgs(&rx1);
+        let go2 = drain_msgs(&rx2);
+        for msgs in [&go1, &go2] {
+            assert!(msgs.iter().any(|m| matches!(
+                m,
+                ServerMsg::MatchReset {
+                    new_seed: 777,
+                    biome: 3,
+                    archetype: 4,
+                    density: 1,
+                    map_size: 2,
+                    weather: 1,
+                    winner_faction: FACTION_VANGUARD,
+                }
+            )));
+            assert!(msgs.iter().any(|m| matches!(
+                m,
+                ServerMsg::RoomConfigState {
+                    seed: 777,
+                    map_locked: true,
+                    intermission_secs: 0,
+                    ..
+                }
+            )));
+        }
+        assert_eq!(broker.rooms["INTR"].match_phase, MATCH_PHASE_PLAYING);
+        assert!(broker.rooms["INTR"].map_locked);
+        assert_eq!(broker.rooms["INTR"].cp_count, 7);
+        assert_eq!(broker.rooms["INTR"].vanguard_tickets, 260);
+        assert_eq!(broker.rooms["INTR"].dominion_tickets, 260);
+    }
+
+    #[test]
+    fn side_switching_works_mid_match_and_intermission_with_cooldown_and_balance() {
+        let mut broker = BrokerState::new(BrokerConfig::default());
+        let t0 = Instant::now();
+
+        broker
+            .create_room_inner(
+                RoomCreateParams {
+                    code: Some("SIDE".into()),
+                    ..RoomCreateParams::default()
+                },
+                t0,
+            )
+            .expect("create room");
+
+        // Join 2 friends (conn 1 Vanguard Aegis(6), conn 2 Dominion Trooper(0))
+        let mut rxs = Vec::new();
+        for (cid, name, cls) in [(1u64, "P1", 6u8), (2u64, "P2", 0u8)] {
+            let (tx, rx) = mpsc::sync_channel(128);
+            broker.handle_cmd(
+                BrokerCmd::RegisterConn {
+                    conn_id: cid,
+                    url_room: Some("SIDE".into()),
+                    outbound: tx,
+                },
+                t0,
+            );
+            broker.handle_cmd(
+                BrokerCmd::ClientPacket {
+                    conn_id: cid,
+                    bytes: ClientMsg::Join {
+                        callsign: encode_ascii_fixed(name),
+                        room_code: encode_ascii_fixed("SIDE"),
+                        faction_pref: FACTION_AUTO,
+                        class_id: cls,
+                    }
+                    .encode(),
+                },
+                t0,
+            );
+            let _ = drain_msgs(&rx);
+            rxs.push(rx);
+        }
+
+        // Spawn Player 1 into active match so map is LOCKED
+        broker.handle_cmd(
+            BrokerCmd::ClientPacket {
+                conn_id: 1,
+                bytes: ClientMsg::PlayerState {
+                    seq: 1,
+                    pos: [12.0, 2.0, -8.0],
+                    vel: [0.0; 3],
+                    yaw: 0.0,
+                    pitch: 0.0,
+                    state_flags: STATE_ALIVE,
+                    class_id: 6,
+                    hp: 135,
+                    shield: 112,
+                    vehicle_kind: VEHICLE_FOOT,
+                    anim_phase: 0,
+                }
+                .encode(),
+            },
+            t0,
+        );
+        assert!(broker.rooms["SIDE"].map_locked);
+        let _ = drain_msgs(&rxs[0]);
+        let _ = drain_msgs(&rxs[1]);
+
+        let van_tickets_before = broker.rooms["SIDE"].vanguard_tickets;
+        let dom_tickets_before = broker.rooms["SIDE"].dominion_tickets;
+
+        // 1. Mid-match side switch SUCCEEDS even while map is locked!
+        //    Small room (<= 4 players) allows 2 friends to freely team up (both Dominion)!
+        broker.handle_cmd(
+            BrokerCmd::ClientPacket {
+                conn_id: 1,
+                bytes: ClientMsg::SwitchSideReq {
+                    target_faction: FACTION_DOMINION,
+                }
+                .encode(),
+            },
+            t0 + Duration::from_secs(1),
+        );
+        let s1 = drain_msgs(&rxs[0]);
+        let s2 = drain_msgs(&rxs[1]);
+        let p1_id = broker.rooms["SIDE"].players[0].player_id;
+        assert!(s1.iter().any(|m| matches!(
+            m,
+            ServerMsg::SideChanged {
+                player_id,
+                new_faction: FACTION_DOMINION,
+            } if *player_id == p1_id
+        )));
+        assert!(s2.iter().any(|m| matches!(
+            m,
+            ServerMsg::SideChanged {
+                player_id,
+                new_faction: FACTION_DOMINION,
+            } if *player_id == p1_id
+        )));
+        // Clean respawn reset (anti-teleport-backstab), no death/ticket penalty, Aegis(6)->Infiltrator(5)
+        let p1 = &broker.rooms["SIDE"].players[0];
+        assert_eq!(p1.faction, FACTION_DOMINION);
+        assert!(!p1.alive, "mid-match switch must force clean respawn");
+        assert_eq!(p1.hp, 0.0);
+        assert_eq!(p1.shield, 0.0);
+        assert_eq!(p1.respawn_timer, 0.0);
+        assert_eq!(p1.deaths, 0);
+        assert_eq!(p1.class_id, 5);
+        assert_eq!(broker.rooms["SIDE"].vanguard_tickets, van_tickets_before);
+        assert_eq!(broker.rooms["SIDE"].dominion_tickets, dom_tickets_before);
+
+        // 2. Immediate second switch within 4.0s cooldown is REJECTED with ERR_RATE_LIMITED
+        broker.handle_cmd(
+            BrokerCmd::ClientPacket {
+                conn_id: 1,
+                bytes: ClientMsg::SwitchSideReq {
+                    target_faction: FACTION_VANGUARD,
+                }
+                .encode(),
+            },
+            t0 + Duration::from_secs(3),
+        );
+        let cd_msgs = drain_msgs(&rxs[0]);
+        assert!(cd_msgs.iter().any(|m| matches!(
+            m,
+            ServerMsg::Error {
+                code: ERR_RATE_LIMITED,
+                message,
+            } if decode_ascii_str(message) == "SIDE SWITCH COOLDOWN"
+        )));
+        assert_eq!(broker.rooms["SIDE"].players[0].faction, FACTION_DOMINION);
+
+        // 3. After 4.0s cooldown elapses, switching back to Vanguard SUCCEEDS
+        broker.handle_cmd(
+            BrokerCmd::ClientPacket {
+                conn_id: 1,
+                bytes: ClientMsg::SwitchSideReq {
+                    target_faction: FACTION_VANGUARD,
+                }
+                .encode(),
+            },
+            t0 + Duration::from_secs(6),
+        );
+        let ok_msgs = drain_msgs(&rxs[0]);
+        assert!(ok_msgs.iter().any(|m| matches!(
+            m,
+            ServerMsg::SideChanged {
+                new_faction: FACTION_VANGUARD,
+                ..
+            }
+        )));
+        assert_eq!(broker.rooms["SIDE"].players[0].faction, FACTION_VANGUARD);
+        assert_eq!(broker.rooms["SIDE"].players[0].class_id, 6);
+
+        // 4. Add 4 more players (total 6 -> 3 Vanguard vs 3 Dominion) to test >4 balance rule
+        for cid in 3..=6u64 {
+            let (tx, rx) = mpsc::sync_channel(128);
+            broker.handle_cmd(
+                BrokerCmd::RegisterConn {
+                    conn_id: cid,
+                    url_room: Some("SIDE".into()),
+                    outbound: tx,
+                },
+                t0 + Duration::from_secs(6),
+            );
+            broker.handle_cmd(
+                BrokerCmd::ClientPacket {
+                    conn_id: cid,
+                    bytes: ClientMsg::Join {
+                        callsign: encode_ascii_fixed(&format!("P{cid}")),
+                        room_code: encode_ascii_fixed("SIDE"),
+                        faction_pref: FACTION_AUTO,
+                        class_id: 0,
+                    }
+                    .encode(),
+                },
+                t0 + Duration::from_secs(6),
+            );
+            let _ = drain_msgs(&rx);
+            rxs.push(rx);
+        }
+        // Currently 3 Van / 3 Dom. One Dom player switching to Van (target=3 <= other=3+1) -> 4 Van / 2 Dom: ALLOWED!
+        let dom_conn = broker.rooms["SIDE"]
+            .players
+            .iter()
+            .find(|p| p.faction == FACTION_DOMINION)
+            .unwrap()
+            .conn_id;
+        broker.handle_cmd(
+            BrokerCmd::ClientPacket {
+                conn_id: dom_conn,
+                bytes: ClientMsg::SwitchSideReq {
+                    target_faction: FACTION_VANGUARD,
+                }
+                .encode(),
+            },
+            t0 + Duration::from_secs(11),
+        );
+        let van_cnt = broker.rooms["SIDE"]
+            .players
+            .iter()
+            .filter(|p| p.faction == FACTION_VANGUARD)
+            .count();
+        assert_eq!(van_cnt, 4);
+
+        // Now 4 Van / 2 Dom: another Dom player trying to switch to Van (target=4 > other=2+1) -> REJECTED!
+        let dom_conn2 = broker.rooms["SIDE"]
+            .players
+            .iter()
+            .find(|p| p.faction == FACTION_DOMINION)
+            .unwrap()
+            .conn_id;
+        let _ = drain_msgs(&rxs[(dom_conn2 - 1) as usize]);
+        broker.handle_cmd(
+            BrokerCmd::ClientPacket {
+                conn_id: dom_conn2,
+                bytes: ClientMsg::SwitchSideReq {
+                    target_faction: FACTION_VANGUARD,
+                }
+                .encode(),
+            },
+            t0 + Duration::from_secs(11),
+        );
+        let bal_msgs = drain_msgs(&rxs[(dom_conn2 - 1) as usize]);
+        assert!(bal_msgs.iter().any(|m| matches!(
+            m,
+            ServerMsg::Error {
+                code: ERR_TEAM_FULL,
+                message,
+            } if decode_ascii_str(message) == "TEAM FULL // BALANCE LOCK"
+        )));
+
+        // 5. Intermission side switching SUCCEEDS cleanly (e.g. a Vanguard player moves to Dominion)
+        broker.rooms.get_mut("SIDE").unwrap().dominion_tickets = 0;
+        broker.tick(t0 + Duration::from_secs(12));
+        assert_eq!(broker.rooms["SIDE"].match_phase, MATCH_PHASE_VANGUARD_WIN);
+        let _ = drain_msgs(&rxs[0]);
+        broker.handle_cmd(
+            BrokerCmd::ClientPacket {
+                conn_id: 1,
+                bytes: ClientMsg::SwitchSideReq {
+                    target_faction: FACTION_DOMINION,
+                }
+                .encode(),
+            },
+            t0 + Duration::from_secs(13),
+        );
+        let int_sw = drain_msgs(&rxs[0]);
+        assert!(int_sw.iter().any(|m| matches!(
+            m,
+            ServerMsg::SideChanged {
+                new_faction: FACTION_DOMINION,
+                ..
+            }
+        )));
+        assert_eq!(broker.rooms["SIDE"].players[0].faction, FACTION_DOMINION);
     }
 }
