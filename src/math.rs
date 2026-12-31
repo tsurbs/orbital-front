@@ -88,12 +88,22 @@ impl QuatExt for Quat {
     }
 }
 
-/// Right-handed Metal (`[0, 1]` NDC depth, Y-up) view & projection helpers on `glam::Mat4`.
+/// Right-handed view & projection helpers on `glam::Mat4` for both Metal (`[0, 1]` NDC Z)
+/// and OpenGL / WebGL2 (`[-1, 1]` NDC Z).
 pub trait Mat4Ext: Sized {
     fn look_at_rh(eye: Vec3, target: Vec3, up: Vec3) -> Self;
     fn perspective_rev_z(fov_y_rad: f32, aspect: f32, near: f32, far: f32) -> Self;
     fn perspective_rev_z_infinite(fov_y_rad: f32, aspect: f32, near: f32) -> Self;
+    fn perspective_rh_gl(fov_y_rad: f32, aspect: f32, near: f32, far: f32) -> Self;
     fn orthographic_rh_zo(
+        left: f32,
+        right: f32,
+        bottom: f32,
+        top: f32,
+        near: f32,
+        far: f32,
+    ) -> Self;
+    fn orthographic_rh_gl(
         left: f32,
         right: f32,
         bottom: f32,
@@ -129,6 +139,11 @@ impl Mat4Ext for Mat4 {
     }
 
     #[inline]
+    fn perspective_rh_gl(fov_y_rad: f32, aspect: f32, near: f32, far: f32) -> Self {
+        glam::camera::rh::proj::opengl::perspective(fov_y_rad, aspect, near, far)
+    }
+
+    #[inline]
     fn orthographic_rh_zo(
         left: f32,
         right: f32,
@@ -138,6 +153,18 @@ impl Mat4Ext for Mat4 {
         far: f32,
     ) -> Self {
         glam::camera::rh::proj::directx::orthographic(left, right, bottom, top, near, far)
+    }
+
+    #[inline]
+    fn orthographic_rh_gl(
+        left: f32,
+        right: f32,
+        bottom: f32,
+        top: f32,
+        near: f32,
+        far: f32,
+    ) -> Self {
+        glam::camera::rh::proj::opengl::orthographic(left, right, bottom, top, near, far)
     }
 }
 
@@ -349,6 +376,29 @@ mod tests {
             1e-5
         ));
         assert!(inf.project_point3(Vec3::new(0.0, 0.0, -1000.0)).z < 0.001);
+
+        let gl_p = Mat4::perspective_rh_gl(deg_to_rad(60.0), 16.0 / 9.0, near, far);
+        assert!(approx(
+            gl_p.project_point3(Vec3::new(0.0, 0.0, -near)).z,
+            -1.0,
+            1e-5
+        ));
+        assert!(approx(
+            gl_p.project_point3(Vec3::new(0.0, 0.0, -far)).z,
+            1.0,
+            1e-5
+        ));
+        let gl_o = Mat4::orthographic_rh_gl(-10.0, 10.0, -10.0, 10.0, 1.0, 101.0);
+        assert!(approx(
+            gl_o.project_point3(Vec3::new(0.0, 0.0, -1.0)).z,
+            -1.0,
+            1e-5
+        ));
+        assert!(approx(
+            gl_o.project_point3(Vec3::new(0.0, 0.0, -101.0)).z,
+            1.0,
+            1e-5
+        ));
     }
 
     #[test]

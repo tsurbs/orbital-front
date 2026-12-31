@@ -34,53 +34,25 @@ use objc2_metal::{
 };
 use objc2_quartz_core::{CAMetalDrawable, CAMetalLayer};
 
-use crate::math::{Mat4, Mat4Ext, Vec3, clamp, deg_to_rad, lerp, smoothstep};
+use crate::math::Vec3;
 use crate::procgen::grass::{GRASS_MESH_COUNT, build_grass_meshes};
 use crate::render::RenderStats;
 use crate::render::font::{ATLAS_HEIGHT, ATLAS_WIDTH, build_font_atlas};
-use crate::render::grass::{
-    CHUNK_COUNT, GRASS_MAX_ALTITUDE, GrassDrawSlice, GrassField, GrassInstance, MAX_PER_CHUNK,
-    MAX_TOTAL_INSTANCES,
+use crate::render::frame_pack::{
+    FramePacker, FrameUniforms, GpuInstance, MAX_POINT_LIGHTS, SHADOW_MAP_SIZE,
+    build_frame_uniforms,
 };
-use crate::render::hud::{HudQuad, build_hud_quads};
+use crate::render::grass::{
+    CHUNK_COUNT, GrassField, GrassInstance, MAX_PER_CHUNK, MAX_TOTAL_INSTANCES,
+};
+use crate::render::hud::HudQuad;
 use crate::render::png::write_bgra_png;
 use crate::render::shaders::SHADER_SOURCE;
-use crate::types::{MeshData, MeshId, PointLight, RenderInstance, SceneSnapshot, Vertex};
+use crate::render::textures::{TEX_DIM, bake_procedural_textures, downsample_rgba8_mip};
+use crate::types::{MeshData, MeshId, PointLight, SceneSnapshot};
 use crate::world::World;
 
-const SHADOW_MAP_SIZE: usize = 2048;
-const MAX_POINT_LIGHTS: usize = 32;
 const RING_SLOTS: usize = 3;
-
-#[repr(C)]
-#[derive(Debug, Clone, Copy, Default, bytemuck::Pod, bytemuck::Zeroable)]
-struct GpuInstance {
-    model: [[f32; 4]; 4],
-    color: [f32; 4],
-    material: [f32; 4],
-}
-
-#[repr(C)]
-#[derive(Debug, Clone, Copy, Default, bytemuck::Pod, bytemuck::Zeroable)]
-struct FrameUniforms {
-    view_proj: [[f32; 4]; 4],
-    shadow_vp: [[f32; 4]; 4],
-    camera_pos: [f32; 4],
-    camera_fwd: [f32; 4],
-    camera_right: [f32; 4],
-    camera_up: [f32; 4],
-    sun_dir: [f32; 4],
-    sun_color: [f32; 4],
-    screen_params: [f32; 4],
-    fx_params: [f32; 4],
-    biome_zenith: [f32; 4],
-    biome_horizon: [f32; 4],
-    biome_pole: [f32; 4],
-    biome_ocean: [f32; 4],
-    weather_params: [f32; 4],
-    wind_params: [f32; 4],
-    grass_pushers: [[f32; 4]; 4],
-}
 
 type MtlDevice = Retained<ProtocolObject<dyn MTLDevice>>;
 type MtlCommandQueue = Retained<ProtocolObject<dyn MTLCommandQueue>>;
@@ -140,13 +112,6 @@ struct RenderTargets {
     offscreen_tex: MtlTexture,
 }
 
-#[derive(Clone, Copy)]
-struct DrawBatch {
-    mesh_idx: usize,
-    start: usize,
-    count: usize,
-}
-
 pub struct MetalRenderer {
     device: MtlDevice,
     queue: MtlCommandQueue,
@@ -175,17 +140,7 @@ pub struct MetalRenderer {
 
     // Reusable per-frame CPU scratch buffers (zero steady-state heap allocations)
     grass_field: GrassField,
-    grass_draws: Vec<GrassDrawSlice>,
-    opaque_buckets: [Vec<GpuInstance>; MeshId::COUNT],
-    shadow_buckets: [Vec<GpuInstance>; MeshId::COUNT],
-    additive_buckets: [Vec<GpuInstance>; MeshId::COUNT],
-    transparent_items: Vec<(f32, usize, GpuInstance)>,
-    staged_instances: Vec<GpuInstance>,
-    shadow_batches: Vec<DrawBatch>,
-    opaque_batches: Vec<DrawBatch>,
-    transparent_batches: Vec<DrawBatch>,
-    additive_batches: Vec<DrawBatch>,
-    hud_quads: Vec<HudQuad>,
+    packer: FramePacker,
     readback_buf: Vec<u8>,
 }
 
@@ -263,17 +218,7 @@ impl MetalRenderer {
                 slots: [s0, s1, s2],
                 frame_index: 0,
                 grass_field: GrassField::new(),
-                grass_draws: Vec::with_capacity(CHUNK_COUNT * 2),
-                opaque_buckets: core::array::from_fn(|_| Vec::new()),
-                shadow_buckets: core::array::from_fn(|_| Vec::new()),
-                additive_buckets: core::array::from_fn(|_| Vec::new()),
-                transparent_items: Vec::with_capacity(256),
-                staged_instances: Vec::with_capacity(4096),
-                shadow_batches: Vec::with_capacity(MeshId::COUNT),
-                opaque_batches: Vec::with_capacity(MeshId::COUNT),
-                transparent_batches: Vec::with_capacity(128),
-                additive_batches: Vec::with_capacity(MeshId::COUNT),
-                hud_quads: Vec::with_capacity(1024),
+                packer: FramePacker::new(),
                 readback_buf: Vec::new(),
             })
         })
@@ -445,101 +390,22 @@ impl MetalRenderer {
         }
 
         // 1. Build camera basis, reversed-Z infinite projection, and directional shadow frustum.
-        let w_f = self.width as f32;
-        let h_f = self.height as f32;
-        let aspect = (w_f / h_f.max(1.0)).max(0.1);
-        let fov_rad = deg_to_rad(clamp(snapshot.camera_fov_deg, 25.0, 120.0));
-        let tan_half_fov = (fov_rad * 0.5).tan();
-
-        let eye = snapshot.camera_eye;
-        let mut cam_fwd = (snapshot.camera_target - eye).normalize_or_zero();
-        if cam_fwd.length_squared() < 1e-6 {
-            cam_fwd = Vec3::NEG_Z;
-        }
-        let mut cam_right = cam_fwd.cross(snapshot.camera_up);
-        if cam_right.length_squared() < 1e-6 {
-            let alt_up = if cam_fwd.y.abs() > 0.9 {
-                Vec3::X
-            } else {
-                Vec3::Y
-            };
-            cam_right = cam_fwd.cross(alt_up);
-        }
-        cam_right = cam_right.normalize_or_zero();
-        let cam_up = cam_right.cross(cam_fwd).normalize_or_zero();
-
-        let view = Mat4::look_at_rh(eye, eye + cam_fwd, cam_up);
-        let proj = Mat4::perspective_rev_z_infinite(fov_rad, aspect, 0.25);
-        let view_proj = proj * view;
-
-        let mut sun_dir = snapshot.sun_dir.normalize_or_zero();
-        if sun_dir.length_squared() < 1e-6 {
-            sun_dir = Vec3::new(0.55, 0.68, -0.48).normalize();
-        }
-        let shadow_fade = 1.0 - smoothstep(680.0, 1080.0, snapshot.camera_altitude);
-        let shadow_vp = build_shadow_matrix(eye, cam_fwd, snapshot.camera_altitude, sun_dir);
-
-        let light_count = snapshot.lights.len().min(MAX_POINT_LIGHTS);
-        let uniforms = FrameUniforms {
-            view_proj: view_proj.to_cols_array_2d(),
-            shadow_vp: shadow_vp.to_cols_array_2d(),
-            camera_pos: [eye.x, eye.y, eye.z, snapshot.camera_altitude],
-            camera_fwd: [cam_fwd.x, cam_fwd.y, cam_fwd.z, aspect],
-            camera_right: [cam_right.x, cam_right.y, cam_right.z, tan_half_fov * aspect],
-            camera_up: [cam_up.x, cam_up.y, cam_up.z, tan_half_fov],
-            sun_dir: [sun_dir.x, sun_dir.y, sun_dir.z, shadow_fade],
-            sun_color: [
-                snapshot.sun_color[0],
-                snapshot.sun_color[1],
-                snapshot.sun_color[2],
-                snapshot.time,
-            ],
-            screen_params: [w_f, h_f, 1.0 / w_f, 1.0 / h_f],
-            fx_params: [
-                snapshot.reentry_intensity,
-                snapshot.damage_flash,
-                snapshot.speed_factor,
-                light_count as f32,
-            ],
-            biome_zenith: snapshot.biome_uniforms[0],
-            biome_horizon: snapshot.biome_uniforms[1],
-            biome_pole: snapshot.biome_uniforms[2],
-            biome_ocean: snapshot.biome_uniforms[3],
-            weather_params: snapshot.weather_params,
-            wind_params: snapshot.wind_params,
-            grass_pushers: snapshot.grass_pushers,
-        };
+        let (uniforms, basis, light_count) =
+            build_frame_uniforms(snapshot, self.width, self.height, false);
+        let shadow_fade = basis.shadow_fade;
 
         // 2. Partition instances into shadow, opaque, sorted transparent (CloudPuff/ShieldDome), & additive.
-        let mut total_instances = self.prepare_instance_batches(snapshot, eye, shadow_fade > 0.01);
+        let mut total_instances =
+            self.packer
+                .prepare_instance_batches(snapshot, basis.eye, shadow_fade > 0.01);
 
         // 2b. Frustum- and distance-cull active outdoor grass chunks (zero heap allocations).
-        if self.grass_field.is_active() && snapshot.camera_altitude <= GRASS_MAX_ALTITUDE {
-            self.grass_field.collect_visible_draws(
-                eye,
-                cam_fwd,
-                cam_right,
-                cam_up,
-                tan_half_fov,
-                aspect,
-                &mut self.grass_draws,
-            );
-            for d in &self.grass_draws {
-                total_instances += d.count as u32;
-            }
-        } else {
-            self.grass_draws.clear();
-        }
+        total_instances += self
+            .packer
+            .collect_grass(&self.grass_field, snapshot, &basis);
 
         // 3. Generate GPU-instanced 2D HUD quads.
-        build_hud_quads(
-            &snapshot.hud,
-            eye,
-            w_f,
-            h_f,
-            snapshot.time,
-            &mut self.hud_quads,
-        );
+        self.packer.pack_hud(snapshot, self.width, self.height);
 
         // 4. Upload per-frame uniforms, point lights, instances, and HUD quads to ring slot.
         self.upload_slot_buffers(slot_idx, &uniforms, &snapshot.lights[..light_count]);
@@ -553,7 +419,7 @@ impl MetalRenderer {
         let slot = &self.slots[slot_idx];
 
         // Pass 1: Directional Shadow Map (when below upper atmosphere)
-        if shadow_fade > 0.01 && !self.shadow_batches.is_empty() {
+        if shadow_fade > 0.01 && !self.packer.shadow_batches.is_empty() {
             let rpd = make_depth_only_rpd(&self.shadow_tex, 1.0);
             if let Some(enc) = cmd.renderCommandEncoderWithDescriptor(&rpd) {
                 enc.setRenderPipelineState(&self.pipelines.shadow);
@@ -565,7 +431,7 @@ impl MetalRenderer {
                     enc.setVertexBuffer_offset_atIndex(Some(&slot.uniform_buf), 0, 2);
                 }
 
-                for batch in &self.shadow_batches {
+                for batch in &self.packer.shadow_batches {
                     if let Some(mesh) = &self.meshes[batch.mesh_idx] {
                         draw_calls += draw_mesh_batch(
                             &enc,
@@ -599,7 +465,7 @@ impl MetalRenderer {
                 draw_calls += 1;
 
                 // 2b: Instanced PBR Opaque Pass + GPU-Instanced Outdoor Grass/Ground Cover
-                if !self.opaque_batches.is_empty() || !self.grass_draws.is_empty() {
+                if !self.packer.opaque_batches.is_empty() || !self.packer.grass_draws.is_empty() {
                     enc.setRenderPipelineState(&self.pipelines.opaque);
                     enc.setDepthStencilState(Some(&self.dss_rev_z_write));
                     unsafe {
@@ -612,7 +478,7 @@ impl MetalRenderer {
                         enc.setFragmentTexture_atIndex(Some(&self.ground_tex), 3);
                     }
 
-                    for batch in &self.opaque_batches {
+                    for batch in &self.packer.opaque_batches {
                         if let Some(mesh) = &self.meshes[batch.mesh_idx] {
                             draw_calls += draw_mesh_batch(
                                 &enc,
@@ -624,13 +490,13 @@ impl MetalRenderer {
                         }
                     }
 
-                    if !self.grass_draws.is_empty() {
+                    if !self.packer.grass_draws.is_empty() {
                         for mesh_idx in 0..GRASS_MESH_COUNT {
                             let Some(mesh) = &self.grass_meshes[mesh_idx] else {
                                 continue;
                             };
                             let mut bound = false;
-                            for draw in &self.grass_draws {
+                            for draw in &self.packer.grass_draws {
                                 if draw.mesh_idx != mesh_idx || draw.count == 0 {
                                     continue;
                                 }
@@ -664,7 +530,7 @@ impl MetalRenderer {
                 }
 
                 // 2c: Back-to-Front Sorted Alpha-Blended Pass (CloudPuff & ShieldDome)
-                if !self.transparent_batches.is_empty() {
+                if !self.packer.transparent_batches.is_empty() {
                     enc.setRenderPipelineState(&self.pipelines.transparent);
                     enc.setDepthStencilState(Some(&self.dss_rev_z_read));
                     unsafe {
@@ -673,7 +539,7 @@ impl MetalRenderer {
                         enc.setFragmentTexture_atIndex(Some(&self.noise_tex), 0);
                     }
 
-                    for batch in &self.transparent_batches {
+                    for batch in &self.packer.transparent_batches {
                         if let Some(mesh) = &self.meshes[batch.mesh_idx] {
                             draw_calls += draw_mesh_batch(
                                 &enc,
@@ -687,7 +553,7 @@ impl MetalRenderer {
                 }
 
                 // 2d: Additive HDR Glow Pass (BlasterBolt, Beacons, Explosions)
-                if !self.additive_batches.is_empty() {
+                if !self.packer.additive_batches.is_empty() {
                     enc.setRenderPipelineState(&self.pipelines.additive);
                     enc.setDepthStencilState(Some(&self.dss_rev_z_read));
                     unsafe {
@@ -695,7 +561,7 @@ impl MetalRenderer {
                         enc.setFragmentBuffer_offset_atIndex(Some(&slot.uniform_buf), 0, 0);
                     }
 
-                    for batch in &self.additive_batches {
+                    for batch in &self.packer.additive_batches {
                         if let Some(mesh) = &self.meshes[batch.mesh_idx] {
                             draw_calls += draw_mesh_batch(
                                 &enc,
@@ -766,7 +632,7 @@ impl MetalRenderer {
                 draw_calls += 1;
 
                 // 8b: Single-Draw-Call Instanced 2D HUD + Bitmap Font
-                if !self.hud_quads.is_empty() {
+                if !self.packer.hud_quads.is_empty() {
                     enc.setRenderPipelineState(&self.pipelines.hud);
                     unsafe {
                         enc.setVertexBuffer_offset_atIndex(Some(&slot.hud_buf), 0, 0);
@@ -776,7 +642,7 @@ impl MetalRenderer {
                             MTLPrimitiveType::Triangle,
                             0,
                             6,
-                            self.hud_quads.len(),
+                            self.packer.hud_quads.len(),
                         );
                     }
                     draw_calls += 1;
@@ -801,137 +667,6 @@ impl MetalRenderer {
         (draw_calls, total_instances)
     }
 
-    fn prepare_instance_batches(
-        &mut self,
-        snapshot: &SceneSnapshot,
-        camera_eye: Vec3,
-        record_shadows: bool,
-    ) -> u32 {
-        for b in &mut self.opaque_buckets {
-            b.clear();
-        }
-        for b in &mut self.shadow_buckets {
-            b.clear();
-        }
-        for b in &mut self.additive_buckets {
-            b.clear();
-        }
-        self.transparent_items.clear();
-        self.staged_instances.clear();
-        self.shadow_batches.clear();
-        self.opaque_batches.clear();
-        self.transparent_batches.clear();
-        self.additive_batches.clear();
-
-        let is_transparent = |inst: &RenderInstance| -> bool {
-            inst.mesh == MeshId::CloudPuff
-                || inst.mesh == MeshId::ShieldDome
-                || (inst.material[3] - 5.0).abs() < 0.25
-                || (inst.material[3] - 7.0).abs() < 0.25
-        };
-
-        let to_gpu = |inst: &RenderInstance| -> GpuInstance {
-            GpuInstance {
-                model: inst.model.to_cols_array_2d(),
-                color: inst.color,
-                material: inst.material,
-            }
-        };
-
-        let mut total = 0u32;
-
-        for inst in &snapshot.opaque {
-            total += 1;
-            let gpu = to_gpu(inst);
-            if is_transparent(inst) {
-                let p = inst.model.w_axis.truncate();
-                let dist_sq = (p - camera_eye).length_squared();
-                self.transparent_items
-                    .push((dist_sq, inst.mesh.index(), gpu));
-            } else {
-                let idx = inst.mesh.index();
-                self.opaque_buckets[idx].push(gpu);
-                if record_shadows && inst.cast_shadow && inst.mesh != MeshId::PlanetSphere {
-                    self.shadow_buckets[idx].push(gpu);
-                }
-            }
-        }
-
-        for inst in &snapshot.additive {
-            total += 1;
-            let gpu = to_gpu(inst);
-            if is_transparent(inst) {
-                let p = inst.model.w_axis.truncate();
-                let dist_sq = (p - camera_eye).length_squared();
-                self.transparent_items
-                    .push((dist_sq, inst.mesh.index(), gpu));
-            } else {
-                self.additive_buckets[inst.mesh.index()].push(gpu);
-            }
-        }
-
-        // Sort alpha-blended instances (clouds, shield domes) back-to-front by camera distance.
-        self.transparent_items
-            .sort_unstable_by(|a, b| b.0.total_cmp(&a.0));
-
-        // Pack into one contiguous GPU staging buffer and record draw batches.
-        for (mesh_idx, bucket) in self.shadow_buckets.iter().enumerate() {
-            if !bucket.is_empty() {
-                let start = self.staged_instances.len();
-                self.staged_instances.extend_from_slice(bucket);
-                self.shadow_batches.push(DrawBatch {
-                    mesh_idx,
-                    start,
-                    count: bucket.len(),
-                });
-            }
-        }
-
-        for (mesh_idx, bucket) in self.opaque_buckets.iter().enumerate() {
-            if !bucket.is_empty() {
-                let start = self.staged_instances.len();
-                self.staged_instances.extend_from_slice(bucket);
-                self.opaque_batches.push(DrawBatch {
-                    mesh_idx,
-                    start,
-                    count: bucket.len(),
-                });
-            }
-        }
-
-        // Coalesce adjacent sorted transparent items sharing the same MeshId into instanced runs.
-        for &(_, mesh_idx, gpu) in &self.transparent_items {
-            let idx = self.staged_instances.len();
-            self.staged_instances.push(gpu);
-            if let Some(last) = self.transparent_batches.last_mut()
-                && last.mesh_idx == mesh_idx
-                && last.start + last.count == idx
-            {
-                last.count += 1;
-            } else {
-                self.transparent_batches.push(DrawBatch {
-                    mesh_idx,
-                    start: idx,
-                    count: 1,
-                });
-            }
-        }
-
-        for (mesh_idx, bucket) in self.additive_buckets.iter().enumerate() {
-            if !bucket.is_empty() {
-                let start = self.staged_instances.len();
-                self.staged_instances.extend_from_slice(bucket);
-                self.additive_batches.push(DrawBatch {
-                    mesh_idx,
-                    start,
-                    count: bucket.len(),
-                });
-            }
-        }
-
-        total
-    }
-
     fn upload_slot_buffers(
         &mut self,
         slot_idx: usize,
@@ -948,8 +683,13 @@ impl MetalRenderer {
         write_metal_buffer(&slot.light_buf, bytemuck::cast_slice(lights));
 
         // Grow shared instance buffer if needed
-        if self.staged_instances.len() > slot.instance_cap {
-            let new_cap = self.staged_instances.len().next_power_of_two().max(4096);
+        if self.packer.staged_instances.len() > slot.instance_cap {
+            let new_cap = self
+                .packer
+                .staged_instances
+                .len()
+                .next_power_of_two()
+                .max(4096);
             if let Some(new_buf) =
                 new_buffer_with_length(device, new_cap * size_of::<GpuInstance>())
             {
@@ -957,24 +697,24 @@ impl MetalRenderer {
                 slot.instance_cap = new_cap;
             }
         }
-        let inst_count = self.staged_instances.len().min(slot.instance_cap);
+        let inst_count = self.packer.staged_instances.len().min(slot.instance_cap);
         write_metal_buffer(
             &slot.instance_buf,
-            bytemuck::cast_slice(&self.staged_instances[..inst_count]),
+            bytemuck::cast_slice(&self.packer.staged_instances[..inst_count]),
         );
 
         // Grow shared HUD buffer if needed
-        if self.hud_quads.len() > slot.hud_cap {
-            let new_cap = self.hud_quads.len().next_power_of_two().max(2048);
+        if self.packer.hud_quads.len() > slot.hud_cap {
+            let new_cap = self.packer.hud_quads.len().next_power_of_two().max(2048);
             if let Some(new_buf) = new_buffer_with_length(device, new_cap * size_of::<HudQuad>()) {
                 slot.hud_buf = new_buf;
                 slot.hud_cap = new_cap;
             }
         }
-        let hud_count = self.hud_quads.len().min(slot.hud_cap);
+        let hud_count = self.packer.hud_quads.len().min(slot.hud_cap);
         write_metal_buffer(
             &slot.hud_buf,
-            bytemuck::cast_slice(&self.hud_quads[..hud_count]),
+            bytemuck::cast_slice(&self.packer.hud_quads[..hud_count]),
         );
 
         // Incremental dirty-chunk sync for outdoor grass (0 bytes copied on steady-state frames!)
@@ -1070,43 +810,6 @@ fn allocate_size_dependent_targets(
             MTLStorageMode::Shared,
         )?,
     })
-}
-
-fn build_shadow_matrix(camera_eye: Vec3, camera_fwd: Vec3, alt: f32, sun_dir: Vec3) -> Mat4 {
-    let sun_n = if sun_dir.y < 0.2 {
-        Vec3::new(sun_dir.x, 0.35, sun_dir.z).normalize_or_zero()
-    } else {
-        sun_dir
-    };
-    let half_ext = lerp(240.0, 480.0, smoothstep(40.0, 650.0, alt));
-    let mut focus = camera_eye + camera_fwd * (half_ext * 0.40);
-    focus.y = clamp(focus.y, 0.0, 220.0);
-
-    let light_up = if sun_n.y.abs() > 0.96 {
-        Vec3::Z
-    } else {
-        Vec3::Y
-    };
-    let light_view = Mat4::look_at_rh(sun_n * 2400.0, Vec3::ZERO, light_up);
-    let focus_ls = light_view.transform_point3(focus);
-
-    // Snap orthographic center to shadow texel increments to prevent shadow shimmering.
-    let texel = (2.0 * half_ext) / (SHADOW_MAP_SIZE as f32);
-    let cx = (focus_ls.x / texel).floor() * texel;
-    let cy = (focus_ls.y / texel).floor() * texel;
-    let dist_z = -focus_ls.z;
-    let near = (dist_z - 1050.0).max(10.0);
-    let far = dist_z + 1050.0;
-
-    let ortho = Mat4::orthographic_rh_zo(
-        cx - half_ext,
-        cx + half_ext,
-        cy - half_ext,
-        cy + half_ext,
-        near,
-        far,
-    );
-    ortho * light_view
 }
 
 fn compile_shader_library(
@@ -1372,256 +1075,20 @@ fn create_font_texture(device: &ProtocolObject<dyn MTLDevice>) -> Result<MtlText
     Ok(tex)
 }
 
-#[inline]
-fn p_hash(ix: i32, iy: i32, px: i32, py: i32, salt: u32) -> f32 {
-    let x = ix.rem_euclid(px) as u32;
-    let y = iy.rem_euclid(py) as u32;
-    let mut h = x
-        .wrapping_mul(0x9E37_79B9)
-        .wrapping_add(y.wrapping_mul(0x85EB_CA6B))
-        ^ salt;
-    h ^= h >> 16;
-    h = h.wrapping_mul(0x7FEB_352D);
-    h ^= h >> 15;
-    h = h.wrapping_mul(0x846C_A68B);
-    h ^= h >> 16;
-    (h & 0xFFFF) as f32 * (1.0 / 65535.0)
-}
-
-#[inline]
-fn p_val(u: f32, v: f32, fx: i32, fy: i32, salt: u32) -> f32 {
-    let x = u * fx as f32;
-    let y = v * fy as f32;
-    let ix = x.floor() as i32;
-    let iy = y.floor() as i32;
-    let tx = x - ix as f32;
-    let ty = y - iy as f32;
-    let sx = tx * tx * (3.0 - 2.0 * tx);
-    let sy = ty * ty * (3.0 - 2.0 * ty);
-    let a = p_hash(ix, iy, fx, fy, salt);
-    let b = p_hash(ix + 1, iy, fx, fy, salt);
-    let c = p_hash(ix, iy + 1, fx, fy, salt);
-    let d = p_hash(ix + 1, iy + 1, fx, fy, salt);
-    lerp(lerp(a, b, sx), lerp(c, d, sx), sy)
-}
-
-#[inline(never)]
-fn p_fbm(u: f32, v: f32, fx0: i32, fy0: i32, octs: u32, salt: u32) -> f32 {
-    let (mut sum, mut norm, mut amp, mut fx, mut fy) = (0.0f32, 0.0f32, 0.5f32, fx0, fy0);
-    for i in 0..octs {
-        sum += p_val(u, v, fx, fy, salt.wrapping_add(i.wrapping_mul(0x517C_C1B7))) * amp;
-        norm += amp;
-        fx *= 2;
-        fy *= 2;
-        amp *= 0.5;
-    }
-    sum / norm
-}
-
-#[inline(never)]
-fn p_voronoi(u: f32, v: f32, freq: i32, salt: u32) -> (f32, f32, f32) {
-    let x = u * freq as f32;
-    let y = v * freq as f32;
-    let ix = x.floor() as i32;
-    let iy = y.floor() as i32;
-    let (mut f1_sq, mut f2_sq, mut best_h) = (9.0f32, 9.0f32, 0.5f32);
-    for dy in -1..=1 {
-        for dx in -1..=1 {
-            let cx = ix + dx;
-            let cy = iy + dy;
-            let hx = p_hash(cx, cy, freq, freq, salt);
-            let hy = p_hash(cx, cy, freq, freq, salt ^ 0xA5A5_5A5A);
-            let px = cx as f32 + 0.12 + 0.76 * hx;
-            let py = cy as f32 + 0.12 + 0.76 * hy;
-            let d2 = (px - x) * (px - x) + (py - y) * (py - y);
-            if d2 < f1_sq {
-                f2_sq = f1_sq;
-                f1_sq = d2;
-                best_h = hx;
-            } else if d2 < f2_sq {
-                f2_sq = d2;
-            }
-        }
-    }
-    let f1 = f1_sq.sqrt();
-    let f2 = f2_sq.sqrt();
-    (
-        clamp(f1, 0.0, 1.0),
-        clamp((f2 - f1) * 2.2, 0.0, 1.0),
-        best_h,
-    )
-}
-
-#[inline]
-fn to_u8(v: f32) -> u8 {
-    clamp(v * 255.0 + 0.5, 0.0, 255.0) as u8
-}
-
-/// Bakes three seamless tileable `512x512` mipmapped `RGBA8Unorm` procedural PBR textures
-/// in parallel across CPU threads (a few ms at startup):
-/// - `noise_tex`: `[R=fBm, G=Voronoi F1, B=high-freq grit, A=Voronoi edge cracks]`
-/// - `detail_tex`: `[RG=tangent micro-normal, B=multi-radius cavity AO, A=anisotropic strata/brush]`
-/// - `ground_tex`: `[RG=height-derived ground normal, B=ground height (pebbles/clumps/cracks), A=albedo breakup]`
+/// Uploads the three shared seamless tileable `512x512` mipmapped `RGBA8Unorm` procedural
+/// PBR textures baked by `crate::render::textures::bake_procedural_textures`.
 #[inline(never)]
 fn create_procedural_textures(
     device: &ProtocolObject<dyn MTLDevice>,
 ) -> Result<(MtlTexture, MtlTexture, MtlTexture), String> {
-    const N: usize = 512;
-    let mut hmap = vec![0.0f32; N * N];
-    let mut g_hmap = vec![0.0f32; N * N];
-    let mut g_alb = vec![0.0f32; N * N];
-    let mut nbuf = vec![0u8; N * N * 4];
-    let mut dbuf = vec![0u8; N * N * 4];
-    let mut gbuf = vec![0u8; N * N * 4];
-
-    let threads = std::thread::available_parallelism()
-        .map(|n| n.get())
-        .unwrap_or(4)
-        .clamp(1, 8);
-    let rows_per_chunk = N.div_ceil(threads);
-    let inv_n = 1.0 / N as f32;
-
-    std::thread::scope(|scope| {
-        let mut h_chunks = hmap.chunks_mut(rows_per_chunk * N);
-        let mut gh_chunks = g_hmap.chunks_mut(rows_per_chunk * N);
-        let mut ga_chunks = g_alb.chunks_mut(rows_per_chunk * N);
-        let mut n_chunks = nbuf.chunks_mut(rows_per_chunk * N * 4);
-        for ti in 0..threads {
-            let Some(hc) = h_chunks.next() else { break };
-            let Some(ghc) = gh_chunks.next() else { break };
-            let Some(gac) = ga_chunks.next() else { break };
-            let Some(nc) = n_chunks.next() else { break };
-            let y0 = ti * rows_per_chunk;
-            scope.spawn(move || {
-                let rows = hc.len() / N;
-                for ry in 0..rows {
-                    let y = y0 + ry;
-                    let v = y as f32 * inv_n;
-                    for x in 0..N {
-                        let u = x as f32 * inv_n;
-                        let fbm = p_fbm(u, v, 4, 4, 4, 0x1357_9BDF);
-                        let (f1, edge, _) = p_voronoi(u, v, 8, 0x2468_ACE1);
-                        let grit = p_fbm(u, v, 16, 16, 4, 0x9E37_79B9);
-                        let idx = ry * N + x;
-                        hc[idx] = fbm * 0.56 + grit * 0.32 + f1 * 0.12;
-                        let o = idx * 4;
-                        nc[o] = to_u8(fbm);
-                        nc[o + 1] = to_u8(f1);
-                        nc[o + 2] = to_u8(grit);
-                        nc[o + 3] = to_u8(edge);
-
-                        // Dedicated tileable close-range ground height + albedo breakup:
-                        // domain-warped organic clumps + scattered micro-pebbles + fine grit/grain
-                        // (no straight-edged polygon cracks baked globally, so grass/snow stay organic).
-                        let wx = (p_fbm(u, v, 4, 4, 2, 0xA1B2_C3D4) - 0.5) * 0.06;
-                        let wz = (p_fbm(u, v, 4, 4, 2, 0x5E6F_7081) - 0.5) * 0.06;
-                        let wu = (u + wx).rem_euclid(1.0);
-                        let wv = (v + wz).rem_euclid(1.0);
-                        let clumps = p_fbm(wu, wv, 8, 8, 4, 0x7F4A_7C15);
-                        let (pf1, _, phash) = p_voronoi(wu, wv, 30, 0x51A3_9C2D);
-                        // Irregular scattered pebbles clustered in natural pockets (not uniform scales)
-                        let peb_mask =
-                            smoothstep(0.46, 0.78, clumps) * if phash > 0.42 { 1.0 } else { 0.0 };
-                        let peb_dome = (1.0 - smoothstep(0.06, 0.36, pf1)) * peb_mask;
-                        let fine = p_fbm(u, v, 24, 24, 4, 0xD1B5_4A32);
-                        let grain = p_fbm(u, v, 64, 64, 3, 0x94D0_49BB);
-                        let speck = p_val(u, v, 128, 128, 0x3C6E_F372);
-                        let gh = clamp(
-                            clumps * 0.34
-                                + fine * 0.34
-                                + grain * 0.18
-                                + speck * 0.06
-                                + peb_dome * 0.30,
-                            0.0,
-                            1.0,
-                        );
-                        let galb = clamp(
-                            0.48 + (clumps - 0.5) * 0.34
-                                + (fine - 0.5) * 0.42
-                                + (grain - 0.5) * 0.28
-                                + (speck - 0.5) * 0.16
-                                + peb_dome * (0.24 + 0.30 * (phash - 0.5)),
-                            0.0,
-                            1.0,
-                        );
-                        ghc[idx] = gh;
-                        gac[idx] = galb;
-                    }
-                }
-            });
-        }
-    });
-
-    let hmap_ref = &hmap;
-    let gh_ref = &g_hmap;
-    let ga_ref = &g_alb;
-    let nbuf_ref = &nbuf;
-    std::thread::scope(|scope| {
-        let mut d_chunks = dbuf.chunks_mut(rows_per_chunk * N * 4);
-        let mut g_chunks = gbuf.chunks_mut(rows_per_chunk * N * 4);
-        for ti in 0..threads {
-            let Some(dc) = d_chunks.next() else { break };
-            let Some(gc) = g_chunks.next() else { break };
-            let y0 = ti * rows_per_chunk;
-            scope.spawn(move || {
-                let rows = dc.len() / (N * 4);
-                for ry in 0..rows {
-                    let y = y0 + ry;
-                    let v = y as f32 * inv_n;
-                    let ym = (y + N - 1) & (N - 1);
-                    let yp = (y + 1) & (N - 1);
-                    let ym3 = (y + N - 3) & (N - 1);
-                    let yp3 = (y + 3) & (N - 1);
-                    for x in 0..N {
-                        let u = x as f32 * inv_n;
-                        let xm = (x + N - 1) & (N - 1);
-                        let xp = (x + 1) & (N - 1);
-                        let xm3 = (x + N - 3) & (N - 1);
-                        let xp3 = (x + 3) & (N - 1);
-                        let gidx = y * N + x;
-                        let hc = hmap_ref[gidx];
-                        let dx = (hmap_ref[y * N + xp] - hmap_ref[y * N + xm]) * 22.0;
-                        let dy = (hmap_ref[yp * N + x] - hmap_ref[ym * N + x]) * 22.0;
-                        let inv = 1.0 / (dx * dx + dy * dy + 1.0).sqrt();
-                        let avg1 = 0.25
-                            * (hmap_ref[y * N + xm]
-                                + hmap_ref[y * N + xp]
-                                + hmap_ref[ym * N + x]
-                                + hmap_ref[yp * N + x]);
-                        let avg3 = 0.25
-                            * (hmap_ref[y * N + xm3]
-                                + hmap_ref[y * N + xp3]
-                                + hmap_ref[ym3 * N + x]
-                                + hmap_ref[yp3 * N + x]);
-                        let cav = clamp(0.5 + (hc - avg1) * 14.0 + (hc - avg3) * 5.0, 0.0, 1.0);
-                        let grain = p_fbm(u, v, 4, 32, 4, 0xC2B2_AE35) * 0.72
-                            + (nbuf_ref[gidx * 4 + 2] as f32 / 255.0) * 0.28;
-                        let o = (ry * N + x) * 4;
-                        dc[o] = to_u8(-dx * inv * 0.5 + 0.5);
-                        dc[o + 1] = to_u8(-dy * inv * 0.5 + 0.5);
-                        dc[o + 2] = to_u8(cav);
-                        dc[o + 3] = to_u8(grain);
-
-                        // Height-derived ground tangent normal + height + albedo breakup
-                        let gdx = (gh_ref[y * N + xp] - gh_ref[y * N + xm]) * 28.0;
-                        let gdy = (gh_ref[yp * N + x] - gh_ref[ym * N + x]) * 28.0;
-                        let ginv = 1.0 / (gdx * gdx + gdy * gdy + 1.0).sqrt();
-                        gc[o] = to_u8(-gdx * ginv * 0.5 + 0.5);
-                        gc[o + 1] = to_u8(-gdy * ginv * 0.5 + 0.5);
-                        gc[o + 2] = to_u8(gh_ref[gidx]);
-                        gc[o + 3] = to_u8(ga_ref[gidx]);
-                    }
-                }
-            });
-        }
-    });
+    let baked = bake_procedural_textures();
 
     let upload_mipmapped = |mut cur: Vec<u8>, is_normal: bool| -> Result<MtlTexture, String> {
         let desc = unsafe {
             MTLTextureDescriptor::texture2DDescriptorWithPixelFormat_width_height_mipmapped(
                 MTLPixelFormat::RGBA8Unorm,
-                N,
-                N,
+                TEX_DIM,
+                TEX_DIM,
                 true,
             )
         };
@@ -1630,7 +1097,7 @@ fn create_procedural_textures(
         let tex = device
             .newTextureWithDescriptor(&desc)
             .ok_or_else(|| "procedural texture alloc failed".to_string())?;
-        let mut sz = N;
+        let mut sz = TEX_DIM;
         let mut lvl = 0usize;
         loop {
             if let Some(src) = NonNull::new(cur.as_ptr() as *mut c_void) {
@@ -1649,66 +1116,17 @@ fn create_procedural_textures(
             if sz == 1 {
                 break;
             }
-            let nsz = sz / 2;
-            let mut nxt = vec![0u8; nsz * nsz * 4];
-            for y in 0..nsz {
-                for x in 0..nsz {
-                    let s0 = ((y * 2) * sz + x * 2) * 4;
-                    let s1 = s0 + 4;
-                    let s2 = s0 + sz * 4;
-                    let s3 = s2 + 4;
-                    let d = (y * nsz + x) * 4;
-                    if is_normal {
-                        let (mut nx, mut ny, mut nz) = (0.0f32, 0.0f32, 0.0f32);
-                        for si in [s0, s1, s2, s3] {
-                            let fx = cur[si] as f32 / 127.5 - 1.0;
-                            let fy = cur[si + 1] as f32 / 127.5 - 1.0;
-                            nx += fx;
-                            ny += fy;
-                            nz += (1.0 - fx * fx - fy * fy).max(0.05).sqrt();
-                        }
-                        let inv = 1.0 / (nx * nx + ny * ny + nz * nz).max(1e-4).sqrt();
-                        nxt[d] = to_u8(nx * inv * 0.5 + 0.5);
-                        nxt[d + 1] = to_u8(ny * inv * 0.5 + 0.5);
-                    } else {
-                        nxt[d] = ((cur[s0] as u16
-                            + cur[s1] as u16
-                            + cur[s2] as u16
-                            + cur[s3] as u16
-                            + 2)
-                            >> 2) as u8;
-                        nxt[d + 1] = ((cur[s0 + 1] as u16
-                            + cur[s1 + 1] as u16
-                            + cur[s2 + 1] as u16
-                            + cur[s3 + 1] as u16
-                            + 2)
-                            >> 2) as u8;
-                    }
-                    nxt[d + 2] = ((cur[s0 + 2] as u16
-                        + cur[s1 + 2] as u16
-                        + cur[s2 + 2] as u16
-                        + cur[s3 + 2] as u16
-                        + 2)
-                        >> 2) as u8;
-                    nxt[d + 3] = ((cur[s0 + 3] as u16
-                        + cur[s1 + 3] as u16
-                        + cur[s2 + 3] as u16
-                        + cur[s3 + 3] as u16
-                        + 2)
-                        >> 2) as u8;
-                }
-            }
-            cur = nxt;
-            sz = nsz;
+            cur = downsample_rgba8_mip(&cur, sz, is_normal);
+            sz /= 2;
             lvl += 1;
         }
         Ok(tex)
     };
 
     Ok((
-        upload_mipmapped(nbuf, false)?,
-        upload_mipmapped(dbuf, true)?,
-        upload_mipmapped(gbuf, true)?,
+        upload_mipmapped(baked.noise, false)?,
+        upload_mipmapped(baked.detail, true)?,
+        upload_mipmapped(baked.ground, true)?,
     ))
 }
 
@@ -1865,19 +1283,11 @@ fn draw_mesh_batch(
     1
 }
 
-const _: () = {
-    assert!(size_of::<Vertex>() == 48);
-    assert!(size_of::<GpuInstance>() == 96);
-    assert!(size_of::<GrassInstance>() == 96);
-    assert!(size_of::<FrameUniforms>() == 416);
-    assert!(size_of::<PointLight>() == 32);
-    assert!(size_of::<HudQuad>() == 64);
-};
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::types::{AltitudeRegime, GamePhase};
+    use crate::math::Mat4;
+    use crate::types::{AltitudeRegime, GamePhase, RenderInstance, Vertex};
 
     #[test]
     fn offscreen_metal_render_produces_valid_non_blank_png() {

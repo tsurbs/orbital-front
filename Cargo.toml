@@ -10,6 +10,8 @@ readme = "README.md"
 bytemuck = { version = "1", features = ["derive"] }
 fastrand = { version = "2", default-features = false }
 glam = { version = "0.34", default-features = false, features = ["std", "bytemuck"] }
+
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 pico-args = "0.5"
 
 [target.'cfg(target_os = "macos")'.dependencies]

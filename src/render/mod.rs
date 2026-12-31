@@ -1,13 +1,18 @@
 pub mod font;
+pub mod frame_pack;
 pub mod grass;
 pub mod hud;
 #[cfg(all(test, target_os = "macos"))]
 mod lookdev;
 #[cfg(target_os = "macos")]
 mod metal;
+#[cfg(not(target_arch = "wasm32"))]
 pub mod png;
+#[cfg(not(target_arch = "wasm32"))]
 pub mod shaders;
+pub mod textures;
 
+#[cfg(not(target_arch = "wasm32"))]
 use std::path::Path;
 
 use crate::types::{MeshData, MeshId, SceneSnapshot};
@@ -108,6 +113,7 @@ impl Renderer {
         }
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
     pub fn render_to_png(
         &mut self,
         snapshot: &SceneSnapshot,

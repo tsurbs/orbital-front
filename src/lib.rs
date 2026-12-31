@@ -1,0 +1,18 @@
+//! ORBITAL FRONT shared pure-Rust game engine library.
+//!
+//! Compiles both for native macOS Metal (`src/main.rs`) and `wasm32-unknown-unknown`
+//! (`web/wasm/Cargo.toml`) with zero external browser/WASM binding crates.
+
+pub mod ai;
+pub mod audio;
+pub mod math;
+pub mod net;
+pub mod observability;
+pub mod physics;
+pub mod platform;
+pub mod procgen;
+pub mod render;
+pub mod sim;
+pub mod terrain_math;
+pub mod types;
+pub mod world;
