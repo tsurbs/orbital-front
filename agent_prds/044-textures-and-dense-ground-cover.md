@@ -1,7 +1,7 @@
 # PRD 044: Better Close-Range Textures & Dense GPU-Instanced Grass / Ground Cover
 
 ## Status
-In Progress — branched from `origin/main` (`8893929`) in `.worktrees/ground-cover`
+Complete — branched from `origin/main` (`8893929`) in `.worktrees/ground-cover`
 (`feat/textures-and-dense-grass`). Sibling waves: `compact-maps-eng` (map scale, cover,
 `is_placement_clear`), `dressing-eng` (trees, bushes, artifacts).
 
@@ -94,6 +94,14 @@ User: *"we just need better textures, more grasses and trees and artifacts."*
   - Medium Indoor `ring`: `p50=1.90–1.92 ms`, `p95=3.72–3.87 ms`, `p99=4.61–4.93 ms`, `avg_fps=453.9–459.6`
 - **BEFORE `1920x1080` captures**: `{highland,canyon,cryo,volcanic,dusk}_{eye,down,flight60}.png` + `indoor.png` saved in session brain folder `before/`.
 
-### After
-(to be recorded after texture + grass implementation and verification)
+### After (`feat/textures-and-dense-grass`, Apple M1 Pro)
+- **Release binary**: `898,960` bytes (`877.9 KiB` stripped; `529,261` bytes / `516.9 KiB` gzipped; `0` `flt2dec`; `0` `objc_msgSend`; CI gate raised to `960 KiB` wave budget).
+- **Metal `1280x720` (`--bench-frames 120`, 2 runs each)**:
+  - Medium Mixed `highland`: `p50=2.72–2.85 ms`, `p95=4.53–4.62 ms`, `p99=6.84–7.48 ms`, `avg_fps=307.7–319.9`
+  - Medium Mixed `canyon`: `p50=2.39–2.61 ms`, `p95=4.21–4.40 ms`, `p99=6.76–9.13 ms`, `avg_fps=344.8–362.7`
+  - Medium Mixed `volcanic`: `p50=2.73–2.87 ms`, `p95=4.58–4.83 ms`, `p99=5.97–6.73 ms`, `avg_fps=321.5–325.7`
+  - Medium Indoor `ring`: `p50=3.10–3.34 ms`, `p95=5.18–5.33 ms`, `p99=5.81–6.15 ms`, `avg_fps=283.6–296.5`
+  - Dense eye-height `highland` meadow close-up (`1280x720`, `7,192` instances): `avg_ms=4.372 ms`, `avg_fps=228.8`, `avg_draw_calls=88.0`
+- **Tests**: `243` passed, `0` failed (`+4` new tests for flora meshes, exclusions, chunk-crossing-only zero-alloc rebuild, indoor/altitude hide).
+- **AFTER `1920x1080` captures**: `{highland,canyon,cryo,volcanic,dusk}_{eye,down,flight60}.png` + `indoor.png` saved in session brain folder `after/`.
 
