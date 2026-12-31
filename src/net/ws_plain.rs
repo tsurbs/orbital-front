@@ -11,7 +11,7 @@ use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use crate::net::protocol::{ERROR_MSG_LEN, encode_ascii_fixed};
-use crate::net::transport::{EventQueue, RawWsEvent};
+use crate::net::transport::{EventQueue, RawWsEvent, parse_u32_ascii, push_u32_str};
 
 const WS_GUID: &str = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
 const MAX_HTTP_RESP_BYTES: usize = 64 * 1024;
@@ -25,22 +25,6 @@ const OP_PING: u8 = 0x9;
 const OP_PONG: u8 = 0xA;
 
 static MASK_SEED_SEQ: AtomicU64 = AtomicU64::new(1);
-
-#[inline(never)]
-pub(crate) fn parse_u32_ascii(s: &str) -> Option<u32> {
-    let b = s.trim().as_bytes();
-    if b.is_empty() {
-        return None;
-    }
-    let mut acc = 0u32;
-    for &c in b {
-        if !c.is_ascii_digit() {
-            return None;
-        }
-        acc = acc.checked_mul(10)?.checked_add((c - b'0') as u32)?;
-    }
-    Some(acc)
-}
 
 #[inline(never)]
 fn parse_hex_usize(s: &str) -> Option<usize> {
@@ -723,24 +707,6 @@ pub fn base64_encode(input: &[u8]) -> String {
         i += 3;
     }
     String::from_utf8(out).unwrap_or_default()
-}
-
-pub(crate) fn push_u32_str(out: &mut String, mut v: u32) {
-    if v == 0 {
-        out.push('0');
-        return;
-    }
-    let mut digits = [0u8; 10];
-    let mut n = 0usize;
-    while v > 0 {
-        digits[n] = b'0' + (v % 10) as u8;
-        v /= 10;
-        n += 1;
-    }
-    while n > 0 {
-        n -= 1;
-        out.push(digits[n] as char);
-    }
 }
 
 #[cfg(test)]
