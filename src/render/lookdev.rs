@@ -225,3 +225,38 @@ fn grass_eye_height_bench() {
         sum_dc as f64 / 120.0
     );
 }
+
+#[test]
+#[ignore = "opt-in 1080p Pause menu screenshot capture; set PAUSE_SHOT_PATH"]
+fn capture_pause_menu_haptics() {
+    let Some(path) = std::env::var_os("PAUSE_SHOT_PATH").map(PathBuf::from) else {
+        eprintln!("PAUSE_SHOT_PATH not set; skipping");
+        return;
+    };
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).expect("mkdir");
+    }
+    let w = env_u32("LOOKDEV_W", 1920);
+    let h = env_u32("LOOKDEV_H", 1080);
+    let overrides = MapOverrides {
+        biome: Some(BiomeId::VerdantHigh),
+        building_density: Some(BuildingDensity::Mixed),
+        map_size: Some(MapSize::Medium),
+        weather: Some(WeatherKind::Clear),
+        ..MapOverrides::default()
+    };
+    let mut sim = Simulation::new_with_overrides(42, overrides);
+    let mut renderer = Renderer::new(w, h, true).expect("renderer");
+    renderer.upload_meshes(&crate::procgen::build_all_meshes(&sim.world.map));
+    sim.game_phase = GamePhase::Playing;
+    let idle = InputState::default();
+    for _ in 0..45 {
+        sim.step(1.0 / 60.0, &idle);
+    }
+    sim.game_phase = GamePhase::Paused;
+    sim.haptics_enabled = true;
+    let snap = sim.build_snapshot(&TelemetrySnapshot::default(), w as f32 / h as f32);
+    renderer.update_grass(&sim.world, snap.camera_eye, snap.camera_altitude);
+    renderer.render_to_png(&snap, &path).expect("render png");
+    eprintln!("[pause-shot] {}", path.display());
+}
