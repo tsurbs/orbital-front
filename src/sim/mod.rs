@@ -20707,6 +20707,60 @@ mod tests {
     }
 
     #[test]
+    fn prd056_web_haptics_engine_pause_toggle_and_packed_rumble_pipeline() {
+        use crate::platform::HapticsEngine;
+
+        let mut sim = Simulation::new(5601);
+        let mut engine = HapticsEngine::new(true, false);
+        sim.game_phase = GamePhase::Playing;
+
+        let step_web_frame = |sim: &mut Simulation,
+                              engine: &mut HapticsEngine,
+                              input: &InputState,
+                              dt: f32|
+         -> u32 {
+            let _ = sim.step(1.0 / 60.0, input);
+            engine.set_enabled(sim.haptics_enabled);
+            if let Some(cue) = sim.take_haptic() {
+                engine.queue(cue);
+            }
+            engine.set_enabled(sim.haptics_enabled);
+            let _ = engine.flush_rumble(dt);
+            engine.take_rumble_packed()
+        };
+
+        // Enter Pause menu
+        let mut pause_in = InputState::default();
+        pause_in.set_key(Key::P, true);
+        let _ = step_web_frame(&mut sim, &mut engine, &pause_in, 0.20);
+        assert_eq!(sim.game_phase, GamePhase::Paused);
+
+        // Press [H] while paused -> disables both sim and web HapticsEngine (returns 0)
+        let mut press_h = InputState::default();
+        press_h.set_key(Key::H, true);
+        let packed_off = step_web_frame(&mut sim, &mut engine, &press_h, 0.20);
+        assert!(!sim.haptics_enabled);
+        assert!(!engine.is_enabled());
+        assert_eq!(packed_off, 0);
+
+        // Press [H] again -> re-enables and emits immediate packed UiSelect rumble
+        let mut press_h_on = InputState::default();
+        press_h_on.set_key(Key::H, true);
+        let packed_on = step_web_frame(&mut sim, &mut engine, &press_h_on, 0.20);
+        assert!(sim.haptics_enabled);
+        assert!(engine.is_enabled());
+        assert_eq!(packed_on, HapticCue::UiSelect.pack_u32());
+        let (cue, dur_ms, strong, weak) =
+            HapticCue::unpack_u32(packed_on).expect("valid packed UiSelect");
+        assert_eq!(cue, HapticCue::UiSelect);
+        assert_eq!(dur_ms, 22);
+        assert!(strong.abs() < 1e-6);
+        assert!((weak - 0.12).abs() <= 0.5 / 255.0 + 1e-6);
+        // Consumed once -> subsequent poll without new cue yields 0
+        assert_eq!(engine.take_rumble_packed(), 0);
+    }
+
+    #[test]
     fn prd046_weapons_automatic_never_emit_heavy_shot_while_ordnance_does() {
         // Silence AI troopers/fighters so only player weapon cues are observed
         let make_quiet_sim = || {

@@ -77,8 +77,18 @@ objc2-game-controller = { version = "0.3.2", default-features = false, features 
     "GCControllerButtonInput",
     "GCControllerDirectionPad",
     "GCControllerElement",
+    "GCDeviceHaptics",
     "GCExtendedGamepad",
     "GCPhysicalInputProfile",
+] }
+objc2-core-haptics = { version = "0.3.2", default-features = false, features = [
+    "std",
+    "CHHapticEngine",
+    "CHHapticEvent",
+    "CHHapticParameter",
+    "CHHapticPattern",
+    "CHHapticPatternPlayer",
+    "block2",
 ] }
 
 [profile.release]

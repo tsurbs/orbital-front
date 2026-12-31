@@ -130,6 +130,7 @@ const state = {
   pendingEscRelease: false,
   gamepadWasConnected: false,
   gamepadBaselines: new Map(),
+  activeGamepad: null,
   lastGamepad: {
     connected: false,
     id: '',
@@ -138,6 +139,11 @@ const state = {
     lt: 0,
     rt: 0,
     mask: 0,
+  },
+  haptics: {
+    lastPacked: 0,
+    count: 0,
+    lastDevice: 'none',
   },
   lastError: null,
 };
@@ -864,6 +870,9 @@ function attachInputListeners() {
   window.addEventListener('gamepaddisconnected', (ev) => {
     if (ev && ev.gamepad) {
       state.gamepadBaselines.delete(`${ev.gamepad.index}:${ev.gamepad.id || ''}`);
+      if (state.activeGamepad && state.activeGamepad.index === ev.gamepad.index) {
+        state.activeGamepad = null;
+      }
     }
   });
 
@@ -1306,6 +1315,7 @@ function pollGamepad() {
   }
 
   if (!gp) {
+    state.activeGamepad = null;
     state.lastGamepad = {
       connected: false,
       id: '',
@@ -1322,6 +1332,7 @@ function pollGamepad() {
     return;
   }
 
+  state.activeGamepad = gp;
   state.gamepadWasConnected = true;
   const baseline = getOrUpdateGamepadBaseline(gp);
   const mapped = mapWebGamepad(gp, baseline);
@@ -1355,6 +1366,72 @@ function pollGamepad() {
     mapped.rt,
     mapped.mask,
   );
+}
+
+// ============================================================================
+// Web Controller Haptics Bridge (W3C Gamepad Haptics + Mobile Fallback)
+// ============================================================================
+function dispatchWebHaptic(packed) {
+  const p = packed >>> 0;
+  if (p === 0) return;
+
+  const duration = p & 0xff;
+  const strongMagnitude = ((p >>> 8) & 0xff) / 255;
+  const weakMagnitude = ((p >>> 16) & 0xff) / 255;
+  let device = 'none';
+
+  const gp = state.activeGamepad;
+  if (
+    gp &&
+    gp.connected &&
+    gp.vibrationActuator &&
+    typeof gp.vibrationActuator.playEffect === 'function'
+  ) {
+    device = 'gamepad-dual-rumble';
+    try {
+      const res = gp.vibrationActuator.playEffect('dual-rumble', {
+        startDelay: 0,
+        duration,
+        strongMagnitude,
+        weakMagnitude,
+      });
+      if (res && typeof res.catch === 'function') {
+        res.catch(() => {});
+      }
+    } catch {
+      // Ignore browser actuator rejections (e.g., unfocused tab or unsupported effect).
+    }
+  } else if (
+    gp &&
+    gp.connected &&
+    gp.hapticActuators &&
+    gp.hapticActuators[0] &&
+    typeof gp.hapticActuators[0].pulse === 'function'
+  ) {
+    device = 'gamepad-pulse';
+    try {
+      const res = gp.hapticActuators[0].pulse(
+        Math.max(strongMagnitude, weakMagnitude),
+        duration,
+      );
+      if (res && typeof res.catch === 'function') {
+        res.catch(() => {});
+      }
+    } catch {
+      // Ignore legacy actuator rejections.
+    }
+  } else if (typeof navigator.vibrate === 'function' && duration >= 30) {
+    device = 'navigator-vibrate';
+    try {
+      navigator.vibrate(Math.min(duration, 60));
+    } catch {
+      // Ignore vibration rejections outside user gesture.
+    }
+  }
+
+  state.haptics.lastPacked = p;
+  state.haptics.count += 1;
+  state.haptics.lastDevice = device;
 }
 
 // ============================================================================
@@ -1404,6 +1481,13 @@ function frameLoop(now) {
 
   const flags = state.exports.of_frame(dtSec) >>> 0;
   state.flags = flags;
+
+  if (typeof state.exports.of_haptics_take === 'function') {
+    const packedHaptic = state.exports.of_haptics_take() >>> 0;
+    if (packedHaptic !== 0) {
+      dispatchWebHaptic(packedHaptic);
+    }
+  }
 
   if (state.pendingEscRelease) {
     state.pendingEscRelease = false;
@@ -1484,6 +1568,7 @@ window.__orbitalFront = {
       audioMode: audio.mode,
       audioMuted: audio.muted,
       gamepad: { ...state.lastGamepad },
+      haptics: { ...state.haptics },
       wasmMemoryBytes: state.memory ? state.memory.buffer.byteLength : 0,
       lastError: state.lastError,
     };
