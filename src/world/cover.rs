@@ -741,9 +741,14 @@ mod tests {
                 let world = World::from_map(map);
                 let s = route_sightline_stats(&world);
                 assert!(s.samples > 100);
-                for goal_cp in 1..world.map.cp_count {
+                for (goal_cp, &dist) in world.arch.nav.dist_to_cp[0]
+                    .iter()
+                    .enumerate()
+                    .take(world.map.cp_count)
+                    .skip(1)
+                {
                     assert!(
-                        world.arch.nav.dist_to_cp[0][goal_cp].is_finite(),
+                        dist.is_finite(),
                         "seed {seed} ({density:?}/{biome:?}): CP {goal_cp} disconnected!"
                     );
                 }
