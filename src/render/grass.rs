@@ -9,10 +9,22 @@
 //!   with strict exclusions for steep slopes, water/lava, concrete pads, CP rings, roads,
 //!   buildings, static structures, Indoor mode, and altitudes above `300 m`.
 
-use crate::math::{Mat4, Quat, TAU, Vec2, Vec3, clamp, lerp, smoothstep};
+use crate::math::{Mat4, Quat, TAU, Vec3, clamp, lerp, smoothstep};
 use crate::procgen::grass::{GRASS_MESH_COUNT, GrassMeshKind};
 use crate::terrain_math::{BiomeId, BuildingDensity, MapArchetype, MapSize, fbm2d, perlin2d};
-use crate::world::World;
+use crate::world::{
+    BLOCK_COMPOUND_OR_BUILDING, BLOCK_COVER_OR_STRUCTURE, BLOCK_CP_RING, BLOCK_DOORWAY,
+    BLOCK_LANDING_PAD, BLOCK_LIQUID, World,
+};
+
+/// Shared clearance bitmask excluding grass from compounds/buildings, doorways, cover/structures,
+/// CP rings, landing pads + takeoff corridors, and liquid beds.
+pub const GRASS_CLEARANCE_MASK: u8 = BLOCK_COMPOUND_OR_BUILDING
+    | BLOCK_DOORWAY
+    | BLOCK_COVER_OR_STRUCTURE
+    | BLOCK_CP_RING
+    | BLOCK_LANDING_PAD
+    | BLOCK_LIQUID;
 
 /// World-space chunk edge length in metres (`24..32 m` range).
 pub const CHUNK_SIZE: f32 = 30.0;
@@ -716,21 +728,10 @@ fn hash_grid(x: i32, z: i32, seed: u64) -> f32 {
     ((h >> 40) as u32) as f32 * (1.0 / 16_777_215.0)
 }
 
-#[inline]
-fn dist_sq_point_segment_2d(p: Vec2, a: Vec2, b: Vec2) -> f32 {
-    let ab = b - a;
-    let len_sq = ab.length_squared();
-    if len_sq < 1e-4 {
-        return (p - a).length_squared();
-    }
-    let t = clamp((p - a).dot(ab) / len_sq, 0.0, 1.0);
-    (p - (a + ab * t)).length_squared()
-}
-
-/// Strict ground-cover clearance check (switches to `World::is_placement_clear` once
-/// `compact-maps-eng` merges). Excludes steep slopes, water/lava, concrete pads, CP rings,
-/// landing pads + takeoff aprons, roads (corridor tracks & tank lanes), buildings, static
-/// structures, and solid tree trunks / boulder cores.
+/// Strict ground-cover clearance check backed by `World::placement_clearance_flags`.
+/// Excludes steep slopes, water/lava + wet shorelines, enterable outpost compounds/buildings,
+/// doorways, cover walls & structures, CP rings/concrete plazas, landing pads + takeoff
+/// corridors, indoor overhangs, and solid tree trunks / boulder cores.
 #[inline(never)]
 pub fn is_grass_spot_clear(world: &World, x: f32, z: f32, y: f32, normal_y: f32) -> bool {
     if world.arch.is_indoor_base {
@@ -748,64 +749,28 @@ pub fn is_grass_spot_clear(world: &World, x: f32, z: f32, y: f32, normal_y: f32)
         return false;
     }
 
-    // 1. Command Post rings & concrete plazas
+    // 1. Unified world clearance API: compounds, buildings, floorplans, doorways, blast doors,
+    //    cover walls/structures, CP rings, landing pads + takeoff corridors, and liquid beds.
+    let pos = Vec3::new(x, y, z);
+    if (world.placement_clearance_flags(pos, 0.5) & GRASS_CLEARANCE_MASK) != 0 {
+        return false;
+    }
+
+    // 2. Keep grass off the full concrete CP plaza curb when `flat_radius` exceeds 18.5 m
+    //    and out from beneath architectural roof overhangs.
     for cp in world.map.cps() {
-        let min_r = cp.flat_radius.max(26.0) + 1.5;
+        let min_r = cp.flat_radius + 1.0;
         let dx = x - cp.x;
         let dz = z - cp.z;
         if dx * dx + dz * dz < min_r * min_r {
             return false;
         }
     }
-
-    // 2. Starfighter Landing Pads & concrete aprons
-    for pad in &world.map.landing_pads {
-        let min_r = (pad.radius + 5.0).max(32.0);
-        let dx = x - pad.x;
-        let dz = z - pad.z;
-        if dx * dx + dz * dz < min_r * min_r {
-            return false;
-        }
-    }
-
-    // 3. Roads: central beaten corridor tracks & Hover Tank patrol lanes
-    let p = Vec2::new(x, z);
-    for c in world.map.corridors() {
-        if dist_sq_point_segment_2d(p, c.a, c.b) < 5.0 * 5.0 {
-            return false;
-        }
-    }
-    for lane in &world.map.tank_lanes {
-        for i in 0..lane.len() {
-            let a = lane[i];
-            let b = lane[(i + 1) % lane.len()];
-            if dist_sq_point_segment_2d(p, a, b) < 5.8 * 5.8 {
-                return false;
-            }
-        }
-    }
-
-    // 4. Buildings (footprint + doorway perimeter + roof overhangs)
-    if world.arch.overlaps_footprint(x, z, 1.8) {
-        return false;
-    }
     if world.arch.is_indoors(Vec3::new(x, y + 0.5, z)) {
         return false;
     }
 
-    // 5. Static fortifications / structures
-    const STRUCT_PAD: f32 = 1.4;
-    for prop in &world.structures {
-        if x >= prop.aabb.min.x - STRUCT_PAD
-            && x <= prop.aabb.max.x + STRUCT_PAD
-            && z >= prop.aabb.min.z - STRUCT_PAD
-            && z <= prop.aabb.max.z + STRUCT_PAD
-        {
-            return false;
-        }
-    }
-
-    // 6. Solid tree trunks & boulder cores (grass still grows under tree canopies!)
+    // 3. Solid tree trunks & boulder cores (grass still grows naturally under tree canopies!)
     for obs in &world.natural_obstacles {
         let r = if obs.trunk_radius > 0.0 {
             obs.trunk_radius + 0.45
@@ -884,28 +849,19 @@ mod tests {
                             pos.y
                         );
                     }
+                    let flags = world.placement_clearance_flags(pos, 0.5);
+                    assert_eq!(
+                        flags & GRASS_CLEARANCE_MASK,
+                        0,
+                        "grass violated World::placement_clearance_flags (flags={flags:#x}) at {pos:?}"
+                    );
                     for cp in world.map.cps() {
                         let d = ((pos.x - cp.x).powi(2) + (pos.z - cp.z).powi(2)).sqrt();
                         assert!(
-                            d >= cp.flat_radius.max(26.0) + 1.49,
-                            "grass inside CP ring/pad: d={d}"
+                            d >= cp.flat_radius + 0.99,
+                            "grass inside CP concrete plaza: d={d}"
                         );
                     }
-                    for pad in &world.map.landing_pads {
-                        let d = ((pos.x - pad.x).powi(2) + (pos.z - pad.z).powi(2)).sqrt();
-                        assert!(
-                            d >= (pad.radius + 5.0).max(32.0) - 0.01,
-                            "grass inside landing pad: d={d}"
-                        );
-                    }
-                    for c in world.map.corridors() {
-                        let d = dist_sq_point_segment_2d(Vec2::new(pos.x, pos.z), c.a, c.b).sqrt();
-                        assert!(d >= 4.99, "grass inside corridor road: d={d}");
-                    }
-                    assert!(
-                        !world.arch.overlaps_footprint(pos.x, pos.z, 1.79),
-                        "grass inside building footprint at {pos:?}"
-                    );
                     assert!(
                         !world.arch.is_indoors(pos + Vec3::Y * 0.5),
                         "grass under indoor roof at {pos:?}"
