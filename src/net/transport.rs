@@ -5,14 +5,14 @@
 //! `NSURLSessionDataTask`), keeping the 60 Hz simulation and 200+ FPS Metal render loop
 //! completely non-blocking via `std::sync::mpsc`.
 
-use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
 use crate::net::protocol::{
     ClientMsg, ERROR_MSG_LEN, ROOM_CODE_LEN, ServerMsg, decode_ascii_str, encode_ascii_fixed,
 };
-use crate::net::ws_plain::{PlainWsHandle, http_request_plain, push_u32_str};
+use crate::net::ws_plain::{PlainWsHandle, http_request_plain, parse_u32_ascii, push_u32_str};
 
 #[cfg(target_os = "macos")]
 use crate::net::ws_macos::{MacOsWsHandle, http_request_macos_async};
@@ -20,6 +20,38 @@ use crate::net::ws_macos::{MacOsWsHandle, http_request_macos_async};
 const PING_INTERVAL: Duration = Duration::from_secs(2);
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(12);
 const IDLE_DROP_TIMEOUT: Duration = Duration::from_secs(16);
+
+/// Minimal lock-based non-blocking event queue (avoids bulky `std::sync::mpsc` monomorphizations).
+pub(crate) struct EventQueue<T> {
+    inner: Mutex<Vec<T>>,
+}
+
+impl<T> EventQueue<T> {
+    pub fn new() -> Self {
+        Self {
+            inner: Mutex::new(Vec::new()),
+        }
+    }
+
+    pub fn push(&self, item: T) {
+        if let Ok(mut q) = self.inner.lock() {
+            q.push(item);
+        }
+    }
+
+    pub fn drain_into(&self, out: &mut Vec<T>) {
+        if let Ok(mut q) = self.inner.lock() {
+            out.append(&mut q);
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum HttpKind {
+    Health(Instant),
+    Rooms,
+    CreateRoom,
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum ConnectionState {
@@ -99,11 +131,11 @@ enum WsBackend {
 }
 
 impl WsBackend {
-    fn send_binary(&self, bytes: Vec<u8>) -> bool {
+    fn send_binary(&self, bytes: &[u8]) -> bool {
         match self {
             Self::Plain(h) => h.send_binary(bytes),
             #[cfg(target_os = "macos")]
-            Self::MacOs(h) => h.send_binary(&bytes),
+            Self::MacOs(h) => h.send_binary(bytes),
         }
     }
 
@@ -119,9 +151,8 @@ impl WsBackend {
 /// Non-blocking multiplayer network client owning REST lobby queries and a live WebSocket link.
 pub struct NetClient {
     backend: Option<WsBackend>,
-    ws_rx: Option<Receiver<RawWsEvent>>,
-    lobby_tx: Sender<LobbyEvent>,
-    lobby_rx: Receiver<LobbyEvent>,
+    ws_q: Option<Arc<EventQueue<RawWsEvent>>>,
+    lobby_q: Arc<EventQueue<LobbyEvent>>,
     state: ConnectionState,
     ping_ms: u16,
     epoch: Instant,
@@ -129,6 +160,7 @@ pub struct NetClient {
     last_ping_sent: Option<Instant>,
     last_rx_at: Option<Instant>,
     tx_scratch: Vec<u8>,
+    raw_scratch: Vec<RawWsEvent>,
 }
 
 impl Default for NetClient {
@@ -140,12 +172,10 @@ impl Default for NetClient {
 impl NetClient {
     #[inline(never)]
     pub fn new() -> Self {
-        let (lobby_tx, lobby_rx) = mpsc::channel();
         Self {
             backend: None,
-            ws_rx: None,
-            lobby_tx,
-            lobby_rx,
+            ws_q: None,
+            lobby_q: Arc::new(EventQueue::new()),
             state: ConnectionState::Disconnected,
             ping_ms: 0,
             epoch: Instant::now(),
@@ -153,6 +183,7 @@ impl NetClient {
             last_ping_sent: None,
             last_rx_at: None,
             tx_scratch: Vec::with_capacity(128),
+            raw_scratch: Vec::with_capacity(32),
         }
     }
 
@@ -180,45 +211,26 @@ impl NetClient {
     #[inline(never)]
     pub fn fetch_health(&self, http_url: &str) {
         let full_url = join_http_path(http_url, "/health");
-        let tx = self.lobby_tx.clone();
-        let started = Instant::now();
-        dispatch_http_async("GET", full_url, None, move |res| {
-            let rtt = started.elapsed().as_millis().min(9999) as u16;
-            let ev = match res {
-                Ok((status, body)) if (200..300).contains(&status) => {
-                    match std::str::from_utf8(&body)
-                        .ok()
-                        .and_then(|s| parse_health_json(s, rtt))
-                    {
-                        Some(h) => LobbyEvent::Health(Ok(h)),
-                        None => LobbyEvent::Health(Err(encode_ascii_fixed("INVALID HEALTH JSON"))),
-                    }
-                }
-                Ok(_) => LobbyEvent::Health(Err(encode_ascii_fixed("SERVER ERROR"))),
-                Err(e) => LobbyEvent::Health(Err(e)),
-            };
-            let _ = tx.send(ev);
-        });
+        dispatch_http_async(
+            "GET",
+            full_url,
+            None,
+            HttpKind::Health(Instant::now()),
+            Arc::clone(&self.lobby_q),
+        );
     }
 
     /// Asynchronously queries `GET <http_url>/rooms` without blocking the caller.
     #[inline(never)]
     pub fn fetch_rooms(&self, http_url: &str) {
         let full_url = join_http_path(http_url, "/rooms");
-        let tx = self.lobby_tx.clone();
-        dispatch_http_async("GET", full_url, None, move |res| {
-            let ev = match res {
-                Ok((status, body)) if (200..300).contains(&status) => {
-                    match std::str::from_utf8(&body).ok().and_then(parse_rooms_json) {
-                        Some(rooms) => LobbyEvent::Rooms(Ok(rooms)),
-                        None => LobbyEvent::Rooms(Err(encode_ascii_fixed("INVALID ROOMS JSON"))),
-                    }
-                }
-                Ok(_) => LobbyEvent::Rooms(Err(encode_ascii_fixed("ROOMS FETCH FAILED"))),
-                Err(e) => LobbyEvent::Rooms(Err(e)),
-            };
-            let _ = tx.send(ev);
-        });
+        dispatch_http_async(
+            "GET",
+            full_url,
+            None,
+            HttpKind::Rooms,
+            Arc::clone(&self.lobby_q),
+        );
     }
 
     /// Asynchronously creates a room via `POST <http_url>/rooms` without blocking the caller.
@@ -226,38 +238,20 @@ impl NetClient {
     pub fn create_room(&self, http_url: &str, params: RoomCreateParams) {
         let full_url = join_http_path(http_url, "/rooms");
         let body = format_room_create_json(&params).into_bytes();
-        let tx = self.lobby_tx.clone();
-        dispatch_http_async("POST", full_url, Some(body), move |res| {
-            let ev = match res {
-                Ok((status, resp_body)) if (200..300).contains(&status) => {
-                    match std::str::from_utf8(&resp_body)
-                        .ok()
-                        .and_then(parse_room_created_json)
-                    {
-                        Some(created) => LobbyEvent::RoomCreated(Ok(created)),
-                        None => {
-                            LobbyEvent::RoomCreated(Err(encode_ascii_fixed("INVALID ROOM JSON")))
-                        }
-                    }
-                }
-                Ok((_, resp_body)) => {
-                    let msg = std::str::from_utf8(&resp_body)
-                        .ok()
-                        .and_then(parse_error_json)
-                        .unwrap_or("CREATE ROOM FAILED");
-                    LobbyEvent::RoomCreated(Err(encode_ascii_fixed(msg)))
-                }
-                Err(e) => LobbyEvent::RoomCreated(Err(e)),
-            };
-            let _ = tx.send(ev);
-        });
+        dispatch_http_async(
+            "POST",
+            full_url,
+            Some(body),
+            HttpKind::CreateRoom,
+            Arc::clone(&self.lobby_q),
+        );
     }
 
     /// Initiates a non-blocking WebSocket connection and queues `join_msg` immediately on open.
     #[inline(never)]
     pub fn connect(&mut self, ws_url: &str, join_msg: ClientMsg) {
         self.disconnect();
-        let (ev_tx, ev_rx) = mpsc::channel();
+        let ev_q = Arc::new(EventQueue::new());
         let join_bytes = join_msg.encode();
         let now = Instant::now();
         self.state = ConnectionState::Connecting;
@@ -265,13 +259,13 @@ impl NetClient {
         self.connect_started = Some(now);
         self.last_ping_sent = None;
         self.last_rx_at = None;
-        self.ws_rx = Some(ev_rx);
+        self.ws_q = Some(Arc::clone(&ev_q));
 
         let url_trimmed = ws_url.trim();
         if url_trimmed.starts_with("wss://") {
             #[cfg(target_os = "macos")]
             {
-                if let Some(h) = MacOsWsHandle::connect(url_trimmed, join_bytes, ev_tx) {
+                if let Some(h) = MacOsWsHandle::connect(url_trimmed, join_bytes, ev_q) {
                     self.backend = Some(WsBackend::MacOs(h));
                 } else {
                     self.state = ConnectionState::Error(encode_ascii_fixed("INVALID WSS URL"));
@@ -279,11 +273,11 @@ impl NetClient {
             }
             #[cfg(not(target_os = "macos"))]
             {
-                let _ = (join_bytes, ev_tx);
+                let _ = (join_bytes, ev_q);
                 self.state = ConnectionState::Error(encode_ascii_fixed("WSS REQUIRES MACOS"));
             }
         } else {
-            let h = PlainWsHandle::connect(url_trimmed.to_string(), join_bytes, ev_tx);
+            let h = PlainWsHandle::connect(url_trimmed.to_string(), join_bytes, ev_q);
             self.backend = Some(WsBackend::Plain(h));
         }
     }
@@ -296,7 +290,7 @@ impl NetClient {
         };
         self.tx_scratch.clear();
         msg.encode_into(&mut self.tx_scratch);
-        backend.send_binary(self.tx_scratch.clone())
+        backend.send_binary(&self.tx_scratch)
     }
 
     /// Cleanly disconnects any active WebSocket session.
@@ -305,7 +299,7 @@ impl NetClient {
         if let Some(backend) = self.backend.take() {
             backend.close();
         }
-        self.ws_rx = None;
+        self.ws_q = None;
         self.state = ConnectionState::Disconnected;
         self.connect_started = None;
         self.last_ping_sent = None;
@@ -314,9 +308,7 @@ impl NetClient {
 
     /// Drains all completed async REST lobby responses into `out` without blocking.
     pub fn poll_lobby_events(&mut self, out: &mut Vec<LobbyEvent>) {
-        while let Ok(ev) = self.lobby_rx.try_recv() {
-            out.push(ev);
-        }
+        self.lobby_q.drain_into(out);
     }
 
     /// Drains all incoming WebSocket packets/state changes, sends periodic 2s `Ping` heartbeats,
@@ -324,41 +316,44 @@ impl NetClient {
     #[inline(never)]
     pub fn poll_events(&mut self, out: &mut Vec<NetEvent>) {
         let now = Instant::now();
+        let now_ms = self.now_ms();
         let mut send_initial_ping = false;
         let mut drop_reason: Option<[u8; ERROR_MSG_LEN]> = None;
 
-        if let Some(ref rx) = self.ws_rx {
-            while let Ok(raw) = rx.try_recv() {
-                match raw {
-                    RawWsEvent::Connected => {
-                        if self.state != ConnectionState::Connected {
-                            self.state = ConnectionState::Connected;
-                            self.last_rx_at = Some(now);
-                            send_initial_ping = true;
-                            out.push(NetEvent::Connected);
-                        }
-                    }
-                    RawWsEvent::Binary(bytes) => {
+        self.raw_scratch.clear();
+        if let Some(ref q) = self.ws_q {
+            q.drain_into(&mut self.raw_scratch);
+        }
+        for raw in self.raw_scratch.drain(..) {
+            match raw {
+                RawWsEvent::Connected => {
+                    if self.state != ConnectionState::Connected {
+                        self.state = ConnectionState::Connected;
                         self.last_rx_at = Some(now);
-                        if self.state != ConnectionState::Connected {
-                            self.state = ConnectionState::Connected;
-                            send_initial_ping = true;
-                            out.push(NetEvent::Connected);
-                        }
-                        if let Ok(msg) = ServerMsg::decode(&bytes) {
-                            if let ServerMsg::Pong { client_time_ms, .. } = msg {
-                                let rtt = self.now_ms().wrapping_sub(client_time_ms);
-                                if rtt < 10_000 {
-                                    self.ping_ms = rtt as u16;
-                                }
+                        send_initial_ping = true;
+                        out.push(NetEvent::Connected);
+                    }
+                }
+                RawWsEvent::Binary(bytes) => {
+                    self.last_rx_at = Some(now);
+                    if self.state != ConnectionState::Connected {
+                        self.state = ConnectionState::Connected;
+                        send_initial_ping = true;
+                        out.push(NetEvent::Connected);
+                    }
+                    if let Ok(msg) = decode_server_msg_noinline(&bytes) {
+                        if let ServerMsg::Pong { client_time_ms, .. } = msg {
+                            let rtt = now_ms.wrapping_sub(client_time_ms);
+                            if rtt < 10_000 {
+                                self.ping_ms = rtt as u16;
                             }
-                            out.push(NetEvent::Message(msg));
                         }
+                        out.push(NetEvent::Message(msg));
                     }
-                    RawWsEvent::Closed(reason) => {
-                        drop_reason = Some(reason);
-                        break;
-                    }
+                }
+                RawWsEvent::Closed(reason) => {
+                    drop_reason = Some(reason);
+                    break;
                 }
             }
         }
@@ -367,7 +362,7 @@ impl NetClient {
             if let Some(b) = self.backend.take() {
                 b.close();
             }
-            self.ws_rx = None;
+            self.ws_q = None;
             self.state = ConnectionState::Error(reason);
             self.connect_started = None;
             self.last_ping_sent = None;
@@ -376,7 +371,6 @@ impl NetClient {
             return;
         }
 
-        // Timeout & keepalive heartbeat checks
         match self.state {
             ConnectionState::Connecting => {
                 if let Some(started) = self.connect_started
@@ -420,29 +414,93 @@ impl Drop for NetClient {
 }
 
 #[inline(never)]
-fn dispatch_http_async<F>(method: &'static str, url: String, body: Option<Vec<u8>>, on_done: F)
-where
-    F: FnOnce(Result<(u16, Vec<u8>), [u8; ERROR_MSG_LEN]>) + Send + 'static,
-{
+fn decode_server_msg_noinline(
+    bytes: &[u8],
+) -> Result<ServerMsg, crate::net::protocol::ProtocolError> {
+    ServerMsg::decode(bytes)
+}
+
+#[inline(never)]
+pub(crate) fn finish_http_response(
+    kind: HttpKind,
+    res: Result<(u16, Vec<u8>), [u8; ERROR_MSG_LEN]>,
+) -> LobbyEvent {
+    match kind {
+        HttpKind::Health(started) => {
+            let rtt = started.elapsed().as_millis().min(9999) as u16;
+            match res {
+                Ok((status, body)) if (200..300).contains(&status) => {
+                    match std::str::from_utf8(&body)
+                        .ok()
+                        .and_then(|s| parse_health_json(s, rtt))
+                    {
+                        Some(h) => LobbyEvent::Health(Ok(h)),
+                        None => LobbyEvent::Health(Err(encode_ascii_fixed("INVALID HEALTH JSON"))),
+                    }
+                }
+                Ok(_) => LobbyEvent::Health(Err(encode_ascii_fixed("SERVER ERROR"))),
+                Err(e) => LobbyEvent::Health(Err(e)),
+            }
+        }
+        HttpKind::Rooms => match res {
+            Ok((status, body)) if (200..300).contains(&status) => {
+                match std::str::from_utf8(&body).ok().and_then(parse_rooms_json) {
+                    Some(rooms) => LobbyEvent::Rooms(Ok(rooms)),
+                    None => LobbyEvent::Rooms(Err(encode_ascii_fixed("INVALID ROOMS JSON"))),
+                }
+            }
+            Ok(_) => LobbyEvent::Rooms(Err(encode_ascii_fixed("ROOMS FETCH FAILED"))),
+            Err(e) => LobbyEvent::Rooms(Err(e)),
+        },
+        HttpKind::CreateRoom => match res {
+            Ok((status, resp_body)) if (200..300).contains(&status) => {
+                match std::str::from_utf8(&resp_body)
+                    .ok()
+                    .and_then(parse_room_created_json)
+                {
+                    Some(created) => LobbyEvent::RoomCreated(Ok(created)),
+                    None => LobbyEvent::RoomCreated(Err(encode_ascii_fixed("INVALID ROOM JSON"))),
+                }
+            }
+            Ok((_, resp_body)) => {
+                let msg = std::str::from_utf8(&resp_body)
+                    .ok()
+                    .and_then(parse_error_json)
+                    .unwrap_or("CREATE ROOM FAILED");
+                LobbyEvent::RoomCreated(Err(encode_ascii_fixed(msg)))
+            }
+            Err(e) => LobbyEvent::RoomCreated(Err(e)),
+        },
+    }
+}
+
+#[inline(never)]
+fn dispatch_http_async(
+    method: &'static str,
+    url: String,
+    body: Option<Vec<u8>>,
+    kind: HttpKind,
+    lobby_q: Arc<EventQueue<LobbyEvent>>,
+) {
     if url.starts_with("https://") {
         #[cfg(target_os = "macos")]
         {
-            http_request_macos_async(method, &url, body.as_deref(), on_done);
+            http_request_macos_async(method, &url, body.as_deref(), kind, lobby_q);
         }
         #[cfg(not(target_os = "macos"))]
         {
             let _ = (method, body);
-            on_done(Err(encode_ascii_fixed("HTTPS REQUIRES MACOS")));
+            lobby_q.push(finish_http_response(
+                kind,
+                Err(encode_ascii_fixed("HTTPS REQUIRES MACOS")),
+            ));
         }
     } else {
-        let _ = thread::Builder::new()
-            .name("mp-http".to_string())
-            .stack_size(256 * 1024)
-            .spawn(move || {
-                let res = http_request_plain(method, &url, body.as_deref(), Duration::from_secs(8))
-                    .map_err(encode_ascii_fixed);
-                on_done(res);
-            });
+        thread::spawn(move || {
+            let res = http_request_plain(method, &url, body.as_deref(), Duration::from_secs(8))
+                .map_err(encode_ascii_fixed);
+            lobby_q.push(finish_http_response(kind, res));
+        });
     }
 }
 
@@ -531,7 +589,7 @@ pub fn format_room_create_json(p: &RoomCreateParams) -> String {
 
 /// Scans key/value pairs inside a single flat JSON object slice `{ ... }`.
 #[inline(never)]
-fn scan_flat_json<'a>(obj: &'a str, mut on_field: impl FnMut(&'a str, &'a str, bool)) {
+fn scan_flat_json<'a>(obj: &'a str, on_field: &mut dyn FnMut(&'a str, &'a str, bool)) {
     let b = obj.as_bytes();
     let mut i = 0usize;
     while i < b.len() {
@@ -601,14 +659,14 @@ pub fn parse_health_json(text: &str, rtt_ms: u16) -> Option<ServerHealth> {
         ..ServerHealth::default()
     };
     let mut saw_status = false;
-    scan_flat_json(text, |k, v, is_str| match k {
+    scan_flat_json(text, &mut |k, v, is_str| match k {
         "status" if is_str => {
             saw_status = true;
             h.ok = v.eq_ignore_ascii_case("ok");
         }
-        "version" => h.version = v.parse().unwrap_or(0),
-        "rooms" => h.rooms = v.parse().unwrap_or(0),
-        "players" => h.players = v.parse().unwrap_or(0),
+        "version" => h.version = parse_u32_ascii(v).unwrap_or(0) as u8,
+        "rooms" => h.rooms = parse_u32_ascii(v).unwrap_or(0) as u16,
+        "players" => h.players = parse_u32_ascii(v).unwrap_or(0) as u16,
         _ => {}
     });
     saw_status.then_some(h)
@@ -619,9 +677,9 @@ pub fn parse_room_created_json(text: &str) -> Option<RoomCreated> {
     let mut code = [0u8; ROOM_CODE_LEN];
     let mut seed = 0u32;
     let mut ws_path = String::new();
-    scan_flat_json(text, |k, v, is_str| match k {
+    scan_flat_json(text, &mut |k, v, is_str| match k {
         "code" if is_str => code = encode_ascii_fixed(v),
-        "seed" => seed = v.parse().unwrap_or(0),
+        "seed" => seed = parse_u32_ascii(v).unwrap_or(0),
         "ws_path" if is_str => ws_path = v.to_string(),
         _ => {}
     });
@@ -670,19 +728,19 @@ pub fn parse_rooms_json(text: &str) -> Option<Vec<RoomSummary>> {
             max_players: 16,
             ..RoomSummary::default()
         };
-        scan_flat_json(obj, |k, v, is_str| match k {
+        scan_flat_json(obj, &mut |k, v, is_str| match k {
             "code" if is_str => r.code = encode_ascii_fixed(v),
-            "players" => r.players = v.parse().unwrap_or(0),
-            "max_players" => r.max_players = v.parse().unwrap_or(16),
-            "seed" => r.seed = v.parse().unwrap_or(0),
-            "biome" => r.biome = v.parse().unwrap_or(0),
-            "archetype" => r.archetype = v.parse().unwrap_or(0),
-            "density" => r.density = v.parse().unwrap_or(0),
-            "map_size" | "size" => r.map_size = v.parse().unwrap_or(1),
-            "weather" => r.weather = v.parse().unwrap_or(0),
-            "vanguard_tickets" => r.vanguard_tickets = v.parse().unwrap_or(0),
-            "dominion_tickets" => r.dominion_tickets = v.parse().unwrap_or(0),
-            "match_phase" | "phase" => r.phase = v.parse().unwrap_or(0),
+            "players" => r.players = parse_u32_ascii(v).unwrap_or(0) as u8,
+            "max_players" => r.max_players = parse_u32_ascii(v).unwrap_or(16) as u8,
+            "seed" => r.seed = parse_u32_ascii(v).unwrap_or(0),
+            "biome" => r.biome = parse_u32_ascii(v).unwrap_or(0) as u8,
+            "archetype" => r.archetype = parse_u32_ascii(v).unwrap_or(0) as u8,
+            "density" => r.density = parse_u32_ascii(v).unwrap_or(0) as u8,
+            "map_size" | "size" => r.map_size = parse_u32_ascii(v).unwrap_or(1) as u8,
+            "weather" => r.weather = parse_u32_ascii(v).unwrap_or(0) as u8,
+            "vanguard_tickets" => r.vanguard_tickets = parse_u32_ascii(v).unwrap_or(0) as u16,
+            "dominion_tickets" => r.dominion_tickets = parse_u32_ascii(v).unwrap_or(0) as u16,
+            "match_phase" | "phase" => r.phase = parse_u32_ascii(v).unwrap_or(0) as u8,
             _ => {}
         });
         if r.code[0] != 0 {
@@ -695,7 +753,7 @@ pub fn parse_rooms_json(text: &str) -> Option<Vec<RoomSummary>> {
 #[inline(never)]
 fn parse_error_json(text: &str) -> Option<&str> {
     let mut err: Option<&str> = None;
-    scan_flat_json(text, |k, v, is_str| {
+    scan_flat_json(text, &mut |k, v, is_str| {
         if k == "error" && is_str && !v.is_empty() {
             err = Some(v);
         }
@@ -785,6 +843,7 @@ mod tests {
         use std::io::{BufRead, BufReader, Read, Write};
         use std::net::TcpListener;
         use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::mpsc::{self, Sender};
         use std::sync::{Arc, Mutex};
 
         use crate::net::protocol::{

@@ -6,9 +6,8 @@
 
 #![cfg(target_os = "macos")]
 
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::Sender;
-use std::sync::{Arc, Mutex};
 
 use block2::RcBlock;
 use objc2::AnyThread;
@@ -21,7 +20,7 @@ use objc2_foundation::{
 };
 
 use crate::net::protocol::{ERROR_MSG_LEN, encode_ascii_fixed};
-use crate::net::transport::RawWsEvent;
+use crate::net::transport::{EventQueue, HttpKind, LobbyEvent, RawWsEvent, finish_http_response};
 
 #[inline(never)]
 fn make_ephemeral_session(timeout_sec: f64) -> Retained<NSURLSession> {
@@ -31,22 +30,22 @@ fn make_ephemeral_session(timeout_sec: f64) -> Retained<NSURLSession> {
     NSURLSession::sessionWithConfiguration(&cfg)
 }
 
-/// Executes an async non-blocking HTTPS/HTTP request via `NSURLSessionDataTask` and invokes
-/// `on_done` on Foundation's background delegate queue.
+/// Executes a single non-generic async HTTPS/HTTP request via `NSURLSessionDataTask`.
 #[inline(never)]
-pub fn http_request_macos_async<F>(method: &'static str, url: &str, body: Option<&[u8]>, on_done: F)
-where
-    F: FnOnce(Result<(u16, Vec<u8>), [u8; ERROR_MSG_LEN]>) + Send + 'static,
-{
-    let cb = Arc::new(Mutex::new(Some(on_done)));
+pub(crate) fn http_request_macos_async(
+    method: &'static str,
+    url: &str,
+    body: Option<&[u8]>,
+    kind: HttpKind,
+    lobby_q: Arc<EventQueue<LobbyEvent>>,
+) {
     autoreleasepool(|_| {
         let ns_url_str = NSString::from_str(url);
         let Some(ns_url) = NSURL::URLWithString(&ns_url_str) else {
-            if let Ok(mut guard) = cb.lock()
-                && let Some(f) = guard.take()
-            {
-                f(Err(encode_ascii_fixed("INVALID URL")));
-            }
+            lobby_q.push(finish_http_response(
+                kind,
+                Err(encode_ascii_fixed("INVALID URL")),
+            ));
             return;
         };
 
@@ -69,7 +68,6 @@ where
 
         let session = make_ephemeral_session(10.0);
         let session_done = session.clone();
-        let cb_done = Arc::clone(&cb);
         let block = RcBlock::new(
             move |data_ptr: *mut NSData, resp_ptr: *mut NSURLResponse, err_ptr: *mut NSError| {
                 autoreleasepool(|_| {
@@ -95,11 +93,7 @@ where
                         };
                         Ok((status, bytes))
                     };
-                    if let Ok(mut guard) = cb_done.lock()
-                        && let Some(f) = guard.take()
-                    {
-                        f(result);
-                    }
+                    lobby_q.push(finish_http_response(kind, result));
                     session_done.finishTasksAndInvalidate();
                 });
             },
@@ -113,7 +107,7 @@ where
 struct MacOsWsInner {
     session: Retained<NSURLSession>,
     task: Retained<NSURLSessionWebSocketTask>,
-    ev_tx: Sender<RawWsEvent>,
+    ev_q: Arc<EventQueue<RawWsEvent>>,
     connected_emitted: AtomicBool,
     closed: AtomicBool,
 }
@@ -121,15 +115,14 @@ struct MacOsWsInner {
 impl MacOsWsInner {
     fn emit_connected_once(&self) {
         if !self.connected_emitted.swap(true, Ordering::SeqCst) {
-            let _ = self.ev_tx.send(RawWsEvent::Connected);
+            self.ev_q.push(RawWsEvent::Connected);
         }
     }
 
     fn emit_closed_once(&self, msg: &str) {
         if !self.closed.swap(true, Ordering::SeqCst) {
-            let _ = self
-                .ev_tx
-                .send(RawWsEvent::Closed(encode_ascii_fixed::<ERROR_MSG_LEN>(msg)));
+            self.ev_q
+                .push(RawWsEvent::Closed(encode_ascii_fixed::<ERROR_MSG_LEN>(msg)));
         }
     }
 }
@@ -144,12 +137,12 @@ impl MacOsWsHandle {
     pub(crate) fn connect(
         url: &str,
         join_bytes: Vec<u8>,
-        ev_tx: Sender<RawWsEvent>,
+        ev_q: Arc<EventQueue<RawWsEvent>>,
     ) -> Option<Self> {
         autoreleasepool(|_| {
             let ns_url_str = NSString::from_str(url);
             let Some(ns_url) = NSURL::URLWithString(&ns_url_str) else {
-                let _ = ev_tx.send(RawWsEvent::Closed(encode_ascii_fixed("INVALID WS URL")));
+                ev_q.push(RawWsEvent::Closed(encode_ascii_fixed("INVALID WS URL")));
                 return None;
             };
             let session = make_ephemeral_session(30.0);
@@ -159,7 +152,7 @@ impl MacOsWsHandle {
             let inner = Arc::new(MacOsWsInner {
                 session,
                 task,
-                ev_tx,
+                ev_q,
                 connected_emitted: AtomicBool::new(false),
                 closed: AtomicBool::new(false),
             });
@@ -259,13 +252,8 @@ fn schedule_receive(inner: Arc<MacOsWsInner>) {
                     let msg = unsafe { &*msg_ptr };
                     if msg.r#type() == NSURLSessionWebSocketMessageType::Data
                         && let Some(data) = msg.data()
-                        && inner_cb
-                            .ev_tx
-                            .send(RawWsEvent::Binary(data.to_vec()))
-                            .is_err()
                     {
-                        inner_cb.closed.store(true, Ordering::SeqCst);
-                        return;
+                        inner_cb.ev_q.push(RawWsEvent::Binary(data.to_vec()));
                     }
                 }
                 schedule_receive(Arc::clone(&inner_cb));

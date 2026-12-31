@@ -5,14 +5,63 @@
 
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::{Shutdown, TcpStream, ToSocketAddrs};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::mpsc::{self, Receiver, Sender, SyncSender};
+use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use crate::net::protocol::{ERROR_MSG_LEN, encode_ascii_fixed};
+use crate::net::transport::{EventQueue, RawWsEvent};
+
+const WS_GUID: &str = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
+const MAX_HTTP_RESP_BYTES: usize = 64 * 1024;
+const MAX_WS_PAYLOAD_BYTES: usize = 8192;
+
+const OP_CONTINUATION: u8 = 0x0;
+const OP_TEXT: u8 = 0x1;
+const OP_BINARY: u8 = 0x2;
+const OP_CLOSE: u8 = 0x8;
+const OP_PING: u8 = 0x9;
+const OP_PONG: u8 = 0xA;
+
 static MASK_SEED_SEQ: AtomicU64 = AtomicU64::new(1);
 
+#[inline(never)]
+pub(crate) fn parse_u32_ascii(s: &str) -> Option<u32> {
+    let b = s.trim().as_bytes();
+    if b.is_empty() {
+        return None;
+    }
+    let mut acc = 0u32;
+    for &c in b {
+        if !c.is_ascii_digit() {
+            return None;
+        }
+        acc = acc.checked_mul(10)?.checked_add((c - b'0') as u32)?;
+    }
+    Some(acc)
+}
+
+#[inline(never)]
+fn parse_hex_usize(s: &str) -> Option<usize> {
+    let b = s.trim().as_bytes();
+    if b.is_empty() {
+        return None;
+    }
+    let mut acc = 0usize;
+    for &c in b {
+        let d = match c {
+            b'0'..=b'9' => (c - b'0') as usize,
+            b'a'..=b'f' => (c - b'a' + 10) as usize,
+            b'A'..=b'F' => (c - b'A' + 10) as usize,
+            _ => return None,
+        };
+        acc = acc.checked_mul(16)?.checked_add(d)?;
+    }
+    Some(acc)
+}
+
+#[inline(never)]
 fn next_random_bytes<const N: usize>() -> [u8; N] {
     let nanos = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -26,21 +75,6 @@ fn next_random_bytes<const N: usize>() -> [u8; N] {
     }
     out
 }
-
-use crate::net::protocol::{ERROR_MSG_LEN, encode_ascii_fixed};
-use crate::net::transport::RawWsEvent;
-
-const WS_GUID: &str = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
-const MAX_HTTP_RESP_BYTES: usize = 64 * 1024;
-const MAX_WS_PAYLOAD_BYTES: usize = 8192;
-const WORKER_STACK_BYTES: usize = 256 * 1024;
-
-const OP_CONTINUATION: u8 = 0x0;
-const OP_TEXT: u8 = 0x1;
-const OP_BINARY: u8 = 0x2;
-const OP_CLOSE: u8 = 0x8;
-const OP_PING: u8 = 0x9;
-const OP_PONG: u8 = 0xA;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ParsedUrl<'a> {
@@ -67,18 +101,21 @@ pub fn parse_url(url: &str) -> Result<ParsedUrl<'_>, &'static str> {
         return Err("MISSING HOST");
     }
     let (host, port) = if let Some(stripped) = authority.strip_prefix('[') {
-        // IPv6 literal [::1]:8080
         let end = stripped.find(']').ok_or("INVALID IPV6 HOST")?;
         let h = &stripped[..end];
         let after = &stripped[end + 1..];
         if let Some(p_str) = after.strip_prefix(':') {
-            let p = p_str.parse::<u16>().map_err(|_| "INVALID PORT")?;
+            let p = parse_u32_ascii(p_str)
+                .and_then(|v| u16::try_from(v).ok())
+                .ok_or("INVALID PORT")?;
             (h, p)
         } else {
             (h, default_port)
         }
     } else if let Some((h, p_str)) = authority.rsplit_once(':') {
-        let p = p_str.parse::<u16>().map_err(|_| "INVALID PORT")?;
+        let p = parse_u32_ascii(p_str)
+            .and_then(|v| u16::try_from(v).ok())
+            .ok_or("INVALID PORT")?;
         (h, p)
     } else {
         (authority, default_port)
@@ -174,7 +211,7 @@ pub fn http_request_plain(
         }
         if let Some((k, v)) = line.split_once(':') {
             if k.trim().eq_ignore_ascii_case("content-length") {
-                content_len = v.trim().parse::<usize>().ok();
+                content_len = parse_u32_ascii(v).map(|n| n as usize);
             } else if k.trim().eq_ignore_ascii_case("transfer-encoding")
                 && v.to_ascii_lowercase().contains("chunked")
             {
@@ -214,8 +251,8 @@ fn read_chunked_body<R: BufRead>(reader: &mut R, out: &mut Vec<u8>) -> Result<()
         if n == 0 {
             break;
         }
-        let hex = size_line.split(';').next().unwrap_or("").trim();
-        let chunk_len = usize::from_str_radix(hex, 16).map_err(|_| "INVALID CHUNK SIZE")?;
+        let hex = size_line.split(';').next().unwrap_or("");
+        let chunk_len = parse_hex_usize(hex).ok_or("INVALID CHUNK SIZE")?;
         if chunk_len == 0 {
             break;
         }
@@ -235,53 +272,73 @@ fn read_chunked_body<R: BufRead>(reader: &mut R, out: &mut Vec<u8>) -> Result<()
 
 fn parse_http_status(line: &str) -> Option<u16> {
     let mut parts = line.split_whitespace();
-    let proto = parts.next()?;
-    if !proto.starts_with("HTTP/") {
+    if !parts.next()?.starts_with("HTTP/") {
         return None;
     }
-    parts.next()?.parse::<u16>().ok()
+    parse_u32_ascii(parts.next()?).and_then(|v| u16::try_from(v).ok())
 }
 
-pub enum PlainWsCmd {
-    Binary(Vec<u8>),
-    Pong(Vec<u8>),
-    Close(u16),
+struct PlainWsWriterState {
+    stream: Option<TcpStream>,
+    pending: Vec<Vec<u8>>,
 }
 
 /// Handle to a background pure-Rust `ws://` RFC 6455 client connection.
 pub struct PlainWsHandle {
-    out_tx: SyncSender<PlainWsCmd>,
+    writer: Arc<Mutex<PlainWsWriterState>>,
     closed: Arc<AtomicBool>,
 }
 
 impl PlainWsHandle {
     #[inline(never)]
-    pub(crate) fn connect(url: String, join_bytes: Vec<u8>, ev_tx: Sender<RawWsEvent>) -> Self {
-        let (out_tx, out_rx) = mpsc::sync_channel::<PlainWsCmd>(128);
+    pub(crate) fn connect(
+        url: String,
+        join_bytes: Vec<u8>,
+        ev_q: Arc<EventQueue<RawWsEvent>>,
+    ) -> Self {
+        let writer = Arc::new(Mutex::new(PlainWsWriterState {
+            stream: None,
+            pending: Vec::new(),
+        }));
         let closed = Arc::new(AtomicBool::new(false));
+        let wr_bg = Arc::clone(&writer);
         let closed_bg = Arc::clone(&closed);
-        let out_tx_bg = out_tx.clone();
 
-        let _ = thread::Builder::new()
-            .name("mp-ws-plain".to_string())
-            .stack_size(WORKER_STACK_BYTES)
-            .spawn(move || {
-                run_plain_ws_session(url, join_bytes, out_tx_bg, out_rx, ev_tx, closed_bg);
-            });
+        thread::spawn(move || {
+            run_plain_ws_session(url, join_bytes, wr_bg, ev_q, closed_bg);
+        });
 
-        Self { out_tx, closed }
+        Self { writer, closed }
     }
 
-    pub fn send_binary(&self, bytes: Vec<u8>) -> bool {
+    #[inline(never)]
+    pub fn send_binary(&self, bytes: &[u8]) -> bool {
         if self.closed.load(Ordering::Relaxed) {
             return false;
         }
-        self.out_tx.try_send(PlainWsCmd::Binary(bytes)).is_ok()
+        let Ok(mut st) = self.writer.lock() else {
+            return false;
+        };
+        if let Some(ref mut s) = st.stream {
+            write_client_frame(s, OP_BINARY, bytes).is_ok()
+        } else if st.pending.len() < 32 {
+            st.pending.push(bytes.to_vec());
+            true
+        } else {
+            false
+        }
     }
 
+    #[inline(never)]
     pub fn close(&self) {
-        if !self.closed.swap(true, Ordering::SeqCst) {
-            let _ = self.out_tx.try_send(PlainWsCmd::Close(1000));
+        if !self.closed.swap(true, Ordering::SeqCst)
+            && let Ok(mut st) = self.writer.lock()
+        {
+            st.pending.clear();
+            if let Some(mut s) = st.stream.take() {
+                let _ = write_client_frame(&mut s, OP_CLOSE, &1000u16.to_be_bytes());
+                let _ = s.shutdown(Shutdown::Both);
+            }
         }
     }
 }
@@ -296,14 +353,13 @@ impl Drop for PlainWsHandle {
 fn run_plain_ws_session(
     url: String,
     join_bytes: Vec<u8>,
-    out_tx: SyncSender<PlainWsCmd>,
-    out_rx: Receiver<PlainWsCmd>,
-    ev_tx: Sender<RawWsEvent>,
+    writer_state: Arc<Mutex<PlainWsWriterState>>,
+    ev_q: Arc<EventQueue<RawWsEvent>>,
     closed: Arc<AtomicBool>,
 ) {
     let fail = |msg: &str| {
         if !closed.swap(true, Ordering::SeqCst) {
-            let _ = ev_tx.send(RawWsEvent::Closed(encode_ascii_fixed::<ERROR_MSG_LEN>(msg)));
+            ev_q.push(RawWsEvent::Closed(encode_ascii_fixed::<ERROR_MSG_LEN>(msg)));
         }
     };
 
@@ -386,7 +442,6 @@ fn run_plain_ws_session(
         .set_read_timeout(Some(Duration::from_secs(20)));
     let _ = writer_stream.set_write_timeout(Some(Duration::from_secs(8)));
 
-    // Send initial Join packet immediately as masked client binary frame
     if !join_bytes.is_empty()
         && write_client_frame(&mut writer_stream, OP_BINARY, &join_bytes).is_err()
     {
@@ -394,36 +449,17 @@ fn run_plain_ws_session(
         return;
     }
 
-    let _ = ev_tx.send(RawWsEvent::Connected);
-
-    let closed_wr = Arc::clone(&closed);
-    let writer_thread = thread::Builder::new()
-        .name("mp-ws-wr".to_string())
-        .stack_size(WORKER_STACK_BYTES)
-        .spawn(move || {
-            for cmd in out_rx {
-                let res = match cmd {
-                    PlainWsCmd::Binary(bytes) => {
-                        write_client_frame(&mut writer_stream, OP_BINARY, &bytes)
-                    }
-                    PlainWsCmd::Pong(bytes) => {
-                        let capped = &bytes[..bytes.len().min(125)];
-                        write_client_frame(&mut writer_stream, OP_PONG, capped)
-                    }
-                    PlainWsCmd::Close(code) => {
-                        let _ =
-                            write_client_frame(&mut writer_stream, OP_CLOSE, &code.to_be_bytes());
-                        let _ = writer_stream.shutdown(Shutdown::Both);
-                        break;
-                    }
-                };
-                if res.is_err() {
-                    break;
-                }
+    if let Ok(mut st) = writer_state.lock() {
+        for pkt in st.pending.drain(..) {
+            if write_client_frame(&mut writer_stream, OP_BINARY, &pkt).is_err() {
+                fail("WS SEND FAILED");
+                return;
             }
-            closed_wr.store(true, Ordering::SeqCst);
-            let _ = writer_stream.shutdown(Shutdown::Both);
-        });
+        }
+        st.stream = Some(writer_stream);
+    }
+
+    ev_q.push(RawWsEvent::Connected);
 
     let mut frag_opcode: Option<u8> = None;
     let mut frag_buf: Vec<u8> = Vec::new();
@@ -433,21 +469,23 @@ fn run_plain_ws_session(
         match read_server_frame(&mut reader) {
             Ok((fin, opcode, payload)) => match opcode {
                 OP_PING => {
-                    let _ = out_tx.try_send(PlainWsCmd::Pong(payload));
+                    let capped = &payload[..payload.len().min(125)];
+                    if let Ok(mut st) = writer_state.lock()
+                        && let Some(ref mut s) = st.stream
+                    {
+                        let _ = write_client_frame(s, OP_PONG, capped);
+                    }
                 }
                 OP_PONG => {}
-                OP_CLOSE => {
-                    let _ = out_tx.try_send(PlainWsCmd::Close(1000));
-                    break;
-                }
+                OP_CLOSE => break,
                 OP_BINARY | OP_TEXT => {
                     if frag_opcode.is_some() {
                         close_reason = "WS FRAGMENT PROTOCOL ERROR";
                         break;
                     }
                     if fin {
-                        if opcode == OP_BINARY && ev_tx.send(RawWsEvent::Binary(payload)).is_err() {
-                            break;
+                        if opcode == OP_BINARY {
+                            ev_q.push(RawWsEvent::Binary(payload));
                         }
                     } else {
                         frag_opcode = Some(opcode);
@@ -467,8 +505,8 @@ fn run_plain_ws_session(
                     if fin {
                         frag_opcode = None;
                         let assembled = core::mem::take(&mut frag_buf);
-                        if op == OP_BINARY && ev_tx.send(RawWsEvent::Binary(assembled)).is_err() {
-                            break;
+                        if op == OP_BINARY {
+                            ev_q.push(RawWsEvent::Binary(assembled));
                         }
                     }
                 }
@@ -485,21 +523,22 @@ fn run_plain_ws_session(
     }
 
     if !closed.swap(true, Ordering::SeqCst) {
-        let _ = ev_tx.send(RawWsEvent::Closed(encode_ascii_fixed::<ERROR_MSG_LEN>(
+        ev_q.push(RawWsEvent::Closed(encode_ascii_fixed::<ERROR_MSG_LEN>(
             close_reason,
         )));
     }
-    let _ = out_tx.try_send(PlainWsCmd::Close(1000));
-    if let Ok(h) = writer_thread {
-        let _ = h.join();
+    if let Ok(mut st) = writer_state.lock()
+        && let Some(mut s) = st.stream.take()
+    {
+        let _ = write_client_frame(&mut s, OP_CLOSE, &1000u16.to_be_bytes());
+        let _ = s.shutdown(Shutdown::Both);
     }
 }
 
 /// Encodes and writes a client-to-server masked RFC 6455 frame.
 #[inline(never)]
 pub fn write_client_frame<W: Write>(writer: &mut W, opcode: u8, payload: &[u8]) -> io::Result<()> {
-    let mask = next_random_bytes::<4>();
-    write_masked_frame(writer, true, opcode, payload, mask)
+    write_masked_frame(writer, true, opcode, payload, next_random_bytes::<4>())
 }
 
 #[inline(never)]
@@ -550,8 +589,7 @@ pub fn read_server_frame<R: Read>(reader: &mut R) -> Result<(bool, u8, Vec<u8>),
     }
     let fin = (hdr[0] & 0x80) != 0;
     let opcode = hdr[0] & 0x0F;
-    let masked = (hdr[1] & 0x80) != 0;
-    if masked {
+    if (hdr[1] & 0x80) != 0 {
         return Err("WS SERVER FRAME MASKED");
     }
     let len_code = hdr[1] & 0x7F;
@@ -598,8 +636,7 @@ pub fn compute_accept_key(client_key: &str) -> String {
     let mut combined = Vec::with_capacity(trimmed.len() + WS_GUID.len());
     combined.extend_from_slice(trimmed.as_bytes());
     combined.extend_from_slice(WS_GUID.as_bytes());
-    let digest = sha1(&combined);
-    base64_encode(&digest)
+    base64_encode(&sha1(&combined))
 }
 
 #[inline(never)]
@@ -743,7 +780,6 @@ mod tests {
 
     #[test]
     fn client_masked_write_and_server_unmasked_read_roundtrip() {
-        // Test masked client frame encoding (small + 16-bit extended length)
         for len in [0usize, 17, 126, 512] {
             let payload: Vec<u8> = (0..len).map(|i| (i * 37) as u8).collect();
             let mask = [0xA5, 0x5A, 0x3C, 0xC3];
@@ -761,7 +797,6 @@ mod tests {
             assert_eq!(unmasked, payload);
         }
 
-        // Test unmasked server frame decoding (small + 16-bit extended length)
         for len in [0usize, 24, 200] {
             let payload: Vec<u8> = (0..len).map(|i| (i * 19 + 7) as u8).collect();
             let mut wire = Vec::new();
