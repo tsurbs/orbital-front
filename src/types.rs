@@ -1317,6 +1317,10 @@ pub struct SceneSnapshot {
     pub biome_uniforms: [[f32; 4]; 4],
     /// `[weather_kind, weather_intensity, lightning_flash, wetness]` (altitude-faded).
     pub weather_params: [f32; 4],
+    /// `[wind_dir_x, wind_dir_z, wind_speed, grass_fade_end]` for vertex-stage grass sway.
+    pub wind_params: [f32; 4],
+    /// Up to 4 `[x, y, z, radius]` player/vehicle spheres that bend nearby grass away.
+    pub grass_pushers: [[f32; 4]; 4],
     pub opaque: Vec<RenderInstance>,
     pub additive: Vec<RenderInstance>,
     pub lights: Vec<PointLight>,
@@ -1344,6 +1348,8 @@ impl Default for SceneSnapshot {
                 [0.005, 0.028, 0.125, 0.43],
             ],
             weather_params: [0.0; 4],
+            wind_params: [0.78, 0.62, 4.0, 116.0],
+            grass_pushers: [[0.0; 4]; 4],
             opaque: Vec::new(),
             additive: Vec::new(),
             lights: Vec::new(),

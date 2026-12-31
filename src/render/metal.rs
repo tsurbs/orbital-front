@@ -35,12 +35,18 @@ use objc2_metal::{
 use objc2_quartz_core::{CAMetalDrawable, CAMetalLayer};
 
 use crate::math::{Mat4, Mat4Ext, Vec3, clamp, deg_to_rad, lerp, smoothstep};
+use crate::procgen::grass::{GRASS_MESH_COUNT, build_grass_meshes};
 use crate::render::RenderStats;
 use crate::render::font::{ATLAS_HEIGHT, ATLAS_WIDTH, build_font_atlas};
+use crate::render::grass::{
+    CHUNK_COUNT, GRASS_MAX_ALTITUDE, GrassDrawSlice, GrassField, GrassInstance, MAX_PER_CHUNK,
+    MAX_TOTAL_INSTANCES,
+};
 use crate::render::hud::{HudQuad, build_hud_quads};
 use crate::render::png::write_bgra_png;
 use crate::render::shaders::SHADER_SOURCE;
 use crate::types::{MeshData, MeshId, PointLight, RenderInstance, SceneSnapshot, Vertex};
+use crate::world::World;
 
 const SHADOW_MAP_SIZE: usize = 2048;
 const MAX_POINT_LIGHTS: usize = 32;
@@ -72,6 +78,8 @@ struct FrameUniforms {
     biome_pole: [f32; 4],
     biome_ocean: [f32; 4],
     weather_params: [f32; 4],
+    wind_params: [f32; 4],
+    grass_pushers: [[f32; 4]; 4],
 }
 
 type MtlDevice = Retained<ProtocolObject<dyn MTLDevice>>;
@@ -95,6 +103,8 @@ struct FrameSlot {
     light_buf: MtlBuffer,
     instance_buf: MtlBuffer,
     instance_cap: usize,
+    grass_buf: MtlBuffer,
+    grass_synced_gen: [u64; CHUNK_COUNT],
     hud_buf: MtlBuffer,
     hud_cap: usize,
     in_flight_cmd: Option<MtlCommandBuffer>,
@@ -155,13 +165,17 @@ pub struct MetalRenderer {
     font_tex: MtlTexture,
     noise_tex: MtlTexture,
     detail_tex: MtlTexture,
+    ground_tex: MtlTexture,
     targets: RenderTargets,
 
     meshes: [Option<GpuMesh>; MeshId::COUNT],
+    grass_meshes: [Option<GpuMesh>; GRASS_MESH_COUNT],
     slots: [FrameSlot; RING_SLOTS],
     frame_index: usize,
 
     // Reusable per-frame CPU scratch buffers (zero steady-state heap allocations)
+    grass_field: GrassField,
+    grass_draws: Vec<GrassDrawSlice>,
     opaque_buckets: [Vec<GpuInstance>; MeshId::COUNT],
     shadow_buckets: [Vec<GpuInstance>; MeshId::COUNT],
     additive_buckets: [Vec<GpuInstance>; MeshId::COUNT],
@@ -207,8 +221,20 @@ impl MetalRenderer {
             )?;
 
             let font_tex = create_font_texture(&device)?;
-            let (noise_tex, detail_tex) = create_procedural_textures(&device)?;
+            let (noise_tex, detail_tex, ground_tex) = create_procedural_textures(&device)?;
             let targets = allocate_size_dependent_targets(&device, width, height)?;
+
+            let grass_raw = build_grass_meshes();
+            let grass_meshes = core::array::from_fn(|i| {
+                let data = &grass_raw[i];
+                let v_buf = new_buffer_with_bytes(&device, bytemuck::cast_slice(&data.vertices))?;
+                let i_buf = new_buffer_with_bytes(&device, bytemuck::cast_slice(&data.indices))?;
+                Some(GpuMesh {
+                    vertex_buf: v_buf,
+                    index_buf: i_buf,
+                    index_count: data.indices.len(),
+                })
+            });
 
             let s0 = create_frame_slot(&device, 4096, 2048)?;
             let s1 = create_frame_slot(&device, 4096, 2048)?;
@@ -230,10 +256,14 @@ impl MetalRenderer {
                 font_tex,
                 noise_tex,
                 detail_tex,
+                ground_tex,
                 targets,
                 meshes: core::array::from_fn(|_| None),
+                grass_meshes,
                 slots: [s0, s1, s2],
                 frame_index: 0,
+                grass_field: GrassField::new(),
+                grass_draws: Vec::with_capacity(CHUNK_COUNT * 2),
                 opaque_buckets: core::array::from_fn(|_| Vec::new()),
                 shadow_buckets: core::array::from_fn(|_| Vec::new()),
                 additive_buckets: core::array::from_fn(|_| Vec::new()),
@@ -272,6 +302,10 @@ impl MetalRenderer {
                 }
             }
         });
+    }
+
+    pub fn update_grass(&mut self, world: &World, camera_eye: Vec3, camera_altitude: f32) {
+        self.grass_field.update(world, camera_eye, camera_altitude);
     }
 
     pub fn attach_metal_layer(&mut self, layer: Retained<CAMetalLayer>) {
@@ -472,10 +506,30 @@ impl MetalRenderer {
             biome_pole: snapshot.biome_uniforms[2],
             biome_ocean: snapshot.biome_uniforms[3],
             weather_params: snapshot.weather_params,
+            wind_params: snapshot.wind_params,
+            grass_pushers: snapshot.grass_pushers,
         };
 
         // 2. Partition instances into shadow, opaque, sorted transparent (CloudPuff/ShieldDome), & additive.
-        let total_instances = self.prepare_instance_batches(snapshot, eye, shadow_fade > 0.01);
+        let mut total_instances = self.prepare_instance_batches(snapshot, eye, shadow_fade > 0.01);
+
+        // 2b. Frustum- and distance-cull active outdoor grass chunks (zero heap allocations).
+        if self.grass_field.is_active() && snapshot.camera_altitude <= GRASS_MAX_ALTITUDE {
+            self.grass_field.collect_visible_draws(
+                eye,
+                cam_fwd,
+                cam_right,
+                cam_up,
+                tan_half_fov,
+                aspect,
+                &mut self.grass_draws,
+            );
+            for d in &self.grass_draws {
+                total_instances += d.count as u32;
+            }
+        } else {
+            self.grass_draws.clear();
+        }
 
         // 3. Generate GPU-instanced 2D HUD quads.
         build_hud_quads(
@@ -544,8 +598,8 @@ impl MetalRenderer {
                 }
                 draw_calls += 1;
 
-                // 2b: Instanced PBR Opaque Pass
-                if !self.opaque_batches.is_empty() {
+                // 2b: Instanced PBR Opaque Pass + GPU-Instanced Outdoor Grass/Ground Cover
+                if !self.opaque_batches.is_empty() || !self.grass_draws.is_empty() {
                     enc.setRenderPipelineState(&self.pipelines.opaque);
                     enc.setDepthStencilState(Some(&self.dss_rev_z_write));
                     unsafe {
@@ -555,6 +609,7 @@ impl MetalRenderer {
                         enc.setFragmentTexture_atIndex(Some(&self.shadow_tex), 0);
                         enc.setFragmentTexture_atIndex(Some(&self.noise_tex), 1);
                         enc.setFragmentTexture_atIndex(Some(&self.detail_tex), 2);
+                        enc.setFragmentTexture_atIndex(Some(&self.ground_tex), 3);
                     }
 
                     for batch in &self.opaque_batches {
@@ -566,6 +621,44 @@ impl MetalRenderer {
                                 batch.start,
                                 batch.count,
                             );
+                        }
+                    }
+
+                    if !self.grass_draws.is_empty() {
+                        for mesh_idx in 0..GRASS_MESH_COUNT {
+                            let Some(mesh) = &self.grass_meshes[mesh_idx] else {
+                                continue;
+                            };
+                            let mut bound = false;
+                            for draw in &self.grass_draws {
+                                if draw.mesh_idx != mesh_idx || draw.count == 0 {
+                                    continue;
+                                }
+                                unsafe {
+                                    if !bound {
+                                        enc.setVertexBuffer_offset_atIndex(
+                                            Some(&mesh.vertex_buf),
+                                            0,
+                                            0,
+                                        );
+                                        bound = true;
+                                    }
+                                    enc.setVertexBuffer_offset_atIndex(
+                                        Some(&slot.grass_buf),
+                                        draw.start * size_of::<GrassInstance>(),
+                                        1,
+                                    );
+                                    enc.drawIndexedPrimitives_indexCount_indexType_indexBuffer_indexBufferOffset_instanceCount(
+                                        MTLPrimitiveType::Triangle,
+                                        mesh.index_count,
+                                        MTLIndexType::UInt32,
+                                        &mesh.index_buf,
+                                        0,
+                                        draw.count,
+                                    );
+                                }
+                                draw_calls += 1;
+                            }
                         }
                     }
                 }
@@ -883,6 +976,30 @@ impl MetalRenderer {
             &slot.hud_buf,
             bytemuck::cast_slice(&self.hud_quads[..hud_count]),
         );
+
+        // Incremental dirty-chunk sync for outdoor grass (0 bytes copied on steady-state frames!)
+        if self.grass_field.is_active() {
+            let chunk_bytes = MAX_PER_CHUNK * size_of::<GrassInstance>();
+            let dst_base = slot.grass_buf.contents().as_ptr().cast::<u8>();
+            let chunks = self.grass_field.chunks();
+            for (ci, meta) in chunks.iter().enumerate() {
+                if meta.generation != slot.grass_synced_gen[ci] {
+                    let count = meta.total_count as usize;
+                    if count > 0 {
+                        let slice = &self.grass_field.chunk_slice(ci)[..count];
+                        let bytes: &[u8] = bytemuck::cast_slice(slice);
+                        unsafe {
+                            core::ptr::copy_nonoverlapping(
+                                bytes.as_ptr(),
+                                dst_base.add(ci * chunk_bytes),
+                                bytes.len(),
+                            );
+                        }
+                    }
+                    slot.grass_synced_gen[ci] = meta.generation;
+                }
+            }
+        }
     }
 }
 
@@ -1302,28 +1419,37 @@ fn p_fbm(u: f32, v: f32, fx0: i32, fy0: i32, octs: u32, salt: u32) -> f32 {
 }
 
 #[inline(never)]
-fn p_voronoi(u: f32, v: f32, freq: i32, salt: u32) -> (f32, f32) {
+fn p_voronoi(u: f32, v: f32, freq: i32, salt: u32) -> (f32, f32, f32) {
     let x = u * freq as f32;
     let y = v * freq as f32;
     let ix = x.floor() as i32;
     let iy = y.floor() as i32;
-    let (mut f1, mut f2) = (9.0f32, 9.0f32);
+    let (mut f1_sq, mut f2_sq, mut best_h) = (9.0f32, 9.0f32, 0.5f32);
     for dy in -1..=1 {
         for dx in -1..=1 {
             let cx = ix + dx;
             let cy = iy + dy;
-            let px = cx as f32 + 0.12 + 0.76 * p_hash(cx, cy, freq, freq, salt);
-            let py = cy as f32 + 0.12 + 0.76 * p_hash(cx, cy, freq, freq, salt ^ 0xA5A5_5A5A);
-            let d = ((px - x) * (px - x) + (py - y) * (py - y)).sqrt();
-            if d < f1 {
-                f2 = f1;
-                f1 = d;
-            } else if d < f2 {
-                f2 = d;
+            let hx = p_hash(cx, cy, freq, freq, salt);
+            let hy = p_hash(cx, cy, freq, freq, salt ^ 0xA5A5_5A5A);
+            let px = cx as f32 + 0.12 + 0.76 * hx;
+            let py = cy as f32 + 0.12 + 0.76 * hy;
+            let d2 = (px - x) * (px - x) + (py - y) * (py - y);
+            if d2 < f1_sq {
+                f2_sq = f1_sq;
+                f1_sq = d2;
+                best_h = hx;
+            } else if d2 < f2_sq {
+                f2_sq = d2;
             }
         }
     }
-    (clamp(f1, 0.0, 1.0), clamp((f2 - f1) * 2.2, 0.0, 1.0))
+    let f1 = f1_sq.sqrt();
+    let f2 = f2_sq.sqrt();
+    (
+        clamp(f1, 0.0, 1.0),
+        clamp((f2 - f1) * 2.2, 0.0, 1.0),
+        best_h,
+    )
 }
 
 #[inline]
@@ -1331,59 +1457,164 @@ fn to_u8(v: f32) -> u8 {
     clamp(v * 255.0 + 0.5, 0.0, 255.0) as u8
 }
 
-/// Bakes two seamless tileable `256x256` mipmapped `RGBA8Unorm` procedural PBR textures:
+/// Bakes three seamless tileable `512x512` mipmapped `RGBA8Unorm` procedural PBR textures
+/// in parallel across CPU threads (a few ms at startup):
 /// - `noise_tex`: `[R=fBm, G=Voronoi F1, B=high-freq grit, A=Voronoi edge cracks]`
-/// - `detail_tex`: `[RG=tangent micro-normal, B=cavity AO, A=anisotropic brushed/strata grain]`
+/// - `detail_tex`: `[RG=tangent micro-normal, B=multi-radius cavity AO, A=anisotropic strata/brush]`
+/// - `ground_tex`: `[RG=height-derived ground normal, B=ground height (pebbles/clumps/cracks), A=albedo breakup]`
 #[inline(never)]
 fn create_procedural_textures(
     device: &ProtocolObject<dyn MTLDevice>,
-) -> Result<(MtlTexture, MtlTexture), String> {
-    const N: usize = 256;
+) -> Result<(MtlTexture, MtlTexture, MtlTexture), String> {
+    const N: usize = 512;
     let mut hmap = vec![0.0f32; N * N];
+    let mut g_hmap = vec![0.0f32; N * N];
+    let mut g_alb = vec![0.0f32; N * N];
     let mut nbuf = vec![0u8; N * N * 4];
     let mut dbuf = vec![0u8; N * N * 4];
+    let mut gbuf = vec![0u8; N * N * 4];
 
-    for y in 0..N {
-        let v = y as f32 / N as f32;
-        for x in 0..N {
-            let u = x as f32 / N as f32;
-            let fbm = p_fbm(u, v, 4, 4, 4, 0x1357_9BDF);
-            let (f1, edge) = p_voronoi(u, v, 8, 0x2468_ACE1);
-            let grit = p_fbm(u, v, 16, 16, 3, 0x9E37_79B9);
-            let idx = y * N + x;
-            hmap[idx] = fbm * 0.58 + grit * 0.30 + f1 * 0.12;
-            let o = idx * 4;
-            nbuf[o] = to_u8(fbm);
-            nbuf[o + 1] = to_u8(f1);
-            nbuf[o + 2] = to_u8(grit);
-            nbuf[o + 3] = to_u8(edge);
-        }
-    }
+    let threads = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(4)
+        .clamp(1, 8);
+    let rows_per_chunk = N.div_ceil(threads);
+    let inv_n = 1.0 / N as f32;
 
-    for y in 0..N {
-        let v = y as f32 / N as f32;
-        let ym = (y + N - 1) & (N - 1);
-        let yp = (y + 1) & (N - 1);
-        for x in 0..N {
-            let u = x as f32 / N as f32;
-            let xm = (x + N - 1) & (N - 1);
-            let xp = (x + 1) & (N - 1);
-            let hc = hmap[y * N + x];
-            let dx = (hmap[y * N + xp] - hmap[y * N + xm]) * 11.0;
-            let dy = (hmap[yp * N + x] - hmap[ym * N + x]) * 11.0;
-            let inv = 1.0 / (dx * dx + dy * dy + 1.0).sqrt();
-            let avg =
-                0.25 * (hmap[y * N + xm] + hmap[y * N + xp] + hmap[ym * N + x] + hmap[yp * N + x]);
-            let cav = clamp(0.5 + (hc - avg) * 9.5, 0.0, 1.0);
-            let grain = p_fbm(u, v, 4, 32, 3, 0xC2B2_AE35) * 0.70
-                + (nbuf[(y * N + x) * 4 + 2] as f32 / 255.0) * 0.30;
-            let o = (y * N + x) * 4;
-            dbuf[o] = to_u8(-dx * inv * 0.5 + 0.5);
-            dbuf[o + 1] = to_u8(-dy * inv * 0.5 + 0.5);
-            dbuf[o + 2] = to_u8(cav);
-            dbuf[o + 3] = to_u8(grain);
+    std::thread::scope(|scope| {
+        let mut h_chunks = hmap.chunks_mut(rows_per_chunk * N);
+        let mut gh_chunks = g_hmap.chunks_mut(rows_per_chunk * N);
+        let mut ga_chunks = g_alb.chunks_mut(rows_per_chunk * N);
+        let mut n_chunks = nbuf.chunks_mut(rows_per_chunk * N * 4);
+        for ti in 0..threads {
+            let Some(hc) = h_chunks.next() else { break };
+            let Some(ghc) = gh_chunks.next() else { break };
+            let Some(gac) = ga_chunks.next() else { break };
+            let Some(nc) = n_chunks.next() else { break };
+            let y0 = ti * rows_per_chunk;
+            scope.spawn(move || {
+                let rows = hc.len() / N;
+                for ry in 0..rows {
+                    let y = y0 + ry;
+                    let v = y as f32 * inv_n;
+                    for x in 0..N {
+                        let u = x as f32 * inv_n;
+                        let fbm = p_fbm(u, v, 4, 4, 4, 0x1357_9BDF);
+                        let (f1, edge, _) = p_voronoi(u, v, 8, 0x2468_ACE1);
+                        let grit = p_fbm(u, v, 16, 16, 4, 0x9E37_79B9);
+                        let idx = ry * N + x;
+                        hc[idx] = fbm * 0.56 + grit * 0.32 + f1 * 0.12;
+                        let o = idx * 4;
+                        nc[o] = to_u8(fbm);
+                        nc[o + 1] = to_u8(f1);
+                        nc[o + 2] = to_u8(grit);
+                        nc[o + 3] = to_u8(edge);
+
+                        // Dedicated tileable close-range ground height + albedo breakup:
+                        // domain-warped organic clumps + scattered micro-pebbles + fine grit/grain
+                        // (no straight-edged polygon cracks baked globally, so grass/snow stay organic).
+                        let wx = (p_fbm(u, v, 4, 4, 2, 0xA1B2_C3D4) - 0.5) * 0.06;
+                        let wz = (p_fbm(u, v, 4, 4, 2, 0x5E6F_7081) - 0.5) * 0.06;
+                        let wu = (u + wx).rem_euclid(1.0);
+                        let wv = (v + wz).rem_euclid(1.0);
+                        let clumps = p_fbm(wu, wv, 8, 8, 4, 0x7F4A_7C15);
+                        let (pf1, _, phash) = p_voronoi(wu, wv, 30, 0x51A3_9C2D);
+                        // Irregular scattered pebbles clustered in natural pockets (not uniform scales)
+                        let peb_mask =
+                            smoothstep(0.46, 0.78, clumps) * if phash > 0.42 { 1.0 } else { 0.0 };
+                        let peb_dome = (1.0 - smoothstep(0.06, 0.36, pf1)) * peb_mask;
+                        let fine = p_fbm(u, v, 24, 24, 4, 0xD1B5_4A32);
+                        let grain = p_fbm(u, v, 64, 64, 3, 0x94D0_49BB);
+                        let speck = p_val(u, v, 128, 128, 0x3C6E_F372);
+                        let gh = clamp(
+                            clumps * 0.34
+                                + fine * 0.34
+                                + grain * 0.18
+                                + speck * 0.06
+                                + peb_dome * 0.30,
+                            0.0,
+                            1.0,
+                        );
+                        let galb = clamp(
+                            0.48 + (clumps - 0.5) * 0.34
+                                + (fine - 0.5) * 0.42
+                                + (grain - 0.5) * 0.28
+                                + (speck - 0.5) * 0.16
+                                + peb_dome * (0.24 + 0.30 * (phash - 0.5)),
+                            0.0,
+                            1.0,
+                        );
+                        ghc[idx] = gh;
+                        gac[idx] = galb;
+                    }
+                }
+            });
         }
-    }
+    });
+
+    let hmap_ref = &hmap;
+    let gh_ref = &g_hmap;
+    let ga_ref = &g_alb;
+    let nbuf_ref = &nbuf;
+    std::thread::scope(|scope| {
+        let mut d_chunks = dbuf.chunks_mut(rows_per_chunk * N * 4);
+        let mut g_chunks = gbuf.chunks_mut(rows_per_chunk * N * 4);
+        for ti in 0..threads {
+            let Some(dc) = d_chunks.next() else { break };
+            let Some(gc) = g_chunks.next() else { break };
+            let y0 = ti * rows_per_chunk;
+            scope.spawn(move || {
+                let rows = dc.len() / (N * 4);
+                for ry in 0..rows {
+                    let y = y0 + ry;
+                    let v = y as f32 * inv_n;
+                    let ym = (y + N - 1) & (N - 1);
+                    let yp = (y + 1) & (N - 1);
+                    let ym3 = (y + N - 3) & (N - 1);
+                    let yp3 = (y + 3) & (N - 1);
+                    for x in 0..N {
+                        let u = x as f32 * inv_n;
+                        let xm = (x + N - 1) & (N - 1);
+                        let xp = (x + 1) & (N - 1);
+                        let xm3 = (x + N - 3) & (N - 1);
+                        let xp3 = (x + 3) & (N - 1);
+                        let gidx = y * N + x;
+                        let hc = hmap_ref[gidx];
+                        let dx = (hmap_ref[y * N + xp] - hmap_ref[y * N + xm]) * 22.0;
+                        let dy = (hmap_ref[yp * N + x] - hmap_ref[ym * N + x]) * 22.0;
+                        let inv = 1.0 / (dx * dx + dy * dy + 1.0).sqrt();
+                        let avg1 = 0.25
+                            * (hmap_ref[y * N + xm]
+                                + hmap_ref[y * N + xp]
+                                + hmap_ref[ym * N + x]
+                                + hmap_ref[yp * N + x]);
+                        let avg3 = 0.25
+                            * (hmap_ref[y * N + xm3]
+                                + hmap_ref[y * N + xp3]
+                                + hmap_ref[ym3 * N + x]
+                                + hmap_ref[yp3 * N + x]);
+                        let cav = clamp(0.5 + (hc - avg1) * 14.0 + (hc - avg3) * 5.0, 0.0, 1.0);
+                        let grain = p_fbm(u, v, 4, 32, 4, 0xC2B2_AE35) * 0.72
+                            + (nbuf_ref[gidx * 4 + 2] as f32 / 255.0) * 0.28;
+                        let o = (ry * N + x) * 4;
+                        dc[o] = to_u8(-dx * inv * 0.5 + 0.5);
+                        dc[o + 1] = to_u8(-dy * inv * 0.5 + 0.5);
+                        dc[o + 2] = to_u8(cav);
+                        dc[o + 3] = to_u8(grain);
+
+                        // Height-derived ground tangent normal + height + albedo breakup
+                        let gdx = (gh_ref[y * N + xp] - gh_ref[y * N + xm]) * 28.0;
+                        let gdy = (gh_ref[yp * N + x] - gh_ref[ym * N + x]) * 28.0;
+                        let ginv = 1.0 / (gdx * gdx + gdy * gdy + 1.0).sqrt();
+                        gc[o] = to_u8(-gdx * ginv * 0.5 + 0.5);
+                        gc[o + 1] = to_u8(-gdy * ginv * 0.5 + 0.5);
+                        gc[o + 2] = to_u8(gh_ref[gidx]);
+                        gc[o + 3] = to_u8(ga_ref[gidx]);
+                    }
+                }
+            });
+        }
+    });
 
     let upload_mipmapped = |mut cur: Vec<u8>, is_normal: bool| -> Result<MtlTexture, String> {
         let desc = unsafe {
@@ -1477,6 +1708,7 @@ fn create_procedural_textures(
     Ok((
         upload_mipmapped(nbuf, false)?,
         upload_mipmapped(dbuf, true)?,
+        upload_mipmapped(gbuf, true)?,
     ))
 }
 
@@ -1519,12 +1751,17 @@ fn create_frame_slot(
         .ok_or_else(err)?;
     let instance_buf =
         new_buffer_with_length(device, instance_cap * size_of::<GpuInstance>()).ok_or_else(err)?;
+    let grass_buf =
+        new_buffer_with_length(device, MAX_TOTAL_INSTANCES * size_of::<GrassInstance>())
+            .ok_or_else(err)?;
     let hud_buf = new_buffer_with_length(device, hud_cap * size_of::<HudQuad>()).ok_or_else(err)?;
     Ok(FrameSlot {
         uniform_buf,
         light_buf,
         instance_buf,
         instance_cap,
+        grass_buf,
+        grass_synced_gen: [0; CHUNK_COUNT],
         hud_buf,
         hud_cap,
         in_flight_cmd: None,
@@ -1631,7 +1868,8 @@ fn draw_mesh_batch(
 const _: () = {
     assert!(size_of::<Vertex>() == 48);
     assert!(size_of::<GpuInstance>() == 96);
-    assert!(size_of::<FrameUniforms>() == 336);
+    assert!(size_of::<GrassInstance>() == 96);
+    assert!(size_of::<FrameUniforms>() == 416);
     assert!(size_of::<PointLight>() == 32);
     assert!(size_of::<HudQuad>() == 64);
 };

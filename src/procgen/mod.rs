@@ -1,5 +1,6 @@
 pub mod builder;
 pub mod characters;
+pub mod grass;
 pub mod props;
 pub mod ships;
 pub mod structures;

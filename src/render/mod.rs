@@ -1,5 +1,8 @@
 pub mod font;
+pub mod grass;
 pub mod hud;
+#[cfg(all(test, target_os = "macos"))]
+mod lookdev;
 #[cfg(target_os = "macos")]
 mod metal;
 pub mod png;
@@ -51,6 +54,20 @@ impl Renderer {
         self.inner.upload_meshes(meshes);
         #[cfg(not(target_os = "macos"))]
         let _ = meshes;
+    }
+
+    /// Synchronizes the camera-centered outdoor grass chunk ring with `world`.
+    /// Rebuilds chunks only when crossing a chunk boundary; zero per-frame allocations.
+    pub fn update_grass(
+        &mut self,
+        world: &crate::world::World,
+        camera_eye: crate::math::Vec3,
+        camera_altitude: f32,
+    ) {
+        #[cfg(target_os = "macos")]
+        self.inner.update_grass(world, camera_eye, camera_altitude);
+        #[cfg(not(target_os = "macos"))]
+        let _ = (world, camera_eye, camera_altitude);
     }
 
     #[cfg(target_os = "macos")]
