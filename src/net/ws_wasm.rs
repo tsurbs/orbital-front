@@ -13,6 +13,7 @@ use crate::net::transport::{
     EventQueue, HttpKind, LobbyEvent, RawWsEvent, finish_http_response_with_rtt,
 };
 
+#[link(wasm_import_module = "env")]
 unsafe extern "C" {
     /// Returns monotonic host time in milliseconds (`performance.now()`).
     fn js_now_ms() -> f64;
