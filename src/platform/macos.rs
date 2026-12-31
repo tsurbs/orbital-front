@@ -291,6 +291,17 @@ impl PlatformWindow {
                                 return false;
                             }
                         } else {
+                            if code == 51 {
+                                input.backspace_pressed = true;
+                            }
+                            if !flags.contains(NSEventModifierFlags::Control)
+                                && let Some(chars) = event.characters()
+                            {
+                                let s = chars.to_string();
+                                for &b in s.as_bytes() {
+                                    input.push_typed_ascii(b);
+                                }
+                            }
                             if let Some(key) = map_macos_keycode(code) {
                                 input.set_key(key, true);
                             }
