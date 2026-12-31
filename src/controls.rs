@@ -392,9 +392,9 @@ impl ControlBindings {
             return false;
         }
         let mut swapped = false;
-        for i in 0..GameAction::COUNT {
-            if i != idx && self.gamepad[i] == btn {
-                self.gamepad[i] = prev;
+        for (i, slot) in self.gamepad.iter_mut().enumerate() {
+            if i != idx && *slot == btn {
+                *slot = prev;
                 swapped = true;
                 break;
             }
@@ -416,9 +416,9 @@ impl ControlBindings {
             return false;
         }
         let mut swapped = false;
-        for i in 0..GameAction::COUNT {
-            if i != idx && self.kbm[i] == km {
-                self.kbm[i] = prev;
+        for (i, slot) in self.kbm.iter_mut().enumerate() {
+            if i != idx && *slot == km {
+                *slot = prev;
                 swapped = true;
                 break;
             }

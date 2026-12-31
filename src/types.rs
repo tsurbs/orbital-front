@@ -2928,15 +2928,15 @@ mod tests {
             let vh = h / cl.scale;
             assert!(cl.modal.x >= 0.0 && cl.modal.x + cl.modal.w <= vw);
             assert!(cl.modal.y >= 106.0 && cl.modal.y + cl.modal.h <= vh);
-            for t in 0..3 {
-                let mp = cl.to_logical(cl.tabs[t].center() * cl.scale);
+            for (t, tab_rect) in cl.tabs.iter().enumerate() {
+                let mp = cl.to_logical(tab_rect.center() * cl.scale);
                 assert_eq!(
                     cl.hit_test(mp, 0),
                     Some(menu_layout::ControlsHit::Tab(t as u8))
                 );
             }
-            for r in 0..10 {
-                let mp = cl.to_logical(cl.action_rows[r].center() * cl.scale);
+            for (r, row_rect) in cl.action_rows.iter().enumerate() {
+                let mp = cl.to_logical(row_rect.center() * cl.scale);
                 assert_eq!(
                     cl.hit_test(mp, 0),
                     Some(menu_layout::ControlsHit::Row(r as u8))
@@ -2945,8 +2945,8 @@ mod tests {
                     cl.hit_test(mp, 1),
                     Some(menu_layout::ControlsHit::Row(r as u8))
                 );
-                if r + 1 < 10 {
-                    assert!(cl.action_rows[r].y + cl.action_rows[r].h < cl.action_rows[r + 1].y);
+                if r + 1 < cl.action_rows.len() {
+                    assert!(row_rect.y + row_rect.h < cl.action_rows[r + 1].y);
                 }
             }
             assert!(cl.tabs[0].y + cl.tabs[0].h < cl.action_rows[0].y);
