@@ -22,6 +22,11 @@ pub struct Config {
     pub height: u32,
     pub no_haptics: bool,
     pub show_help: bool,
+    pub server_url: String,
+    pub room_code: Option<String>,
+    pub player_name: Option<String>,
+    pub multiplayer: bool,
+    pub mp_no_bots: bool,
 }
 
 impl Default for Config {
@@ -36,6 +41,11 @@ impl Default for Config {
             height: 720,
             no_haptics: false,
             show_help: false,
+            server_url: crate::net::DEFAULT_SERVER_URL.to_string(),
+            room_code: None,
+            player_name: None,
+            multiplayer: false,
+            mp_no_bots: false,
         }
     }
 }
@@ -65,6 +75,11 @@ impl Config {
            --width <u32>           Viewport / capture width in pixels (default: 1280)\n\
            --height <u32>          Viewport / capture height in pixels (default: 720)\n\
            --no-haptics            Disable macOS Force Touch trackpad haptic feedback\n\
+           --server <url>          Multiplayer server URL (default: live Google Cloud Run wss://)\n\
+           --room <CODE>           Auto-join multiplayer room code (or QUICK) on launch\n\
+           --name <CALLSIGN>       Multiplayer callsign (sanitized uppercase ASCII)\n\
+           --multiplayer           Auto-connect to QUICK match on launch\n\
+           --mp-no-bots            Suppress local AI bots during multiplayer matches\n\
            -h, --help              Print this help text and exit"
     }
 
@@ -165,6 +180,38 @@ fn parse_args_slice(args: &[String]) -> Result<Config, String> {
     }
     if pargs.contains("--no-haptics") {
         cfg.no_haptics = true;
+    }
+    if pargs.contains("--multiplayer") {
+        cfg.multiplayer = true;
+    }
+    if pargs.contains("--mp-no-bots") {
+        cfg.mp_no_bots = true;
+    }
+    if let Some(val) = opt_flag_value(&mut pargs, "--server")? {
+        if val.trim().is_empty() {
+            return Err(err_invalid("--server", &val));
+        }
+        cfg.server_url = val;
+    }
+    if let Some(val) = opt_flag_value(&mut pargs, "--room")? {
+        let clean =
+            crate::net::protocol::decode_ascii_str(&crate::net::protocol::encode_ascii_fixed::<
+                { crate::net::protocol::ROOM_CODE_LEN },
+            >(&val));
+        if clean.is_empty() {
+            return Err(err_invalid("--room", &val));
+        }
+        cfg.room_code = Some(clean);
+        cfg.multiplayer = true;
+    }
+    if let Some(val) = opt_flag_value(&mut pargs, "--name")? {
+        let clean =
+            crate::net::protocol::decode_ascii_str(&crate::net::protocol::encode_ascii_fixed::<
+                { crate::net::protocol::CALLSIGN_LEN },
+            >(&val));
+        if !clean.is_empty() {
+            cfg.player_name = Some(clean);
+        }
     }
     if let Some(val) = opt_flag_value(&mut pargs, "--capture-dir")? {
         cfg.capture_dir = Some(PathBuf::from(val));
@@ -831,5 +878,43 @@ mod tests {
         assert!(!default_cfg.no_haptics);
         let no_hap = Config::from_args(["--no-haptics"]).expect("no-haptics flag");
         assert!(no_hap.no_haptics);
+    }
+
+    #[test]
+    fn cli_parser_supports_multiplayer_flags_and_sanitization() {
+        let def = Config::from_args(Vec::<String>::new()).expect("defaults");
+        assert_eq!(def.server_url, crate::net::DEFAULT_SERVER_URL);
+        assert!(!def.multiplayer);
+        assert!(!def.mp_no_bots);
+        assert!(def.room_code.is_none());
+        assert!(def.player_name.is_none());
+
+        let cfg = Config::from_args([
+            "--server",
+            "ws://127.0.0.1:8080",
+            "--room",
+            "ab12",
+            "--name",
+            "ace_pilot",
+            "--mp-no-bots",
+        ])
+        .expect("mp args");
+        assert_eq!(cfg.server_url, "ws://127.0.0.1:8080");
+        assert_eq!(cfg.room_code.as_deref(), Some("AB12"));
+        assert_eq!(cfg.player_name.as_deref(), Some("ACE_PILOT"));
+        assert!(cfg.multiplayer);
+        assert!(cfg.mp_no_bots);
+
+        let quick = Config::from_args(["--multiplayer"]).expect("--multiplayer");
+        assert!(quick.multiplayer);
+        assert!(quick.room_code.is_none());
+
+        assert!(Config::from_args(["--server", "   "]).is_err());
+        assert!(Config::from_args(["--room", "   "]).is_err());
+        assert!(Config::usage().contains("--server"));
+        assert!(Config::usage().contains("--room"));
+        assert!(Config::usage().contains("--name"));
+        assert!(Config::usage().contains("--multiplayer"));
+        assert!(Config::usage().contains("--mp-no-bots"));
     }
 }

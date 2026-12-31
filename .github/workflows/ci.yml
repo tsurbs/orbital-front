@@ -45,7 +45,7 @@ jobs:
             echo "::error::Raw objc_msgSend found in src/; use typed objc2 bindings instead"
             exit 1
           fi
-          ALLOWED='^(orbital-front|objc2|objc2-core-foundation|objc2-foundation|objc2-quartz-core|objc2-metal|objc2-app-kit|objc2-game-controller|glam|fastrand|pico-args|bytemuck) '
+          ALLOWED='^(orbital-front|block2|objc2|objc2-core-foundation|objc2-foundation|objc2-quartz-core|objc2-metal|objc2-app-kit|objc2-game-controller|glam|fastrand|pico-args|bytemuck) '
           BAD=$(cargo tree --depth 1 --prefix none | awk 'NF' | grep -Ev "$ALLOWED" || true)
           if [ -n "$BAD" ]; then
             echo "::error::Unapproved direct dependency detected:"
@@ -67,7 +67,7 @@ jobs:
             echo "::error::Unexpected flt2dec symbols in release binary ($FLT2DEC)"
             exit 1
           fi
-          if [ "$SIZE" -gt 983040 ]; then
-            echo "::error::Release binary exceeded 960 KiB budget ($SIZE bytes)"
+          if [ "$SIZE" -gt 1114112 ]; then
+            echo "::error::Release binary exceeded 1088 KiB budget ($SIZE bytes)"
             exit 1
           fi

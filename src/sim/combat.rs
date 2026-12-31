@@ -415,6 +415,17 @@ pub fn step_projectiles_and_explosions(dt: f32, world: &mut World, state: &mut M
             }
         }
 
+        // Visual-only remote multiplayer projectiles (`damage <= 0.0`) skip local entity damage
+        // (server HitConfirm is authoritative!) and only collide with terrain & solid walls.
+        if proj.damage <= 0.0 {
+            if let Some((hit_point, _)) = solid_hit {
+                push_exp(&mut world.explosions, &hit_point, 1.0, &proj.color, 0.18);
+                continue;
+            }
+            survivors.push(proj);
+            continue;
+        }
+
         // 2. Check Capital Cruiser Subsystems (Internal Cores & External Hardpoints), Exterior Turrets + Hull/Shields
         if next_pos.y > 2800.0 || prev_pos.y > 2800.0 {
             let mut hit_sub: Option<(usize, usize, Vec3, bool)> = None;

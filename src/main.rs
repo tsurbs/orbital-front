@@ -289,6 +289,15 @@ fn run_with_args(args: Vec<String>) -> Result<(), String> {
 
     let mut sim = Simulation::new_with_overrides(config.seed, config.map_overrides);
     sim.set_haptics_enabled(!config.no_haptics);
+    sim.mp.configure(
+        &config.server_url,
+        config.player_name.as_deref(),
+        config.mp_no_bots,
+    );
+    if config.multiplayer || config.room_code.is_some() {
+        let target_room = config.room_code.as_deref().unwrap_or("QUICK");
+        sim.start_multiplayer_room(target_room);
+    }
     telemetry.record_event(0.0, "map", "generated", sim.world.map.biome.cli_key());
 
     let meshes = procgen::build_all_meshes(&sim.world.map);

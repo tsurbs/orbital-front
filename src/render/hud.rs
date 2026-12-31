@@ -934,13 +934,15 @@ pub fn build_hud_quads(
     let mut b = HudBuilder::new(out, width, height, time);
     let s = b.s;
 
-    if hud.game_phase != GamePhase::Title {
+    if !matches!(hud.game_phase, GamePhase::Title | GamePhase::Lobby) {
         draw_top_conquest_bar(&mut b, hud, accent);
     }
     match hud.game_phase {
         GamePhase::Title => draw_title_overlay(&mut b, hud),
+        GamePhase::Lobby => draw_lobby_overlay(&mut b, hud),
         GamePhase::Playing => {
             draw_world_markers(&mut b, hud, camera_eye);
+            draw_mp_nametags(&mut b, hud);
             draw_compass_tape(&mut b, hud, camera_eye, accent);
             draw_altitude_ribbon(&mut b, hud, accent);
             if !hud.map_expanded {
@@ -968,6 +970,9 @@ pub fn build_hud_quads(
                     TEXT_MUTED,
                     tb_meta(BOX_CHIP, ALIGN_LEFT, 8),
                 );
+            }
+            if hud.mp_online {
+                draw_mp_online_badge(&mut b, hud);
             }
             if hud.map_expanded {
                 draw_expanded_map(&mut b, hud, accent);
@@ -3424,8 +3429,8 @@ fn draw_title_overlay(b: &mut HudBuilder<'_>, hud: &HudState) {
     if hud.gamepad_connected {
         b.set_str("XBOX PAD");
         b.text_box(
-            b.vw - 14.0,
-            14.0,
+            b.vw - 16.0,
+            66.0,
             18.0,
             16.0,
             GLASS_DARK,
@@ -3434,6 +3439,27 @@ fn draw_title_overlay(b: &mut HudBuilder<'_>, hud: &HudState) {
             tb_meta(BOX_CHIP, ALIGN_RIGHT, 8),
         );
     }
+
+    // Top-right clickable [P] ONLINE multiplayer action button (symmetric with SIDE chip)
+    let online_rect = menu_layout::title_online_rect(b.vw);
+    draw_menu_button(
+        b,
+        online_rect,
+        "[P] ONLINE",
+        0x0C30_26E6,
+        0x144E_3DF4,
+        GREEN_ACCENT,
+        GREEN_ACCENT,
+        S13,
+        hud.hovered_menu_btn == Some(0),
+    );
+    b.txt(
+        b.vw - 16.0,
+        52.0,
+        TEXT_MUTED,
+        "GOOGLE CLOUD // MULTIPLAYER",
+        S10 | ALIGN_RIGHT,
+    );
 
     // Live Sector Identity & Seeded Map Preview Banner (shows mode, size, layout & dynamic CP count!)
     b.buf.len = 0;
@@ -3519,9 +3545,9 @@ fn draw_title_overlay(b: &mut HudBuilder<'_>, hud: &HudState) {
             hud,
             "[DPAD R/L] MODE/SIZE  [DPAD U/D] MAP/LAYOUT  [X] SEED  [Y] BIOME  [RB] WEATHER  [LB] SIDE",
             if hud.is_indoor_base {
-                "[D] MODE   [S] SIZE   [L] LAYOUT   [N] SEED   [B] BIOME   [M] TERRAIN   [F] SIDE"
+                "[D] MODE  [S] SIZE  [L] LAYOUT  [N] SEED  [B] BIOME  [M] TERRAIN  [F] SIDE  [P] ONLINE"
             } else {
-                "[D] MODE   [S] SIZE   [M] TERRAIN   [N] SEED   [B] BIOME   [W] WEATHER   [F] SIDE"
+                "[D] MODE  [S] SIZE  [M] TERRAIN  [N] SEED  [B] BIOME  [W] WEATHER  [F] SIDE  [P] ONLINE"
             },
         ),
         S12 | ALIGN_CENTER,
@@ -3583,6 +3609,10 @@ fn draw_menu_button(
 }
 
 fn draw_pause_overlay(b: &mut HudBuilder<'_>, hud: &HudState) {
+    if hud.mp_online {
+        draw_online_pause_overlay(b, hud);
+        return;
+    }
     let layout = menu_layout::PauseMenuLayout::from_logical(b.vw, b.vh, b.s);
     let (cx, py) = (b.vw * 0.5, layout.card.y);
     const OPS: [Op; 4] = [
@@ -3659,6 +3689,668 @@ fn draw_pause_overlay(b: &mut HudBuilder<'_>, hud: &HudState) {
             "WASD MOVE/FLY  F/LMB FIRE  Z/ALT ADS  Q/RMB MSL  E BOARD  [/] SENS  T INV",
         ),
         S10 | ALIGN_CENTER,
+    );
+}
+
+#[inline(never)]
+fn push_fixed_ascii(buf: &mut StrBuf, raw: &[u8]) {
+    for &c in raw {
+        if c == 0 {
+            break;
+        }
+        if (32..=95).contains(&c) {
+            buf.push(c);
+        }
+    }
+}
+
+/// Compact top-left live multiplayer status badge (`ONLINE // ROOM XXXX // 2P // 88MS`).
+#[inline(never)]
+fn draw_mp_online_badge(b: &mut HudBuilder<'_>, hud: &HudState) {
+    let y = if hud.show_telemetry {
+        168.0
+    } else if !hud.cursor_locked {
+        38.0
+    } else {
+        14.0
+    };
+    b.buf.len = 0;
+    b.buf.push_bytes(b"ONLINE // ROOM ");
+    if hud.mp_room_code[0] != 0 {
+        push_fixed_ascii(&mut b.buf, &hud.mp_room_code);
+    } else {
+        b.buf.push_bytes(b"----");
+    }
+    b.buf.push_bytes(b" // ");
+    fmt_fixed_bytes(
+        &mut b.buf,
+        hud.mp_player_count.max(1) as f32,
+        0,
+        0,
+        false,
+        false,
+    );
+    b.buf.push_bytes(b"P // ");
+    fmt_fixed_bytes(&mut b.buf, hud.mp_ping_ms as f32, 0, 0, false, false);
+    b.buf.push_bytes(b"MS");
+    b.text_box(
+        14.0,
+        y,
+        19.0,
+        18.0,
+        0x0620_18E2,
+        GREEN_ACCENT,
+        GREEN_ACCENT,
+        tb_meta(BOX_CHIP, ALIGN_LEFT, 8),
+    );
+}
+
+/// Floating callsign nametags projected over visible remote human players (PRD 048).
+#[inline(never)]
+fn draw_mp_nametags(b: &mut HudBuilder<'_>, hud: &HudState) {
+    let cx = b.vw * 0.5;
+    for tag in &hud.mp_nametags {
+        let Some((px, py)) = b.on_screen(tag.screen_pos.x, tag.screen_pos.y, 0.03, 0.14) else {
+            continue;
+        };
+        // Keep floating nametags cleanly below the top Conquest bar (`y <= 102` in center band)
+        let enemy = is_enemy(hud, tag.faction);
+        let pill_y = py - if enemy { 22.0 } else { 18.0 };
+        if (px - cx).abs() < 268.0 && pill_y < 104.0 {
+            continue;
+        }
+        let (bd_col, txt_col) = if enemy {
+            (HOSTILE_RED, 0xFF9E_68FA)
+        } else {
+            (CYAN_ACCENT, CYAN_ACCENT)
+        };
+        b.buf.len = 0;
+        push_fixed_ascii(&mut b.buf, &tag.callsign);
+        if b.buf.len == 0 {
+            b.buf.push_bytes(b"PILOT");
+        }
+        b.text_box(
+            px,
+            pill_y,
+            14.0,
+            10.0,
+            DARK_PILL,
+            bd_col,
+            txt_col,
+            tb_meta(BOX_CHIP, ALIGN_CENTER, 8),
+        );
+        if enemy {
+            let bw = if tag.is_vehicle { 46.0 } else { 36.0 };
+            let bh = 3.5;
+            let by = pill_y + 16.0;
+            b.rect(
+                px - bw * 0.5 - 1.0,
+                by - 1.0,
+                bw + 2.0,
+                bh + 2.0,
+                DARK_PILL,
+                1.0,
+            );
+            b.bar(px - bw * 0.5, by, bw, bh, tag.health_frac, HOSTILE_RED, 0);
+            b.chevron(px, by + 7.5, 0.0, 1.0, 4.5, 1.6, HOSTILE_RED);
+        } else {
+            b.chevron(px, pill_y + 18.0, 0.0, 1.0, 4.0, 1.5, CYAN_ACCENT);
+        }
+    }
+}
+
+/// Online Pause Menu with Room Code, `[L] LEAVE MATCH`, and live human Player Roster (PRD 048).
+#[inline(never)]
+fn draw_online_pause_overlay(b: &mut HudBuilder<'_>, hud: &HudState) {
+    let layout = menu_layout::OnlinePauseLayout::from_logical(b.vw, b.vh, b.s);
+    let card = layout.card;
+    b.rect(0.0, 0.0, b.vw, b.vh, ca(DARK_PILL, 145), 0.0);
+    b.box_ui(
+        card.x,
+        card.y,
+        card.w,
+        card.h,
+        GLASS_DARK,
+        CYAN_ACCENT,
+        BOX_PANEL,
+    );
+    b.rect(
+        card.x + 24.0,
+        card.y + 62.0,
+        card.w - 48.0,
+        1.5,
+        ca(CYAN_ACCENT, 160),
+        0.5,
+    );
+    b.rect(
+        card.x + 24.0,
+        card.y + card.h - 38.0,
+        card.w - 48.0,
+        1.0,
+        ca(GLASS_BORDER, 120),
+        0.0,
+    );
+
+    b.txt(card.x + 24.0, card.y + 20.0, TEXT_WHITE, "PAUSED", S20);
+
+    // Room code + live RTT chip on top right of card
+    b.buf.len = 0;
+    b.buf.push_bytes(b"ROOM CODE: ");
+    if hud.mp_room_code[0] != 0 {
+        push_fixed_ascii(&mut b.buf, &hud.mp_room_code);
+    } else {
+        b.buf.push_bytes(b"----");
+    }
+    b.buf.push_bytes(b"  //  ONLINE ");
+    fmt_fixed_bytes(&mut b.buf, hud.mp_ping_ms as f32, 0, 0, false, false);
+    b.buf.push_bytes(b" MS");
+    b.text_box(
+        card.x + card.w - 24.0,
+        card.y + 20.0,
+        28.0,
+        20.0,
+        0x082A_22E6,
+        GREEN_ACCENT,
+        GREEN_ACCENT,
+        tb_meta(BOX_PANEL, ALIGN_RIGHT, 10),
+    );
+
+    let hov = hud.hovered_menu_btn;
+    draw_menu_button(
+        b,
+        layout.resume_btn,
+        "[ESC / P] RESUME",
+        0x143D_6BE6,
+        0x1D58_96F2,
+        CYAN_ACCENT,
+        TEXT_WHITE,
+        S13,
+        hov == Some(0),
+    );
+    draw_menu_button(
+        b,
+        layout.haptics_btn,
+        if hud.haptics_enabled {
+            "[H] HAPTICS: ON"
+        } else {
+            "[H] HAPTICS: OFF"
+        },
+        if hud.haptics_enabled {
+            0x0C30_26E0
+        } else {
+            0x1018_26E0
+        },
+        if hud.haptics_enabled {
+            0x144A_3AF0
+        } else {
+            0x1A26_3CF0
+        },
+        if hud.haptics_enabled {
+            GREEN_ACCENT
+        } else {
+            GLASS_BORDER
+        },
+        if hud.haptics_enabled {
+            GREEN_ACCENT
+        } else {
+            TEXT_MUTED
+        },
+        S13,
+        hov == Some(1),
+    );
+    draw_menu_button(
+        b,
+        layout.leave_btn,
+        "[L] LEAVE MATCH",
+        0x3610_14E6,
+        0x5218_1DF2,
+        RED_ACCENT,
+        DOMINION_LABEL,
+        S13,
+        hov == Some(2),
+    );
+
+    // Human player scoreboard roster on right panel
+    let rp = layout.roster_panel;
+    b.box_ui(
+        rp.x,
+        rp.y,
+        rp.w,
+        rp.h,
+        0x050E_1CE0,
+        ca(CYAN_ACCENT, 130),
+        BOX_PANEL,
+    );
+    b.buf.len = 0;
+    b.buf.push_bytes(b"LIVE PLAYER ROSTER (");
+    fmt_fixed_bytes(
+        &mut b.buf,
+        hud.mp_roster.len().max(1) as f32,
+        0,
+        0,
+        false,
+        false,
+    );
+    b.buf.push(b')');
+    b.flush(rp.x + 12.0, rp.y + 10.0, CYAN_ACCENT, S12);
+
+    let hy = rp.y + 32.0;
+    b.t1(rp.x + 12.0, hy, TEXT_MUTED, "CALLSIGN");
+    b.t1(rp.x + 224.0, hy, TEXT_MUTED, "SIDE");
+    b.txt(rp.x + 372.0, hy, TEXT_MUTED, "K/D", S10 | ALIGN_RIGHT);
+    b.txt(
+        rp.x + rp.w - 14.0,
+        hy,
+        TEXT_MUTED,
+        "PING",
+        S10 | ALIGN_RIGHT,
+    );
+    b.rect(
+        rp.x + 10.0,
+        hy + 13.0,
+        rp.w - 20.0,
+        1.0,
+        ca(GLASS_BORDER, 110),
+        0.0,
+    );
+
+    for (i, row) in hud.mp_roster.iter().take(8).enumerate() {
+        let ry = rp.y + 52.0 + (i as f32) * 23.0;
+        let bg = if row.is_local {
+            0x0E30_4AD8
+        } else if i % 2 == 0 {
+            0x0816_2899
+        } else {
+            0x050E_1B66
+        };
+        b.rect(rp.x + 8.0, ry - 3.0, rp.w - 16.0, 20.0, bg, 2.0);
+
+        b.buf.len = 0;
+        push_fixed_ascii(&mut b.buf, &row.callsign);
+        if b.buf.len == 0 {
+            b.buf.push_bytes(b"PILOT");
+        }
+        b.flush(
+            rp.x + 12.0,
+            ry + 2.0,
+            if row.is_local {
+                CYAN_ACCENT
+            } else {
+                TEXT_WHITE
+            },
+            S11,
+        );
+
+        let (side_lbl, side_col) = if row.faction == 1 {
+            ("DOMINION", DOMINION_LABEL)
+        } else {
+            ("VANGUARD", VANGUARD_LABEL)
+        };
+        b.txt(rp.x + 224.0, ry + 2.0, side_col, side_lbl, S11);
+
+        b.buf.len = 0;
+        fmt_fixed_bytes(&mut b.buf, row.kills as f32, 0, 0, false, false);
+        b.buf.push(b'/');
+        fmt_fixed_bytes(&mut b.buf, row.deaths as f32, 0, 0, false, false);
+        b.flush(rp.x + 372.0, ry + 2.0, TEXT_WHITE, S11 | ALIGN_RIGHT);
+
+        b.buf.len = 0;
+        fmt_fixed_bytes(&mut b.buf, row.ping_ms as f32, 0, 0, false, false);
+        b.buf.push_bytes(b"MS");
+        b.flush(
+            rp.x + rp.w - 14.0,
+            ry + 2.0,
+            GREEN_ACCENT,
+            S11 | ALIGN_RIGHT,
+        );
+    }
+
+    b.txt(
+        card.x + card.w * 0.5,
+        card.y + card.h - 24.0,
+        TEXT_MUTED,
+        "[ESC/P] RESUME   [L] LEAVE MATCH   [B] RADIO COMMS   [M/TAB] MAP   [E] BOARD",
+        S10 | ALIGN_CENTER,
+    );
+}
+
+/// Interactive Google Cloud Run Online Multiplayer Lobby (`GamePhase::Lobby`, PRD 048).
+#[inline(never)]
+fn draw_lobby_overlay(b: &mut HudBuilder<'_>, hud: &HudState) {
+    const BIOME_SHORT: [&str; 5] = ["CANYON", "CRYO", "VOLCANIC", "HIGHLAND", "DUSK"];
+    const MODE_SHORT: [&str; 3] = ["OUTDOOR", "MIXED", "INDOOR"];
+
+    let layout = menu_layout::LobbyLayout::from_logical(b.vw, b.vh, b.s);
+    let m = layout.modal;
+    let l = &hud.lobby;
+
+    b.rect(0.0, 0.0, b.vw, b.vh, ca(DARK_PILL, 150), 0.0);
+    b.box_ui(m.x, m.y, m.w, m.h, GLASS_DARK, CYAN_ACCENT, BOX_PANEL);
+    b.rect(
+        m.x + 20.0,
+        m.y + 50.0,
+        m.w - 40.0,
+        1.5,
+        ca(CYAN_ACCENT, 165),
+        0.5,
+    );
+    b.rect(
+        m.x + 20.0,
+        m.y + m.h - 40.0,
+        m.w - 40.0,
+        1.0,
+        ca(GLASS_BORDER, 110),
+        0.0,
+    );
+
+    // Header: Title + live Google Cloud Run health badge
+    b.txt(
+        m.x + 20.0,
+        m.y + 16.0,
+        TEXT_WHITE,
+        "ONLINE MULTIPLAYER LOBBY",
+        S18,
+    );
+    b.buf.len = 0;
+    let (h_bg, h_bd, h_col) = if l.server_online {
+        b.buf.push_bytes(b"GOOGLE CLOUD // ONLINE // ");
+        fmt_fixed_bytes(&mut b.buf, l.server_rtt_ms as f32, 0, 0, false, false);
+        b.buf.push_bytes(b" MS");
+        (0x092C_22E6, GREEN_ACCENT, GREEN_ACCENT)
+    } else if l.server_checking {
+        b.buf.push_bytes(b"GOOGLE CLOUD // CONNECTING...");
+        (0x2B21_0DE6, AMBER_ACCENT, AMBER_ACCENT)
+    } else {
+        b.buf.push_bytes(b"GOOGLE CLOUD // OFFLINE");
+        (0x360E_12E6, RED_ACCENT, DOMINION_LABEL)
+    };
+    b.text_box(
+        m.x + m.w - 20.0,
+        m.y + 14.0,
+        26.0,
+        18.0,
+        h_bg,
+        h_bd,
+        h_col,
+        tb_meta(BOX_PANEL, ALIGN_RIGHT, 9),
+    );
+
+    // Identity + Faction preference + Host Map Summary strip
+    let side_lbl = match l.faction_pref {
+        0 => "[F] SIDE: VANGUARD",
+        1 => "[F] SIDE: DOMINION",
+        _ => "[F] SIDE: AUTO",
+    };
+    let (s_fill, s_hov, s_bd, s_txt) = match l.faction_pref {
+        0 => (0x0B24_42E6, 0x143D_6BF2, VANGUARD_BLUE, VANGUARD_LABEL),
+        1 => (0x360C_0EE6, 0x5216_1AF2, DOMINION_RED, DOMINION_LABEL),
+        _ => (0x0B20_32E6, 0x1436_52F2, CYAN_ACCENT, CYAN_ACCENT),
+    };
+    draw_menu_button(
+        b,
+        layout.faction_btn,
+        side_lbl,
+        s_fill,
+        s_hov,
+        s_bd,
+        s_txt,
+        S11,
+        l.hovered_btn == Some(menu_layout::LobbyButton::Faction as u8),
+    );
+
+    b.buf.len = 0;
+    b.buf.push_bytes(b"CALLSIGN: ");
+    push_fixed_ascii(&mut b.buf, &l.callsign);
+    b.buf.push_bytes(b"  //  HOST: ");
+    b.buf.push_bytes(hud.biome_label.as_bytes());
+    b.buf.push_bytes(b" / ");
+    b.buf.push_bytes(hud.density_label.as_bytes());
+    b.buf.push_bytes(b" / ");
+    b.buf.push_bytes(hud.map_size_label.as_bytes());
+    b.flush(m.x + 286.0, m.y + 68.0, TEXT_MUTED, S11);
+
+    // Left panel: Quick Play, Host Room, Join Code input, Back to Solo
+    draw_menu_button(
+        b,
+        layout.quick_play_btn,
+        "[1] QUICK PLAY",
+        0x0C34_56E8,
+        0x1652_84F5,
+        CYAN_ACCENT,
+        TEXT_WHITE,
+        S15,
+        l.hovered_btn == Some(menu_layout::LobbyButton::QuickPlay as u8),
+    );
+    draw_menu_button(
+        b,
+        layout.host_room_btn,
+        "[2] HOST ROOM",
+        0x2D22_0CE8,
+        0x4835_12F5,
+        AMBER_ACCENT,
+        AMBER_ACCENT,
+        S15,
+        l.hovered_btn == Some(menu_layout::LobbyButton::HostRoom as u8),
+    );
+
+    b.txt(
+        layout.code_input_rect.x,
+        layout.code_input_rect.y - 18.0,
+        if l.code_focused {
+            CYAN_ACCENT
+        } else {
+            TEXT_MUTED
+        },
+        if l.code_focused {
+            "[3] TYPE ROOM CODE + [ENTER]"
+        } else {
+            "[3] JOIN BY ROOM CODE"
+        },
+        S11,
+    );
+    let cr = layout.code_input_rect;
+    let code_bd = if l.code_focused {
+        b.pulse_col(CYAN_ACCENT, false)
+    } else if l.hovered_btn == Some(menu_layout::LobbyButton::CodeInput as u8) {
+        CYAN_ACCENT
+    } else {
+        GLASS_BORDER
+    };
+    b.box_ui(cr.x, cr.y, cr.w, cr.h, 0x030B_18F0, code_bd, BOX_PANEL);
+    b.buf.len = 0;
+    let clen = (l.code_len as usize).min(l.code_input.len());
+    if clen > 0 {
+        push_fixed_ascii(&mut b.buf, &l.code_input[..clen]);
+    }
+    if l.code_focused && b.pulse >= 0.5 {
+        b.buf.push(b'_');
+    } else if clen == 0 && !l.code_focused {
+        b.buf.push_bytes(b"CODE...");
+    }
+    b.flush(
+        cr.x + 12.0,
+        cr.y + 12.0,
+        if clen > 0 || l.code_focused {
+            TEXT_WHITE
+        } else {
+            TEXT_MUTED
+        },
+        S15,
+    );
+    draw_menu_button(
+        b,
+        layout.join_code_btn,
+        "JOIN",
+        0x0D30_26E8,
+        0x164E_3DF4,
+        GREEN_ACCENT,
+        GREEN_ACCENT,
+        S13,
+        l.hovered_btn == Some(menu_layout::LobbyButton::JoinCode as u8),
+    );
+
+    b.t1(
+        layout.code_input_rect.x,
+        layout.code_input_rect.y + 48.0,
+        TEXT_MUTED,
+        "REGION: GCP US-EAST1 // 20 HZ",
+    );
+    b.t1(
+        layout.code_input_rect.x,
+        layout.code_input_rect.y + 64.0,
+        TEXT_MUTED,
+        "CLICK ANY ROOM ROW TO JOIN LIVE",
+    );
+
+    draw_menu_button(
+        b,
+        layout.back_btn,
+        "[ESC] BACK TO SOLO",
+        0x101A_2BE4,
+        0x1B2D_4AF2,
+        GLASS_BORDER,
+        VANGUARD_LABEL,
+        S12,
+        l.hovered_btn == Some(menu_layout::LobbyButton::Back as u8),
+    );
+
+    // Right panel: Live Room Browser
+    let bp = layout.browser_panel;
+    b.box_ui(
+        bp.x,
+        bp.y,
+        bp.w,
+        bp.h,
+        0x050E_1CE0,
+        ca(CYAN_ACCENT, 130),
+        BOX_PANEL,
+    );
+    b.buf.len = 0;
+    b.buf.push_bytes(b"LIVE ROOM BROWSER (");
+    fmt_fixed_bytes(&mut b.buf, l.rooms.len() as f32, 0, 0, false, false);
+    b.buf.push(b')');
+    b.flush(bp.x + 12.0, bp.y + 11.0, CYAN_ACCENT, S12);
+
+    draw_menu_button(
+        b,
+        layout.refresh_btn,
+        "[R] REFRESH",
+        0x0B24_3AE6,
+        0x1540_62F2,
+        CYAN_ACCENT,
+        TEXT_WHITE,
+        S10,
+        l.hovered_btn == Some(menu_layout::LobbyButton::Refresh as u8),
+    );
+
+    let ch_y = bp.y + 38.0;
+    b.t1(bp.x + 18.0, ch_y, TEXT_MUTED, "CODE");
+    b.t1(bp.x + 92.0, ch_y, TEXT_MUTED, "BIOME");
+    b.t1(bp.x + 218.0, ch_y, TEXT_MUTED, "MODE");
+    b.t1(bp.x + 318.0, ch_y, TEXT_MUTED, "PLAYERS");
+    b.txt(
+        bp.x + bp.w - 18.0,
+        ch_y,
+        TEXT_MUTED,
+        "TICKETS",
+        S10 | ALIGN_RIGHT,
+    );
+    b.rect(
+        bp.x + 10.0,
+        ch_y + 12.0,
+        bp.w - 20.0,
+        1.0,
+        ca(GLASS_BORDER, 110),
+        0.0,
+    );
+
+    if l.rooms.is_empty() {
+        b.txt(
+            bp.x + bp.w * 0.5,
+            bp.y + bp.h * 0.5 - 6.0,
+            TEXT_MUTED,
+            "NO ACTIVE ROOMS -- PRESS [1] QUICK PLAY OR [2] HOST ROOM",
+            S11 | ALIGN_CENTER,
+        );
+    } else {
+        for (i, room) in l.rooms.iter().take(8).enumerate() {
+            let rr = layout.room_rows[i];
+            let is_hov = l.hovered_room == Some(i);
+            let bg = if is_hov {
+                0x1338_5CE8
+            } else if i % 2 == 0 {
+                0x0816_28A8
+            } else {
+                0x050E_1C88
+            };
+            b.rect(rr.x, rr.y, rr.w, rr.h, bg, 2.5);
+            b.rbox(
+                rr.x,
+                rr.y,
+                rr.w,
+                rr.h,
+                if is_hov {
+                    CYAN_ACCENT
+                } else {
+                    ca(GLASS_BORDER, 90)
+                },
+                2.5,
+                if is_hov { 1.4 } else { 0.8 },
+            );
+
+            let ty = rr.y + 9.0;
+            b.buf.len = 0;
+            push_fixed_ascii(&mut b.buf, &room.code);
+            b.flush(rr.x + 8.0, ty, CYAN_ACCENT, S12);
+
+            let biome = BIOME_SHORT[(room.biome as usize).min(4)];
+            let mode = MODE_SHORT[(room.density as usize).min(2)];
+            b.txt(rr.x + 82.0, ty, TEXT_WHITE, biome, S11);
+            b.txt(rr.x + 208.0, ty, TEXT_MUTED, mode, S11);
+
+            b.buf.len = 0;
+            fmt_fixed_bytes(&mut b.buf, room.players as f32, 0, 0, false, false);
+            b.buf.push(b'/');
+            fmt_fixed_bytes(
+                &mut b.buf,
+                room.max_players.max(1) as f32,
+                0,
+                0,
+                false,
+                false,
+            );
+            b.flush(rr.x + 308.0, ty, GREEN_ACCENT, S11);
+
+            b.buf.len = 0;
+            fmt_fixed_bytes(&mut b.buf, room.vanguard_tickets as f32, 0, 0, false, false);
+            b.buf.push(b'-');
+            fmt_fixed_bytes(&mut b.buf, room.dominion_tickets as f32, 0, 0, false, false);
+            b.flush(rr.x + rr.w - 8.0, ty, AMBER_ACCENT, S11 | ALIGN_RIGHT);
+        }
+    }
+
+    // Bottom status bar
+    let st_col = if l.is_error {
+        RED_ACCENT
+    } else if l.connecting {
+        AMBER_ACCENT
+    } else if l.server_online {
+        GREEN_ACCENT
+    } else {
+        TEXT_MUTED
+    };
+    b.buf.len = 0;
+    push_fixed_ascii(&mut b.buf, &l.status_text);
+    if b.buf.len == 0 {
+        b.buf.push_bytes(b"READY");
+    }
+    b.flush(m.x + 20.0, m.y + m.h - 26.0, st_col, S11);
+    b.txt(
+        m.x + m.w - 20.0,
+        m.y + m.h - 26.0,
+        TEXT_MUTED,
+        "[1] QUICK  [2] HOST  [3] CODE  [R] REFRESH  [F] SIDE  [ESC] BACK",
+        S10 | ALIGN_RIGHT,
     );
 }
 
@@ -6168,6 +6860,168 @@ mod tests {
                     assert!(q.params.iter().all(|v| v.is_finite()));
                 }
             }
+        }
+    }
+
+    #[test]
+    fn mp_lobby_badge_nametags_and_online_pause_render_cleanly_without_overlap() {
+        use crate::net::protocol::encode_ascii_fixed;
+        use crate::types::{LobbyHudState, LobbyRoomRow, MpRosterRow, RemoteNametag};
+
+        // 1. Online Lobby with live health + room rows + focused room code input
+        let mut lobby_hud = HudState {
+            game_phase: GamePhase::Lobby,
+            lobby: LobbyHudState {
+                server_online: true,
+                server_checking: false,
+                server_rtt_ms: 84,
+                server_rooms: 2,
+                server_players: 5,
+                callsign: encode_ascii_fixed("ACE_PILOT"),
+                faction_pref: 2,
+                code_input: encode_ascii_fixed("XK42"),
+                code_len: 4,
+                code_focused: true,
+                status_text: encode_ascii_fixed("GOOGLE CLOUD RUN READY"),
+                is_error: false,
+                connecting: false,
+                rooms: vec![
+                    LobbyRoomRow {
+                        code: encode_ascii_fixed("XK42"),
+                        biome: 0,
+                        density: 1,
+                        map_size: 1,
+                        players: 3,
+                        max_players: 16,
+                        vanguard_tickets: 184,
+                        dominion_tickets: 172,
+                        phase: 0,
+                    },
+                    LobbyRoomRow {
+                        code: encode_ascii_fixed("CR77"),
+                        biome: 1,
+                        density: 2,
+                        map_size: 0,
+                        players: 2,
+                        max_players: 16,
+                        vanguard_tickets: 148,
+                        dominion_tickets: 150,
+                        phase: 0,
+                    },
+                ],
+                hovered_btn: Some(0),
+                hovered_room: Some(0),
+            },
+            ..HudState::default()
+        };
+        let mut quads = Vec::new();
+        for &(w, h) in &[(1280.0f32, 720.0f32), (1920.0, 1080.0)] {
+            build_hud_quads(&lobby_hud, Vec3::ZERO, w, h, 1.0, &mut quads);
+            assert!(quads.len() > 200, "lobby must render full interactive HUD");
+            for q in &quads {
+                assert!(q.rect.iter().all(|v| v.is_finite()));
+                assert!(q.color.iter().all(|v| v.is_finite()));
+            }
+        }
+        lobby_hud.lobby.rooms.clear();
+        build_hud_quads(&lobby_hud, Vec3::ZERO, 1280.0, 720.0, 1.0, &mut quads);
+        assert!(
+            quads.len() > 140,
+            "empty lobby must render empty-state hint"
+        );
+
+        // 2. Playing phase with Online Badge + floating nametags (unlocked cursor -> badge below lock chip!)
+        let play_hud = HudState {
+            game_phase: GamePhase::Playing,
+            cursor_locked: false,
+            show_telemetry: false,
+            mp_online: true,
+            mp_room_code: encode_ascii_fixed("XK42"),
+            mp_player_count: 4,
+            mp_ping_ms: 88,
+            mp_nametags: vec![
+                RemoteNametag {
+                    screen_pos: crate::math::Vec2::new(0.42, 0.45),
+                    callsign: encode_ascii_fixed("ALLY_ONE"),
+                    faction: Faction::Vanguard,
+                    health_frac: 1.0,
+                    distance_m: 24.0,
+                    is_vehicle: false,
+                },
+                RemoteNametag {
+                    screen_pos: crate::math::Vec2::new(0.60, 0.44),
+                    callsign: encode_ascii_fixed("DOM_ACE"),
+                    faction: Faction::Dominion,
+                    health_frac: 0.65,
+                    distance_m: 38.0,
+                    is_vehicle: true,
+                },
+            ],
+            ..HudState::default()
+        };
+        build_hud_quads(&play_hud, Vec3::ZERO, 1280.0, 720.0, 1.0, &mut quads);
+        // Verify top-left [CLICK] LOCK chip (y=14..32) and ONLINE badge (y=38..57) NEVER overlap!
+        let top_left_chips: Vec<&HudQuad> = quads
+            .iter()
+            .filter(|q| {
+                q.params[0] == HUD_MODE_RECT
+                    && q.params[2] <= 0.01
+                    && q.rect[0] >= 10.0
+                    && q.rect[0] <= 20.0
+                    && q.rect[1] >= 10.0
+                    && q.rect[1] <= 60.0
+                    && q.rect[2] > 120.0
+                    && q.rect[3] >= 16.0
+                    && q.rect[3] <= 24.0
+            })
+            .collect();
+        assert!(
+            top_left_chips.len() >= 2,
+            "both lock chip and online badge expected at top-left"
+        );
+        for i in 0..top_left_chips.len() {
+            for j in (i + 1)..top_left_chips.len() {
+                let a = top_left_chips[i].rect;
+                let b = top_left_chips[j].rect;
+                let overlap_y = a[1] < b[1] + b[3] && a[1] + a[3] > b[1];
+                assert!(!overlap_y, "top-left chips must not overlap vertically");
+            }
+        }
+
+        // 3. Online Pause Menu with Room Code + [L] LEAVE MATCH + live human roster
+        let pause_hud = HudState {
+            game_phase: GamePhase::Paused,
+            mp_online: true,
+            mp_room_code: encode_ascii_fixed("XK42"),
+            mp_player_count: 3,
+            mp_ping_ms: 88,
+            mp_roster: vec![
+                MpRosterRow {
+                    callsign: encode_ascii_fixed("ACE_PILOT"),
+                    faction: 0,
+                    kills: 7,
+                    deaths: 2,
+                    ping_ms: 88,
+                    is_local: true,
+                },
+                MpRosterRow {
+                    callsign: encode_ascii_fixed("DOM_ACE"),
+                    faction: 1,
+                    kills: 5,
+                    deaths: 4,
+                    ping_ms: 94,
+                    is_local: false,
+                },
+            ],
+            ..HudState::default()
+        };
+        build_hud_quads(&pause_hud, Vec3::ZERO, 1920.0, 1080.0, 1.0, &mut quads);
+        assert!(
+            quads.len() > 160,
+            "online pause must render roster & actions"
+        );
+        for q in &quads {
+            assert!(q.rect.iter().all(|v| v.is_finite()));
         }
     }
 }

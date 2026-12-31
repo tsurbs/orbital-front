@@ -248,6 +248,7 @@ impl AltitudeRegime {
 pub enum GamePhase {
     #[default]
     Title,
+    Lobby,
     Playing,
     Paused,
     Respawn,
@@ -927,6 +928,192 @@ pub mod menu_layout {
             }
         }
     }
+
+    /// Top-right clickable `[P] ONLINE` button on `GamePhase::Title` (symmetric with top-left `SIDE:` panel).
+    #[inline]
+    pub fn title_online_rect(vw: f32) -> UiRect {
+        UiRect::new(vw - 224.0, 14.0, 208.0, 34.0)
+    }
+
+    #[inline(never)]
+    pub fn hit_test_title_online(width_px: f32, height_px: f32, mouse_px: Vec2) -> bool {
+        let (vw, _vh, s) = screen_metrics(width_px, height_px);
+        let mp = mouse_px / s.max(0.01);
+        title_online_rect(vw).contains(mp)
+    }
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub enum LobbyButton {
+        QuickPlay = 0,
+        HostRoom = 1,
+        JoinCode = 2,
+        CodeInput = 3,
+        Faction = 4,
+        Refresh = 5,
+        Back = 6,
+    }
+
+    /// Pure-math layout and hit-testing for `GamePhase::Lobby` (PRD 048).
+    #[derive(Debug, Clone, Copy)]
+    pub struct LobbyLayout {
+        pub scale: f32,
+        pub modal: UiRect,
+        pub faction_btn: UiRect,
+        pub quick_play_btn: UiRect,
+        pub host_room_btn: UiRect,
+        pub code_input_rect: UiRect,
+        pub join_code_btn: UiRect,
+        pub back_btn: UiRect,
+        pub browser_panel: UiRect,
+        pub refresh_btn: UiRect,
+        pub room_rows: [UiRect; 8],
+    }
+
+    impl LobbyLayout {
+        #[inline(never)]
+        pub fn from_logical(vw: f32, vh: f32, scale: f32) -> Self {
+            let mw = 840.0;
+            let mh = 500.0;
+            let mx = (vw - mw) * 0.5;
+            let my = ((vh - mh) * 0.5).max(58.0);
+
+            let faction_btn = UiRect::new(mx + 20.0, my + 60.0, 250.0, 28.0);
+            let lx = mx + 20.0;
+            let lw = 276.0;
+            let quick_play_btn = UiRect::new(lx, my + 104.0, lw, 46.0);
+            let host_room_btn = UiRect::new(lx, my + 162.0, lw, 46.0);
+            let code_input_rect = UiRect::new(lx, my + 244.0, 178.0, 38.0);
+            let join_code_btn = UiRect::new(lx + 186.0, my + 244.0, 90.0, 38.0);
+            let back_btn = UiRect::new(lx, my + 412.0, lw, 38.0);
+
+            let rx = mx + 312.0;
+            let rw = 508.0;
+            let browser_panel = UiRect::new(rx, my + 104.0, rw, 346.0);
+            let refresh_btn = UiRect::new(rx + rw - 116.0, my + 110.0, 106.0, 24.0);
+            let row_y0 = my + 160.0;
+            let room_rows = core::array::from_fn(|i| {
+                UiRect::new(rx + 10.0, row_y0 + (i as f32) * 34.0, rw - 20.0, 30.0)
+            });
+
+            Self {
+                scale,
+                modal: UiRect::new(mx, my, mw, mh),
+                faction_btn,
+                quick_play_btn,
+                host_room_btn,
+                code_input_rect,
+                join_code_btn,
+                back_btn,
+                browser_panel,
+                refresh_btn,
+                room_rows,
+            }
+        }
+
+        #[inline(never)]
+        pub fn from_screen(width_px: f32, height_px: f32) -> Self {
+            let (vw, vh, s) = screen_metrics(width_px, height_px);
+            Self::from_logical(vw, vh, s)
+        }
+
+        #[inline]
+        pub fn to_logical(&self, mouse_px: Vec2) -> Vec2 {
+            mouse_px / self.scale.max(0.01)
+        }
+
+        #[inline(never)]
+        pub fn hit_test_button(&self, mp_logical: Vec2) -> Option<LobbyButton> {
+            if self.quick_play_btn.contains(mp_logical) {
+                Some(LobbyButton::QuickPlay)
+            } else if self.host_room_btn.contains(mp_logical) {
+                Some(LobbyButton::HostRoom)
+            } else if self.join_code_btn.contains(mp_logical) {
+                Some(LobbyButton::JoinCode)
+            } else if self.code_input_rect.contains(mp_logical) {
+                Some(LobbyButton::CodeInput)
+            } else if self.faction_btn.contains(mp_logical) {
+                Some(LobbyButton::Faction)
+            } else if self.refresh_btn.contains(mp_logical) {
+                Some(LobbyButton::Refresh)
+            } else if self.back_btn.contains(mp_logical) {
+                Some(LobbyButton::Back)
+            } else {
+                None
+            }
+        }
+
+        #[inline(never)]
+        pub fn hit_test_room(&self, mp_logical: Vec2, count: usize) -> Option<usize> {
+            for (i, rect) in self.room_rows.iter().take(count.min(8)).enumerate() {
+                if rect.contains(mp_logical) {
+                    return Some(i);
+                }
+            }
+            None
+        }
+    }
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub enum OnlinePauseButton {
+        Resume = 0,
+        Haptics = 1,
+        LeaveMatch = 2,
+    }
+
+    /// Pure-math layout and hit-testing for `GamePhase::Paused` while online (PRD 048).
+    #[derive(Debug, Clone, Copy)]
+    pub struct OnlinePauseLayout {
+        pub scale: f32,
+        pub card: UiRect,
+        pub resume_btn: UiRect,
+        pub haptics_btn: UiRect,
+        pub leave_btn: UiRect,
+        pub roster_panel: UiRect,
+    }
+
+    impl OnlinePauseLayout {
+        #[inline(never)]
+        pub fn from_logical(vw: f32, vh: f32, scale: f32) -> Self {
+            let cw = 840.0;
+            let ch = 368.0;
+            let cx = (vw - cw) * 0.5;
+            let py = ((vh - ch) * 0.5).max(108.0);
+            let lx = cx + 24.0;
+            let lw = 280.0;
+            Self {
+                scale,
+                card: UiRect::new(cx, py, cw, ch),
+                resume_btn: UiRect::new(lx, py + 84.0, lw, 44.0),
+                haptics_btn: UiRect::new(lx, py + 142.0, lw, 40.0),
+                leave_btn: UiRect::new(lx, py + 196.0, lw, 44.0),
+                roster_panel: UiRect::new(cx + 324.0, py + 76.0, 492.0, 246.0),
+            }
+        }
+
+        #[inline(never)]
+        pub fn from_screen(width_px: f32, height_px: f32) -> Self {
+            let (vw, vh, s) = screen_metrics(width_px, height_px);
+            Self::from_logical(vw, vh, s)
+        }
+
+        #[inline]
+        pub fn to_logical(&self, mouse_px: Vec2) -> Vec2 {
+            mouse_px / self.scale.max(0.01)
+        }
+
+        #[inline(never)]
+        pub fn hit_test(&self, mp_logical: Vec2) -> Option<OnlinePauseButton> {
+            if self.resume_btn.contains(mp_logical) {
+                Some(OnlinePauseButton::Resume)
+            } else if self.haptics_btn.contains(mp_logical) {
+                Some(OnlinePauseButton::Haptics)
+            } else if self.leave_btn.contains(mp_logical) {
+                Some(OnlinePauseButton::LeaveMatch)
+            } else {
+                None
+            }
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, Default)]
@@ -1081,6 +1268,86 @@ pub struct ScorePopup {
     pub faction: Faction,
 }
 
+/// Zero-allocation floating callsign nametag for a visible remote human player (PRD 048).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct RemoteNametag {
+    pub screen_pos: Vec2,
+    pub callsign: [u8; 16],
+    pub faction: Faction,
+    pub health_frac: f32,
+    pub distance_m: f32,
+    pub is_vehicle: bool,
+}
+
+/// Zero-allocation scoreboard row for the Online Pause Menu human player roster (PRD 048).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct MpRosterRow {
+    pub callsign: [u8; 16],
+    pub faction: u8,
+    pub kills: u16,
+    pub deaths: u16,
+    pub ping_ms: u16,
+    pub is_local: bool,
+}
+
+/// Zero-allocation Live Room Browser entry rendered in `GamePhase::Lobby` (PRD 048).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct LobbyRoomRow {
+    pub code: [u8; 6],
+    pub biome: u8,
+    pub density: u8,
+    pub map_size: u8,
+    pub players: u8,
+    pub max_players: u8,
+    pub vanguard_tickets: u16,
+    pub dominion_tickets: u16,
+    pub phase: u8,
+}
+
+/// Snapshot of Online Multiplayer Lobby state passed to `HudBuilder` (PRD 048).
+#[derive(Debug, Clone)]
+pub struct LobbyHudState {
+    pub server_online: bool,
+    pub server_checking: bool,
+    pub server_rtt_ms: u16,
+    pub server_rooms: u16,
+    pub server_players: u16,
+    pub callsign: [u8; 16],
+    pub faction_pref: u8,
+    pub code_input: [u8; 6],
+    pub code_len: u8,
+    pub code_focused: bool,
+    pub status_text: [u8; 48],
+    pub is_error: bool,
+    pub connecting: bool,
+    pub rooms: Vec<LobbyRoomRow>,
+    pub hovered_btn: Option<u8>,
+    pub hovered_room: Option<usize>,
+}
+
+impl Default for LobbyHudState {
+    fn default() -> Self {
+        Self {
+            server_online: false,
+            server_checking: false,
+            server_rtt_ms: 0,
+            server_rooms: 0,
+            server_players: 0,
+            callsign: [0; 16],
+            faction_pref: 2,
+            code_input: [0; 6],
+            code_len: 0,
+            code_focused: false,
+            status_text: [0; 48],
+            is_error: false,
+            connecting: false,
+            rooms: Vec::new(),
+            hovered_btn: None,
+            hovered_room: None,
+        }
+    }
+}
+
 impl Default for ScorePopup {
     fn default() -> Self {
         Self {
@@ -1220,6 +1487,14 @@ pub struct HudState {
     pub dome_shield_max_ttl: f32,
     // macOS Force Touch trackpad haptics toggle state (PRD 046)
     pub haptics_enabled: bool,
+    // Google Cloud Multiplayer HUD, Nametags, Roster & Online Lobby (PRD 048)
+    pub mp_online: bool,
+    pub mp_room_code: [u8; 6],
+    pub mp_player_count: u8,
+    pub mp_ping_ms: u16,
+    pub mp_nametags: Vec<RemoteNametag>,
+    pub mp_roster: Vec<MpRosterRow>,
+    pub lobby: LobbyHudState,
 }
 
 impl Default for HudState {
@@ -1350,6 +1625,13 @@ impl Default for HudState {
             dome_shield_ttl: 0.0,
             dome_shield_max_ttl: 0.0,
             haptics_enabled: true,
+            mp_online: false,
+            mp_room_code: [0; 6],
+            mp_player_count: 0,
+            mp_ping_ms: 0,
+            mp_nametags: Vec::new(),
+            mp_roster: Vec::new(),
+            lobby: LobbyHudState::default(),
         }
     }
 }
@@ -1489,6 +1771,10 @@ pub struct InputState {
     pub gamepad: GamepadState,
     pub gamepad_connected: bool,
     pub using_gamepad: bool,
+    // Fixed-size zero-alloc ASCII text input for Online Lobby room-code typing (PRD 048)
+    pub typed_chars: [u8; 8],
+    pub typed_len: u8,
+    pub backspace_pressed: bool,
 }
 
 impl Default for InputState {
@@ -1511,6 +1797,9 @@ impl Default for InputState {
             gamepad: GamepadState::default(),
             gamepad_connected: false,
             using_gamepad: false,
+            typed_chars: [0; 8],
+            typed_len: 0,
+            backspace_pressed: false,
         }
     }
 }
@@ -1526,6 +1815,28 @@ impl InputState {
         self.scroll_delta = 0.0;
         self.scroll_delta_x = 0.0;
         self.gamepad.clear_edges();
+        self.typed_len = 0;
+        self.backspace_pressed = false;
+    }
+
+    /// Appends a sanitized uppercase ASCII room/callsign character (`A-Z`, `0-9`, `-`, `_`).
+    #[inline]
+    pub fn push_typed_ascii(&mut self, b: u8) {
+        let clean = match b {
+            b'a'..=b'z' => b - 32,
+            b'A'..=b'Z' | b'0'..=b'9' | b'-' | b'_' => b,
+            _ => return,
+        };
+        let idx = self.typed_len as usize;
+        if idx < self.typed_chars.len() {
+            self.typed_chars[idx] = clean;
+            self.typed_len += 1;
+        }
+    }
+
+    #[inline]
+    pub fn typed_slice(&self) -> &[u8] {
+        &self.typed_chars[..(self.typed_len as usize).min(self.typed_chars.len())]
     }
 
     /// Clears all held keys, mouse buttons, and per-frame deltas (e.g. when the window loses focus).
@@ -1993,6 +2304,71 @@ mod tests {
                 assert_eq!(el.hit_test(mp), Some(btn));
             }
             assert_eq!(el.hit_test(Vec2::new(4.0, 4.0)), None);
+        }
+    }
+
+    #[test]
+    fn lobby_online_pause_layouts_and_text_input_helpers_are_clean_and_non_overlapping() {
+        use menu_layout::{LobbyButton, LobbyLayout, OnlinePauseButton, OnlinePauseLayout};
+
+        let mut input = InputState::default();
+        for &b in b"aB-9_!~ \n" {
+            input.push_typed_ascii(b);
+        }
+        assert_eq!(input.typed_slice(), b"AB-9_");
+        input.backspace_pressed = true;
+        input.begin_frame();
+        assert!(input.typed_slice().is_empty());
+        assert!(!input.backspace_pressed);
+
+        let rects_overlap = |a: menu_layout::UiRect, b: menu_layout::UiRect| {
+            a.x < b.x + b.w && a.x + a.w > b.x && a.y < b.y + b.h && a.y + a.h > b.y
+        };
+
+        for &(w, h) in &[
+            (1280.0f32, 720.0f32),
+            (1920.0, 1080.0),
+            (2560.0, 1440.0),
+            (3024.0, 1964.0),
+        ] {
+            let ll = LobbyLayout::from_screen(w, h);
+            let buttons = [
+                (ll.quick_play_btn, LobbyButton::QuickPlay),
+                (ll.host_room_btn, LobbyButton::HostRoom),
+                (ll.code_input_rect, LobbyButton::CodeInput),
+                (ll.join_code_btn, LobbyButton::JoinCode),
+                (ll.faction_btn, LobbyButton::Faction),
+                (ll.refresh_btn, LobbyButton::Refresh),
+                (ll.back_btn, LobbyButton::Back),
+            ];
+            for i in 0..buttons.len() {
+                for j in (i + 1)..buttons.len() {
+                    assert!(
+                        !rects_overlap(buttons[i].0, buttons[j].0),
+                        "lobby buttons {i} and {j} must not overlap at {w}x{h}"
+                    );
+                }
+                let mp = ll.to_logical(buttons[i].0.center() * ll.scale);
+                assert_eq!(ll.hit_test_button(mp), Some(buttons[i].1));
+            }
+            for i in 0..8 {
+                let mp = ll.to_logical(ll.room_rows[i].center() * ll.scale);
+                assert_eq!(ll.hit_test_room(mp, 8), Some(i));
+            }
+
+            let op = OnlinePauseLayout::from_screen(w, h);
+            assert!(!rects_overlap(op.resume_btn, op.haptics_btn));
+            assert!(!rects_overlap(op.haptics_btn, op.leave_btn));
+            assert!(!rects_overlap(op.resume_btn, op.roster_panel));
+            assert!(!rects_overlap(op.leave_btn, op.roster_panel));
+            for (r, btn) in [
+                (op.resume_btn, OnlinePauseButton::Resume),
+                (op.haptics_btn, OnlinePauseButton::Haptics),
+                (op.leave_btn, OnlinePauseButton::LeaveMatch),
+            ] {
+                let mp = op.to_logical(r.center() * op.scale);
+                assert_eq!(op.hit_test(mp), Some(btn));
+            }
         }
     }
 }
