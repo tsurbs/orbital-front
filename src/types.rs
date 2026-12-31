@@ -282,10 +282,30 @@ pub enum MeshId {
     ShieldDome = 21,
     HoverTank = 22,
     PlanetSphere = 23,
+    TreeTrunk = 24,
+    PineCanopy = 25,
+    BroadleafCanopy = 26,
+    PalmCanopy = 27,
+    DeadSnag = 28,
+    ShrubCluster = 29,
+    FallenLog = 30,
+    TreeStump = 31,
+    SupplyCrate = 32,
+    FuelBarrel = 33,
+    SandbagPile = 34,
+    JerseyBarrier = 35,
+    MetalFence = 36,
+    AntennaMast = 37,
+    CommDish = 38,
+    LampPost = 39,
+    TankWreck = 40,
+    FighterWreck = 41,
+    ShellCrater = 42,
+    TechConsole = 43,
 }
 
 impl MeshId {
-    pub const COUNT: usize = 24;
+    pub const COUNT: usize = 44;
 
     pub const ALL: [Self; Self::COUNT] = [
         Self::Terrain,
@@ -312,6 +332,26 @@ impl MeshId {
         Self::ShieldDome,
         Self::HoverTank,
         Self::PlanetSphere,
+        Self::TreeTrunk,
+        Self::PineCanopy,
+        Self::BroadleafCanopy,
+        Self::PalmCanopy,
+        Self::DeadSnag,
+        Self::ShrubCluster,
+        Self::FallenLog,
+        Self::TreeStump,
+        Self::SupplyCrate,
+        Self::FuelBarrel,
+        Self::SandbagPile,
+        Self::JerseyBarrier,
+        Self::MetalFence,
+        Self::AntennaMast,
+        Self::CommDish,
+        Self::LampPost,
+        Self::TankWreck,
+        Self::FighterWreck,
+        Self::ShellCrater,
+        Self::TechConsole,
     ];
 
     #[inline]

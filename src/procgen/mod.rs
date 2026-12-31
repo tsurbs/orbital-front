@@ -1,5 +1,6 @@
 pub mod builder;
 pub mod characters;
+pub mod dressing_props;
 pub mod grass;
 pub mod props;
 pub mod ships;
@@ -45,6 +46,29 @@ pub fn build_all_meshes(map: &MapSpec) -> Vec<(MeshId, MeshData)> {
         (MeshId::ShieldDome, props::build_shield_dome()),
         (MeshId::HoverTank, ships::build_hover_tank()),
         (MeshId::PlanetSphere, props::build_planet_sphere(map)),
+        (MeshId::TreeTrunk, dressing_props::build_tree_trunk()),
+        (MeshId::PineCanopy, dressing_props::build_pine_canopy()),
+        (
+            MeshId::BroadleafCanopy,
+            dressing_props::build_broadleaf_canopy(),
+        ),
+        (MeshId::PalmCanopy, dressing_props::build_palm_canopy()),
+        (MeshId::DeadSnag, dressing_props::build_dead_snag()),
+        (MeshId::ShrubCluster, dressing_props::build_shrub_cluster()),
+        (MeshId::FallenLog, dressing_props::build_fallen_log()),
+        (MeshId::TreeStump, dressing_props::build_tree_stump()),
+        (MeshId::SupplyCrate, dressing_props::build_supply_crate()),
+        (MeshId::FuelBarrel, dressing_props::build_fuel_barrel()),
+        (MeshId::SandbagPile, dressing_props::build_sandbag_pile()),
+        (MeshId::JerseyBarrier, dressing_props::build_jersey_barrier()),
+        (MeshId::MetalFence, dressing_props::build_metal_fence()),
+        (MeshId::AntennaMast, dressing_props::build_antenna_mast()),
+        (MeshId::CommDish, dressing_props::build_comm_dish()),
+        (MeshId::LampPost, dressing_props::build_lamp_post()),
+        (MeshId::TankWreck, dressing_props::build_tank_wreck()),
+        (MeshId::FighterWreck, dressing_props::build_fighter_wreck()),
+        (MeshId::ShellCrater, dressing_props::build_shell_crater()),
+        (MeshId::TechConsole, dressing_props::build_tech_console()),
     ]
 }
 
