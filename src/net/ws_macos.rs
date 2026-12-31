@@ -110,6 +110,7 @@ struct MacOsWsInner {
     ev_q: Arc<EventQueue<RawWsEvent>>,
     connected_emitted: AtomicBool,
     closed: AtomicBool,
+    invalidated: AtomicBool,
 }
 
 impl MacOsWsInner {
@@ -119,11 +120,24 @@ impl MacOsWsInner {
         }
     }
 
+    fn invalidate_once(&self) {
+        if !self.invalidated.swap(true, Ordering::SeqCst) {
+            autoreleasepool(|_| {
+                self.task.cancelWithCloseCode_reason(
+                    NSURLSessionWebSocketCloseCode::NormalClosure,
+                    None,
+                );
+                self.session.invalidateAndCancel();
+            });
+        }
+    }
+
     fn emit_closed_once(&self, msg: &str) {
         if !self.closed.swap(true, Ordering::SeqCst) {
             self.ev_q
                 .push(RawWsEvent::Closed(encode_ascii_fixed::<ERROR_MSG_LEN>(msg)));
         }
+        self.invalidate_once();
     }
 }
 
@@ -155,6 +169,7 @@ impl MacOsWsHandle {
                 ev_q,
                 connected_emitted: AtomicBool::new(false),
                 closed: AtomicBool::new(false),
+                invalidated: AtomicBool::new(false),
             });
 
             inner.task.resume();
@@ -208,15 +223,8 @@ impl MacOsWsHandle {
 
     #[inline(never)]
     pub fn close(&self) {
-        if !self.inner.closed.swap(true, Ordering::SeqCst) {
-            autoreleasepool(|_| {
-                self.inner.task.cancelWithCloseCode_reason(
-                    NSURLSessionWebSocketCloseCode::NormalClosure,
-                    None,
-                );
-                self.inner.session.invalidateAndCancel();
-            });
-        }
+        self.inner.closed.store(true, Ordering::SeqCst);
+        self.inner.invalidate_once();
     }
 }
 

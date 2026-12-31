@@ -1086,11 +1086,12 @@ impl Simulation {
                     }
                     self.return_to_title();
                     return (Vec::new(), self.build_engine_audio_state());
-                } else if input.just_pressed(Key::R)
-                    || input.just_pressed(Key::Enter)
-                    || gp.pressed(GamepadButton::A)
-                    || (input.mouse_left_pressed
-                        && hovered == Some(menu_layout::EndgameButton::Rematch))
+                } else if !self.mp.is_online_match()
+                    && (input.just_pressed(Key::R)
+                        || input.just_pressed(Key::Enter)
+                        || gp.pressed(GamepadButton::A)
+                        || (input.mouse_left_pressed
+                            && hovered == Some(menu_layout::EndgameButton::Rematch)))
                 {
                     let clicked = input.mouse_left_pressed;
                     self.reset_match();

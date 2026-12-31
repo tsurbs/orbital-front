@@ -729,8 +729,8 @@ impl MultiplayerSession {
 
         self.ev_buf.clear();
         self.net.poll_events(&mut self.ev_buf);
-        let events = core::mem::take(&mut self.ev_buf);
-        for ev in events {
+        let mut events = core::mem::take(&mut self.ev_buf);
+        for ev in events.drain(..) {
             match ev {
                 NetEvent::Connected => {
                     self.lobby.status_text = encode_ascii_fixed("CONNECTED // JOINING ROOM...");
@@ -751,6 +751,7 @@ impl MultiplayerSession {
                 NetEvent::Message(msg) => self.handle_server_msg(msg, hooks),
             }
         }
+        self.ev_buf = events;
     }
 
     #[inline(never)]
@@ -858,8 +859,11 @@ impl MultiplayerSession {
                 self.remotes
                     .retain(|r| players.iter().any(|s| s.player_id == r.player_id));
 
-                // Sync authoritative match victory/defeat phase
-                if matches!(*hooks.game_phase, GamePhase::Playing | GamePhase::Respawn) {
+                // Sync authoritative match victory/defeat phase (including while paused!)
+                if matches!(
+                    *hooks.game_phase,
+                    GamePhase::Playing | GamePhase::Respawn | GamePhase::Paused
+                ) {
                     let local_fac = hooks.world.player().faction;
                     if match_phase == MATCH_PHASE_VANGUARD_WIN {
                         *hooks.game_phase = if local_fac == Faction::Vanguard {
@@ -1024,13 +1028,54 @@ impl MultiplayerSession {
                         }
                     }
                     if killed && hooks.world.player().alive {
-                        let p = hooks.world.player_mut();
-                        p.alive = false;
-                        p.health = 0.0;
-                        p.shield = 0.0;
-                        p.in_ship_id = None;
-                        p.in_tank_id = None;
-                        p.respawn_timer = 3.5;
+                        const DEATH_ORANGE: [f32; 4] = [1.0, 0.52, 0.14, 1.0];
+                        let (ship_id, tank_id) = {
+                            let p = hooks.world.player_mut();
+                            p.alive = false;
+                            p.health = 0.0;
+                            p.shield = 0.0;
+                            p.respawn_timer = 3.5;
+                            (p.in_ship_id.take(), p.in_tank_id.take())
+                        };
+                        if let Some(sid) = ship_id
+                            && let Some(s) = hooks.world.fighter_by_id_mut(sid)
+                        {
+                            let exp_pos = s.position;
+                            s.alive = false;
+                            s.health = 0.0;
+                            s.shield = 0.0;
+                            s.pilot = if s.home_pad.is_some()
+                                || s.home_cruiser.is_some()
+                                || s.home_indoor_bay.is_some()
+                            {
+                                PilotKind::Parked
+                            } else {
+                                PilotKind::Ai
+                            };
+                            hooks
+                                .world
+                                .spawn_explosion(exp_pos, 18.0, DEATH_ORANGE, 0.95);
+                            AudioCue::push_ui(hooks.sounds, SoundEvent::Explosion);
+                        }
+                        if let Some(tid) = tank_id
+                            && let Some(t) = hooks.world.tank_by_id_mut(tid)
+                        {
+                            let exp_pos = t.position + Vec3::new(0.0, 1.4, 0.0);
+                            t.alive = false;
+                            t.health = 0.0;
+                            t.shield = 0.0;
+                            t.velocity = Vec3::ZERO;
+                            t.boosting = false;
+                            t.pilot = if t.home_cp.is_some() {
+                                PilotKind::Parked
+                            } else {
+                                PilotKind::Ai
+                            };
+                            hooks
+                                .world
+                                .spawn_explosion(exp_pos, 14.0, DEATH_ORANGE, 0.90);
+                            AudioCue::push_ui(hooks.sounds, SoundEvent::Explosion);
+                        }
                         *hooks.game_phase = GamePhase::Respawn;
                     }
                 }
@@ -1550,7 +1595,9 @@ impl MultiplayerSession {
         right_xz: Vec3,
         local_faction: Faction,
     ) {
-        hud.lobby = self.lobby.clone();
+        if hud.game_phase == GamePhase::Lobby {
+            hud.lobby = self.lobby.clone();
+        }
         hud.mp_online = self.is_online_match();
         hud.mp_room_code = self.room_code;
         hud.mp_player_count = self.human_player_count();
@@ -2008,6 +2055,107 @@ mod tests {
         pkey.set_key(Key::P, true);
         sim.step(1.0 / 60.0, &pkey);
         assert_eq!(sim.game_phase, GamePhase::Paused);
+
+        // Online Pause still transitions to Victory/Defeat on server match_phase update
+        // and online Victory ignores local [R] Rematch (waits for server MatchReset!)
+        {
+            let mut sounds = Vec::new();
+            let mut haptic = None;
+            let mut hooks = MpSimHooks {
+                world: &mut sim.world,
+                game_phase: &mut sim.game_phase,
+                vanguard_tickets: &mut sim.vanguard_tickets,
+                dominion_tickets: &mut sim.dominion_tickets,
+                player_kills: &mut sim.player_kills,
+                player_score: &mut sim.player_score,
+                hit_marker: &mut sim.hit_marker,
+                kill_marker: &mut sim.kill_marker,
+                damage_flash: &mut sim.damage_flash,
+                kill_feed: &mut sim.kill_feed,
+                damage_sources: &mut sim.damage_sources,
+                score_popups: &mut sim.score_popups,
+                listener_pos: Vec3::ZERO,
+                listener_right: Vec3::X,
+                sounds: &mut sounds,
+                pending_haptic: &mut haptic,
+            };
+            sim.mp.handle_server_msg(
+                ServerMsg::WorldSnapshot {
+                    tick: 9,
+                    vanguard_tickets: 100,
+                    dominion_tickets: 0,
+                    match_phase: MATCH_PHASE_VANGUARD_WIN,
+                    cp_count: 4,
+                    cps: [CpSnap::default(); MAX_CPS],
+                    players: Vec::new(),
+                },
+                &mut hooks,
+            );
+        }
+        assert_eq!(sim.game_phase, GamePhase::Victory);
+        let seed_before = sim.world.seed;
+        let mut rkey = InputState::default();
+        rkey.set_key(Key::R, true);
+        sim.step(1.0 / 60.0, &rkey);
+        assert_eq!(
+            sim.game_phase,
+            GamePhase::Victory,
+            "online Victory must not locally reset_match on [R]"
+        );
+        assert_eq!(sim.world.seed, seed_before);
+
+        // Killed while piloting a HoverTank cleanly releases/destroys the tank & enters Respawn
+        sim.game_phase = GamePhase::Playing;
+        if let Some(tank) = sim.world.hover_tanks.first_mut() {
+            let tid = tank.id;
+            tank.alive = true;
+            tank.pilot = PilotKind::Player;
+            sim.world.player_mut().alive = true;
+            sim.world.player_mut().in_tank_id = Some(tid);
+            let exp_before = sim.world.explosions.len();
+            {
+                let mut sounds = Vec::new();
+                let mut haptic = None;
+                let mut hooks = MpSimHooks {
+                    world: &mut sim.world,
+                    game_phase: &mut sim.game_phase,
+                    vanguard_tickets: &mut sim.vanguard_tickets,
+                    dominion_tickets: &mut sim.dominion_tickets,
+                    player_kills: &mut sim.player_kills,
+                    player_score: &mut sim.player_score,
+                    hit_marker: &mut sim.hit_marker,
+                    kill_marker: &mut sim.kill_marker,
+                    damage_flash: &mut sim.damage_flash,
+                    kill_feed: &mut sim.kill_feed,
+                    damage_sources: &mut sim.damage_sources,
+                    score_popups: &mut sim.score_popups,
+                    listener_pos: Vec3::ZERO,
+                    listener_right: Vec3::X,
+                    sounds: &mut sounds,
+                    pending_haptic: &mut haptic,
+                };
+                sim.mp.handle_server_msg(
+                    ServerMsg::HitConfirm {
+                        attacker_id: 2,
+                        victim_id: 1,
+                        new_hp: 0,
+                        new_shield: 0,
+                        killed: true,
+                        headshot: false,
+                    },
+                    &mut hooks,
+                );
+            }
+            assert_eq!(sim.game_phase, GamePhase::Respawn);
+            assert!(sim.world.player().in_tank_id.is_none());
+            let tank_after = sim.world.tank_by_id(tid).unwrap();
+            assert!(!tank_after.alive);
+            assert_ne!(tank_after.pilot, PilotKind::Player);
+            assert!(sim.world.explosions.len() > exp_before);
+        }
+
+        // Pause -> [L] Leave Match cleanly disconnects back to Title
+        sim.game_phase = GamePhase::Paused;
         let mut lkey = InputState::default();
         lkey.set_key(Key::L, true);
         sim.step(1.0 / 60.0, &lkey);
