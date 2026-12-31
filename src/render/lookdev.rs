@@ -260,3 +260,70 @@ fn capture_pause_menu_haptics() {
     renderer.render_to_png(&snap, &path).expect("render png");
     eprintln!("[pause-shot] {}", path.display());
 }
+
+#[test]
+#[ignore = "opt-in 1080p Redeployment killer attribution visual QA captures; set KILL_CARD_DIR"]
+fn capture_death_attribution_cards() {
+    let Some(dir) = std::env::var_os("KILL_CARD_DIR").map(PathBuf::from) else {
+        eprintln!("KILL_CARD_DIR not set; skipping");
+        return;
+    };
+    std::fs::create_dir_all(&dir).expect("mkdir");
+    let w = env_u32("LOOKDEV_W", 1920);
+    let h = env_u32("LOOKDEV_H", 1080);
+    let aspect = w as f32 / h as f32;
+    let overrides = MapOverrides {
+        biome: Some(BiomeId::RedCanyon),
+        building_density: Some(BuildingDensity::Mixed),
+        map_size: Some(MapSize::Medium),
+        weather: Some(WeatherKind::Clear),
+        ..MapOverrides::default()
+    };
+    let mut sim = Simulation::new_with_overrides(42, overrides);
+    let mut renderer = Renderer::new(w, h, true).expect("renderer");
+    renderer.upload_meshes(&crate::procgen::build_all_meshes(&sim.world.map));
+    sim.game_phase = GamePhase::Playing;
+    let idle = InputState::default();
+    for _ in 0..90 {
+        sim.step(1.0 / 60.0, &idle);
+    }
+    sim.vanguard_tickets = 132;
+    sim.dominion_tickets = 118;
+    sim.player_score = 480;
+    sim.unlocked_jet = true;
+    sim.class_mastery[0] = 310;
+
+    // 1. Multiplayer Headshot Kill Card: ELIMINATED BY RED_BARON [PLAYER] [HEADSHOT] + DOMINION STARFIGHTER
+    sim.game_phase = GamePhase::Respawn;
+    sim.world.player_mut().alive = false;
+    sim.world.player_mut().respawn_timer = 1.9;
+    sim.selected_spawn_cp = 0;
+    sim.death_info = crate::types::DeathAttribution::new(
+        "RED_BARON",
+        "DOMINION STARFIGHTER",
+        crate::types::Faction::Dominion,
+        true,
+        true,
+    );
+    let s1 = sim.build_snapshot(&TelemetrySnapshot::default(), aspect);
+    renderer.update_grass(&sim.world, s1.camera_eye, s1.camera_altitude);
+    let p1 = dir.join("01_respawn_mp_headshot_kill_card.png");
+    renderer.render_to_png(&s1, &p1).expect("render 01");
+    eprintln!("[kill-card] {}", p1.display());
+
+    // 2. Single-Player AI Kill Card: ELIMINATED BY DOMINION MARKSMAN // LONGSHOT RIFLE
+    sim.world.player_mut().respawn_timer = 0.0;
+    sim.selected_class = crate::types::InfantryClass::Marksman;
+    sim.death_info = crate::types::DeathAttribution::new(
+        "DOMINION MARKSMAN",
+        "LONGSHOT RIFLE",
+        crate::types::Faction::Dominion,
+        false,
+        false,
+    );
+    let s2 = sim.build_snapshot(&TelemetrySnapshot::default(), aspect);
+    renderer.update_grass(&sim.world, s2.camera_eye, s2.camera_altitude);
+    let p2 = dir.join("02_respawn_sp_ai_kill_card.png");
+    renderer.render_to_png(&s2, &p2).expect("render 02");
+    eprintln!("[kill-card] {}", p2.display());
+}
