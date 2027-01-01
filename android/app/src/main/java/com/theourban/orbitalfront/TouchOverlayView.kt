@@ -6,6 +6,7 @@ import android.graphics.Canvas
 import android.graphics.Paint
 import android.graphics.RectF
 import android.graphics.Typeface
+import android.view.HapticFeedbackConstants
 import android.view.MotionEvent
 import android.view.View
 import kotlin.math.atan2
@@ -28,6 +29,7 @@ import kotlin.math.sin
 class TouchOverlayView(
     context: Context,
     private val onTogglePerfMode: () -> Unit,
+    private val onTouchActivity: () -> Unit = {},
 ) : View(context) {
 
     private companion object {
@@ -96,6 +98,7 @@ class TouchOverlayView(
 
     private var inGameplay: Boolean = false
     private var perfMode: Boolean = true
+    private var hapticsEnabled: Boolean = true
     private var touchHudVisible: Boolean = true
 
     // Multi-touch pointer tracking
@@ -151,6 +154,7 @@ class TouchOverlayView(
     init {
         isFocusable = false
         isClickable = true
+        isHapticFeedbackEnabled = true
     }
 
     fun setSurfaceSize(width: Int, height: Int) {
@@ -169,7 +173,11 @@ class TouchOverlayView(
         }
     }
 
-    fun updateState(nextInGameplay: Boolean, nextPerfMode: Boolean) {
+    fun updateState(
+        nextInGameplay: Boolean,
+        nextPerfMode: Boolean,
+        nextHapticsEnabled: Boolean = hapticsEnabled,
+    ) {
         var dirty = false
         if (nextInGameplay != inGameplay) {
             inGameplay = nextInGameplay
@@ -183,7 +191,14 @@ class TouchOverlayView(
             pillPerfMenu.label = label
             dirty = true
         }
+        hapticsEnabled = nextHapticsEnabled
         if (dirty) invalidate()
+    }
+
+    private fun performUtilityPillHaptic() {
+        if (hapticsEnabled) {
+            performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY)
+        }
     }
 
     fun hideForGamepad() {
@@ -312,6 +327,7 @@ class TouchOverlayView(
 
     @SuppressLint("ClickableViewAccessibility")
     override fun onTouchEvent(event: MotionEvent): Boolean {
+        onTouchActivity()
         if (!touchHudVisible) {
             touchHudVisible = true
             invalidate()
@@ -341,6 +357,7 @@ class TouchOverlayView(
                 if (pillPerfMenu.pointerId == INVALID_POINTER && pillPerfMenu.contains(x, y)) {
                     pillPerfMenu.pointerId = pointerId
                     pillPerfMenu.pressed = true
+                    performUtilityPillHaptic()
                     onTogglePerfMode()
                     invalidate()
                     return true
@@ -459,6 +476,7 @@ class TouchOverlayView(
             if (pill.pointerId == INVALID_POINTER && pill.contains(x, y)) {
                 pill.pointerId = pointerId
                 pill.pressed = true
+                performUtilityPillHaptic()
                 when (pill.kind) {
                     ButtonKind.PERF_TOGGLE -> onTogglePerfMode()
                     ButtonKind.HOLD_KEY -> {
