@@ -632,12 +632,15 @@ impl HapticsThrottle {
 }
 
 /// Pure-Rust, hardware-free **controller & mobile rumble** priority & cooldown state machine (PRD 062).
-/// Accepts ALL 22 `HapticCue` variants with snappier `RUMBLE_GLOBAL_COOLDOWN_SEC = 0.055 s`.
+/// Accepts ALL 22 `HapticCue` variants with snappier `RUMBLE_GLOBAL_COOLDOWN_SEC = 0.055 s` and
+/// allows `High`-priority climax cues to bypass global cooldown after a `Low`/`Medium` tick
+/// (while still honoring per-cue cooldowns).
 #[derive(Debug, Clone)]
 pub struct RumbleThrottle {
     enabled: bool,
     pending: Option<HapticCue>,
     global_cooldown: f32,
+    last_fired_priority: HapticPriority,
     cue_cooldowns: [f32; HapticCue::COUNT],
 }
 
@@ -647,6 +650,7 @@ impl RumbleThrottle {
             enabled,
             pending: None,
             global_cooldown: 0.0,
+            last_fired_priority: HapticPriority::Low,
             cue_cooldowns: [0.0; HapticCue::COUNT],
         }
     }
@@ -691,10 +695,15 @@ impl RumbleThrottle {
             return None;
         }
         let idx = cue.index();
-        if self.global_cooldown > COOLDOWN_EPS || self.cue_cooldowns[idx] > COOLDOWN_EPS {
+        let bypass_global = cue.priority() == HapticPriority::High
+            && self.last_fired_priority < HapticPriority::High;
+        if (!bypass_global && self.global_cooldown > COOLDOWN_EPS)
+            || self.cue_cooldowns[idx] > COOLDOWN_EPS
+        {
             return None;
         }
         self.global_cooldown = RUMBLE_GLOBAL_COOLDOWN_SEC;
+        self.last_fired_priority = cue.priority();
         self.cue_cooldowns[idx] = cue.rumble_cooldown_sec();
         Some(cue)
     }
@@ -1546,5 +1555,35 @@ mod tests {
         assert_eq!(engine.flush_rumble(0.50), Some(HapticCue::UiSelect));
         assert_eq!(engine.take_rumble_packed(), HapticCue::UiSelect.pack_u32());
         assert_eq!(engine.take_rumble_packed(), 0);
+    }
+
+    #[test]
+    fn rumble_high_priority_bypasses_low_medium_global_cooldown_while_respecting_per_cue_cd() {
+        let mut rb = RumbleThrottle::new(true);
+
+        // Low-priority PrimaryShot fires -> arms 0.055s global cooldown
+        rb.queue(HapticCue::PrimaryShot);
+        assert_eq!(rb.resolve_cue(0.0), Some(HapticCue::PrimaryShot));
+
+        // 1 frame later (16.7ms < 55ms), High-priority KillConfirm bypasses global cooldown!
+        rb.queue(HapticCue::KillConfirm);
+        assert_eq!(rb.resolve_cue(1.0 / 60.0), Some(HapticCue::KillConfirm));
+
+        // 1 frame after a High cue, another High cue (ShieldBreak) is still gated by global cooldown
+        rb.queue(HapticCue::ShieldBreak);
+        assert_eq!(rb.resolve_cue(1.0 / 60.0), None);
+
+        // After global cooldown elapses (0.06s), Medium VehicleFire fires -> arms 0.055s global cd
+        rb.queue(HapticCue::VehicleFire);
+        assert_eq!(rb.resolve_cue(0.06), Some(HapticCue::VehicleFire));
+
+        // 1 frame later (total 0.093s since KillConfirm < 0.10s KillConfirm per-cue cd):
+        // KillConfirm is still blocked by its own per-cue cooldown...
+        rb.queue(HapticCue::KillConfirm);
+        assert_eq!(rb.resolve_cue(1.0 / 60.0), None);
+
+        // ...while a distinct High cue (HeadshotConfirm) immediately bypasses Medium's global cd!
+        rb.queue(HapticCue::HeadshotConfirm);
+        assert_eq!(rb.resolve_cue(0.0), Some(HapticCue::HeadshotConfirm));
     }
 }

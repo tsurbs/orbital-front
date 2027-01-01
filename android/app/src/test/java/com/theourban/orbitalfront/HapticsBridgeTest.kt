@@ -64,6 +64,15 @@ class HapticsBridgeTest {
         assertEquals(255, sub.amplitudes[0])
         assertEquals(0, sub.amplitudes[1])
         assertEquals((255 * 88) / 100, sub.amplitudes[2])
+
+        // Devices without amplitude control substitute DEFAULT_AMPLITUDE (-1) on ON beats and 0 on pause
+        val noAmp = HapticsBridge.buildWaveform(
+            HapticsBridge.CUE_KILL_CONFIRM,
+            200,
+            hasAmplitudeControl = false,
+        )!!
+        assertArrayEquals(longArrayOf(38L, 28L, 52L), noAmp.timings)
+        assertArrayEquals(intArrayOf(-1, 0, -1), noAmp.amplitudes)
     }
 
     @Test

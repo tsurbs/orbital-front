@@ -894,12 +894,6 @@ pub fn step_projectiles_and_explosions(dt: f32, world: &mut World, state: &mut M
                     }
                     push_exp(&mut world.explosions, &ship_pos, 18.0, &ORANGE, 0.95);
                     state.push_spatial_sound(SoundEvent::Explosion, ship_pos, 65.0, 480.0);
-                    let near_r = if player_in_ship {
-                        EXPLOSION_NEAR_FLIGHT_RADIUS
-                    } else {
-                        EXPLOSION_NEAR_RADIUS
-                    };
-                    state.push_explosion_near_at(player_alive, player_pos, ship_pos, near_r);
                     state.penalize_faction(victim_fac, 2);
                     if proj.owner_is_player {
                         state.on_player_kill(0.45, "STARFIGHTER DOWN", 150, proj.faction);
@@ -918,6 +912,12 @@ pub fn step_projectiles_and_explosions(dt: f32, world: &mut World, state: &mut M
                             proj.faction,
                         );
                     }
+                    let near_r = if player_in_ship {
+                        EXPLOSION_NEAR_FLIGHT_RADIUS
+                    } else {
+                        EXPLOSION_NEAR_RADIUS
+                    };
+                    state.push_explosion_near_at(player_alive, player_pos, ship_pos, near_r);
                 } else {
                     push_exp(&mut world.explosions, &next_pos, 3.2, &proj.color, 0.26);
                 }
