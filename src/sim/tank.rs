@@ -7,6 +7,10 @@ use crate::world::{
     World,
 };
 
+use super::aim_assist::{
+    AimAssistRemotes, AssistDomain, VehicleAssistParams, apply_bullet_magnetism,
+    step_tank_aim_assist,
+};
 use super::flight::{
     FlightControlParams, LockMode, TargetLockState, damp, step_manual_target_lock,
 };
@@ -191,6 +195,7 @@ pub fn step_player_hover_tank(
     tank_id: u32,
     input: &InputState,
     ctrl: FlightControlParams,
+    remotes: AimAssistRemotes<'_>,
     ground_lock: &mut TargetLockState,
     sounds: &mut Vec<AudioCue>,
     fire_bloom: &mut f32,
@@ -231,7 +236,7 @@ pub fn step_player_hover_tank(
     let wants_missile_edge = ctrl.controls.action_pressed(GameAction::Secondary, input)
         || ctrl.controls.action_pressed(GameAction::ZoomAds, input);
 
-    // Crisp direct turret aiming (zero aggressive rotational turret auto-pull)
+    // Turret aiming with standard controller/touch aim assist (zeroed on Mouse & KB, PRD 060)
     let gp_move = ctrl.controls.move_stick(input);
     let gp_look = ctrl.controls.look_stick(input);
     let mdx = if ctrl.has_precise_scroll && ctrl.mouse_delta.x.abs() < 0.12 {
@@ -244,13 +249,6 @@ pub fn step_player_hover_tank(
     } else {
         ctrl.mouse_delta.y
     };
-    let sens = ctrl.look_sensitivity * spec.turret_slew_mul;
-    let pitch_sign = if ctrl.invert_pitch { -1.0 } else { 1.0 };
-    let yaw_delta =
-        -mdx * 0.0024 * sens - ctrl.kb_axis.x * 1.85 * sens * dt - gp_look.x * 2.15 * sens * dt;
-    let pitch_delta =
-        (-mdy * 0.0022 * sens + ctrl.kb_axis.y * 1.35 * sens * dt + gp_look.y * 1.45 * sens * dt)
-            * pitch_sign;
 
     let fwd_in: f32 = clamp(
         (if input.is_down(Key::W) { 1.0 } else { 0.0 })
@@ -266,6 +264,46 @@ pub fn step_player_hover_tank(
         -1.0,
         1.0,
     );
+
+    let assist = {
+        let t = &world.hover_tanks[tank_idx];
+        let aim_dir = Quat::from_euler_yxz(t.turret_yaw, t.turret_pitch, 0.0).forward();
+        let origin = t.position + Vec3::new(0.0, 2.52, 0.0);
+        let move_mag = crate::math::Vec2::new(right_in, fwd_in).length();
+        let look_mag = gp_look
+            .length()
+            .max(crate::math::Vec2::new(mdx, mdy).length() / 12.0);
+        step_tank_aim_assist(
+            world,
+            remotes,
+            tank_id,
+            VehicleAssistParams {
+                dt,
+                eligible: input.aim_assist_eligible(),
+                level: ctrl.controls.aim_assist,
+                origin,
+                aim_dir,
+                cur_yaw: t.turret_yaw,
+                cur_pitch: t.turret_pitch,
+                faction: tank_fac,
+                is_firing: wants_cannon || wants_coax,
+                move_mag,
+                look_mag,
+            },
+        )
+    };
+
+    let sens = ctrl.look_sensitivity * spec.turret_slew_mul;
+    let pitch_sign = if ctrl.invert_pitch { -1.0 } else { 1.0 };
+    let yaw_delta = -mdx * 0.0024 * sens * assist.slowdown
+        - ctrl.kb_axis.x * 1.85 * sens * dt
+        - gp_look.x * 2.15 * sens * assist.slowdown * dt
+        + assist.yaw_delta;
+    let pitch_delta = (-mdy * 0.0022 * sens * assist.slowdown
+        + ctrl.kb_axis.y * 1.35 * sens * dt
+        + gp_look.y * 1.45 * sens * assist.slowdown * dt)
+        * pitch_sign
+        + assist.pitch_delta;
 
     let mut fire_cannon = false;
     let mut fire_coax = false;
@@ -438,7 +476,22 @@ pub fn step_player_hover_tank(
 
     if fire_cannon {
         let muzzle = pivot + cannon_dir * 5.85;
-        let dir = (converge_pt - muzzle).normalize_or_zero();
+        let base_dir = (converge_pt - muzzle).normalize_or_zero();
+        let dir = apply_bullet_magnetism(
+            world,
+            remotes,
+            input.aim_assist_eligible(),
+            ctrl.controls.aim_assist,
+            pivot,
+            muzzle,
+            base_dir,
+            tank_fac,
+            AssistDomain::HoverTank {
+                self_tank_id: tank_id,
+            },
+            false,
+            0.0,
+        );
         spawn_tank_proj(
             world,
             muzzle,

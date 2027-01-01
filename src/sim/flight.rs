@@ -1,3 +1,4 @@
+use super::aim_assist::{AimAssistRemotes, VehicleAssistParams, step_starfighter_aim_assist};
 use crate::controls::{ControlBindings, GameAction, KeyOrMouse};
 use crate::math::{
     Mat4, PI, Quat, QuatExt, TAU, Vec2, Vec3, clamp, lerp, smoothstep, world_to_screen,
@@ -260,6 +261,7 @@ pub fn step_player_starfighter(
     ship_id: u32,
     input: &InputState,
     ctrl: FlightControlParams,
+    remotes: AimAssistRemotes<'_>,
     sounds: &mut Vec<AudioCue>,
     reentry_sound_cooldown: &mut f32,
     fire_bloom: &mut f32,
@@ -318,8 +320,7 @@ pub fn step_player_starfighter(
     let agl = (world.starfighters[ship_idx].position.y - ground_y).max(0.0);
     let near_surface = agl < 35.0 || hangar_opt.is_some();
 
-    // Crisp, direct mouse/trackpad + keyboard + Xbox right-stick flight steering with
-    // zero aggressive nose-pulling or off-axis auto-snap (PRD 032 + PRD 034).
+    // Crisp flight steering with gentle controller/touch aim assist (zeroed on Mouse & KB, PRD 060).
     let gp_move = ctrl.controls.move_stick(input);
     let gp_look = ctrl.controls.look_stick(input);
     let mdx = if ctrl.has_precise_scroll && ctrl.mouse_delta.x.abs() < 0.15 {
@@ -332,24 +333,57 @@ pub fn step_player_starfighter(
     } else {
         ctrl.mouse_delta.y
     };
-    let sens = ctrl.look_sensitivity;
-    let pitch_sign = if ctrl.invert_pitch { -1.0 } else { 1.0 };
-    let desired_yaw_rate = clamp(
-        (-mdx * 0.0024 * sens) / dt - ctrl.kb_axis.x * 1.75 * sens - gp_look.x * 2.15 * sens,
-        -4.8,
-        4.8,
-    );
-    let desired_pitch_rate = clamp(
-        ((-mdy * 0.0024 * sens) / dt + ctrl.kb_axis.y * 1.55 * sens + gp_look.y * 1.85 * sens)
-            * pitch_sign,
-        -4.2,
-        4.2,
-    );
 
     let key_strafe = (if input.is_down(Key::D) { 1.0 } else { 0.0 })
         - (if input.is_down(Key::A) { 1.0 } else { 0.0 });
     let scroll_strafe = clamp(input.scroll_delta_x * 0.35, -1.0, 1.0);
     let strafe_input = clamp(key_strafe + scroll_strafe + gp_move.x, -1.0, 1.0);
+    let wants_fire = ctrl.controls.action_down(GameAction::Fire, input);
+
+    let assist = {
+        let ship = &world.starfighters[ship_idx];
+        let aim_dir = Quat::from_euler_yxz(ship.yaw, ship.pitch, 0.0).forward();
+        let move_mag = Vec2::new(strafe_input, gp_move.y).length();
+        let look_mag = gp_look.length().max(Vec2::new(mdx, mdy).length() / 12.0);
+        step_starfighter_aim_assist(
+            world,
+            remotes,
+            ship_id,
+            VehicleAssistParams {
+                dt,
+                eligible: input.aim_assist_eligible(),
+                level: ctrl.controls.aim_assist,
+                origin: ship.position,
+                aim_dir,
+                cur_yaw: ship.yaw,
+                cur_pitch: ship.pitch,
+                faction: ship.faction,
+                is_firing: wants_fire,
+                move_mag,
+                look_mag,
+            },
+        )
+    };
+
+    let sens = ctrl.look_sensitivity;
+    let pitch_sign = if ctrl.invert_pitch { -1.0 } else { 1.0 };
+    let desired_yaw_rate = clamp(
+        (-mdx * 0.0024 * sens * assist.slowdown) / dt
+            - ctrl.kb_axis.x * 1.75 * sens
+            - gp_look.x * 2.15 * sens * assist.slowdown
+            + assist.yaw_delta / dt.max(1e-4),
+        -4.8,
+        4.8,
+    );
+    let desired_pitch_rate = clamp(
+        ((-mdy * 0.0024 * sens * assist.slowdown) / dt
+            + ctrl.kb_axis.y * 1.55 * sens
+            + gp_look.y * 1.85 * sens * assist.slowdown)
+            * pitch_sign
+            + assist.pitch_delta / dt.max(1e-4),
+        -4.2,
+        4.2,
+    );
 
     let mut fire_lasers = false;
     let mut fire_missile = false;
@@ -848,35 +882,6 @@ impl LockMode {
             Self::Infantry { .. } => (0.9703, 0.9659, 0.5736, 360.0, true),
         }
     }
-}
-
-/// Subtle trackpad crosshair friction when aiming directly over an enemy on foot (zero nose-pull).
-#[inline(never)]
-pub(crate) fn evaluate_infantry_friction(
-    world: &World,
-    origin: Vec3,
-    aim: Vec3,
-    fac: Faction,
-) -> f32 {
-    const MIN_ALIGN: f32 = 0.9970; // ~4.4 deg direct-aim slowdown only
-    let mut best = MIN_ALIGN;
-    for t in &world.troopers {
-        if !t.alive
-            || t.is_player
-            || t.in_vehicle()
-            || t.faction == fac
-            || t.faction == Faction::Neutral
-        {
-            continue;
-        }
-        let d = (t.position + Vec3::new(0.0, 1.14, 0.0)) - origin;
-        let dist = d.length();
-        if (2.0..=160.0).contains(&dist) && !t.is_hidden_from_at(dist) {
-            best = best.max((d / dist).dot(aim));
-        }
-    }
-    let strength = clamp((best - MIN_ALIGN) / (1.0 - MIN_ALIGN), 0.0, 1.0);
-    1.0 - 0.16 * strength
 }
 
 #[inline(never)]
