@@ -1,0 +1,37 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <!-- Outer cyan orbital ring -->
+    <path
+        android:fillColor="#00000000"
+        android:pathData="M54,24A30,30 0 1,1 53.99,24Z"
+        android:strokeWidth="3.2"
+        android:strokeColor="#29E0FF" />
+    <!-- Tilted amber orbital trajectory arc -->
+    <path
+        android:fillColor="#00000000"
+        android:pathData="M23,66C30,42 78,34 85,42C90,48 76,72 34,74"
+        android:strokeWidth="2.8"
+        android:strokeColor="#FF9F2E"
+        android:strokeLineCap="round" />
+    <!-- Reticle ticks (N, S, E, W) -->
+    <path
+        android:fillColor="#00000000"
+        android:pathData="M54,17L54,28 M54,80L54,91 M17,54L28,54 M80,54L91,54"
+        android:strokeWidth="3.0"
+        android:strokeColor="#29E0FF"
+        android:strokeLineCap="round" />
+    <!-- Inner tactical diamond -->
+    <path
+        android:fillColor="#162840"
+        android:pathData="M54,39L69,54L54,69L39,54Z"
+        android:strokeWidth="2.2"
+        android:strokeColor="#29E0FF" />
+    <!-- Amber starfighter core -->
+    <path
+        android:fillColor="#FF9F2E"
+        android:pathData="M54,46L61,59L54,56L47,59Z" />
+</vector>

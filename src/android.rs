@@ -342,23 +342,36 @@ pub(crate) mod jni_bridge {
                 return;
             }
 
+            unsafe fn lookup_static_method(
+                env: *mut JNIEnv,
+                cls: jclass,
+                name: &CStr,
+                sig: &CStr,
+            ) -> jmethodID {
+                let mid = unsafe { jni_get_static_method_id(env, cls, name, sig) };
+                if unsafe { jni_exception_check(env) } {
+                    unsafe { jni_exception_clear(env) };
+                    log_warn(&format!(
+                        "HttpWsBridge static method missing during JNI_OnLoad: {}",
+                        name.to_string_lossy()
+                    ));
+                    return ptr::null_mut();
+                }
+                mid
+            }
+
             let m_http_get =
-                jni_get_static_method_id(env, global_cls, c"httpGet", c"(ILjava/lang/String;)V");
-            let m_http_post = jni_get_static_method_id(
+                lookup_static_method(env, global_cls, c"httpGet", c"(ILjava/lang/String;)V");
+            let m_http_post = lookup_static_method(
                 env,
                 global_cls,
                 c"httpPost",
                 c"(ILjava/lang/String;Ljava/lang/String;)V",
             );
             let m_ws_connect =
-                jni_get_static_method_id(env, global_cls, c"wsConnect", c"(ILjava/lang/String;)V");
-            let m_ws_send = jni_get_static_method_id(env, global_cls, c"wsSend", c"(I[B)V");
-            let m_ws_close = jni_get_static_method_id(env, global_cls, c"wsClose", c"(I)V");
-
-            if jni_exception_check(env) {
-                jni_exception_clear(env);
-                log_warn("One or more HttpWsBridge static methods missing during JNI_OnLoad");
-            }
+                lookup_static_method(env, global_cls, c"wsConnect", c"(ILjava/lang/String;)V");
+            let m_ws_send = lookup_static_method(env, global_cls, c"wsSend", c"(I[B)V");
+            let m_ws_close = lookup_static_method(env, global_cls, c"wsClose", c"(I)V");
 
             guard.bridge_cls = global_cls;
             guard.m_http_get = m_http_get;
@@ -465,8 +478,18 @@ pub(crate) mod jni_bridge {
         }
         with_jni_env(vm, |env| unsafe {
             let j_url = jni_new_string_utf(env, url);
+            if j_url.is_null() || jni_exception_check(env) {
+                if jni_exception_check(env) {
+                    jni_exception_clear(env);
+                }
+                jni_delete_local_ref(env, j_url);
+                return false;
+            }
             let j_body = jni_new_string_utf(env, body);
-            if j_url.is_null() || j_body.is_null() {
+            if j_body.is_null() || jni_exception_check(env) {
+                if jni_exception_check(env) {
+                    jni_exception_clear(env);
+                }
                 jni_delete_local_ref(env, j_url);
                 jni_delete_local_ref(env, j_body);
                 return false;
@@ -546,6 +569,7 @@ struct AndroidEngine {
     height: u32,
     accumulator: f32,
     uploaded_map_rev: u32,
+    pending_perf_mode: Option<bool>,
 
     meshes: Vec<MeshData>,
     grass_field: GrassField,
@@ -710,6 +734,7 @@ pub unsafe extern "C" fn Java_com_theourban_orbitalfront_NativeBridge_nativeInit
         height: h,
         accumulator: 0.0,
         uploaded_map_rev,
+        pending_perf_mode: None,
         meshes,
         grass_field: GrassField::new(),
         packer: FramePacker::new(),
@@ -733,6 +758,9 @@ pub extern "C" fn Java_com_theourban_orbitalfront_NativeBridge_nativeSurfaceCrea
         log_warn("nativeSurfaceCreated called before nativeInit");
         return;
     };
+    if let Some(perf) = eng.pending_perf_mode.take() {
+        eng.renderer.set_perf_mode(perf);
+    }
     if let Err(err) = eng.renderer.on_surface_created(&eng.meshes) {
         log_error(&format!("GLES3 on_surface_created failed: {err}"));
     } else {
@@ -781,6 +809,10 @@ pub extern "C" fn Java_com_theourban_orbitalfront_NativeBridge_nativeFrame(
     let Some(eng) = guard.as_deref_mut() else {
         return 0;
     };
+
+    if let Some(perf) = eng.pending_perf_mode.take() {
+        eng.renderer.set_perf_mode(perf);
+    }
 
     let raw_dt = if dt_sec.is_finite() && dt_sec > 0.0 {
         dt_sec.min(0.1)
@@ -1122,7 +1154,7 @@ pub extern "C" fn Java_com_theourban_orbitalfront_NativeBridge_nativeSetPerfMode
 ) {
     let mut guard = lock_engine();
     if let Some(eng) = guard.as_deref_mut() {
-        eng.renderer.set_perf_mode(perf != 0);
+        eng.pending_perf_mode = Some(perf != 0);
     }
 }
 

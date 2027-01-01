@@ -5,7 +5,9 @@
 /android/app/src/main/jniLibs/
 /android/.gradle/
 /android/app/build/
+/android/local.properties
 /dist-web/
+/dist-android/
 /.worktrees/
 .DS_Store
 captures/
