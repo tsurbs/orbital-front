@@ -1,6 +1,6 @@
 use crate::controls::GameAction;
 use crate::math::{PI, Quat, QuatExt, TAU, Vec3, Vec3Swizzles, clamp};
-use crate::platform::HapticCue;
+use crate::platform::{HapticCue, PendingHaptics};
 use crate::types::{AudioCue, DeathAttribution, Faction, InputState, Key, SoundEvent};
 use crate::world::{
     LockTarget, PilotKind, Projectile, ProjectileKind, ProjectileSource, TankBoardingCandidate,
@@ -200,7 +200,7 @@ pub fn step_player_hover_tank(
     sounds: &mut Vec<AudioCue>,
     fire_bloom: &mut f32,
     recoil_pitch: &mut f32,
-    pending_haptic: &mut Option<HapticCue>,
+    pending_haptic: &mut PendingHaptics,
     death_info: &mut DeathAttribution,
 ) {
     if handle_destroyed_player_tank(world, death_info) {
@@ -216,7 +216,7 @@ pub fn step_player_hover_tank(
     if ctrl.controls.action_pressed(GameAction::Interact, input) {
         ground_lock.clear();
         if disembark_hover_tank(world, tank_id, sounds) {
-            HapticCue::merge_pending(pending_haptic, HapticCue::VehicleBoard);
+            pending_haptic.push(HapticCue::VehicleBoard);
         }
         return;
     }
@@ -408,7 +408,7 @@ pub fn step_player_hover_tank(
             t.weapon_heat = (t.weapon_heat + spec.coax_heat).min(1.0);
             if t.weapon_heat >= 0.99 {
                 t.overheated = true;
-                HapticCue::merge_pending(pending_haptic, HapticCue::WeaponOverheat);
+                pending_haptic.push(HapticCue::WeaponOverheat);
             }
         }
 
@@ -418,6 +418,9 @@ pub fn step_player_hover_tank(
     // Unified CCD + multi-point hover suspension + steep-slope & dynamic vehicle collision solver
     let mv =
         crate::physics::move_and_slide_tank(world, tank_idx, start_pos, vel, pre_yaw, dt, 1120.0);
+    if mv.hit_wall && mv.max_impact_speed >= 12.0 {
+        pending_haptic.push_rumble_only(HapticCue::HardLanding);
+    }
     let final_pos = mv.position;
     let vel = mv.velocity;
 
@@ -463,7 +466,7 @@ pub fn step_player_hover_tank(
         ground_lock,
         sounds,
     ) {
-        HapticCue::merge_pending(pending_haptic, HapticCue::TargetLock);
+        pending_haptic.push(HapticCue::TargetLock);
     }
 
     let converge_pt = pivot + cannon_dir * 140.0;
@@ -505,7 +508,7 @@ pub fn step_player_hover_tank(
         *fire_bloom = (*fire_bloom + 0.42).min(1.0);
         *recoil_pitch = (*recoil_pitch + 0.032).min(0.085);
         AudioCue::push_ui(sounds, SoundEvent::HeavyFire);
-        HapticCue::merge_pending(pending_haptic, HapticCue::HeavyShot);
+        pending_haptic.push_dual(HapticCue::HeavyShot, HapticCue::VehicleFire);
     }
 
     if fire_guided_missile {
@@ -527,7 +530,7 @@ pub fn step_player_hover_tank(
         );
         *fire_bloom = (*fire_bloom + 0.28).min(1.0);
         AudioCue::push_ui(sounds, SoundEvent::MissileLaunch);
-        HapticCue::merge_pending(pending_haptic, HapticCue::HeavyShot);
+        pending_haptic.push_dual(HapticCue::HeavyShot, HapticCue::OrdnanceLaunch);
     }
 
     if fire_coax {
@@ -547,6 +550,7 @@ pub fn step_player_hover_tank(
         }
         *fire_bloom = (*fire_bloom + 0.14).min(1.0);
         AudioCue::push_ui(sounds, SoundEvent::BlasterFire);
+        pending_haptic.push_rumble_only(HapticCue::VehicleFire);
     }
 }
 

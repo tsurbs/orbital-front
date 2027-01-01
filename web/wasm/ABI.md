@@ -130,7 +130,7 @@ Mesh IDs `0..44` correspond to `MeshId` (`0 = Terrain`, `23 = PlanetSphere`, ...
 ### 2.9 Controller & Web Haptics Output
 | Export | Signature | Notes |
 |---|---|---|
-| `of_haptics_take` | `() -> u32` | Returns and clears the latest throttled dual-motor haptic cue produced by `of_frame(dt_sec)` (`0` = none). Respects the shared Pause menu `[H] HAPTICS: ON/OFF` (`[LB]` on gamepad) toggle. Bit layout: `bits 0..=7 = duration_ms (u8)`, `bits 8..=15 = strongMagnitude * 255 (u8)`, `bits 16..=23 = weakMagnitude * 255 (u8)`, `bits 24..=31 = cue_id + 1 (1..=11)`. |
+| `of_haptics_take` | `() -> u32` | Returns and clears the latest throttled dual-motor haptic cue produced by `of_frame(dt_sec)` (`0` = none). Respects the shared Pause menu `[H] HAPTICS: ON/OFF` (`[LB]` on gamepad) toggle. Bit layout: `bits 0..=7 = duration_ms (u8)`, `bits 8..=15 = strongMagnitude * 255 (u8)`, `bits 16..=23 = weakMagnitude * 255 (u8)`, `bits 24..=31 = cue_id + 1 (1..=22, PRD 062)`. |
 
 ### 2.10 Network Host Callbacks
 | Export | Signature | Notes |

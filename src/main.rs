@@ -213,9 +213,7 @@ fn run_interactive_mode(
             audio.push_cues(&cues);
             audio.update_engine(&engine_state);
             haptics.set_enabled(sim.haptics_enabled);
-            if let Some(cue) = sim.take_haptic() {
-                haptics.queue(cue);
-            }
+            haptics.queue_pending(sim.take_haptics());
             input.begin_frame();
             accumulator -= FIXED_DT;
         }
