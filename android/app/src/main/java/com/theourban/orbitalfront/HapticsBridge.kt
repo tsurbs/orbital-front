@@ -9,8 +9,12 @@ import android.os.VibratorManager
 import android.view.InputDevice
 
 /**
- * Unpacks 32-bit rumble cues from `NativeBridge.nativeTakeHaptic()` (`JNI_ABI.md` Section 7)
- * and drives connected gamepad vibrators (dual-motor on API 31+) or device vibration fallback.
+ * Unpacks 32-bit rumble cues from `NativeBridge.nativeTakeHaptic()` (`JNI_ABI.md` Section 7,
+ * PRD 062 `cueTag` 1..=22) and drives connected gamepad vibrators (dual-motor on API 31+) or
+ * Android device vibration (API 26+).
+ *
+ * Signature high-impact cues use crisp multi-beat `VibrationEffect.createWaveform(...)` patterns,
+ * while rapid combat ticks use ultra-snappy `VibrationEffect.createOneShot(...)`.
  */
 class HapticsBridge(context: Context) {
     private val appContext: Context = context.applicationContext
@@ -34,6 +38,11 @@ class HapticsBridge(context: Context) {
         val peakAmplitude: Int get() = maxOf(strong, weak).coerceIn(1, 255)
     }
 
+    data class WaveformSpec(
+        val timings: LongArray,
+        val amplitudes: IntArray,
+    )
+
     fun trigger(packed: Int, activeGamepadDeviceId: Int) {
         val cue = unpack(packed) ?: return
         runCatching {
@@ -42,8 +51,17 @@ class HapticsBridge(context: Context) {
             }
             val vib = systemVibrator ?: return
             if (!vib.hasVibrator()) return
-            val effect = VibrationEffect.createOneShot(cue.durationMs, cue.peakAmplitude)
-            vib.vibrate(effect)
+            vib.vibrate(buildVibrationEffect(cue, cue.peakAmplitude))
+        }
+    }
+
+    private fun buildVibrationEffect(cue: HapticCue, amplitude: Int): VibrationEffect {
+        val clampedAmp = amplitude.coerceIn(1, 255)
+        val waveform = buildWaveform(cue.cueTag, clampedAmp)
+        return if (waveform != null) {
+            VibrationEffect.createWaveform(waveform.timings, waveform.amplitudes, -1)
+        } else {
+            VibrationEffect.createOneShot(cue.durationMs, clampedAmp)
         }
     }
 
@@ -58,23 +76,20 @@ class HapticsBridge(context: Context) {
                 val amp0 = cue.strong.coerceIn(0, 255)
                 val amp1 = cue.weak.coerceIn(0, 255)
                 if (amp0 > 0) {
-                    parallel.addVibrator(ids[0], VibrationEffect.createOneShot(cue.durationMs, amp0))
+                    parallel.addVibrator(ids[0], buildVibrationEffect(cue, amp0))
                 }
                 if (amp1 > 0) {
-                    parallel.addVibrator(ids[1], VibrationEffect.createOneShot(cue.durationMs, amp1))
+                    parallel.addVibrator(ids[1], buildVibrationEffect(cue, amp1))
                 }
                 if (amp0 == 0 && amp1 == 0) {
-                    parallel.addVibrator(
-                        ids[0],
-                        VibrationEffect.createOneShot(cue.durationMs, cue.peakAmplitude),
-                    )
+                    parallel.addVibrator(ids[0], buildVibrationEffect(cue, cue.peakAmplitude))
                 }
                 mgr.vibrate(parallel.combine())
                 return true
             }
             val single = mgr.defaultVibrator
             if (single.hasVibrator()) {
-                single.vibrate(VibrationEffect.createOneShot(cue.durationMs, cue.peakAmplitude))
+                single.vibrate(buildVibrationEffect(cue, cue.peakAmplitude))
                 return true
             }
             return false
@@ -82,7 +97,7 @@ class HapticsBridge(context: Context) {
             @Suppress("DEPRECATION")
             val vib = device.vibrator
             if (vib.hasVibrator()) {
-                vib.vibrate(VibrationEffect.createOneShot(cue.durationMs, cue.peakAmplitude))
+                vib.vibrate(buildVibrationEffect(cue, cue.peakAmplitude))
                 return true
             }
             return false
@@ -90,18 +105,66 @@ class HapticsBridge(context: Context) {
     }
 
     companion object {
+        internal const val MAX_CUE_TAG = 22
+
+        internal const val CUE_KILL_CONFIRM = 1
+        internal const val CUE_SHIELD_BREAK = 2
+        internal const val CUE_CP_CAPTURE = 3
+        internal const val CUE_HEADSHOT_CONFIRM = 15
+        internal const val CUE_SUBSYSTEM_DESTROY = 21
+        internal const val CUE_PLAYER_ELIMINATED = 22
+
+        private fun scaleAmp(base: Int, num: Int, den: Int): Int =
+            ((base.coerceIn(1, 255) * num) / den).coerceIn(1, 255)
+
         internal fun unpack(packed: Int): HapticCue? {
             if (packed == 0) return null
+            val cueTag = (packed ushr 24) and 0xFF
+            if (cueTag < 1 || cueTag > MAX_CUE_TAG) return null
             val durationMs = (packed and 0xFF).coerceIn(1, 255).toLong()
             val strong = (packed ushr 8) and 0xFF
             val weak = (packed ushr 16) and 0xFF
-            val cueTag = (packed ushr 24) and 0xFF
             return HapticCue(
                 durationMs = durationMs,
                 strong = strong,
                 weak = weak,
                 cueTag = cueTag,
             )
+        }
+
+        /**
+         * Returns a crisp multi-beat waveform for signature high-impact cues, or `null` for
+         * rapid single-pulse cues routed to `VibrationEffect.createOneShot`.
+         */
+        internal fun buildWaveform(cueTag: Int, amplitude: Int): WaveformSpec? {
+            val a = amplitude.coerceIn(1, 255)
+            return when (cueTag) {
+                CUE_KILL_CONFIRM -> WaveformSpec(
+                    timings = longArrayOf(38L, 28L, 52L),
+                    amplitudes = intArrayOf(a, 0, scaleAmp(a, 85, 100)),
+                )
+                CUE_SHIELD_BREAK -> WaveformSpec(
+                    timings = longArrayOf(42L, 24L, 78L),
+                    amplitudes = intArrayOf(a, 0, scaleAmp(a, 80, 100)),
+                )
+                CUE_CP_CAPTURE -> WaveformSpec(
+                    timings = longArrayOf(34L, 34L, 66L),
+                    amplitudes = intArrayOf(scaleAmp(a, 78, 100), 0, a),
+                )
+                CUE_HEADSHOT_CONFIRM -> WaveformSpec(
+                    timings = longArrayOf(22L, 18L, 28L),
+                    amplitudes = intArrayOf(a, 0, scaleAmp(a, 82, 100)),
+                )
+                CUE_SUBSYSTEM_DESTROY -> WaveformSpec(
+                    timings = longArrayOf(85L, 32L, 105L),
+                    amplitudes = intArrayOf(a, 0, scaleAmp(a, 88, 100)),
+                )
+                CUE_PLAYER_ELIMINATED -> WaveformSpec(
+                    timings = longArrayOf(90L, 28L, 75L),
+                    amplitudes = intArrayOf(a, 0, scaleAmp(a, 55, 100)),
+                )
+                else -> null
+            }
         }
     }
 }

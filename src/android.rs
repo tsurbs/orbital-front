@@ -833,9 +833,7 @@ pub extern "C" fn Java_com_theourban_orbitalfront_NativeBridge_nativeFrame(
         eng.audio.push_cues(&cues);
         eng.audio.update_engine(&engine_state);
         eng.haptics.set_enabled(eng.sim.haptics_enabled);
-        if let Some(cue) = eng.sim.take_haptic() {
-            eng.haptics.queue(cue);
-        }
+        eng.haptics.queue_pending(eng.sim.take_haptics());
         eng.input.begin_frame();
         eng.accumulator -= FIXED_DT;
         steps += 1;

@@ -15,7 +15,7 @@ use crate::net::{
     DEFAULT_SERVER_URL, LobbyEvent, NetClient, NetEvent, RoomCreateParams, build_ws_room_url,
     ws_to_http_url,
 };
-use crate::platform::HapticCue;
+use crate::platform::{HapticCue, PendingHaptics};
 use crate::sim::combat::{hit_confirm_pitch, spatialize_cue};
 use crate::terrain_math::{
     BiomeId, BuildingDensity, IndoorLayoutKind, MapArchetype, MapOverrides, MapSize, WeatherKind,
@@ -411,7 +411,7 @@ pub struct MpSimHooks<'a> {
     pub listener_pos: Vec3,
     pub listener_right: Vec3,
     pub sounds: &'a mut Vec<AudioCue>,
-    pub pending_haptic: &'a mut Option<HapticCue>,
+    pub pending_haptic: &'a mut PendingHaptics,
     pub death_info: &'a mut DeathAttribution,
 }
 
@@ -1148,14 +1148,18 @@ impl MultiplayerSession {
                         SoundEvent::HitConfirm
                     };
                     AudioCue::push_ui_pitched(hooks.sounds, ev, pitch);
-                    HapticCue::merge_pending(
-                        hooks.pending_haptic,
-                        if killed {
-                            HapticCue::KillConfirm
-                        } else {
-                            HapticCue::HitConfirm
-                        },
-                    );
+                    let base_cue = if killed {
+                        HapticCue::KillConfirm
+                    } else {
+                        HapticCue::HitConfirm
+                    };
+                    if headshot {
+                        hooks
+                            .pending_haptic
+                            .push_dual(base_cue, HapticCue::HeadshotConfirm);
+                    } else {
+                        hooks.pending_haptic.push(base_cue);
+                    }
                 }
                 if victim_id == self.local_player_id {
                     let p = hooks.world.player_mut();
@@ -1170,9 +1174,18 @@ impl MultiplayerSession {
                         (*hooks.damage_flash).max(if killed { 0.65 } else { 0.38 });
                     if prev_shield > 0.0 && nshd <= 0.0 {
                         AudioCue::push_ui(hooks.sounds, SoundEvent::ShieldHit);
-                        HapticCue::merge_pending(hooks.pending_haptic, HapticCue::ShieldBreak);
+                        hooks.pending_haptic.push(HapticCue::ShieldBreak);
                     } else if prev_hp - nhp >= 22.0 || killed {
-                        HapticCue::merge_pending(hooks.pending_haptic, HapticCue::HeavyDamage);
+                        hooks.pending_haptic.push(HapticCue::HeavyDamage);
+                    } else if prev_hp > nhp || prev_shield > nshd {
+                        hooks
+                            .pending_haptic
+                            .push_rumble_only(HapticCue::LightDamage);
+                    }
+                    if killed && hooks.world.player().alive {
+                        hooks
+                            .pending_haptic
+                            .push_rumble_override(HapticCue::PlayerEliminated);
                     }
                     // Directional indicator toward attacker
                     if let Some(att) = self.remotes.iter().find(|r| r.player_id == attacker_id) {
@@ -1331,7 +1344,13 @@ impl MultiplayerSession {
                     while hooks.score_popups.len() > 5 {
                         hooks.score_popups.remove(0);
                     }
-                    HapticCue::merge_pending(hooks.pending_haptic, HapticCue::KillConfirm);
+                    if headshot {
+                        hooks
+                            .pending_haptic
+                            .push_dual(HapticCue::KillConfirm, HapticCue::HeadshotConfirm);
+                    } else {
+                        hooks.pending_haptic.push(HapticCue::KillConfirm);
+                    }
                 }
             }
             ServerMsg::PlayerJoined {
@@ -1420,7 +1439,7 @@ impl MultiplayerSession {
                     let name = decode_ascii_str(&self.callsign);
                     push_mp_feed(hooks.kill_feed, &[&name, " -> ", fac.name()], fac);
                     AudioCue::push_ui_pitched(hooks.sounds, SoundEvent::CaptureTick, 1.18);
-                    HapticCue::merge_pending(hooks.pending_haptic, HapticCue::UiSelect);
+                    hooks.pending_haptic.push(HapticCue::UiSelect);
                 } else {
                     let mut remote_name = [0u8; CALLSIGN_LEN];
                     if let Some(r) = self.remotes.iter_mut().find(|r| r.player_id == player_id) {
@@ -2231,7 +2250,7 @@ mod tests {
         sim.mp.mp_no_bots = true;
         {
             let mut sounds = Vec::new();
-            let mut haptic = None;
+            let mut haptic = PendingHaptics::default();
             let mut hooks = MpSimHooks {
                 world: &mut sim.world,
                 game_phase: &mut sim.game_phase,
@@ -2296,7 +2315,7 @@ mod tests {
 
         {
             let mut sounds = Vec::new();
-            let mut haptic = None;
+            let mut haptic = PendingHaptics::default();
             let mut hooks = MpSimHooks {
                 world: &mut sim.world,
                 game_phase: &mut sim.game_phase,
@@ -2384,7 +2403,7 @@ mod tests {
         // and online Victory ignores local [R] Rematch (waits for server MatchReset!)
         {
             let mut sounds = Vec::new();
-            let mut haptic = None;
+            let mut haptic = PendingHaptics::default();
             let mut hooks = MpSimHooks {
                 world: &mut sim.world,
                 game_phase: &mut sim.game_phase,
@@ -2440,7 +2459,7 @@ mod tests {
             let exp_before = sim.world.explosions.len();
             {
                 let mut sounds = Vec::new();
-                let mut haptic = None;
+                let mut haptic = PendingHaptics::default();
                 let mut hooks = MpSimHooks {
                     world: &mut sim.world,
                     game_phase: &mut sim.game_phase,
@@ -2781,7 +2800,7 @@ mod tests {
 
         {
             let mut sounds = Vec::new();
-            let mut haptic = None;
+            let mut haptic = PendingHaptics::default();
             let mut hooks = MpSimHooks {
                 world: &mut sim.world,
                 game_phase: &mut sim.game_phase,
@@ -2842,7 +2861,7 @@ mod tests {
         sim.world.player_mut().alive = true;
         {
             let mut sounds = Vec::new();
-            let mut haptic = None;
+            let mut haptic = PendingHaptics::default();
             let mut hooks = MpSimHooks {
                 world: &mut sim.world,
                 game_phase: &mut sim.game_phase,
@@ -2929,7 +2948,7 @@ mod tests {
         sim.game_phase = GamePhase::Victory;
         {
             let mut sounds = Vec::new();
-            let mut haptic = None;
+            let mut haptic = PendingHaptics::default();
             let mut hooks = MpSimHooks {
                 world: &mut sim.world,
                 game_phase: &mut sim.game_phase,
@@ -2985,7 +3004,7 @@ mod tests {
         // Switch side during Intermission -> updates faction & stays in Intermission
         {
             let mut sounds = Vec::new();
-            let mut haptic = None;
+            let mut haptic = PendingHaptics::default();
             let mut hooks = MpSimHooks {
                 world: &mut sim.world,
                 game_phase: &mut sim.game_phase,
@@ -3021,7 +3040,7 @@ mod tests {
         let rev_before = sim.map_generation_rev;
         {
             let mut sounds = Vec::new();
-            let mut haptic = None;
+            let mut haptic = PendingHaptics::default();
             let mut hooks = MpSimHooks {
                 world: &mut sim.world,
                 game_phase: &mut sim.game_phase,
@@ -3070,7 +3089,7 @@ mod tests {
         sim.game_phase = GamePhase::Paused;
         {
             let mut sounds = Vec::new();
-            let mut haptic = None;
+            let mut haptic = PendingHaptics::default();
             let mut hooks = MpSimHooks {
                 world: &mut sim.world,
                 game_phase: &mut sim.game_phase,
@@ -3114,7 +3133,7 @@ mod tests {
         sim.world.player_mut().respawn_timer = 2.4;
         {
             let mut sounds = Vec::new();
-            let mut haptic = None;
+            let mut haptic = PendingHaptics::default();
             let mut hooks = MpSimHooks {
                 world: &mut sim.world,
                 game_phase: &mut sim.game_phase,

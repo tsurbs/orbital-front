@@ -2916,7 +2916,7 @@ mod tests {
         let (mut pk, mut pc, mut ps, mut psc) = (0, 0, 0, 0);
         let (mut hm, mut km, mut df) = (0.0, 0.0, 0.0);
         let (mut kf, mut ds, mut sp, mut snd) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
-        let mut pending_haptic = None;
+        let mut pending_haptic = crate::platform::PendingHaptics::default();
         let mut death_info = crate::types::DeathAttribution::default();
         let mut mstate = MatchState {
             vanguard_tickets: &mut vt,

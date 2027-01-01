@@ -814,7 +814,7 @@ mod tests {
         let mut dmg_src = Vec::new();
         let mut popups: Vec<ScorePopup> = Vec::new();
         let mut sounds = Vec::new();
-        let mut pending_haptic = None;
+        let mut pending_haptic = crate::platform::PendingHaptics::default();
         let mut death_info = crate::types::DeathAttribution::default();
         let mut state = MatchState {
             vanguard_tickets: &mut vt,

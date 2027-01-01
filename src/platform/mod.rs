@@ -5,7 +5,8 @@ pub mod haptics;
 mod macos;
 
 pub use haptics::{
-    HapticCue, HapticPattern, HapticPriority, HapticsEngine, HapticsThrottle, RumbleSpec,
+    HapticCue, HapticPattern, HapticPriority, HapticsEngine, HapticsThrottle, PendingHaptics,
+    RumbleSpec, RumbleThrottle,
 };
 #[cfg(target_os = "macos")]
 pub use macos::PlatformWindow;

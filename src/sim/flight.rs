@@ -3,8 +3,8 @@ use crate::controls::{ControlBindings, GameAction, KeyOrMouse};
 use crate::math::{
     Mat4, PI, Quat, QuatExt, TAU, Vec2, Vec3, clamp, lerp, smoothstep, world_to_screen,
 };
-use crate::platform::HapticCue;
 use crate::platform::gamepad::GamepadButton;
+use crate::platform::{HapticCue, PendingHaptics};
 use crate::terrain_math::ORBIT_CEILING_Y;
 use crate::types::{
     AudioCue, DeathAttribution, Faction, InputState, Key, SoundEvent, SubsystemKind, TargetInfoHud,
@@ -265,7 +265,7 @@ pub fn step_player_starfighter(
     sounds: &mut Vec<AudioCue>,
     reentry_sound_cooldown: &mut f32,
     fire_bloom: &mut f32,
-    pending_haptic: &mut Option<HapticCue>,
+    pending_haptic: &mut PendingHaptics,
     death_info: &mut DeathAttribution,
 ) -> Option<String> {
     if handle_destroyed_player_starfighter(world, death_info) {
@@ -294,7 +294,7 @@ pub fn step_player_starfighter(
 
     if can_land && ctrl.controls.action_pressed(GameAction::Interact, input) {
         if disembark_starfighter(world, ship_id, hangar_opt, sounds) {
-            HapticCue::merge_pending(pending_haptic, HapticCue::VehicleBoard);
+            pending_haptic.push(HapticCue::VehicleBoard);
         }
         return None;
     }
@@ -387,6 +387,8 @@ pub fn step_player_starfighter(
 
     let mut fire_lasers = false;
     let mut fire_missile = false;
+    let mut did_barrel_roll = false;
+    let mut is_boosting = false;
     let stats = super::vehicle_specs::effective_fighter_stats(
         world.starfighters[ship_idx].class,
         world.starfighters[ship_idx].chassis_faction,
@@ -458,6 +460,7 @@ pub fn step_player_starfighter(
         } else {
             if roll_trigger && ship.dodge_roll_timer <= 0.0 && ship.speed >= 55.0 {
                 ship.dodge_roll_timer = 0.65;
+                did_barrel_roll = true;
                 ship.dodge_roll_dir = if gp_roll_l {
                     -1.0
                 } else if ctrl.controls.gamepad_pressed(GameAction::DodgeRoll, input) {
@@ -502,6 +505,7 @@ pub fn step_player_starfighter(
             // Auto-spool throttle immediately even from hover/parked!
             ship.throttle = clamp(ship.throttle.max(0.75) + 0.85 * dt, 0.75, 1.0);
             ship.boosting = true;
+            is_boosting = true;
             ship.boost = (ship.boost - 0.082 * stats.boost_drain_mul * dt).max(0.0);
         } else {
             ship.boosting = false;
@@ -581,7 +585,7 @@ pub fn step_player_starfighter(
             ship.weapon_heat = (ship.weapon_heat + stats.laser_heat).min(1.0);
             if ship.weapon_heat >= 0.99 {
                 ship.overheated = true;
-                HapticCue::merge_pending(pending_haptic, HapticCue::WeaponOverheat);
+                pending_haptic.push(HapticCue::WeaponOverheat);
             }
         }
 
@@ -626,9 +630,11 @@ pub fn step_player_starfighter(
                 let (shield_hit, killed) = ship.take_damage(dmg);
                 ship.scrape_cooldown = 0.35;
                 if prev_shield > 0.0 && ship.shield <= 0.0 {
-                    HapticCue::merge_pending(pending_haptic, HapticCue::ShieldBreak);
+                    pending_haptic.push(HapticCue::ShieldBreak);
                 } else if dmg >= 24.0 {
-                    HapticCue::merge_pending(pending_haptic, HapticCue::HeavyDamage);
+                    pending_haptic.push(HapticCue::HeavyDamage);
+                } else {
+                    pending_haptic.push_rumble_only(HapticCue::LightDamage);
                 }
                 AudioCue::push_ui(
                     sounds,
@@ -653,10 +659,18 @@ pub fn step_player_starfighter(
         };
         ship.reentry_intensity = damp(ship.reentry_intensity, dive_factor, 4.5, dt);
 
-        if ship.reentry_intensity > 0.25 && *reentry_sound_cooldown <= 0.0 {
-            AudioCue::push_ui(sounds, SoundEvent::ReentryWhoosh);
-            *reentry_sound_cooldown = 1.6;
+        if ship.reentry_intensity > 0.25 {
+            pending_haptic.push_rumble_only(HapticCue::AfterburnerPulse);
+            if *reentry_sound_cooldown <= 0.0 {
+                AudioCue::push_ui(sounds, SoundEvent::ReentryWhoosh);
+                *reentry_sound_cooldown = 1.6;
+            }
         }
+    }
+    if did_barrel_roll {
+        pending_haptic.push_rumble_only(HapticCue::DashBurst);
+    } else if is_boosting {
+        pending_haptic.push_rumble_only(HapticCue::AfterburnerPulse);
     }
 
     if let Some(cpos) = crash_pos {
@@ -708,7 +722,7 @@ pub fn step_player_starfighter(
         &mut lock_state,
         sounds,
     ) {
-        HapticCue::merge_pending(pending_haptic, HapticCue::TargetLock);
+        pending_haptic.push(HapticCue::TargetLock);
     }
     {
         let s = &mut world.starfighters[ship_idx];
@@ -748,6 +762,7 @@ pub fn step_player_starfighter(
         }
         *fire_bloom = (*fire_bloom + 0.18).min(1.0);
         AudioCue::push_ui(sounds, SoundEvent::HeavyFire);
+        pending_haptic.push_rumble_only(HapticCue::VehicleFire);
     }
 
     if fire_missile {
@@ -798,7 +813,7 @@ pub fn step_player_starfighter(
             );
         }
         AudioCue::push_ui(sounds, SoundEvent::MissileLaunch);
-        HapticCue::merge_pending(pending_haptic, HapticCue::HeavyShot);
+        pending_haptic.push_dual(HapticCue::HeavyShot, HapticCue::OrdnanceLaunch);
     }
 
     prompt

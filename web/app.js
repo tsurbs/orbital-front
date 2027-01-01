@@ -1409,8 +1409,19 @@ function pollGamepad() {
 }
 
 // ============================================================================
-// Web Controller Haptics Bridge (W3C Gamepad Haptics + Mobile Fallback)
+// Web Controller & Mobile Haptics Bridge (W3C Gamepad Haptics + Mobile Vibrate)
 // ============================================================================
+// Crisp multi-beat mobile vibration arrays [buzzMs, pauseMs, buzzMs] keyed by
+// packed cueTag (cue_id + 1, 1..=22) for signature high-impact events (PRD 062).
+const MOBILE_HAPTIC_WAVEFORMS = Object.freeze({
+  1: [38, 28, 52],  // KillConfirm
+  2: [45, 25, 75],  // ShieldBreak
+  3: [35, 35, 65],  // CpCapture
+  15: [24, 20, 32], // HeadshotConfirm
+  21: [85, 35, 110], // SubsystemDestroy
+  22: [90, 30, 70], // PlayerEliminated
+});
+
 function dispatchWebHaptic(packed) {
   const p = packed >>> 0;
   if (p === 0) return;
@@ -1418,6 +1429,7 @@ function dispatchWebHaptic(packed) {
   const duration = p & 0xff;
   const strongMagnitude = ((p >>> 8) & 0xff) / 255;
   const weakMagnitude = ((p >>> 16) & 0xff) / 255;
+  const cueTag = (p >>> 24) & 0xff;
   let device = 'none';
 
   const gp = state.activeGamepad;
@@ -1460,10 +1472,15 @@ function dispatchWebHaptic(packed) {
     } catch {
       // Ignore legacy actuator rejections.
     }
-  } else if (typeof navigator.vibrate === 'function' && duration >= 30) {
+  } else if (typeof navigator.vibrate === 'function') {
     device = 'navigator-vibrate';
     try {
-      navigator.vibrate(Math.min(duration, 60));
+      const waveform = MOBILE_HAPTIC_WAVEFORMS[cueTag];
+      if (waveform) {
+        navigator.vibrate(waveform);
+      } else {
+        navigator.vibrate(Math.max(14, Math.min(duration, 140)));
+      }
     } catch {
       // Ignore vibration rejections outside user gesture.
     }

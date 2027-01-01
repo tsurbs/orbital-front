@@ -191,11 +191,11 @@ Identical to `web/wasm/ABI.md`:
 
 ## 7. `nativeTakeHaptic()` Packed 32-Bit Rumble Format
 
-Returns `0` when no haptic cue fired on the last frame. Otherwise unpack as unsigned 32-bit fields:
+Returns `0` when no haptic cue fired on the last frame. Otherwise unpack as unsigned 32-bit fields (zero ABI breakage from PRD 056 -> PRD 062):
 
 - `durationMs = packed and 0xFF` (`1..=255` ms)
 - `strong = ((packed ushr 8) and 0xFF)` (`0..=255`, low-frequency heavy actuator)
 - `weak = ((packed ushr 16) and 0xFF)` (`0..=255`, high-frequency crisp actuator)
-- `cueTag = ((packed ushr 24) and 0xFF)` (`1..=11`, where `cueId = cueTag - 1`)
+- `cueTag = ((packed ushr 24) and 0xFF)` (`1..=22`, where `cueId = cueTag - 1`: `1..=11` original cues + `12..=22` PRD 062 rich combat/vehicle/movement/explosion cues)
 
-On Android `Vibrator` / `VibratorManager` (API 26+), drive `VibrationEffect.createOneShot(durationMs.toLong(), maxOf(strong, weak).coerceIn(1, 255))` (or dual-motor controller `VibratorManager` if a gamepad is connected).
+On Android `Vibrator` / `VibratorManager` (API 26+), `HapticsBridge` drives crisp multi-beat `VibrationEffect.createWaveform(...)` patterns for signature high-impact cues (`KillConfirm` `1`, `ShieldBreak` `2`, `CpCapture` `3`, `HeadshotConfirm` `15`, `SubsystemDestroy` `21`, `PlayerEliminated` `22`) across both dual-motor controllers (API 31+ `CombinedVibration`) and Android phones, while keeping snappy `VibrationEffect.createOneShot(...)` for rapid combat ticks.

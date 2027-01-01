@@ -1,5 +1,5 @@
 use crate::math::{Rng, Vec2, Vec3, clamp};
-use crate::platform::HapticCue;
+use crate::platform::{HapticCue, PendingHaptics};
 use crate::sim::weapons::{
     FLAG_AMBUSH, FLAG_MK3_AERIAL_SURGE, FLAG_MK3_PHANTOM_RESET, FLAG_MK3_RAPID_VENT,
     FLAG_MK3_SPARK_SPLASH, FLAG_SHIELD_BYPASS_HS,
@@ -82,6 +82,12 @@ fn is_heavy_projectile(proj: &Projectile) -> bool {
         )
 }
 
+/// Distance threshold (m) for seismic `ExplosionNear` rumble from ground blasts & tank kills.
+pub const EXPLOSION_NEAR_RADIUS: f32 = 24.0;
+
+/// Distance threshold (m) for `ExplosionNear` rumble from dogfight starfighter kills while flying.
+pub const EXPLOSION_NEAR_FLIGHT_RADIUS: f32 = 40.0;
+
 /// Mutable match-level scoring & feedback passed into combat & conquest updates.
 pub struct MatchState<'a> {
     pub vanguard_tickets: &'a mut i32,
@@ -99,7 +105,7 @@ pub struct MatchState<'a> {
     pub listener_pos: Vec3,
     pub listener_right: Vec3,
     pub sounds: &'a mut Vec<AudioCue>,
-    pub pending_haptic: &'a mut Option<HapticCue>,
+    pub pending_haptic: &'a mut PendingHaptics,
     pub death_info: &'a mut DeathAttribution,
 }
 
@@ -371,7 +377,36 @@ impl MatchState<'_> {
 
     #[inline(never)]
     pub fn push_haptic(&mut self, cue: HapticCue) {
-        HapticCue::merge_pending(self.pending_haptic, cue);
+        self.pending_haptic.push(cue);
+    }
+
+    #[inline(never)]
+    pub fn push_rumble_haptic(&mut self, cue: HapticCue) {
+        self.pending_haptic.push_rumble_only(cue);
+    }
+
+    #[inline(never)]
+    pub fn push_dual_haptic(&mut self, trackpad_cue: HapticCue, rumble_cue: HapticCue) {
+        self.pending_haptic.push_dual(trackpad_cue, rumble_cue);
+    }
+
+    #[inline(never)]
+    pub fn push_dual_override_haptic(&mut self, trackpad_cue: HapticCue, rumble_cue: HapticCue) {
+        self.pending_haptic
+            .push_dual_override(trackpad_cue, rumble_cue);
+    }
+
+    #[inline]
+    fn push_explosion_near_at(
+        &mut self,
+        player_alive: bool,
+        player_pos: Vec3,
+        blast_pos: Vec3,
+        radius: f32,
+    ) {
+        if player_alive && blast_pos.distance_squared(player_pos) < radius * radius {
+            self.push_rumble_haptic(HapticCue::ExplosionNear);
+        }
     }
 
     #[inline]
@@ -440,7 +475,11 @@ impl MatchState<'_> {
             SoundEvent::HitConfirm
         };
         AudioCue::push_ui_pitched(self.sounds, event, pitch);
-        self.push_haptic(HapticCue::HitConfirm);
+        if headshot {
+            self.push_dual_haptic(HapticCue::HitConfirm, HapticCue::HeadshotConfirm);
+        } else {
+            self.push_haptic(HapticCue::HitConfirm);
+        }
     }
 
     #[inline(never)]
@@ -464,6 +503,8 @@ impl MatchState<'_> {
             self.push_haptic(HapticCue::ShieldBreak);
         } else if dmg >= HEAVY_DAMAGE_THRESHOLD || is_heavy_projectile(proj) {
             self.push_haptic(HapticCue::HeavyDamage);
+        } else if dmg > 0.0 {
+            self.push_rumble_haptic(HapticCue::LightDamage);
         }
     }
 
@@ -800,6 +841,10 @@ pub fn step_projectiles_and_explosions(dt: f32, world: &mut World, state: &mut M
         }
 
         // 3. Check Starfighters
+        let (player_alive, player_pos, player_in_ship) = {
+            let p = world.player();
+            (p.alive, p.position, p.in_ship_id.is_some())
+        };
         let mut hit_entity = false;
         let hit_r_ship = if proj.kind == ProjectileKind::Turbolaser {
             12.0
@@ -849,6 +894,12 @@ pub fn step_projectiles_and_explosions(dt: f32, world: &mut World, state: &mut M
                     }
                     push_exp(&mut world.explosions, &ship_pos, 18.0, &ORANGE, 0.95);
                     state.push_spatial_sound(SoundEvent::Explosion, ship_pos, 65.0, 480.0);
+                    let near_r = if player_in_ship {
+                        EXPLOSION_NEAR_FLIGHT_RADIUS
+                    } else {
+                        EXPLOSION_NEAR_RADIUS
+                    };
+                    state.push_explosion_near_at(player_alive, player_pos, ship_pos, near_r);
                     state.penalize_faction(victim_fac, 2);
                     if proj.owner_is_player {
                         state.on_player_kill(0.45, "STARFIGHTER DOWN", 150, proj.faction);
@@ -934,6 +985,12 @@ pub fn step_projectiles_and_explosions(dt: f32, world: &mut World, state: &mut M
                         proj.owner_is_player,
                         is_player_tank,
                         state,
+                    );
+                    state.push_explosion_near_at(
+                        player_alive,
+                        player_pos,
+                        center,
+                        EXPLOSION_NEAR_RADIUS,
                     );
                 } else {
                     push_exp(&mut world.explosions, &next_pos, 2.8, &proj.color, 0.25);
@@ -1053,6 +1110,8 @@ pub fn step_projectiles_and_explosions(dt: f32, world: &mut World, state: &mut M
                         state.push_damage_direction(-proj.velocity);
                         if broke {
                             state.push_haptic(HapticCue::ShieldBreak);
+                        } else {
+                            state.push_rumble_haptic(HapticCue::LightDamage);
                         }
                     }
                     if proj.owner_is_player {
@@ -1480,7 +1539,7 @@ fn damage_cruiser_subsystem_at(
             *state.player_subsystems_destroyed += 1;
             *state.kill_marker = 0.65;
             state.push_score("SUBSYSTEM DESTROYED", 250, ship_faction.enemy());
-            state.push_haptic(HapticCue::KillConfirm);
+            state.push_dual_override_haptic(HapticCue::KillConfirm, HapticCue::SubsystemDestroy);
         }
         state.push_feed_parts(
             &[ship_name, " ", sub_label, " DESTROYED (-25)"],
@@ -1753,6 +1812,11 @@ fn detonate_splash(
     if emit_sound {
         state.push_splash_explosion(center, by_player);
     }
+    let (p_alive, p_pos) = {
+        let p = world.player();
+        (p.alive, p.position)
+    };
+    state.push_explosion_near_at(p_alive, p_pos, center, EXPLOSION_NEAR_RADIUS);
 }
 
 #[inline]

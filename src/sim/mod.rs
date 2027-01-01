@@ -18,8 +18,8 @@ use crate::math::{
     FRAC_PI_2, Mat4, Mat4Ext, PI, Quat, QuatExt, Rng, TAU, Vec2, Vec3, Vec3Swizzles, clamp,
     deg_to_rad, lerp, smoothstep, world_to_screen,
 };
-use crate::platform::HapticCue;
 use crate::platform::gamepad::{GamepadButton, ads_sensitivity_scale};
+use crate::platform::{HapticCue, PendingHaptics};
 use crate::terrain_math::{MAX_CORRIDORS, MAX_CPS, MapOverrides, MapSpec};
 use crate::types::{
     ActiveCaptureHud, AlertSeverity, AltitudeRegime, AudioCue, AwardTier, BlastDoorHud,
@@ -175,7 +175,7 @@ pub struct Simulation {
     pub look_sensitivity: f32,
     pub invert_flight_pitch: bool,
     pub haptics_enabled: bool,
-    pending_haptic: Option<HapticCue>,
+    pending_haptic: PendingHaptics,
     pub cam_zoom_offset: f32,
     pub ground_lock: TargetLockState,
     sens_step: i8,
@@ -265,7 +265,7 @@ impl Simulation {
             look_sensitivity: 1.0,
             invert_flight_pitch: false,
             haptics_enabled: true,
-            pending_haptic: None,
+            pending_haptic: PendingHaptics::new(),
             cam_zoom_offset: 0.0,
             ground_lock: TargetLockState::default(),
             sens_step: 3,
@@ -629,7 +629,7 @@ impl Simulation {
             return;
         }
         let (listener_pos, listener_right) = self.listener_frame();
-        let mut mp_haptic: Option<HapticCue> = None;
+        let mut mp_haptic = PendingHaptics::new();
         {
             let mut hooks = multiplayer::MpSimHooks {
                 world: &mut self.world,
@@ -652,9 +652,7 @@ impl Simulation {
             };
             self.mp.step_inbound(dt, &mut hooks);
         }
-        if let Some(cue) = mp_haptic {
-            self.push_haptic(cue);
-        }
+        self.merge_haptics(mp_haptic);
 
         if let Some(w) = self.mp.pending_welcome.take() {
             let ovr = multiplayer::wire_map_overrides(
@@ -780,18 +778,74 @@ impl Simulation {
     #[inline(never)]
     pub fn push_haptic(&mut self, cue: HapticCue) {
         if self.haptics_enabled {
-            HapticCue::merge_pending(&mut self.pending_haptic, cue);
+            self.pending_haptic.push(cue);
         }
     }
 
-    /// Drains the highest-priority pending haptic cue queued by the simulation.
+    /// Queues a player-only rich rumble cue without touching the Force Touch trackpad channel.
+    #[inline(never)]
+    pub fn push_rumble_haptic(&mut self, cue: HapticCue) {
+        if self.haptics_enabled {
+            self.pending_haptic.push_rumble_only(cue);
+        }
+    }
+
+    /// Queues a climax rumble-only cue (replacing equal-priority rumble cues) without touching trackpad.
+    #[inline(never)]
+    pub fn push_rumble_override_haptic(&mut self, cue: HapticCue) {
+        if self.haptics_enabled {
+            self.pending_haptic.push_rumble_override(cue);
+        }
+    }
+
+    /// Queues a PRD 046 trackpad cue alongside a distinct PRD 062 rich rumble cue.
+    #[inline(never)]
+    pub fn push_dual_haptic(&mut self, trackpad_cue: HapticCue, rumble_cue: HapticCue) {
+        if self.haptics_enabled {
+            self.pending_haptic.push_dual(trackpad_cue, rumble_cue);
+        }
+    }
+
+    /// Merges a dual-channel `PendingHaptics` snapshot into this tick's pending cues.
+    #[inline(never)]
+    pub fn merge_haptics(&mut self, pending: PendingHaptics) {
+        if self.haptics_enabled {
+            self.pending_haptic.merge_from(pending);
+        }
+    }
+
+    /// Drains the highest-priority pending **trackpad** haptic cue queued by the simulation
+    /// (100% PRD 046 semantics; never returns rumble-only PRD 062 cues).
     #[inline(never)]
     pub fn take_haptic(&mut self) -> Option<HapticCue> {
         if self.haptics_enabled {
-            self.pending_haptic.take()
+            self.pending_haptic.trackpad.take()
         } else {
-            self.pending_haptic = None;
+            self.pending_haptic.clear();
             None
+        }
+    }
+
+    /// Drains the highest-priority pending **rich rumble** cue queued by the simulation.
+    #[inline(never)]
+    pub fn take_rumble_haptic(&mut self) -> Option<HapticCue> {
+        if self.haptics_enabled {
+            self.pending_haptic.rumble.take()
+        } else {
+            self.pending_haptic.clear();
+            None
+        }
+    }
+
+    /// Drains both independent haptic channels (trackpad + rich rumble) atomically.
+    #[inline(never)]
+    pub fn take_haptics(&mut self) -> PendingHaptics {
+        let out = self.pending_haptic;
+        self.pending_haptic.clear();
+        if self.haptics_enabled {
+            out
+        } else {
+            PendingHaptics::new()
         }
     }
 
@@ -800,7 +854,7 @@ impl Simulation {
     pub fn set_haptics_enabled(&mut self, enabled: bool) {
         self.haptics_enabled = enabled;
         if !enabled {
-            self.pending_haptic = None;
+            self.pending_haptic.clear();
         }
     }
 
@@ -909,6 +963,7 @@ impl Simulation {
             };
             self.control_alert_timer = 3.2;
             AudioCue::push_ui_pitched(sounds, SoundEvent::CaptureComplete, 1.18);
+            self.push_rumble_haptic(HapticCue::CpCapture);
         }
         if !self.unlocked_infiltrator
             && self.player_score >= InfantryClass::Infiltrator.unlock_threshold()
@@ -921,6 +976,7 @@ impl Simulation {
             };
             self.control_alert_timer = 3.2;
             AudioCue::push_ui_pitched(sounds, SoundEvent::CaptureComplete, 1.32);
+            self.push_rumble_haptic(HapticCue::CpCapture);
         }
     }
 
@@ -1897,7 +1953,7 @@ impl Simulation {
                         engineer_pilot: self.selected_class == InfantryClass::Engineer,
                         controls: self.controls,
                     };
-                    let mut ship_haptic = None;
+                    let mut ship_haptic = PendingHaptics::new();
                     let aa_remotes = AimAssistRemotes {
                         remotes: &self.mp.remotes,
                         mp_time: self.mp.mp_time,
@@ -1915,9 +1971,7 @@ impl Simulation {
                         &mut ship_haptic,
                         &mut self.death_info,
                     );
-                    if let Some(cue) = ship_haptic {
-                        self.push_haptic(cue);
-                    }
+                    self.merge_haptics(ship_haptic);
                 } else if let Some(tank_id) = self.world.player().in_tank_id {
                     self.ads_factor = lerp(self.ads_factor, 0.0, clamp(dt * 12.0, 0.0, 1.0));
                     self.recon_overcharge_timer = (self.recon_overcharge_timer - dt).max(0.0);
@@ -1933,7 +1987,7 @@ impl Simulation {
                         engineer_pilot: self.selected_class == InfantryClass::Engineer,
                         controls: self.controls,
                     };
-                    let mut tank_haptic = None;
+                    let mut tank_haptic = PendingHaptics::new();
                     let aa_remotes = AimAssistRemotes {
                         remotes: &self.mp.remotes,
                         mp_time: self.mp.mp_time,
@@ -1952,9 +2006,7 @@ impl Simulation {
                         &mut tank_haptic,
                         &mut self.death_info,
                     );
-                    if let Some(cue) = tank_haptic {
-                        self.push_haptic(cue);
-                    }
+                    self.merge_haptics(tank_haptic);
                 } else if self.world.player().alive {
                     self.step_player_infantry(dt, input, kb_axis, &mut sounds);
                 }
@@ -1965,6 +2017,11 @@ impl Simulation {
 
                 // Trigger transient "ORBIT ACHIEVED" banner when crossing upward into Low Orbit (>=3000m)
                 let cur_regime = AltitudeRegime::from_altitude(self.world.player().position.y);
+                if self.world.player().in_ship_id.is_some()
+                    && cur_regime != self.prev_altitude_regime
+                {
+                    self.push_rumble_haptic(HapticCue::AfterburnerPulse);
+                }
                 if cur_regime == AltitudeRegime::LowOrbit
                     && self.prev_altitude_regime != AltitudeRegime::LowOrbit
                 {
@@ -1974,6 +2031,7 @@ impl Simulation {
 
                 // Transition to Respawn if player died this tick (default cursor to frontline CP!)
                 if !self.world.player().alive {
+                    self.push_rumble_override_haptic(HapticCue::PlayerEliminated);
                     self.ground_lock.clear();
                     self.aim_assist_state.reset();
                     if !self.mp.is_online_match() {
@@ -2085,7 +2143,7 @@ impl Simulation {
         // Step projectiles, collisions, explosions, subsystem destruction, cruiser dynamics,
         // and Conquest capture/bleed (server owns CP/tickets during online matches).
         let apply_match_shock = matches!(self.game_phase, GamePhase::Playing | GamePhase::Respawn);
-        let mut match_haptic: Option<HapticCue> = None;
+        let mut match_haptic = PendingHaptics::new();
         let cruiser_alert = {
             let (listener_pos, listener_right) = self.listener_frame();
             let mut match_state = MatchState {
@@ -2126,10 +2184,8 @@ impl Simulation {
             }
             c_alert
         };
-        if self.game_phase == GamePhase::Playing
-            && let Some(cue) = match_haptic
-        {
-            self.push_haptic(cue);
+        if self.game_phase == GamePhase::Playing {
+            self.merge_haptics(match_haptic);
         }
         self.sync_class_mastery(prev_score, &mut sounds);
         self.check_bonus_unlocks(&mut sounds);
@@ -2145,6 +2201,7 @@ impl Simulation {
                 || handle_destroyed_player_starfighter(&mut self.world, &mut self.death_info)
                 || !self.world.player().alive);
         if player_died_this_tick {
+            self.push_rumble_override_haptic(HapticCue::PlayerEliminated);
             self.ground_lock.clear();
             if !online_match {
                 self.deduct_player_ticket();
@@ -2399,6 +2456,7 @@ impl Simulation {
         let mut just_overheated = false;
         let mut did_dodge = false;
         let mut did_jet_dash = false;
+        let mut jetpack_thrusting = false;
         let mut landing_impact = 0.0f32;
         let is_sprinting_now;
         let is_dodging_now;
@@ -2591,6 +2649,7 @@ impl Simulation {
                 p.velocity.y = (p.velocity.y + climb_acc * dt).min(climb_cap);
                 p.jet_fuel = (p.jet_fuel - burn_rate * dt).max(0.0);
                 p.jet_active = true;
+                jetpack_thrusting = true;
             } else if p.grounded {
                 p.jet_fuel = (p.jet_fuel + recharge_rate * dt).min(1.0);
             }
@@ -2719,6 +2778,8 @@ impl Simulation {
                 self.push_haptic(HapticCue::ShieldBreak);
             } else if fall_dmg >= 24.0 {
                 self.push_haptic(HapticCue::HeavyDamage);
+            } else {
+                self.push_rumble_haptic(HapticCue::LightDamage);
             }
             if killed {
                 self.world.player_mut().respawn_timer = 3.5;
@@ -2770,6 +2831,8 @@ impl Simulation {
                 }
                 if shield_broke {
                     self.push_haptic(HapticCue::ShieldBreak);
+                } else {
+                    self.push_rumble_haptic(HapticCue::LightDamage);
                 }
                 if killed {
                     self.world.player_mut().respawn_timer = 3.5;
@@ -2808,9 +2871,13 @@ impl Simulation {
         // Update infantry stamina and ADS transition smoothly outside mutable player borrow
         if did_dodge {
             self.stamina = (self.stamina - 0.32).max(0.0);
+            self.push_rumble_haptic(HapticCue::DashBurst);
         } else if did_jet_dash {
             self.stamina = (self.stamina - 0.25).max(0.0);
             AudioCue::push_ui_pitched(sounds, SoundEvent::MissileLaunch, 1.45);
+            self.push_rumble_haptic(HapticCue::DashBurst);
+        } else if jetpack_thrusting {
+            self.push_rumble_haptic(HapticCue::JetpackPulse);
         }
         if is_sprinting_now {
             self.stamina = (self.stamina - 0.26 * dt).max(0.0);
@@ -2921,6 +2988,8 @@ impl Simulation {
             sounds.push(cue);
             if active_spec.is_heavy_shot() {
                 self.push_haptic(HapticCue::HeavyShot);
+            } else {
+                self.push_rumble_haptic(HapticCue::PrimaryShot);
             }
         }
 
@@ -2987,6 +3056,7 @@ impl Simulation {
                     0.45,
                 );
                 AudioCue::push_ui(sounds, SoundEvent::CaptureTick);
+                self.push_rumble_haptic(HapticCue::OrdnanceLaunch);
             } else if class == InfantryClass::Aegis {
                 let owner_id = self.world.player().id;
                 shields::deploy_dome_shield(&mut self.world, owner_id, faction, pos, true);
@@ -2998,6 +3068,7 @@ impl Simulation {
                 self.world
                     .spawn_explosion(pos + Vec3::new(0.0, 1.0, 0.0), 4.6, tint, 0.42);
                 AudioCue::push_ui_pitched(sounds, SoundEvent::ShieldHit, 0.82);
+                self.push_rumble_haptic(HapticCue::OrdnanceLaunch);
             } else if class == InfantryClass::Infiltrator {
                 self.world.player_mut().cloak_timer = crate::world::MAX_CLOAK_DURATION;
                 self.world.spawn_explosion(
@@ -3007,6 +3078,7 @@ impl Simulation {
                     0.28,
                 );
                 AudioCue::push_ui_pitched(sounds, SoundEvent::ShieldHit, 1.38);
+                self.push_rumble_haptic(HapticCue::OrdnanceLaunch);
             } else if let Some(spec) = player_secondary_weapon(class) {
                 if class == InfantryClass::Marksman {
                     let pm = self.world.player_mut();
@@ -3044,7 +3116,7 @@ impl Simulation {
                     homing,
                 );
                 AudioCue::push_ui(sounds, spec.sound);
-                self.push_haptic(HapticCue::HeavyShot);
+                self.push_dual_haptic(HapticCue::HeavyShot, HapticCue::OrdnanceLaunch);
             }
         }
     }
@@ -20864,7 +20936,7 @@ mod tests {
         assert_eq!(cue, HapticCue::UiSelect);
         assert_eq!(dur_ms, 22);
         assert!(strong.abs() < 1e-6);
-        assert!((weak - 0.12).abs() <= 0.5 / 255.0 + 1e-6);
+        assert!((weak - 0.18).abs() <= 0.5 / 255.0 + 1e-6);
         // Consumed once -> subsequent poll without new cue yields 0
         assert_eq!(engine.take_rumble_packed(), 0);
     }
@@ -21331,6 +21403,441 @@ mod tests {
             sim.world.command_posts[cp_idx].capture_progress = 0.998;
             sim.step(1.0 / 60.0, &InputState::default());
             assert_eq!(sim.take_haptic(), None);
+        }
+    }
+
+    #[test]
+    fn prd062_rich_rumble_cues_across_infantry_vehicles_combat_and_trackpad_isolation() {
+        let make_quiet_sim = || {
+            let mut sim = Simulation::new(6201);
+            sim.game_phase = GamePhase::Playing;
+            for t in sim.world.troopers.iter_mut().skip(1) {
+                t.alive = false;
+                t.respawn_timer = 999.0;
+            }
+            for s in &mut sim.world.starfighters {
+                if s.pilot == PilotKind::Ai {
+                    s.alive = false;
+                    s.respawn_timer = 999.0;
+                }
+            }
+            for tk in &mut sim.world.hover_tanks {
+                if tk.pilot == PilotKind::Ai {
+                    tk.alive = false;
+                    tk.respawn_timer = 999.0;
+                }
+            }
+            sim.world.projectiles.clear();
+            let _ = sim.take_haptics();
+            sim
+        };
+
+        // 1. Infantry automatic primary fire -> PrimaryShot on rumble, None on trackpad
+        {
+            let mut sim = make_quiet_sim();
+            {
+                let p = sim.world.player_mut();
+                p.apply_class(InfantryClass::Trooper);
+                p.pitch = 0.35;
+                p.fire_cooldown = 0.0;
+            }
+            let mut fire = InputState::default();
+            fire.set_key(Key::F, true);
+            sim.step(1.0 / 60.0, &fire);
+            let h = sim.take_haptics();
+            assert_eq!(
+                h.trackpad, None,
+                "trackpad must stay silent on primary rifle"
+            );
+            assert_eq!(h.rumble, Some(HapticCue::PrimaryShot));
+        }
+
+        // 2. Infantry dodge roll, mid-air jet-dash, and jetpack thrust -> DashBurst / JetpackPulse on rumble ONLY
+        {
+            let mut sim = make_quiet_sim();
+            sim.world.player_mut().grounded = true;
+            sim.world.player_mut().dodge_timer = 0.0;
+            let mut dodge = InputState::default();
+            dodge.set_key(Key::C, true);
+            sim.step(1.0 / 60.0, &dodge);
+            let h = sim.take_haptics();
+            assert_eq!(h.trackpad, None);
+            assert_eq!(h.rumble, Some(HapticCue::DashBurst));
+
+            // Mid-air Jet-Dash (Jet Commando)
+            {
+                let p = sim.world.player_mut();
+                p.apply_class(InfantryClass::Jet);
+                p.grounded = false;
+                p.position.y += 8.0;
+                p.velocity = Vec3::ZERO;
+                p.dodge_timer = 0.0;
+                p.jet_fuel = 1.0;
+            }
+            sim.stamina = 1.0;
+            let mut dash = InputState::default();
+            dash.set_key(Key::C, true);
+            sim.step(1.0 / 60.0, &dash);
+            let h2 = sim.take_haptics();
+            assert_eq!(h2.trackpad, None);
+            assert_eq!(h2.rumble, Some(HapticCue::DashBurst));
+
+            // Active Jetpack thrusting -> JetpackPulse on rumble ONLY
+            {
+                let p = sim.world.player_mut();
+                p.grounded = false;
+                p.position.y += 8.0;
+                p.velocity = Vec3::new(0.0, 1.0, 0.0);
+                p.dodge_timer = 0.0;
+                p.coyote_timer = 0.0;
+                p.jump_buffer = 0.0;
+                p.air_time = 0.3;
+                p.jet_fuel = 1.0;
+            }
+            let mut jet = InputState::default();
+            jet.set_key(Key::Space, true);
+            sim.step(1.0 / 60.0, &jet);
+            let h3 = sim.take_haptics();
+            assert_eq!(h3.trackpad, None);
+            assert_eq!(h3.rumble, Some(HapticCue::JetpackPulse));
+        }
+
+        // 3. Infantry secondary ordnance -> OrdnanceLaunch on rumble, HeavyShot (or None for utility) on trackpad
+        {
+            let mut sim = make_quiet_sim();
+            {
+                let p = sim.world.player_mut();
+                p.apply_class(InfantryClass::Trooper);
+                p.secondary_cooldown = 0.0;
+                p.ammo = 3;
+            }
+            let mut sec = InputState::default();
+            sec.set_key(Key::Q, true);
+            sim.step(1.0 / 60.0, &sec);
+            let h = sim.take_haptics();
+            assert_eq!(h.trackpad, Some(HapticCue::HeavyShot));
+            assert_eq!(h.rumble, Some(HapticCue::OrdnanceLaunch));
+
+            // Infiltrator Cloak activation -> OrdnanceLaunch on rumble, None on trackpad
+            {
+                let p = sim.world.player_mut();
+                p.apply_class(InfantryClass::Infiltrator);
+                p.secondary_cooldown = 0.0;
+                p.ammo = 2;
+            }
+            let mut cloak = InputState::default();
+            cloak.set_key(Key::Q, true);
+            sim.step(1.0 / 60.0, &cloak);
+            let h2 = sim.take_haptics();
+            assert_eq!(h2.trackpad, None);
+            assert_eq!(h2.rumble, Some(HapticCue::OrdnanceLaunch));
+        }
+
+        // 4. Hover Tank main cannon & coax -> VehicleFire on rumble; trackpad unchanged (HeavyShot / None)
+        {
+            let mut sim = make_quiet_sim();
+            let t_idx = sim
+                .world
+                .hover_tanks
+                .iter()
+                .position(|t| t.faction == Faction::Vanguard && t.pilot == PilotKind::Parked)
+                .unwrap();
+            let t_id = sim.world.hover_tanks[t_idx].id;
+            sim.world.hover_tanks[t_idx].pilot = PilotKind::Player;
+            sim.world.hover_tanks[t_idx].alive = true;
+            sim.world.hover_tanks[t_idx].fire_cooldown = 0.0;
+            sim.world.hover_tanks[t_idx].coax_cooldown = 0.0;
+            sim.world.player_mut().in_tank_id = Some(t_id);
+            let _ = sim.take_haptics();
+
+            let mut cannon = InputState::default();
+            cannon.set_key(Key::F, true);
+            sim.step(1.0 / 60.0, &cannon);
+            let h_can = sim.take_haptics();
+            assert_eq!(h_can.trackpad, Some(HapticCue::HeavyShot));
+            assert_eq!(h_can.rumble, Some(HapticCue::VehicleFire));
+
+            let mut coax = InputState::default();
+            coax.set_key(Key::Q, true);
+            sim.step(1.0 / 60.0, &coax);
+            let h_coax = sim.take_haptics();
+            assert_eq!(h_coax.trackpad, None);
+            assert_eq!(h_coax.rumble, Some(HapticCue::VehicleFire));
+        }
+
+        // 5. Starfighter lasers, missiles, and afterburner boost
+        {
+            let mut sim = make_quiet_sim();
+            let s_idx = sim
+                .world
+                .starfighters
+                .iter()
+                .position(|s| s.faction == Faction::Vanguard && s.pilot == PilotKind::Parked)
+                .unwrap();
+            let s_id = sim.world.starfighters[s_idx].id;
+            sim.world.starfighters[s_idx].pilot = PilotKind::Player;
+            sim.world.starfighters[s_idx].alive = true;
+            sim.world.starfighters[s_idx].position.y += 220.0;
+            sim.world.starfighters[s_idx].fire_cooldown = 0.0;
+            sim.world.starfighters[s_idx].missile_cooldown = 0.0;
+            sim.world.starfighters[s_idx].boost = 1.0;
+            sim.world.player_mut().in_ship_id = Some(s_id);
+            let _ = sim.take_haptics();
+
+            let mut laser = InputState::default();
+            laser.set_key(Key::F, true);
+            sim.step(1.0 / 60.0, &laser);
+            let h_las = sim.take_haptics();
+            assert_eq!(h_las.trackpad, None);
+            assert_eq!(h_las.rumble, Some(HapticCue::VehicleFire));
+
+            let mut msl = InputState::default();
+            msl.set_key(Key::Q, true);
+            sim.step(1.0 / 60.0, &msl);
+            let h_msl = sim.take_haptics();
+            assert_eq!(h_msl.trackpad, Some(HapticCue::HeavyShot));
+            assert_eq!(h_msl.rumble, Some(HapticCue::OrdnanceLaunch));
+
+            let mut boost = InputState::default();
+            boost.set_key(Key::Shift, true);
+            sim.step(1.0 / 60.0, &boost);
+            let h_bst = sim.take_haptics();
+            assert_eq!(h_bst.trackpad, None);
+            assert_eq!(h_bst.rumble, Some(HapticCue::AfterburnerPulse));
+        }
+
+        // 6. Headshot hit -> HeadshotConfirm on rumble, HitConfirm on trackpad
+        {
+            let mut sim = make_quiet_sim();
+            let p_pos = sim.world.player().position;
+            let enemy_idx = sim
+                .world
+                .troopers
+                .iter()
+                .position(|t| !t.is_player && t.faction == Faction::Dominion)
+                .unwrap();
+            let e_pos = p_pos + Vec3::new(14.0, 0.0, 0.0);
+            {
+                let e = &mut sim.world.troopers[enemy_idx];
+                e.alive = true;
+                e.in_ship_id = None;
+                e.in_tank_id = None;
+                e.spawn_invuln_timer = 0.0;
+                e.riot_shield_max_hp = 0.0;
+                e.riot_shield_hp = 0.0;
+                e.position = e_pos;
+                e.health = 200.0;
+                e.shield = 50.0;
+            }
+            sim.world.spawn_projectile(Projectile {
+                position: e_pos + Vec3::new(-1.0, 1.62, 0.0),
+                origin: e_pos + Vec3::new(-1.0, 1.62, 0.0),
+                velocity: Vec3::new(240.0, 0.0, 0.0),
+                faction: Faction::Vanguard,
+                kind: ProjectileKind::InfantryBlaster,
+                owner_is_player: true,
+                source: ProjectileSource::Inferred,
+                damage: 20.0,
+                splash_radius: 0.0,
+                ttl: 1.0,
+                max_ttl: 1.0,
+                scale: Vec3::ONE,
+                color: [0.2, 0.9, 1.0, 1.0],
+                homing_target: None,
+            });
+            sim.step(1.0 / 60.0, &InputState::default());
+            let h = sim.take_haptics();
+            assert_eq!(h.trackpad, Some(HapticCue::HitConfirm));
+            assert_eq!(h.rumble, Some(HapticCue::HeadshotConfirm));
+        }
+
+        // 7. Light damage (< 24 dmg) -> LightDamage on rumble ONLY; lethal hit -> PlayerEliminated on rumble ONLY
+        {
+            let mut sim = make_quiet_sim();
+            let p_pos = sim.world.player().position;
+            {
+                let p = sim.world.player_mut();
+                p.spawn_invuln_timer = 0.0;
+                p.riot_shield_max_hp = 0.0;
+                p.riot_shield_hp = 0.0;
+                p.shield = 0.0;
+                p.shield_regen_delay = 5.0;
+                p.health = 100.0;
+            }
+            sim.world.spawn_projectile(Projectile {
+                position: p_pos + Vec3::new(1.0, 1.05, 0.0),
+                origin: p_pos + Vec3::new(1.0, 1.05, 0.0),
+                velocity: Vec3::new(-240.0, 0.0, 0.0),
+                faction: Faction::Dominion,
+                kind: ProjectileKind::InfantryBlaster,
+                owner_is_player: false,
+                source: ProjectileSource::Inferred,
+                damage: 10.0,
+                splash_radius: 0.0,
+                ttl: 1.0,
+                max_ttl: 1.0,
+                scale: Vec3::ONE,
+                color: [1.0, 0.2, 0.2, 1.0],
+                homing_target: None,
+            });
+            sim.step(1.0 / 60.0, &InputState::default());
+            let h_light = sim.take_haptics();
+            assert_eq!(h_light.trackpad, None);
+            assert_eq!(h_light.rumble, Some(HapticCue::LightDamage));
+
+            // Fatal hit -> PlayerEliminated overrides rumble channel; trackpad unchanged (HeavyDamage)
+            sim.world.player_mut().health = 10.0;
+            sim.world.spawn_projectile(Projectile {
+                position: p_pos + Vec3::new(1.0, 1.05, 0.0),
+                origin: p_pos + Vec3::new(1.0, 1.05, 0.0),
+                velocity: Vec3::new(-240.0, 0.0, 0.0),
+                faction: Faction::Dominion,
+                kind: ProjectileKind::InfantryBlaster,
+                owner_is_player: false,
+                source: ProjectileSource::Inferred,
+                damage: 40.0,
+                splash_radius: 0.0,
+                ttl: 1.0,
+                max_ttl: 1.0,
+                scale: Vec3::ONE,
+                color: [1.0, 0.2, 0.2, 1.0],
+                homing_target: None,
+            });
+            sim.step(1.0 / 60.0, &InputState::default());
+            let h_elim = sim.take_haptics();
+            assert_eq!(h_elim.trackpad, Some(HapticCue::HeavyDamage));
+            assert_eq!(h_elim.rumble, Some(HapticCue::PlayerEliminated));
+        }
+
+        // 8. Nearby explosion (< 24 m) -> ExplosionNear on rumble ONLY; distant AI-on-AI explosion -> None on BOTH!
+        {
+            let mut sim = make_quiet_sim();
+            let p_pos = sim.world.player().position;
+            let far_pos = p_pos + Vec3::new(120.0, 2.0, 0.0);
+            sim.world.spawn_projectile(Projectile {
+                position: far_pos,
+                origin: far_pos,
+                velocity: Vec3::ZERO,
+                faction: Faction::Dominion,
+                kind: ProjectileKind::Grenade,
+                owner_is_player: false,
+                source: ProjectileSource::Inferred,
+                damage: 60.0,
+                splash_radius: 9.0,
+                ttl: 0.001,
+                max_ttl: 1.0,
+                scale: Vec3::ONE,
+                color: [1.0, 0.5, 0.1, 1.0],
+                homing_target: None,
+            });
+            sim.step(1.0 / 60.0, &InputState::default());
+            let h_far = sim.take_haptics();
+            assert_eq!(h_far.trackpad, None);
+            assert_eq!(
+                h_far.rumble, None,
+                "distant AI blast must never trigger haptics"
+            );
+
+            // Near blast (14 m < 24 m, outside splash damage radius 9 m) -> ExplosionNear on rumble ONLY!
+            let near_pos = p_pos + Vec3::new(14.0, 1.5, 0.0);
+            sim.world.spawn_projectile(Projectile {
+                position: near_pos,
+                origin: near_pos,
+                velocity: Vec3::ZERO,
+                faction: Faction::Dominion,
+                kind: ProjectileKind::Grenade,
+                owner_is_player: false,
+                source: ProjectileSource::Inferred,
+                damage: 60.0,
+                splash_radius: 9.0,
+                ttl: 0.001,
+                max_ttl: 1.0,
+                scale: Vec3::ONE,
+                color: [1.0, 0.5, 0.1, 1.0],
+                homing_target: None,
+            });
+            sim.step(1.0 / 60.0, &InputState::default());
+            let h_near = sim.take_haptics();
+            assert_eq!(h_near.trackpad, None);
+            assert_eq!(h_near.rumble, Some(HapticCue::ExplosionNear));
+        }
+
+        // 9. Capital Cruiser Subsystem Destroy -> SubsystemDestroy on rumble, KillConfirm on trackpad
+        {
+            let mut sim = make_quiet_sim();
+            let sub_pos = sim.world.capital_ships[1].subsystem_world_pos(1);
+            sim.world.capital_ships[1].subsystems[1].destroyed = false;
+            sim.world.capital_ships[1].subsystems[1].health = 20.0;
+            sim.world.capital_ships[1].subsystems[1].max_health = 800.0;
+            sim.world.spawn_projectile(Projectile {
+                position: sub_pos + Vec3::new(-4.0, 0.0, 0.0),
+                origin: sub_pos + Vec3::new(-4.0, 0.0, 0.0),
+                velocity: Vec3::new(320.0, 0.0, 0.0),
+                faction: Faction::Vanguard,
+                kind: ProjectileKind::ProtonTorpedo,
+                owner_is_player: true,
+                source: ProjectileSource::SelfPlayer,
+                damage: 150.0,
+                splash_radius: 10.0,
+                ttl: 1.0,
+                max_ttl: 1.0,
+                scale: Vec3::ONE,
+                color: [1.0, 0.6, 0.15, 1.0],
+                homing_target: None,
+            });
+            sim.step(1.0 / 60.0, &InputState::default());
+            let h = sim.take_haptics();
+            assert_eq!(h.trackpad, Some(HapticCue::KillConfirm));
+            assert_eq!(h.rumble, Some(HapticCue::SubsystemDestroy));
+        }
+
+        // 10. Bonus class unlock -> CpCapture on rumble ONLY; AI-on-AI hit -> None on BOTH!
+        {
+            let mut sim = make_quiet_sim();
+            sim.unlocked_jet = false;
+            sim.player_score = InfantryClass::Jet.unlock_threshold();
+            sim.step(1.0 / 60.0, &InputState::default());
+            let h = sim.take_haptics();
+            assert_eq!(h.trackpad, None);
+            assert_eq!(h.rumble, Some(HapticCue::CpCapture));
+
+            // AI-on-AI combat far away emits ZERO haptics on both channels
+            let p_pos = sim.world.player().position;
+            let victim_idx = sim
+                .world
+                .troopers
+                .iter()
+                .position(|t| !t.is_player && t.faction == Faction::Dominion)
+                .unwrap();
+            let v_pos = p_pos + Vec3::new(90.0, 0.0, 0.0);
+            {
+                let v = &mut sim.world.troopers[victim_idx];
+                v.alive = true;
+                v.spawn_invuln_timer = 0.0;
+                v.position = v_pos;
+                v.health = 10.0;
+                v.shield = 0.0;
+            }
+            sim.world.spawn_projectile(Projectile {
+                position: v_pos + Vec3::new(-1.0, 1.05, 0.0),
+                origin: v_pos + Vec3::new(-1.0, 1.05, 0.0),
+                velocity: Vec3::new(240.0, 0.0, 0.0),
+                faction: Faction::Vanguard,
+                kind: ProjectileKind::InfantryBlaster,
+                owner_is_player: false,
+                source: ProjectileSource::Inferred,
+                damage: 50.0,
+                splash_radius: 0.0,
+                ttl: 1.0,
+                max_ttl: 1.0,
+                scale: Vec3::ONE,
+                color: [0.2, 0.9, 1.0, 1.0],
+                homing_target: None,
+            });
+            sim.step(1.0 / 60.0, &InputState::default());
+            let h_ai = sim.take_haptics();
+            assert_eq!(h_ai.trackpad, None);
+            assert_eq!(h_ai.rumble, None);
         }
     }
 
