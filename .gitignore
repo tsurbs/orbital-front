@@ -1,6 +1,10 @@
 /target/
 /server/target/
 /web/wasm/target/
+/android/rust/target/
+/android/app/src/main/jniLibs/
+/android/.gradle/
+/android/app/build/
 /dist-web/
 /.worktrees/
 .DS_Store
