@@ -125,7 +125,12 @@ Mesh IDs `0..44` correspond to `MeshId` (`0 = Terrain`, `23 = PlanetSphere`, ...
 | `of_audio_set_sample_rate` | `(rate_hz: u32) -> void` | Call once with `Math.round(audioCtx.sampleRate)` (e.g. `44100` or `48000`). Uses zero-overhead direct synthesis at `44100 Hz` and click-free stateful linear stereo resampling at any other browser rate. |
 | `of_audio_render` | `(out_ptr: u32, frames: u32) -> void` | Writes `frames * 2` interleaved stereo `f32` samples (`[L0, R0, L1, R1, ...]`) bounded in `[-1.0, 1.0]` into `out_ptr` (allocated once via `of_alloc(frames * 8)`). |
 
-### 2.9 Network Host Callbacks
+### 2.9 Controller & Web Haptics Output
+| Export | Signature | Notes |
+|---|---|---|
+| `of_haptics_take` | `() -> u32` | Returns and clears the latest throttled dual-motor haptic cue produced by `of_frame(dt_sec)` (`0` = none). Respects the shared Pause menu `[H] HAPTICS: ON/OFF` (`[LB]` on gamepad) toggle. Bit layout: `bits 0..=7 = duration_ms (u8)`, `bits 8..=15 = strongMagnitude * 255 (u8)`, `bits 16..=23 = weakMagnitude * 255 (u8)`, `bits 24..=31 = cue_id + 1 (1..=11)`. |
+
+### 2.10 Network Host Callbacks
 | Export | Signature | Notes |
 |---|---|---|
 | `of_net_http_done` | `(req_id: u32, status: u32, body_ptr: u32, body_len: u32, rtt_ms: u32) -> void` | Settles `js_http_get` / `js_http_post`. Pass `status = 0` on fetch error. |

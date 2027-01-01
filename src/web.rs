@@ -15,6 +15,7 @@ use crate::audio::AudioEngine;
 use crate::math::{Vec2, clamp};
 use crate::net::protocol::encode_ascii_fixed;
 use crate::observability::{FrameMetrics, MapOverrides, Telemetry};
+use crate::platform::HapticsEngine;
 use crate::platform::gamepad::GamepadSnapshot;
 use crate::procgen;
 use crate::procgen::grass::{GRASS_MESH_COUNT, build_grass_meshes};
@@ -174,6 +175,7 @@ struct WebEngine {
     sim: Simulation,
     audio: AudioEngine,
     resampler: AudioResampler,
+    haptics: HapticsEngine,
     telemetry: Telemetry,
     input: InputState,
     width: u32,
@@ -309,6 +311,7 @@ pub extern "C" fn of_init(seed: u32, width: u32, height: u32) {
         sim,
         audio: AudioEngine::new(true),
         resampler: AudioResampler::new(),
+        haptics: HapticsEngine::new(true, false),
         telemetry: Telemetry::new_in_memory(15),
         input: InputState {
             window_width: w,
@@ -654,7 +657,10 @@ pub extern "C" fn of_frame(dt_sec: f32) -> u32 {
         let (cues, engine_state) = eng.sim.step(FIXED_DT, &eng.input);
         eng.audio.push_cues(&cues);
         eng.audio.update_engine(&engine_state);
-        let _ = eng.sim.take_haptic();
+        eng.haptics.set_enabled(eng.sim.haptics_enabled);
+        if let Some(cue) = eng.sim.take_haptic() {
+            eng.haptics.queue(cue);
+        }
         eng.input.begin_frame();
         eng.accumulator -= FIXED_DT;
         steps += 1;
@@ -662,6 +668,8 @@ pub extern "C" fn of_frame(dt_sec: f32) -> u32 {
     if steps == MAX_FIXED_STEPS_PER_FRAME && eng.accumulator > FIXED_DT {
         eng.accumulator = 0.0;
     }
+    eng.haptics.set_enabled(eng.sim.haptics_enabled);
+    let _ = eng.haptics.flush_rumble(raw_dt);
 
     let aspect = (eng.width as f32) / (eng.height as f32).max(1.0);
     let snap_telemetry = eng.telemetry.snapshot();
@@ -1039,6 +1047,24 @@ pub unsafe extern "C" fn of_audio_render(out_ptr: *mut f32, frames: u32) {
     } else {
         out.fill(0.0);
     }
+}
+
+// ============================================================================
+// Controller & Web Haptics Output
+// ============================================================================
+
+/// Returns and clears the latest packed `u32` rumble descriptor produced by `of_frame`
+/// (`0` = none). Bit layout:
+/// - bits `0..=7`: `duration_ms` (`u8`)
+/// - bits `8..=15`: `strong` (`0..=255` -> `strongMagnitude = u8 / 255.0`)
+/// - bits `16..=23`: `weak` (`0..=255` -> `weakMagnitude = u8 / 255.0`)
+/// - bits `24..=31`: `cue_id + 1` (`1..=11`, `0` reserved for none)
+#[unsafe(no_mangle)]
+pub extern "C" fn of_haptics_take() -> u32 {
+    let mut guard = lock_engine();
+    guard
+        .as_deref_mut()
+        .map_or(0, |eng| eng.haptics.take_rumble_packed())
 }
 
 const _: () = {
