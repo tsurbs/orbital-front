@@ -7,11 +7,34 @@ cd "$ROOT_DIR"
 DIST_DIR="$ROOT_DIR/dist-web"
 WASM_OUT="$ROOT_DIR/web/wasm/target/wasm32-unknown-unknown/release/orbital_front_web.wasm"
 
+JS_FILES=(
+  web/app.js
+  web/webgl2.js
+  web/touch.js
+  web/audio-worklet.js
+  web/sw.js
+)
+
+STATIC_ASSETS=(
+  index.html
+  app.js
+  webgl2.js
+  touch.js
+  audio-worklet.js
+  sw.js
+  manifest.webmanifest
+  icon.svg
+  icon-192.png
+  icon-512.png
+  apple-touch-icon.png
+)
+
 if command -v node >/dev/null 2>&1; then
-  echo "==> Checking JS syntax (node --check)..."
-  for f in web/app.js web/webgl2.js web/audio-worklet.js; do
+  echo "==> Checking JS syntax (node --check) and manifest JSON..."
+  for f in "${JS_FILES[@]}"; do
     node --check "$f"
   done
+  node -e "const fs = require('fs'); JSON.parse(fs.readFileSync('web/manifest.webmanifest', 'utf8'));"
 fi
 
 echo "==> Building orbital_front_web.wasm (wasm32-unknown-unknown --release)..."
@@ -26,19 +49,18 @@ echo "==> Assembling pure static bundle in dist-web/..."
 rm -rf "$DIST_DIR"
 mkdir -p "$DIST_DIR"
 
-cp web/index.html "$DIST_DIR/index.html"
-cp web/app.js "$DIST_DIR/app.js"
-cp web/webgl2.js "$DIST_DIR/webgl2.js"
-cp web/audio-worklet.js "$DIST_DIR/audio-worklet.js"
+for f in "${STATIC_ASSETS[@]}"; do
+  cp "web/$f" "$DIST_DIR/$f"
+done
 cp "$WASM_OUT" "$DIST_DIR/orbital_front_web.wasm"
 : > "$DIST_DIR/.nojekyll"
 
-# Sanity check: verify all static asset URLs are relative and no external script CDN exists.
+# Sanity check: verify all static asset URLs are relative and no external script CDN or SharedArrayBuffer exists.
 if grep -Eq '<script[^>]+src="https?://' "$DIST_DIR/index.html"; then
   echo "error: external script URL detected in dist-web/index.html" >&2
   exit 1
 fi
-if grep -Eq 'SharedArrayBuffer' "$DIST_DIR/app.js" "$DIST_DIR/webgl2.js" "$DIST_DIR/audio-worklet.js"; then
+if grep -Eq 'SharedArrayBuffer' "$DIST_DIR/app.js" "$DIST_DIR/webgl2.js" "$DIST_DIR/touch.js" "$DIST_DIR/audio-worklet.js" "$DIST_DIR/sw.js"; then
   echo "error: SharedArrayBuffer reference detected in static JS bundle" >&2
   exit 1
 fi
@@ -50,7 +72,7 @@ printf "%-28s %12s %10s %12s %10s\n" "----------------------------" "-----------
 TOTAL_RAW=0
 TOTAL_GZ=0
 
-for f in index.html app.js webgl2.js audio-worklet.js orbital_front_web.wasm; do
+for f in "${STATIC_ASSETS[@]}" orbital_front_web.wasm; do
   path="$DIST_DIR/$f"
   raw=$(wc -c < "$path" | tr -d ' ')
   gz=$(gzip -c -9 "$path" | wc -c | tr -d ' ')

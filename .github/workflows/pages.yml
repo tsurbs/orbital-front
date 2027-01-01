@@ -26,11 +26,12 @@ jobs:
         with:
           targets: wasm32-unknown-unknown
 
-      - name: Check static JS syntax
+      - name: Check static JS syntax and manifest JSON
         run: |
-          for f in web/app.js web/webgl2.js web/audio-worklet.js; do
+          for f in web/app.js web/webgl2.js web/touch.js web/audio-worklet.js web/sw.js; do
             node --check "$f"
           done
+          node -e "const fs = require('fs'); JSON.parse(fs.readFileSync('web/manifest.webmanifest', 'utf8'));"
 
       - name: Build static web bundle (dist-web)
         run: ./scripts/build_web.sh
