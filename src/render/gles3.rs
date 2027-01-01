@@ -58,7 +58,8 @@ const _: () = {
 // GLSL ES 3.00 Shader Sources (1:1 Faithful Port of web/webgl2.js)
 // ============================================================================
 
-pub const GLSL_HEADER: &str = "#version 300 es\nprecision highp float;\nprecision highp int;\n";
+pub const GLSL_HEADER: &str =
+    "#version 300 es\nprecision highp float;\nprecision highp int;\nprecision highp sampler2D;\n";
 
 pub const GLSL_UNIFORMS_BLOCK: &str = r#"
 layout(std140) uniform FrameUniforms {
@@ -3106,6 +3107,7 @@ mod tests {
     #[test]
     fn gles3_shaders_are_valid_es300_with_required_bindings_and_materials() {
         assert!(GLSL_HEADER.starts_with("#version 300 es\n"));
+        assert!(GLSL_HEADER.contains("precision highp sampler2D;"));
         assert!(GLSL_UNIFORMS_BLOCK.contains("uniform FrameUniforms"));
         assert!(GLSL_UNIFORMS_BLOCK.contains("vec4 grass_pushers[4];"));
 
