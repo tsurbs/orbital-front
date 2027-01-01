@@ -40,7 +40,7 @@ use crate::render::RenderStats;
 use crate::render::font::{ATLAS_HEIGHT, ATLAS_WIDTH, build_font_atlas};
 use crate::render::frame_pack::{
     FramePacker, FrameUniforms, GpuInstance, MAX_POINT_LIGHTS, SHADOW_MAP_SIZE,
-    build_frame_uniforms,
+    build_frame_uniforms, pack_point_lights,
 };
 use crate::render::grass::{
     CHUNK_COUNT, GrassField, GrassInstance, MAX_PER_CHUNK, MAX_TOTAL_INSTANCES,
@@ -141,6 +141,7 @@ pub struct MetalRenderer {
     // Reusable per-frame CPU scratch buffers (zero steady-state heap allocations)
     grass_field: GrassField,
     packer: FramePacker,
+    visible_lights: Vec<PointLight>,
     readback_buf: Vec<u8>,
 }
 
@@ -219,6 +220,7 @@ impl MetalRenderer {
                 frame_index: 0,
                 grass_field: GrassField::new(),
                 packer: FramePacker::new(),
+                visible_lights: Vec::with_capacity(MAX_POINT_LIGHTS),
                 readback_buf: Vec::new(),
             })
         })
@@ -230,6 +232,7 @@ impl MetalRenderer {
             for (mesh_id, data) in meshes {
                 let idx = mesh_id.index();
                 self.meshes[idx] = None;
+                self.packer.set_mesh_bounds(*mesh_id, data);
 
                 if data.vertices.is_empty() || data.indices.is_empty() {
                     continue;
@@ -390,14 +393,20 @@ impl MetalRenderer {
         }
 
         // 1. Build camera basis, reversed-Z infinite projection, and directional shadow frustum.
-        let (uniforms, basis, light_count) =
+        let (mut uniforms, basis, _) =
             build_frame_uniforms(snapshot, self.width, self.height, false);
         let shadow_fade = basis.shadow_fade;
+        pack_point_lights(
+            &snapshot.lights,
+            &basis,
+            &mut uniforms,
+            &mut self.visible_lights,
+        );
 
-        // 2. Partition instances into shadow, opaque, sorted transparent (CloudPuff/ShieldDome), & additive.
+        // 2. Frustum-cull & partition instances into shadow, opaque (occluder-first), sorted transparent, & additive.
         let mut total_instances =
             self.packer
-                .prepare_instance_batches(snapshot, basis.eye, shadow_fade > 0.01);
+                .prepare_instance_batches(snapshot, &basis, shadow_fade > 0.01);
 
         // 2b. Frustum- and distance-cull active outdoor grass chunks (zero heap allocations).
         total_instances += self
@@ -408,7 +417,11 @@ impl MetalRenderer {
         self.packer.pack_hud(snapshot, self.width, self.height);
 
         // 4. Upload per-frame uniforms, point lights, instances, and HUD quads to ring slot.
-        self.upload_slot_buffers(slot_idx, &uniforms, &snapshot.lights[..light_count]);
+        let lights_ptr = self.visible_lights.as_ptr();
+        let lights_len = self.visible_lights.len();
+        // Safety: `self.visible_lights` is disjoint from `self.slots` and immutable during upload.
+        let visible_lights = unsafe { core::slice::from_raw_parts(lights_ptr, lights_len) };
+        self.upload_slot_buffers(slot_idx, &uniforms, visible_lights);
 
         // 5. Encode Metal command buffer passes.
         let mut draw_calls = 0u32;

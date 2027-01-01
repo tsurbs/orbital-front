@@ -21,7 +21,9 @@ use crate::platform::HapticsEngine;
 use crate::platform::gamepad::GamepadSnapshot;
 use crate::procgen;
 use crate::procgen::grass::{GRASS_MESH_COUNT, build_grass_meshes};
-use crate::render::frame_pack::{DrawBatch, FramePacker, MAX_POINT_LIGHTS, build_frame_uniforms};
+use crate::render::frame_pack::{
+    DrawBatch, FramePacker, MAX_POINT_LIGHTS, build_frame_uniforms, pack_point_lights,
+};
 use crate::render::gles3::{Gles3FrameData, Gles3Renderer};
 use crate::render::grass::{GrassField, GrassInstance};
 use crate::sim::Simulation;
@@ -717,6 +719,9 @@ pub unsafe extern "C" fn Java_com_theourban_orbitalfront_NativeBridge_nativeInit
         meshes.push(grass_mesh);
     }
 
+    let mut packer = FramePacker::new();
+    packer.set_mesh_bounds_from_slice(&meshes);
+
     let uploaded_map_rev = sim.map_generation_rev;
     let engine = Box::new(AndroidEngine {
         sim,
@@ -738,7 +743,7 @@ pub unsafe extern "C" fn Java_com_theourban_orbitalfront_NativeBridge_nativeInit
         pending_perf_mode: None,
         meshes,
         grass_field: GrassField::new(),
-        packer: FramePacker::new(),
+        packer,
         lights: Vec::with_capacity(MAX_POINT_LIGHTS),
         grass_instances: Vec::with_capacity(4096),
         grass_batches: Vec::with_capacity(GRASS_MESH_COUNT),
@@ -854,6 +859,7 @@ pub extern "C" fn Java_com_theourban_orbitalfront_NativeBridge_nativeFrame(
         for (id, data) in map_meshes {
             let idx = id.index();
             if idx < eng.meshes.len() {
+                eng.packer.set_mesh_bounds(id, &data);
                 eng.meshes[idx] = data;
                 if eng.renderer.is_surface_ready() {
                     eng.renderer.upload_mesh(idx, &eng.meshes[idx]);
@@ -873,15 +879,12 @@ pub extern "C" fn Java_com_theourban_orbitalfront_NativeBridge_nativeFrame(
         snapshot.camera_altitude,
     );
 
-    let (uniforms, basis, light_count) =
-        build_frame_uniforms(&snapshot, eng.width, eng.height, true);
-    eng.lights.clear();
-    eng.lights
-        .extend_from_slice(&snapshot.lights[..light_count]);
+    let (mut uniforms, basis, _) = build_frame_uniforms(&snapshot, eng.width, eng.height, true);
+    pack_point_lights(&snapshot.lights, &basis, &mut uniforms, &mut eng.lights);
 
     let mut total_instances =
         eng.packer
-            .prepare_instance_batches(&snapshot, basis.eye, basis.shadow_fade > 0.01);
+            .prepare_instance_batches(&snapshot, &basis, basis.shadow_fade > 0.01);
     total_instances += eng
         .packer
         .collect_grass(&eng.grass_field, &snapshot, &basis);

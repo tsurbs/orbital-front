@@ -409,4 +409,63 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    fn audit_closed_solid_meshes_watertight_ccw_winding() {
+        use std::collections::HashMap;
+        type QPos = (i64, i64, i64);
+        let map = MapSpec::generate(42, crate::terrain_math::MapOverrides::default());
+        let meshes = build_all_meshes(&map);
+        for (id, data) in &meshes {
+            // Quantize positions to 0.1 mm so split-normal box/cylinder seams match cleanly.
+            let qpos = |p: [f32; 3]| -> QPos {
+                (
+                    (p[0] * 10_000.0).round() as i64,
+                    (p[1] * 10_000.0).round() as i64,
+                    (p[2] * 10_000.0).round() as i64,
+                )
+            };
+            let mut dir_edges: HashMap<(QPos, QPos), i32> = HashMap::new();
+            let mut signed_vol6 = 0.0f64;
+            for tri in data.indices.as_chunks::<3>().0 {
+                let p0 = data.vertices[tri[0] as usize].position;
+                let p1 = data.vertices[tri[1] as usize].position;
+                let p2 = data.vertices[tri[2] as usize].position;
+                let a = [p0[0] as f64, p0[1] as f64, p0[2] as f64];
+                let b = [p1[0] as f64, p1[1] as f64, p1[2] as f64];
+                let c = [p2[0] as f64, p2[1] as f64, p2[2] as f64];
+                let bc = [
+                    b[1] * c[2] - b[2] * c[1],
+                    b[2] * c[0] - b[0] * c[2],
+                    b[0] * c[1] - b[1] * c[0],
+                ];
+                signed_vol6 += a[0] * bc[0] + a[1] * bc[1] + a[2] * bc[2];
+                let q = [qpos(p0), qpos(p1), qpos(p2)];
+                for e in [(q[0], q[1]), (q[1], q[2]), (q[2], q[0])] {
+                    if e.0 == e.1 {
+                        continue;
+                    }
+                    *dir_edges.entry(e).or_insert(0) += 1;
+                }
+            }
+            let mut unmatched = 0usize;
+            for (&(u, v), &cnt) in &dir_edges {
+                let rev = dir_edges.get(&(v, u)).copied().unwrap_or(0);
+                if cnt != rev {
+                    unmatched += (cnt - rev).unsigned_abs() as usize;
+                }
+            }
+            if crate::render::frame_pack::is_mesh_backface_cullable(id.index()) {
+                assert_eq!(
+                    unmatched, 0,
+                    "backface-cullable mesh {id:?} must be 100% watertight (unmatched_edges={unmatched})"
+                );
+                assert!(
+                    signed_vol6 > 0.0,
+                    "backface-cullable mesh {id:?} must have positive outward CCW volume (vol={})",
+                    signed_vol6 / 6.0
+                );
+            }
+        }
+    }
 }

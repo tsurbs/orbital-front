@@ -1,6 +1,6 @@
 // ORBITAL FRONT — Pure Static WebGL2 HDR Renderer (GLSL ES 3.00)
-// Faithful 1:1 port of src/render/shaders.rs & src/render/metal.rs.
-// Zero dependencies, zero cached WASM memory views.
+// Faithful 1:1 port of src/render/shaders.rs & src/render/gles3.rs.
+// Zero dependencies, zero per-frame JS allocations (auto-invalidated WASM view cache).
 
 const SHADOW_SIZE_HIGH = 2048;
 const SHADOW_SIZE_PERF = 1024;
@@ -15,6 +15,15 @@ const PASS_OPAQUE = 1;
 const PASS_ADDITIVE = 2;
 const PASS_GRASS = 3;
 const PASS_TRANSPARENT = 4;
+
+// Strictly verified watertight CCW solid meshes safe for GL_CULL_FACE (matches frame_pack.rs).
+const CULL_MASK_LO = (1 << 3) | (1 << 11) | (1 << 14) | (1 << 18) | (1 << 19) | (1 << 20) | (1 << 23);
+const CULL_MASK_HI = (1 << (32 - 32)) | (1 << (34 - 32)) | (1 << (35 - 32)) | (1 << (40 - 32)) | (1 << (43 - 32));
+function isMeshBackfaceCullable(meshId) {
+  if (meshId < 32) return ((CULL_MASK_LO >>> meshId) & 1) !== 0;
+  if (meshId < 64) return ((CULL_MASK_HI >>> (meshId - 32)) & 1) !== 0;
+  return false;
+}
 
 const GLSL_HEADER = `#version 300 es
 precision highp float;
@@ -217,7 +226,7 @@ void main() {}
 `;
 
 // ============================================================================
-// 2. Fullscreen Triangle Vertex Shader (Bottom-up UV matching WebGL2 FBOs)
+// 2. Fullscreen Triangle & Sky Dome Vertex Shaders (Bottom-up UV matching WebGL2 FBOs)
 // ============================================================================
 const VS_FULLSCREEN = `${GLSL_HEADER}
 layout(location = 0) in vec2 a_pos;
@@ -226,6 +235,17 @@ out vec2 v_uv;
 void main() {
   v_uv = a_pos * 0.5 + 0.5;
   gl_Position = vec4(a_pos, 0.0, 1.0);
+}
+`;
+
+// Sky Dome drawn LAST at NDC z = +1.0 (depth = 1.0, LEQUAL) so Hardware Early-Z skips ~70% occluded pixels.
+const VS_SKY = `${GLSL_HEADER}
+layout(location = 0) in vec2 a_pos;
+out vec2 v_uv;
+
+void main() {
+  v_uv = a_pos * 0.5 + 0.5;
+  gl_Position = vec4(a_pos, 1.0, 1.0);
 }
 `;
 
@@ -506,7 +526,7 @@ vec3 eval_pbr_light(vec3 N, vec3 V, vec3 L, vec3 rad, vec3 alb, float met, float
 void main() {
   int did = int(round(v_material.w));
   vec3 N = normalize(v_world_normal);
-  if (!gl_FrontFacing && did != 16) N = -N;
+  if (!gl_FrontFacing) N = -N;
   vec3 ce = u.camera_pos.xyz;
   float ca = u.camera_pos.w;
   vec3 tc = ce - v_world_pos;
@@ -523,7 +543,6 @@ void main() {
   vec3 x_em = vec3(0.0);
   float ao = 1.0;
   float cc = 0.0;
-  float g_sss = 0.0;
   vec3 wp = v_world_pos;
   vec3 lp = v_local_pos;
   vec3 pN = normalize(wp - vec3(0.0, -12060.0, 0.0));
@@ -818,7 +837,7 @@ void main() {
     x_em += alb * sc * (pow(saturate(dot(-V, Ls)), 2.6) * 0.42 + 0.12 * saturate(dot(-N, Ls)));
   } else if (did == 13) {
     vec4 n1 = tri_samp(u_noise_tex, lp, N, 0.32);
-    vec4 n2 = tri_samp(u_noise_tex, lp, N, 0.95);
+    float n2_b = texture(u_noise_tex, box_uv(lp, N) * 0.95).b;
     vec4 dt = tri_samp(u_detail_tex, lp, N, 0.52);
     vec4 tg = tri_samp(u_ground_tex, lp, N, 0.42);
     float frac = 1.0 - smoothstep(0.0, 0.14, n1.a);
@@ -829,10 +848,14 @@ void main() {
              : ((bw >= 0.115 && bw < 0.25) ? to_linear(vec3(0.86, 0.92, 0.98))
                                            : to_linear(u.b_pol.rgb) * 0.82);
     alb = mix(alb, cap * (0.78 + 0.38 * tg.a), top * ((bw >= 0.115 && bw < 0.25) ? 0.72 : 0.34));
-    x_em += sc * (step(0.88, n2.b) * pow(max(dot(reflect(-V, N), Ls), 0.0), 40.0) * 0.55);
+    x_em += sc * (step(0.88, n2_b) * pow(max(dot(reflect(-V, N), Ls), 0.0), 40.0) * 0.55);
     rgh = clamp(rgh + (tg.a - 0.5) * 0.24 - frac * 0.1, 0.34, 0.96);
     ao = (0.64 + 0.36 * dt.b) * (0.76 + 0.24 * tg.b) * (1.0 - frac * 0.36);
-    N = tri_norm(u_ground_tex, lp, tri_norm(u_detail_tex, lp, N, 0.52, 0.32), 0.46, 0.48);
+    vec2 rn2 = (dt.rg * 2.0 - 1.0) * 0.32 + (tg.rg * 2.0 - 1.0) * 0.48;
+    vec3 aN = abs(N);
+    vec3 r_off = (aN.y > 0.5) ? vec3(rn2.x, 0.0, rn2.y)
+               : ((aN.x > 0.5) ? vec3(0.0, rn2.y, rn2.x) : vec3(rn2.x, rn2.y, 0.0));
+    N = normalize(N + r_off);
   } else if (did == 14) {
     if (N.y > 0.5) {
       vec2 cell = floor(wp.xz * 0.5);
@@ -866,55 +889,15 @@ void main() {
       alb = saturate3(alb * (0.90 + 0.16 * gr));
       rgh = clamp(rgh + (gr - 0.5) * 0.14, 0.20, 0.85);
     }
-  } else if (did == 16) {
-    float slod = v_local_pos.x;
-    if (slod < 0.38) {
-      float ign = fract(52.9829189 * fract(dot(gl_FragCoord.xy, vec2(0.06711056, 0.00583715))));
-      if (smoothstep(0.02, 0.38, slod) < ign) discard;
-    }
-    float mode = v_inst_color.a;
-    float acc = smoothstep(0.55, 0.85, v_uv.x);
-    float hv = saturate(v_uv.y);
-    float mac = texture(u_noise_tex, wp.xz * 0.022).r;
-    vec3 vc = v_vert_color.rgb;
-    vec3 ic = v_inst_color.rgb;
-    if (mode < 0.30) {
-      alb = to_linear(vc * ic) * (0.86 + 0.26 * mac);
-      g_sss = hv;
-    } else if (mode < 0.65) {
-      alb = mix(to_linear(vc * vec3(0.44, 0.62, 0.32)), to_linear(vc * ic), acc) * (0.90 + 0.18 * mac);
-      g_sss = hv * 0.75;
-    } else if (mode < 0.90) {
-      vec3 stc = (u.b_hor.w > 0.65) ? vec3(0.14, 0.13, 0.13) : vec3(0.38, 0.29, 0.21);
-      alb = mix(to_linear(vc * stc), to_linear(vc * ic), acc) * (0.88 + 0.22 * mac);
-      g_sss = hv * 0.35;
-    } else {
-      vec3 bc = (u.b_hor.w > 0.65)
-        ? to_linear(vc * vec3(0.24, 0.19, 0.18) * (0.78 + 0.44 * texture(u_ground_tex, wp.xz * 0.85).a))
-        : to_linear(vc * ic * 0.86);
-      vec3 nc = to_linear(vc * ic);
-      alb = mix(bc, nc, acc);
-      if (v_material.z > 0.01) {
-        float pls = 0.78 + 0.22 * sin(t * 2.4 + wp.x * 0.7 + wp.z * 0.5);
-        x_em += nc * (v_material.z * acc * acc * pls);
-      }
-    }
-    em = 0.0;
-    met = 0.0;
-    rgh = clamp(0.74 - hv * 0.16, 0.46, 0.90);
-    ao = mix(0.68, 1.0, saturate(hv * 1.25));
-    N = normalize(mix(N, vec3(0.0, 1.0, 0.0), 0.65));
   }
 
-  float sh = sample_shadow_pcf(u_shadow_tex, v_shadow_pos, gl_FragCoord.xy, N, Ls, u.sun_dir.w);
+  float sh = (u.sun_dir.w <= 0.01) ? 1.0
+           : ((dot(N, Ls) <= 0.001) ? 0.0 : sample_shadow_pcf(u_shadow_tex, v_shadow_pos, gl_FragCoord.xy, N, Ls, u.sun_dir.w));
   int wk = int(round(u.w_params.x));
   float wi = u.w_params.y;
   float wl = u.w_params.z;
   float wet = u.w_params.w;
 
-  if (g_sss > 0.01) {
-    x_em += alb * sc * (pow(saturate(dot(-V, Ls)), 3.0) * 0.36 + 0.10 * saturate(Ls.y)) * g_sss * sh * (1.0 - wi * 0.5);
-  }
   if (wet > 0.01 && did != 3) {
     float uw = wet * saturate(N.y * 1.4 - 0.15) * mix(0.22, 1.0, sh);
     rgh = mix(rgh, 0.12, uw * 0.80);
@@ -941,16 +924,18 @@ void main() {
   }
 
   int light_n = min(int(u.fx_params.w + 0.5), 32);
-  for (int i = 0; i < 32; ++i) {
-    if (i >= light_n) break;
-    vec3 to_l = lights[i].pos_radius.xyz - wp;
-    float rad = max(lights[i].pos_radius.w, 1.0);
-    float d2 = dot(to_l, to_l);
-    if (d2 >= rad * rad) continue;
-    float d = sqrt(max(d2, 1e-4));
-    float fl = saturate(1.0 - d / rad);
-    float att = (fl * fl) / (1.0 + 0.028 * d2);
-    Lo += eval_pbr_light(N, V, to_l / d, to_linear(lights[i].color_intensity.rgb) * (lights[i].color_intensity.w * att * 2.6), alb, met, rgh, cc);
+  if (light_n > 0) {
+    for (int i = 0; i < 32; ++i) {
+      if (i >= light_n) break;
+      vec3 to_l = lights[i].pos_radius.xyz - wp;
+      float rad = max(lights[i].pos_radius.w, 1.0);
+      float d2 = dot(to_l, to_l);
+      if (d2 >= rad * rad) continue;
+      float d = sqrt(max(d2, 1e-4));
+      float fl = saturate(1.0 - d / rad);
+      float att = (fl * fl) / (1.0 + 0.028 * d2);
+      Lo += eval_pbr_light(N, V, to_l / d, to_linear(lights[i].color_intensity.rgb) * (lights[i].color_intensity.w * att * 2.6), alb, met, rgh, cc);
+    }
   }
 
   Lo += alb * em + x_em;
@@ -963,6 +948,205 @@ void main() {
     float rim = pow(max(1.0 - nv, 0.0), 5.2) * (1.0 - smoothstep(0.04, 0.46, nv));
     Lo += mix(vec3(0.05, 0.48, 1.95), u.b_hor.rgb * 2.6, 0.30) * rim * ov * 1.8;
   }
+  fragColor = vec4(Lo, 1.0);
+}
+`;
+
+// ============================================================================
+// 5b. Dedicated Lean Grass Fragment Shader (isolates IGN discard for Early-Z on FS_OPAQUE)
+// ============================================================================
+const FS_GRASS = `${GLSL_HEADER}${GLSL_UNIFORMS_BLOCK}
+struct PointLight {
+  vec4 pos_radius;
+  vec4 color_intensity;
+};
+layout(std140) uniform PointLights {
+  PointLight lights[32];
+};
+
+uniform highp sampler2DShadow u_shadow_tex;
+uniform sampler2D u_noise_tex;
+uniform sampler2D u_ground_tex;
+uniform float u_perf_mode;
+
+${GLSL_COMMON_HELPERS}
+
+in vec3 v_world_pos;
+in vec3 v_local_pos;
+in vec3 v_world_normal;
+in vec2 v_uv;
+in vec4 v_vert_color;
+in vec4 v_inst_color;
+in vec4 v_material;
+in vec4 v_shadow_pos;
+
+out vec4 fragColor;
+
+float sample_shadow_pcf(highp sampler2DShadow stex, vec4 sp, vec2 px, vec3 N, vec3 L, float sf) {
+  if (sf <= 0.01) return 1.0;
+  vec3 pr = sp.xyz / max(sp.w, 1e-5);
+  vec2 uv = pr.xy * 0.5 + 0.5;
+  float depth_z = pr.z * 0.5 + 0.5;
+  if (uv.x < 0.01 || uv.x > 0.99 || uv.y < 0.01 || uv.y > 0.99 || depth_z <= 0.0 || depth_z >= 1.0) return 1.0;
+  vec2 ed = min(uv, 1.0 - uv);
+  float bf = smoothstep(0.01, 0.08, min(ed.x, ed.y));
+  float slope = 1.0 - max(dot(N, L), 0.0);
+  if (u_perf_mode > 0.5) {
+    float bias_p = 0.00085 + 0.0024 * slope;
+    float ref_p = saturate(depth_z - bias_p);
+    vec2 o = vec2(0.85 / 1024.0);
+    float acc4 = texture(stex, vec3(uv + vec2(-o.x, -o.y), ref_p))
+               + texture(stex, vec3(uv + vec2( o.x, -o.y), ref_p))
+               + texture(stex, vec3(uv + vec2(-o.x,  o.y), ref_p))
+               + texture(stex, vec3(uv + vec2( o.x,  o.y), ref_p));
+    return mix(1.0, acc4 * 0.25, sf * bf);
+  }
+  float bias = 0.00055 + 0.0018 * slope;
+  float ref = saturate(depth_z - bias);
+  float ang = fract(52.9829189 * fract(dot(px, vec2(0.06711056, 0.00583715)))) * 6.2831853;
+  float acc = 0.0;
+  float rad = 2.10 / 2048.0;
+  for (int i = 0; i < 12; ++i) {
+    float fi = float(i);
+    float rr = sqrt((fi + 0.5) * (1.0 / 12.0)) * rad;
+    float th = fi * 2.39996323 + ang;
+    acc += texture(stex, vec3(uv + vec2(cos(th), sin(th)) * rr, ref));
+  }
+  return mix(1.0, acc * (1.0 / 12.0), sf * bf);
+}
+
+vec3 eval_pbr_light(vec3 N, vec3 V, vec3 L, vec3 rad, vec3 alb, float rgh, float cc) {
+  float nl = max(dot(N, L), 0.0);
+  if (nl <= 0.0001) return vec3(0.0);
+  float nv = max(dot(N, V), 0.001);
+  vec3 H = normalize(V + L);
+  float nh = max(dot(N, H), 0.0);
+  float hv = clamp(dot(H, V), 0.0, 1.0);
+  float a = max(rgh * rgh, 0.038);
+  float a2 = a * a;
+  float dn = nh * nh * (a2 - 1.0) + 1.0;
+  float D = a2 / (3.14159265 * dn * dn + 1e-5);
+  float k = rgh + 1.0;
+  k = (k * k) * 0.125;
+  float G = (nv / (nv * (1.0 - k) + k)) * (nl / (nl * (1.0 - k) + k));
+  float f5 = pow(1.0 - hv, 5.0);
+  vec3 F = vec3(0.04 + 0.96 * f5);
+  vec3 res = (1.0 - F) * alb * 0.31830988 + (D * G * F) / (4.0 * nv * nl + 0.001);
+  if (cc > 0.01) {
+    float ca2 = 0.015;
+    float cdn = nh * nh * (ca2 - 1.0) + 1.0;
+    float Dc = ca2 / (3.14159265 * cdn * cdn + 1e-5);
+    float Fc = (0.04 + 0.96 * f5) * cc;
+    res = res * (1.0 - Fc * 0.35) + vec3(Dc * Fc * 0.24);
+  }
+  return res * rad * nl;
+}
+
+void main() {
+  float slod = v_local_pos.x;
+  if (slod < 0.38) {
+    float ign = fract(52.9829189 * fract(dot(gl_FragCoord.xy, vec2(0.06711056, 0.00583715))));
+    if (smoothstep(0.02, 0.38, slod) < ign) discard;
+  }
+
+  vec3 wp = v_world_pos;
+  vec3 ce = u.camera_pos.xyz;
+  float ca = u.camera_pos.w;
+  vec3 tc = ce - wp;
+  float dist = length(tc);
+  vec3 V = tc / max(dist, 1e-4);
+  vec3 Ls = normalize(u.sun_dir.xyz);
+  vec3 sc = to_linear(u.sun_color.rgb);
+  float t = u.sun_color.w;
+
+  float mode = v_inst_color.a;
+  float acc = smoothstep(0.55, 0.85, v_uv.x);
+  float hv = saturate(v_uv.y);
+  float mac = texture(u_noise_tex, wp.xz * 0.022).r;
+  vec3 vc = v_vert_color.rgb;
+  vec3 ic = v_inst_color.rgb;
+  vec3 alb;
+  float g_sss = 0.0;
+  vec3 x_em = vec3(0.0);
+
+  if (mode < 0.30) {
+    alb = to_linear(vc * ic) * (0.86 + 0.26 * mac);
+    g_sss = hv;
+  } else if (mode < 0.65) {
+    alb = mix(to_linear(vc * vec3(0.44, 0.62, 0.32)), to_linear(vc * ic), acc) * (0.90 + 0.18 * mac);
+    g_sss = hv * 0.75;
+  } else if (mode < 0.90) {
+    vec3 stc = (u.b_hor.w > 0.65) ? vec3(0.14, 0.13, 0.13) : vec3(0.38, 0.29, 0.21);
+    alb = mix(to_linear(vc * stc), to_linear(vc * ic), acc) * (0.88 + 0.22 * mac);
+    g_sss = hv * 0.35;
+  } else {
+    vec3 bc = (u.b_hor.w > 0.65)
+      ? to_linear(vc * vec3(0.24, 0.19, 0.18) * (0.78 + 0.44 * texture(u_ground_tex, wp.xz * 0.85).a))
+      : to_linear(vc * ic * 0.86);
+    vec3 nc = to_linear(vc * ic);
+    alb = mix(bc, nc, acc);
+    if (v_material.z > 0.01) {
+      float pls = 0.78 + 0.22 * sin(t * 2.4 + wp.x * 0.7 + wp.z * 0.5);
+      x_em += nc * (v_material.z * acc * acc * pls);
+    }
+  }
+
+  float rgh = clamp(0.74 - hv * 0.16, 0.46, 0.90);
+  float ao = mix(0.68, 1.0, saturate(hv * 1.25));
+  float cc = 0.0;
+  vec3 N = normalize(mix(normalize(v_world_normal), vec3(0.0, 1.0, 0.0), 0.65));
+
+  float sh = (u.sun_dir.w <= 0.01) ? 1.0
+           : ((dot(N, Ls) <= 0.001) ? 0.0 : sample_shadow_pcf(u_shadow_tex, v_shadow_pos, gl_FragCoord.xy, N, Ls, u.sun_dir.w));
+  int wk = int(round(u.w_params.x));
+  float wi = u.w_params.y;
+  float wl = u.w_params.z;
+  float wet = u.w_params.w;
+
+  if (g_sss > 0.01) {
+    x_em += alb * sc * (pow(saturate(dot(-V, Ls)), 3.0) * 0.36 + 0.10 * saturate(Ls.y)) * g_sss * sh * (1.0 - wi * 0.5);
+  }
+  if (wet > 0.01) {
+    float uw = wet * saturate(N.y * 1.4 - 0.15) * mix(0.22, 1.0, sh);
+    rgh = mix(rgh, 0.12, uw * 0.80);
+    cc = max(cc, uw * 0.82);
+    alb *= 1.0 - uw * 0.22;
+  }
+
+  vec3 Lo = eval_pbr_light(N, V, Ls, sc * (3.3 * (1.0 - wi * 0.50)), alb, rgh, cc) * sh;
+  float st = smoothstep(900.0, 2700.0, ca);
+  vec3 wcol = weather_fog_col(wk, u.b_hor.rgb);
+  vec3 samb = mix(mix(u.b_zen.rgb * 0.64 + u.b_hor.rgb * 0.42, wcol * 0.85, wi * 0.62), vec3(0.015, 0.028, 0.064), st) * mix(mix(0.42, 1.0, sh), 1.0, st);
+  vec3 gamb = mix(to_linear(u.b_pol.rgb) * 0.22, vec3(0.038, 0.11, 0.26), st);
+  Lo += mix(gamb, samb, N.y * 0.5 + 0.5) * alb * ao;
+
+  vec3 R = reflect(-V, N);
+  vec3 Fibl = vec3(0.04) + (max(vec3(1.0 - rgh), vec3(0.04)) - vec3(0.04)) * pow(max(1.0 - max(dot(N, V), 0.0), 0.0), 5.0);
+  vec3 sky_bounce = mix(gamb * 0.85, samb * 1.50 + sc * pow(max(dot(R, Ls), 0.0), 4.0) * 0.40 * (1.0 - wi * 0.7), saturate(R.y * 0.5 + 0.5));
+  Lo += sky_bounce * (Fibl * (1.0 - rgh * 0.68) + cc * 0.26) * ao * 0.76;
+
+  if (wl > 0.01) {
+    vec3 lc_col = mix(vec3(0.68, 0.84, 1.20), vec3(1.20, 0.52, 0.22), step(3.5, u.w_params.x));
+    Lo += alb * lc_col * (wl * (0.24 + 0.44 * saturate(N.y)));
+  }
+
+  int light_n = min(int(u.fx_params.w + 0.5), 32);
+  if (light_n > 0) {
+    for (int i = 0; i < 32; ++i) {
+      if (i >= light_n) break;
+      vec3 to_l = lights[i].pos_radius.xyz - wp;
+      float rad = max(lights[i].pos_radius.w, 1.0);
+      float d2 = dot(to_l, to_l);
+      if (d2 >= rad * rad) continue;
+      float d = sqrt(max(d2, 1e-4));
+      float fl = saturate(1.0 - d / rad);
+      float att = (fl * fl) / (1.0 + 0.028 * d2);
+      Lo += eval_pbr_light(N, V, to_l / d, to_linear(lights[i].color_intensity.rgb) * (lights[i].color_intensity.w * att * 2.6), alb, rgh, cc);
+    }
+  }
+
+  Lo += x_em;
+  Lo = apply_aerial_fog(Lo, wp, ce, ca, dist, Ls, sc);
   fragColor = vec4(Lo, 1.0);
 }
 `;
@@ -1394,17 +1578,24 @@ export class WebGL2Renderer {
     this.programs = this._buildPrograms();
     this._syncPerfModeUniforms();
 
-    // Shared UBOs
+    // Shared UBOs (STREAM_DRAW for zero-stall per-frame buffer orphaning)
     this.uniformUbo = gl.createBuffer();
     gl.bindBuffer(gl.UNIFORM_BUFFER, this.uniformUbo);
-    gl.bufferData(gl.UNIFORM_BUFFER, UNIFORMS_BYTES, gl.DYNAMIC_DRAW);
+    gl.bufferData(gl.UNIFORM_BUFFER, UNIFORMS_BYTES, gl.STREAM_DRAW);
     gl.bindBufferBase(gl.UNIFORM_BUFFER, 0, this.uniformUbo);
 
     this.lightsUbo = gl.createBuffer();
     gl.bindBuffer(gl.UNIFORM_BUFFER, this.lightsUbo);
-    gl.bufferData(gl.UNIFORM_BUFFER, LIGHTS_BYTES, gl.DYNAMIC_DRAW);
+    gl.bufferData(gl.UNIFORM_BUFFER, LIGHTS_BYTES, gl.STREAM_DRAW);
     gl.bindBufferBase(gl.UNIFORM_BUFFER, 1, this.lightsUbo);
     gl.bindBuffer(gl.UNIFORM_BUFFER, null);
+
+    // Zero-GC per-frame reusable caches (WASM view auto-invalidates when memory.buffer grows)
+    this._wasmBuffer = null;
+    this._wasmF32 = null;
+    this._depthAttachments = [gl.DEPTH_ATTACHMENT];
+    this._colorAttachments = [gl.COLOR_ATTACHMENT0];
+    this._stats = { drawCalls: 0, instances: 0, hudQuads: 0, lightCount: 0 };
 
     // Fullscreen triangle VAO/VBO (3 vertices covering clip space)
     this.fsVao = gl.createVertexArray();
@@ -1474,19 +1665,30 @@ export class WebGL2Renderer {
     this.bloomSizes = [[1, 1], [1, 1], [1, 1]];
     this._createSizeDependentTargets(this.width, this.height);
 
-    // Constant base GL state matching Metal
+    // Constant base GL state matching Metal / GLES3
     gl.frontFace(gl.CCW);
+    gl.cullFace(gl.BACK);
     gl.disable(gl.CULL_FACE);
     gl.clearDepth(1.0);
     gl.clearColor(0.0, 0.0, 0.0, 1.0);
+  }
+
+  _f32View(memory) {
+    const buf = memory.buffer;
+    if (this._wasmBuffer !== buf) {
+      this._wasmBuffer = buf;
+      this._wasmF32 = new Float32Array(buf);
+    }
+    return this._wasmF32;
   }
 
   _buildPrograms() {
     const gl = this.gl;
     const p = {
       shadow: linkProgram(gl, VS_SHADOW, FS_SHADOW, 'shadow'),
-      sky: linkProgram(gl, VS_FULLSCREEN, FS_SKY, 'sky'),
+      sky: linkProgram(gl, VS_SKY, FS_SKY, 'sky'),
       opaque: linkProgram(gl, VS_SCENE, FS_OPAQUE, 'opaque'),
+      grass: linkProgram(gl, VS_SCENE, FS_GRASS, 'grass'),
       transparent: linkProgram(gl, VS_SCENE, FS_TRANSPARENT, 'transparent'),
       additive: linkProgram(gl, VS_SCENE, FS_ADDITIVE, 'additive'),
       bloomExtract: linkProgram(gl, VS_FULLSCREEN, FS_BLOOM_EXTRACT, 'bloom_extract'),
@@ -1497,10 +1699,11 @@ export class WebGL2Renderer {
     };
 
     // Bind UBOs
-    for (const key of ['shadow', 'sky', 'opaque', 'transparent', 'additive', 'composite', 'hud']) {
+    for (const key of ['shadow', 'sky', 'opaque', 'grass', 'transparent', 'additive', 'composite', 'hud']) {
       bindUniformBlock(gl, p[key], 'FrameUniforms', 0);
     }
     bindUniformBlock(gl, p.opaque, 'PointLights', 1);
+    bindUniformBlock(gl, p.grass, 'PointLights', 1);
 
     // Static texture unit assignments
     gl.useProgram(p.sky);
@@ -1512,6 +1715,11 @@ export class WebGL2Renderer {
     gl.uniform1i(gl.getUniformLocation(p.opaque, 'u_noise_tex'), 1);
     gl.uniform1i(gl.getUniformLocation(p.opaque, 'u_detail_tex'), 2);
     gl.uniform1i(gl.getUniformLocation(p.opaque, 'u_ground_tex'), 3);
+
+    gl.useProgram(p.grass);
+    gl.uniform1i(gl.getUniformLocation(p.grass, 'u_shadow_tex'), 0);
+    gl.uniform1i(gl.getUniformLocation(p.grass, 'u_noise_tex'), 1);
+    gl.uniform1i(gl.getUniformLocation(p.grass, 'u_ground_tex'), 3);
 
     gl.useProgram(p.transparent);
     gl.uniform1i(gl.getUniformLocation(p.transparent, 'u_noise_tex'), 0);
@@ -1534,6 +1742,7 @@ export class WebGL2Renderer {
 
     this.perfModeLocs = {
       opaque: gl.getUniformLocation(p.opaque, 'u_perf_mode'),
+      grass: gl.getUniformLocation(p.grass, 'u_perf_mode'),
       transparent: gl.getUniformLocation(p.transparent, 'u_perf_mode'),
       additive: gl.getUniformLocation(p.additive, 'u_perf_mode'),
       composite: gl.getUniformLocation(p.composite, 'u_perf_mode'),
@@ -1546,7 +1755,7 @@ export class WebGL2Renderer {
   _syncPerfModeUniforms() {
     const gl = this.gl;
     const val = this.perfMode ? 1.0 : 0.0;
-    for (const key of ['opaque', 'transparent', 'additive', 'composite']) {
+    for (const key of ['opaque', 'grass', 'transparent', 'additive', 'composite']) {
       const loc = this.perfModeLocs[key];
       if (loc !== null && loc !== undefined) {
         gl.useProgram(this.programs[key]);
@@ -1851,36 +2060,46 @@ export class WebGL2Renderer {
     this.meshes[id] = { vao, vbo, ibo, indexCount: iLen };
   }
 
-  _uploadPassInstances(pass, exports, memory) {
+  _uploadPassInstances(pass, exports, f32) {
     const count = exports.of_instances_count(pass);
     if (count === 0) return 0;
     const gl = this.gl;
     const ptr = exports.of_instances_ptr(pass);
     const bytes = count * INSTANCE_STRIDE;
-    const view = new Float32Array(memory.buffer, ptr, count * 24);
     gl.bindBuffer(gl.ARRAY_BUFFER, this.passVbos[pass]);
     if (bytes > this.passCaps[pass]) {
-      const cap = Math.max(bytes, 4096 * INSTANCE_STRIDE);
-      gl.bufferData(gl.ARRAY_BUFFER, cap, gl.STREAM_DRAW);
-      this.passCaps[pass] = cap;
+      this.passCaps[pass] = Math.max(bytes, 4096 * INSTANCE_STRIDE);
     }
-    gl.bufferSubData(gl.ARRAY_BUFFER, 0, view);
+    // Orphan dynamic instance VBO before writing to eliminate implicit GPU sync stalls.
+    gl.bufferData(gl.ARRAY_BUFFER, this.passCaps[pass], gl.STREAM_DRAW);
+    gl.bufferSubData(gl.ARRAY_BUFFER, 0, f32, ptr >>> 2, count * 24);
     return count;
   }
 
-  _drawPassBatches(pass, exports) {
+  _drawPassBatches(pass, exports, enableBackfaceCull) {
     const gl = this.gl;
     const batchCount = exports.of_batch_count(pass);
     if (batchCount === 0) return 0;
     const vbo = this.passVbos[pass];
     gl.bindBuffer(gl.ARRAY_BUFFER, vbo);
     let draws = 0;
+    let cullEnabled = false;
     for (let b = 0; b < batchCount; ++b) {
       const meshId = exports.of_batch_mesh_id(pass, b);
       const count = exports.of_batch_count_inst(pass, b);
       if (count === 0) continue;
       const mesh = this.meshes[meshId];
       if (!mesh || mesh.indexCount === 0) continue;
+
+      const wantCull = enableBackfaceCull && isMeshBackfaceCullable(meshId);
+      if (wantCull !== cullEnabled) {
+        if (wantCull) {
+          gl.enable(gl.CULL_FACE);
+        } else {
+          gl.disable(gl.CULL_FACE);
+        }
+        cullEnabled = wantCull;
+      }
 
       const baseByte = exports.of_batch_first(pass, b) * INSTANCE_STRIDE;
       gl.bindVertexArray(mesh.vao);
@@ -1893,6 +2112,9 @@ export class WebGL2Renderer {
 
       gl.drawElementsInstanced(gl.TRIANGLES, mesh.indexCount, gl.UNSIGNED_INT, 0, count);
       draws += 1;
+    }
+    if (cullEnabled) {
+      gl.disable(gl.CULL_FACE);
     }
     gl.bindVertexArray(null);
     gl.bindBuffer(gl.ARRAY_BUFFER, null);
@@ -1909,34 +2131,36 @@ export class WebGL2Renderer {
 
   render(exports, memory) {
     const gl = this.gl;
+    const f32 = this._f32View(memory);
     let drawCalls = 0;
     let totalInstances = 0;
 
-    // 0. Upload FrameUniforms UBO (freshly wrapped over current WASM linear memory)
+    // 0. Orphan & upload FrameUniforms UBO (zero JS allocations via WebGL2 srcOffset/length)
     const uPtr = exports.of_uniforms_ptr();
     const uLen = exports.of_uniforms_f32_len();
-    const uView = new Float32Array(memory.buffer, uPtr, uLen);
-    const shadowFade = uView[51]; // sun_dir.w at float index 48 + 3
+    const uOff = uPtr >>> 2;
+    const shadowFade = f32[uOff + 51]; // sun_dir.w at float index 48 + 3
 
     gl.bindBuffer(gl.UNIFORM_BUFFER, this.uniformUbo);
-    gl.bufferSubData(gl.UNIFORM_BUFFER, 0, uView);
+    gl.bufferData(gl.UNIFORM_BUFFER, UNIFORMS_BYTES, gl.STREAM_DRAW);
+    gl.bufferSubData(gl.UNIFORM_BUFFER, 0, f32, uOff, uLen);
 
-    // Upload PointLights UBO
+    // Orphan & upload PointLights UBO
     const lightCount = exports.of_lights_count();
     if (lightCount > 0) {
       const lPtr = exports.of_lights_ptr();
-      const lView = new Float32Array(memory.buffer, lPtr, lightCount * 8);
       gl.bindBuffer(gl.UNIFORM_BUFFER, this.lightsUbo);
-      gl.bufferSubData(gl.UNIFORM_BUFFER, 0, lView);
+      gl.bufferData(gl.UNIFORM_BUFFER, LIGHTS_BYTES, gl.STREAM_DRAW);
+      gl.bufferSubData(gl.UNIFORM_BUFFER, 0, f32, lPtr >>> 2, lightCount * 8);
     }
     gl.bindBuffer(gl.UNIFORM_BUFFER, null);
 
     // Upload per-pass instance arrays up front
-    const shadowCount = shadowFade > 0.01 ? this._uploadPassInstances(PASS_SHADOW, exports, memory) : 0;
-    const opaqueCount = this._uploadPassInstances(PASS_OPAQUE, exports, memory);
-    const grassCount = this._uploadPassInstances(PASS_GRASS, exports, memory);
-    const transparentCount = this._uploadPassInstances(PASS_TRANSPARENT, exports, memory);
-    const additiveCount = this._uploadPassInstances(PASS_ADDITIVE, exports, memory);
+    const shadowCount = shadowFade > 0.01 ? this._uploadPassInstances(PASS_SHADOW, exports, f32) : 0;
+    const opaqueCount = this._uploadPassInstances(PASS_OPAQUE, exports, f32);
+    const grassCount = this._uploadPassInstances(PASS_GRASS, exports, f32);
+    const transparentCount = this._uploadPassInstances(PASS_TRANSPARENT, exports, f32);
+    const additiveCount = this._uploadPassInstances(PASS_ADDITIVE, exports, f32);
     totalInstances = opaqueCount + grassCount + transparentCount + additiveCount;
 
     // Prevent texture/FBO feedback hazards before shadow pass
@@ -1960,7 +2184,7 @@ export class WebGL2Renderer {
         gl.enable(gl.POLYGON_OFFSET_FILL);
         gl.polygonOffset(2.5, 2.0);
         gl.useProgram(this.programs.shadow);
-        drawCalls += this._drawPassBatches(PASS_SHADOW, exports);
+        drawCalls += this._drawPassBatches(PASS_SHADOW, exports, true);
         gl.disable(gl.POLYGON_OFFSET_FILL);
       }
 
@@ -1968,7 +2192,7 @@ export class WebGL2Renderer {
     }
 
     // ------------------------------------------------------------------------
-    // Pass 2: Main HDR Offscreen Scene Pass (Sky + Opaque + Grass + Transparent + Additive)
+    // Pass 2: Main HDR Offscreen Scene (Opaque -> Grass -> Sky @ z=1.0 -> Transparent -> Additive)
     // ------------------------------------------------------------------------
     gl.bindFramebuffer(gl.FRAMEBUFFER, this.hdrFbo);
     gl.viewport(0, 0, this.width, this.height);
@@ -1977,27 +2201,13 @@ export class WebGL2Renderer {
     gl.disable(gl.CULL_FACE);
     gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
 
-    // 2a. Sky Dome Backdrop
-    gl.disable(gl.DEPTH_TEST);
-    gl.depthMask(false);
-    gl.useProgram(this.programs.sky);
-    gl.activeTexture(gl.TEXTURE0);
-    gl.bindTexture(gl.TEXTURE_2D, this.noiseTex);
-    gl.activeTexture(gl.TEXTURE1);
-    gl.bindTexture(gl.TEXTURE_2D, this.detailTex);
-    gl.bindVertexArray(this.fsVao);
-    gl.drawArrays(gl.TRIANGLES, 0, 3);
-    gl.bindVertexArray(null);
-    drawCalls += 1;
-
-    // 2b. Opaque PBR + Outdoor Grass (same shader & depth write state)
+    // 2a. Opaque PBR (discard-free -> full Hardware Early-Z!) + 2b. Dedicated Lean Grass
     if (opaqueCount > 0 || grassCount > 0) {
       gl.enable(gl.DEPTH_TEST);
       gl.depthFunc(gl.LEQUAL);
       gl.depthMask(true);
       gl.disable(gl.BLEND);
       gl.disable(gl.CULL_FACE);
-      gl.useProgram(this.programs.opaque);
       gl.activeTexture(gl.TEXTURE0);
       gl.bindTexture(gl.TEXTURE_2D, this.shadowTex);
       gl.activeTexture(gl.TEXTURE1);
@@ -2008,14 +2218,33 @@ export class WebGL2Renderer {
       gl.bindTexture(gl.TEXTURE_2D, this.groundTex);
 
       if (opaqueCount > 0) {
-        drawCalls += this._drawPassBatches(PASS_OPAQUE, exports);
+        gl.useProgram(this.programs.opaque);
+        drawCalls += this._drawPassBatches(PASS_OPAQUE, exports, true);
       }
       if (grassCount > 0) {
-        drawCalls += this._drawPassBatches(PASS_GRASS, exports);
+        gl.disable(gl.CULL_FACE);
+        gl.useProgram(this.programs.grass);
+        drawCalls += this._drawPassBatches(PASS_GRASS, exports, false);
       }
     }
 
-    // 2c. Back-to-Front Sorted Transparent Pass (Clouds, Shield Domes, Weather)
+    // 2c. Sky Dome LAST at NDC z = +1.0 (depth = 1.0, LEQUAL -> Early-Z skips ~70% occluded pixels)
+    gl.enable(gl.DEPTH_TEST);
+    gl.depthFunc(gl.LEQUAL);
+    gl.depthMask(false);
+    gl.disable(gl.BLEND);
+    gl.disable(gl.CULL_FACE);
+    gl.useProgram(this.programs.sky);
+    gl.activeTexture(gl.TEXTURE0);
+    gl.bindTexture(gl.TEXTURE_2D, this.noiseTex);
+    gl.activeTexture(gl.TEXTURE1);
+    gl.bindTexture(gl.TEXTURE_2D, this.detailTex);
+    gl.bindVertexArray(this.fsVao);
+    gl.drawArrays(gl.TRIANGLES, 0, 3);
+    gl.bindVertexArray(null);
+    drawCalls += 1;
+
+    // 2d. Back-to-Front Sorted Transparent Pass (Clouds, Shield Domes, Weather)
     if (transparentCount > 0) {
       gl.enable(gl.DEPTH_TEST);
       gl.depthFunc(gl.LEQUAL);
@@ -2027,10 +2256,10 @@ export class WebGL2Renderer {
       gl.useProgram(this.programs.transparent);
       gl.activeTexture(gl.TEXTURE0);
       gl.bindTexture(gl.TEXTURE_2D, this.noiseTex);
-      drawCalls += this._drawPassBatches(PASS_TRANSPARENT, exports);
+      drawCalls += this._drawPassBatches(PASS_TRANSPARENT, exports, false);
     }
 
-    // 2d. Additive HDR Glow Pass (Blaster Bolts, Plumes, Beacons, Explosions)
+    // 2e. Additive HDR Glow Pass (Blaster Bolts, Plumes, Beacons, Explosions)
     if (additiveCount > 0) {
       gl.enable(gl.DEPTH_TEST);
       gl.depthFunc(gl.LEQUAL);
@@ -2040,8 +2269,11 @@ export class WebGL2Renderer {
       gl.blendFuncSeparate(gl.SRC_ALPHA, gl.ONE, gl.ZERO, gl.ONE);
       gl.disable(gl.CULL_FACE);
       gl.useProgram(this.programs.additive);
-      drawCalls += this._drawPassBatches(PASS_ADDITIVE, exports);
+      drawCalls += this._drawPassBatches(PASS_ADDITIVE, exports, false);
     }
+
+    // TBDR optimization: discard hdrFbo depth attachment (never read after Pass 2)
+    gl.invalidateFramebuffer(gl.FRAMEBUFFER, this._depthAttachments);
 
     // ------------------------------------------------------------------------
     // Passes 3..7: 3-Level Kawase HDR Bloom Pyramid (1/2 -> 1/4 -> 1/8 -> 1/4 -> 1/2)
@@ -2112,19 +2344,29 @@ export class WebGL2Renderer {
     gl.bindVertexArray(null);
     drawCalls += 1;
 
+    // TBDR optimization: invalidate dead HDR & bloom color targets after composite reads them
+    this._unbindSamplerUnits();
+    gl.bindFramebuffer(gl.FRAMEBUFFER, this.hdrFbo);
+    gl.invalidateFramebuffer(gl.FRAMEBUFFER, this._colorAttachments);
+    if (!this.perfMode) {
+      for (let i = 0; i < 3; ++i) {
+        gl.bindFramebuffer(gl.FRAMEBUFFER, this.bloomFbo[i]);
+        gl.invalidateFramebuffer(gl.FRAMEBUFFER, this._colorAttachments);
+      }
+    }
+    gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+
     // Instanced 2D Tactical HUD + 5x7 Font Atlas
     const hudCount = exports.of_hud_quads_count();
     if (hudCount > 0) {
       const hudPtr = exports.of_hud_quads_ptr();
       const hudBytes = hudCount * HUD_QUAD_STRIDE;
-      const hudView = new Float32Array(memory.buffer, hudPtr, hudCount * 16);
       gl.bindBuffer(gl.ARRAY_BUFFER, this.hudInstVbo);
       if (hudBytes > this.hudInstCap) {
-        const cap = Math.max(hudBytes, 2048 * HUD_QUAD_STRIDE);
-        gl.bufferData(gl.ARRAY_BUFFER, cap, gl.STREAM_DRAW);
-        this.hudInstCap = cap;
+        this.hudInstCap = Math.max(hudBytes, 2048 * HUD_QUAD_STRIDE);
       }
-      gl.bufferSubData(gl.ARRAY_BUFFER, 0, hudView);
+      gl.bufferData(gl.ARRAY_BUFFER, this.hudInstCap, gl.STREAM_DRAW);
+      gl.bufferSubData(gl.ARRAY_BUFFER, 0, f32, hudPtr >>> 2, hudCount * 16);
       gl.bindBuffer(gl.ARRAY_BUFFER, null);
 
       gl.enable(gl.BLEND);
@@ -2140,11 +2382,11 @@ export class WebGL2Renderer {
     }
 
     gl.useProgram(null);
-    return {
-      drawCalls,
-      instances: totalInstances,
-      hudQuads: hudCount,
-      lightCount,
-    };
+    const stats = this._stats;
+    stats.drawCalls = drawCalls;
+    stats.instances = totalInstances;
+    stats.hudQuads = hudCount;
+    stats.lightCount = lightCount;
+    return stats;
   }
 }

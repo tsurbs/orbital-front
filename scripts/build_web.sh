@@ -37,8 +37,13 @@ if command -v node >/dev/null 2>&1; then
   node -e "const fs = require('fs'); JSON.parse(fs.readFileSync('web/manifest.webmanifest', 'utf8'));"
 fi
 
-echo "==> Building orbital_front_web.wasm (wasm32-unknown-unknown --release)..."
-cargo build --manifest-path web/wasm/Cargo.toml --target wasm32-unknown-unknown --release
+echo "==> Building orbital_front_web.wasm (wasm32-unknown-unknown --release, +simd128)..."
+case " ${RUSTFLAGS:-} " in
+  *"+simd128"*) WASM_RUSTFLAGS="${RUSTFLAGS}" ;;
+  *) WASM_RUSTFLAGS="${RUSTFLAGS:+${RUSTFLAGS} }-C target-feature=+simd128" ;;
+esac
+RUSTFLAGS="$WASM_RUSTFLAGS" \
+  cargo build --manifest-path web/wasm/Cargo.toml --target wasm32-unknown-unknown --release
 
 if [ ! -f "$WASM_OUT" ]; then
   echo "error: expected WASM artifact at $WASM_OUT" >&2

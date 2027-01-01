@@ -34,6 +34,8 @@ jobs:
           node -e "const fs = require('fs'); JSON.parse(fs.readFileSync('web/manifest.webmanifest', 'utf8'));"
 
       - name: Build static web bundle (dist-web)
+        env:
+          RUSTFLAGS: "-C target-feature=+simd128"
         run: ./scripts/build_web.sh
 
       - name: Configure GitHub Pages
