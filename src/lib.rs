@@ -4,6 +4,8 @@
 //! (`web/wasm/Cargo.toml`) with zero external browser/WASM binding crates.
 
 pub mod ai;
+#[cfg(target_os = "android")]
+pub mod android;
 pub mod audio;
 pub mod controls;
 pub mod math;
