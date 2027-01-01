@@ -1,3 +1,5 @@
+#[cfg(any(target_os = "android", test))]
+pub mod android_audio;
 #[cfg(target_os = "macos")]
 mod macos_audio;
 pub mod synth;
@@ -7,22 +9,29 @@ use std::sync::{Arc, Mutex};
 use crate::audio::synth::SynthState;
 use crate::types::{AudioCue, EngineAudioState, SoundEvent};
 
+#[cfg(target_os = "android")]
+use crate::audio::android_audio::{AndroidAudioOutput, AndroidAudioShared};
 #[cfg(target_os = "macos")]
 use crate::audio::macos_audio::{AudioSharedState, MacOsAudioOutput};
 
-/// Pure-Rust real-time 44.1 kHz stereo procedural CoreAudio synthesizer.
+/// Pure-Rust real-time 44.1 kHz stereo procedural synthesizer.
 ///
-/// Opens a macOS `AudioToolbox` `AudioQueue` output stream when `headless == false`;
-/// skips all audio hardware initialization when `headless == true` (for capture/bench/CI).
+/// Opens a macOS `AudioToolbox` `AudioQueue` stream on macOS or a low-latency
+/// `AAudio` output stream on Android when `headless == false`; skips all audio
+/// hardware initialization when `headless == true` (for capture/bench/CI/WASM).
 pub struct AudioEngine {
     headless: bool,
     events_processed: u64,
     #[cfg(target_os = "macos")]
     shared: Arc<AudioSharedState>,
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(target_os = "android")]
+    shared: Arc<AndroidAudioShared>,
+    #[cfg(not(any(target_os = "macos", target_os = "android")))]
     synth: Arc<Mutex<SynthState>>,
     #[cfg(target_os = "macos")]
     output: Option<MacOsAudioOutput>,
+    #[cfg(target_os = "android")]
+    output: Option<AndroidAudioOutput>,
 }
 
 impl AudioEngine {
@@ -42,7 +51,22 @@ impl AudioEngine {
                 output,
             }
         }
-        #[cfg(not(target_os = "macos"))]
+        #[cfg(target_os = "android")]
+        {
+            let shared = Arc::new(AndroidAudioShared::new());
+            let output = if headless {
+                None
+            } else {
+                AndroidAudioOutput::start(Arc::clone(&shared))
+            };
+            Self {
+                headless,
+                events_processed: 0,
+                shared,
+                output,
+            }
+        }
+        #[cfg(not(any(target_os = "macos", target_os = "android")))]
         {
             Self {
                 headless,
@@ -100,17 +124,39 @@ impl AudioEngine {
         self.events_processed
     }
 
+    pub fn pause(&mut self) {
+        #[cfg(target_os = "android")]
+        if let Some(out) = self.output.as_mut() {
+            out.pause();
+        }
+    }
+
+    pub fn resume(&mut self) {
+        #[cfg(target_os = "android")]
+        if !self.headless {
+            if let Some(out) = self.output.as_mut() {
+                out.resume();
+            } else {
+                self.output = AndroidAudioOutput::start(Arc::clone(&self.shared));
+            }
+        }
+    }
+
     pub fn shutdown(&mut self) {
         #[cfg(target_os = "macos")]
         if let Some(mut out) = self.output.take() {
             out.shutdown();
         }
+        #[cfg(target_os = "android")]
+        if let Some(mut out) = self.output.take() {
+            out.close();
+        }
     }
 
     fn lock_synth(&self) -> std::sync::MutexGuard<'_, SynthState> {
-        #[cfg(target_os = "macos")]
+        #[cfg(any(target_os = "macos", target_os = "android"))]
         let mutex: &Mutex<SynthState> = &self.shared.synth;
-        #[cfg(not(target_os = "macos"))]
+        #[cfg(not(any(target_os = "macos", target_os = "android")))]
         let mutex: &Mutex<SynthState> = &self.synth;
 
         mutex

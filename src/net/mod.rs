@@ -2,6 +2,8 @@
 
 pub mod protocol;
 pub mod transport;
+#[cfg(target_os = "android")]
+pub mod ws_android;
 #[cfg(target_os = "macos")]
 pub mod ws_macos;
 #[cfg(not(target_arch = "wasm32"))]
