@@ -6,17 +6,21 @@
 //! completely non-blocking via `std::sync::mpsc`.
 
 use std::sync::{Arc, Mutex};
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(any(target_arch = "wasm32", target_os = "android")))]
 use std::thread;
+#[cfg(not(any(target_arch = "wasm32", target_os = "android")))]
+use std::time::Duration;
 #[cfg(not(target_arch = "wasm32"))]
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use crate::net::protocol::{
     ClientMsg, ERROR_MSG_LEN, ROOM_CODE_LEN, ServerMsg, decode_ascii_str, encode_ascii_fixed,
 };
+#[cfg(target_os = "android")]
+use crate::net::ws_android::{AndroidWsHandle, http_request_android_async};
 #[cfg(target_os = "macos")]
 use crate::net::ws_macos::{MacOsWsHandle, http_request_macos_async};
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(any(target_arch = "wasm32", target_os = "android")))]
 use crate::net::ws_plain::{PlainWsHandle, http_request_plain};
 #[cfg(target_arch = "wasm32")]
 use crate::net::ws_wasm::{WasmWsHandle, http_request_wasm_async};
@@ -215,10 +219,12 @@ pub(crate) enum RawWsEvent {
 }
 
 enum WsBackend {
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(not(any(target_arch = "wasm32", target_os = "android")))]
     Plain(PlainWsHandle),
     #[cfg(target_os = "macos")]
     MacOs(MacOsWsHandle),
+    #[cfg(target_os = "android")]
+    Android(AndroidWsHandle),
     #[cfg(target_arch = "wasm32")]
     Wasm(WasmWsHandle),
 }
@@ -226,10 +232,12 @@ enum WsBackend {
 impl WsBackend {
     fn send_binary(&self, bytes: &[u8]) -> bool {
         match self {
-            #[cfg(not(target_arch = "wasm32"))]
+            #[cfg(not(any(target_arch = "wasm32", target_os = "android")))]
             Self::Plain(h) => h.send_binary(bytes),
             #[cfg(target_os = "macos")]
             Self::MacOs(h) => h.send_binary(bytes),
+            #[cfg(target_os = "android")]
+            Self::Android(h) => h.send_binary(bytes),
             #[cfg(target_arch = "wasm32")]
             Self::Wasm(h) => h.send_binary(bytes),
         }
@@ -237,10 +245,12 @@ impl WsBackend {
 
     fn close(&self) {
         match self {
-            #[cfg(not(target_arch = "wasm32"))]
+            #[cfg(not(any(target_arch = "wasm32", target_os = "android")))]
             Self::Plain(h) => h.close(),
             #[cfg(target_os = "macos")]
             Self::MacOs(h) => h.close(),
+            #[cfg(target_os = "android")]
+            Self::Android(h) => h.close(),
             #[cfg(target_arch = "wasm32")]
             Self::Wasm(h) => h.close(),
         }
@@ -370,7 +380,16 @@ impl NetClient {
                 self.state = ConnectionState::Error(encode_ascii_fixed("INVALID WS URL"));
             }
         }
-        #[cfg(not(target_arch = "wasm32"))]
+        #[cfg(target_os = "android")]
+        {
+            if url_trimmed.starts_with("wss://") || url_trimmed.starts_with("ws://") {
+                let h = AndroidWsHandle::connect(url_trimmed, join_bytes, ev_q);
+                self.backend = Some(WsBackend::Android(h));
+            } else {
+                self.state = ConnectionState::Error(encode_ascii_fixed("INVALID WS URL"));
+            }
+        }
+        #[cfg(not(any(target_arch = "wasm32", target_os = "android")))]
         if url_trimmed.starts_with("wss://") {
             #[cfg(target_os = "macos")]
             {
@@ -607,7 +626,11 @@ fn dispatch_http_async(
     {
         http_request_wasm_async(method, &url, body.as_deref(), kind, lobby_q);
     }
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(target_os = "android")]
+    {
+        http_request_android_async(method, &url, body.as_deref(), kind, lobby_q);
+    }
+    #[cfg(not(any(target_arch = "wasm32", target_os = "android")))]
     if url.starts_with("https://") {
         #[cfg(target_os = "macos")]
         {
