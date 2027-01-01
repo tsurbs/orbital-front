@@ -892,7 +892,7 @@ void main() {
   }
 
   float sh = (u.sun_dir.w <= 0.01) ? 1.0
-           : ((dot(N, Ls) <= 0.001) ? 0.0 : sample_shadow_pcf(u_shadow_tex, v_shadow_pos, gl_FragCoord.xy, N, Ls, u.sun_dir.w));
+           : ((dot(N, Ls) <= 0.001) ? (1.0 - u.sun_dir.w) : sample_shadow_pcf(u_shadow_tex, v_shadow_pos, gl_FragCoord.xy, N, Ls, u.sun_dir.w));
   int wk = int(round(u.w_params.x));
   float wi = u.w_params.y;
   float wl = u.w_params.z;
@@ -1097,7 +1097,7 @@ void main() {
   vec3 N = normalize(mix(normalize(v_world_normal), vec3(0.0, 1.0, 0.0), 0.65));
 
   float sh = (u.sun_dir.w <= 0.01) ? 1.0
-           : ((dot(N, Ls) <= 0.001) ? 0.0 : sample_shadow_pcf(u_shadow_tex, v_shadow_pos, gl_FragCoord.xy, N, Ls, u.sun_dir.w));
+           : ((dot(N, Ls) <= 0.001) ? (1.0 - u.sun_dir.w) : sample_shadow_pcf(u_shadow_tex, v_shadow_pos, gl_FragCoord.xy, N, Ls, u.sun_dir.w));
   int wk = int(round(u.w_params.x));
   float wi = u.w_params.y;
   float wl = u.w_params.z;
@@ -2331,6 +2331,7 @@ export class WebGL2Renderer {
 
     // ------------------------------------------------------------------------
     // Pass 8: ACES Filmic Composite + Single-Draw-Call Instanced 2D GPU HUD
+    // (kept in one unbroken default-framebuffer TBDR render pass)
     // ------------------------------------------------------------------------
     gl.bindFramebuffer(gl.FRAMEBUFFER, null);
     gl.viewport(0, 0, this.width, this.height);
@@ -2343,18 +2344,6 @@ export class WebGL2Renderer {
     gl.drawArrays(gl.TRIANGLES, 0, 3);
     gl.bindVertexArray(null);
     drawCalls += 1;
-
-    // TBDR optimization: invalidate dead HDR & bloom color targets after composite reads them
-    this._unbindSamplerUnits();
-    gl.bindFramebuffer(gl.FRAMEBUFFER, this.hdrFbo);
-    gl.invalidateFramebuffer(gl.FRAMEBUFFER, this._colorAttachments);
-    if (!this.perfMode) {
-      for (let i = 0; i < 3; ++i) {
-        gl.bindFramebuffer(gl.FRAMEBUFFER, this.bloomFbo[i]);
-        gl.invalidateFramebuffer(gl.FRAMEBUFFER, this._colorAttachments);
-      }
-    }
-    gl.bindFramebuffer(gl.FRAMEBUFFER, null);
 
     // Instanced 2D Tactical HUD + 5x7 Font Atlas
     const hudCount = exports.of_hud_quads_count();
@@ -2380,6 +2369,19 @@ export class WebGL2Renderer {
       gl.bindVertexArray(null);
       drawCalls += 1;
     }
+
+    // TBDR optimization: invalidate dead HDR & bloom color targets AFTER Composite + HUD
+    // finish on FBO 0 so the default render pass is never split (never touch shadowFbo or null!).
+    this._unbindSamplerUnits();
+    gl.bindFramebuffer(gl.FRAMEBUFFER, this.hdrFbo);
+    gl.invalidateFramebuffer(gl.FRAMEBUFFER, this._colorAttachments);
+    if (!this.perfMode) {
+      for (let i = 0; i < 3; ++i) {
+        gl.bindFramebuffer(gl.FRAMEBUFFER, this.bloomFbo[i]);
+        gl.invalidateFramebuffer(gl.FRAMEBUFFER, this._colorAttachments);
+      }
+    }
+    gl.bindFramebuffer(gl.FRAMEBUFFER, null);
 
     gl.useProgram(null);
     const stats = this._stats;

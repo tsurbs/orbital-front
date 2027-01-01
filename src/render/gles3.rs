@@ -905,7 +905,7 @@ void main() {
   }
 
   float sh = (u.sun_dir.w <= 0.01) ? 1.0
-           : ((dot(N, Ls) <= 0.001) ? 0.0 : sample_shadow_pcf(u_shadow_tex, v_shadow_pos, gl_FragCoord.xy, N, Ls, u.sun_dir.w));
+           : ((dot(N, Ls) <= 0.001) ? (1.0 - u.sun_dir.w) : sample_shadow_pcf(u_shadow_tex, v_shadow_pos, gl_FragCoord.xy, N, Ls, u.sun_dir.w));
   int wk = int(round(u.w_params.x));
   float wi = u.w_params.y;
   float wl = u.w_params.z;
@@ -1092,7 +1092,7 @@ void main() {
   vec3 N = normalize(mix(normalize(v_world_normal), vec3(0.0, 1.0, 0.0), 0.65));
 
   float sh = (u.sun_dir.w <= 0.01) ? 1.0
-           : ((dot(N, Ls) <= 0.001) ? 0.0 : sample_shadow_pcf(u_shadow_tex, v_shadow_pos, gl_FragCoord.xy, N, Ls, u.sun_dir.w));
+           : ((dot(N, Ls) <= 0.001) ? (1.0 - u.sun_dir.w) : sample_shadow_pcf(u_shadow_tex, v_shadow_pos, gl_FragCoord.xy, N, Ls, u.sun_dir.w));
   int wk = int(round(u.w_params.x));
   float wi = u.w_params.y;
   float wl = u.w_params.z;
@@ -2462,22 +2462,9 @@ impl Gles3Renderer {
             gl::glBindVertexArray(0);
             draw_calls += 1;
 
-            // Mobile TBDR optimization: invalidate dead HDR & bloom color attachments after
-            // composite finishes reading them (never invalidate shadow_fbo or default FBO 0!).
-            self.unbind_sampler_units();
-            let color_att = gl::GL_COLOR_ATTACHMENT0;
-            gl::glBindFramebuffer(gl::GL_FRAMEBUFFER, self.hdr_fbo);
-            gl::glInvalidateFramebuffer(gl::GL_FRAMEBUFFER, 1, &color_att);
-            if !self.perf_mode {
-                for &bfbo in &self.bloom_fbo {
-                    gl::glBindFramebuffer(gl::GL_FRAMEBUFFER, bfbo);
-                    gl::glInvalidateFramebuffer(gl::GL_FRAMEBUFFER, 1, &color_att);
-                }
-            }
-            gl::glBindFramebuffer(gl::GL_FRAMEBUFFER, 0);
-
             // ----------------------------------------------------------------
             // Pass 5: Single-Draw-Call Instanced 2D Tactical GPU HUD
+            // (kept in the same unbroken FBO 0 TBDR render pass as Pass 4 Composite)
             // ----------------------------------------------------------------
             if !frame.hud_quads.is_empty() {
                 let hud_bytes = frame.hud_quads.len() * HUD_QUAD_STRIDE;
@@ -2516,6 +2503,21 @@ impl Gles3Renderer {
                 gl::glBindVertexArray(0);
                 draw_calls += 1;
             }
+
+            // Mobile TBDR optimization: invalidate dead HDR & bloom color attachments AFTER
+            // Pass 4 + Pass 5 finish on FBO 0 so the default render pass is never split
+            // (never invalidate shadow_fbo or default FBO 0!).
+            self.unbind_sampler_units();
+            let color_att = gl::GL_COLOR_ATTACHMENT0;
+            gl::glBindFramebuffer(gl::GL_FRAMEBUFFER, self.hdr_fbo);
+            gl::glInvalidateFramebuffer(gl::GL_FRAMEBUFFER, 1, &color_att);
+            if !self.perf_mode {
+                for &bfbo in &self.bloom_fbo {
+                    gl::glBindFramebuffer(gl::GL_FRAMEBUFFER, bfbo);
+                    gl::glInvalidateFramebuffer(gl::GL_FRAMEBUFFER, 1, &color_att);
+                }
+            }
+            gl::glBindFramebuffer(gl::GL_FRAMEBUFFER, 0);
 
             gl::glUseProgram(0);
         }
