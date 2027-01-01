@@ -22,6 +22,7 @@ use crate::procgen::grass::{GRASS_MESH_COUNT, build_grass_meshes};
 use crate::render::font::{ATLAS_HEIGHT, ATLAS_WIDTH, build_font_atlas};
 use crate::render::frame_pack::{
     DrawBatch, FramePacker, FrameUniforms, GpuInstance, MAX_POINT_LIGHTS, build_frame_uniforms,
+    pack_point_lights,
 };
 use crate::render::grass::{GrassField, GrassInstance};
 use crate::render::textures::{TEX_DIM, bake_procedural_textures};
@@ -306,6 +307,9 @@ pub extern "C" fn of_init(seed: u32, width: u32, height: u32) {
         meshes.push(grass_mesh);
     }
 
+    let mut packer = FramePacker::new();
+    packer.set_mesh_bounds_from_slice(&meshes);
+
     let uploaded_map_rev = sim.map_generation_rev;
     let engine = Box::new(WebEngine {
         sim,
@@ -324,7 +328,7 @@ pub extern "C" fn of_init(seed: u32, width: u32, height: u32) {
         uploaded_map_rev,
         meshes,
         grass_field: GrassField::new(),
-        packer: FramePacker::new(),
+        packer,
         uniforms: FrameUniforms::default(),
         lights: Vec::with_capacity(MAX_POINT_LIGHTS),
         grass_instances: Vec::with_capacity(4096),
@@ -699,16 +703,13 @@ pub extern "C" fn of_frame(dt_sec: f32) -> u32 {
     );
 
     // Pack uniforms using OpenGL / WebGL2 `[-1, +1]` clip-space Z convention.
-    let (uniforms, basis, light_count) =
-        build_frame_uniforms(&snapshot, eng.width, eng.height, true);
+    let (mut uniforms, basis, _) = build_frame_uniforms(&snapshot, eng.width, eng.height, true);
+    pack_point_lights(&snapshot.lights, &basis, &mut uniforms, &mut eng.lights);
     eng.uniforms = uniforms;
-    eng.lights.clear();
-    eng.lights
-        .extend_from_slice(&snapshot.lights[..light_count]);
 
     let mut total_instances =
         eng.packer
-            .prepare_instance_batches(&snapshot, basis.eye, basis.shadow_fade > 0.01);
+            .prepare_instance_batches(&snapshot, &basis, basis.shadow_fade > 0.01);
     total_instances += eng
         .packer
         .collect_grass(&eng.grass_field, &snapshot, &basis);
@@ -848,6 +849,7 @@ pub extern "C" fn of_rebuild_map_meshes() {
     for (id, data) in map_meshes {
         let idx = id.index();
         if idx < eng.meshes.len() {
+            eng.packer.set_mesh_bounds(id, &data);
             eng.meshes[idx] = data;
         }
     }

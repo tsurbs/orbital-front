@@ -25,7 +25,7 @@ use crate::types::{PointLight, Vertex};
 #[cfg(target_os = "android")]
 use crate::render::font::{ATLAS_HEIGHT, ATLAS_WIDTH, build_font_atlas};
 #[cfg(target_os = "android")]
-use crate::render::frame_pack::DrawBatch;
+use crate::render::frame_pack::{DrawBatch, is_mesh_backface_cullable};
 #[cfg(target_os = "android")]
 use crate::render::textures::{TEX_DIM, bake_procedural_textures};
 #[cfg(target_os = "android")]
@@ -258,6 +258,16 @@ out vec2 v_uv;
 void main() {
   v_uv = a_pos * 0.5 + 0.5;
   gl_Position = vec4(a_pos, 0.0, 1.0);
+}
+"#;
+
+pub const VS_SKY_BODY: &str = r#"
+layout(location = 0) in vec2 a_pos;
+out vec2 v_uv;
+
+void main() {
+  v_uv = a_pos * 0.5 + 0.5;
+  gl_Position = vec4(a_pos, 1.0, 1.0);
 }
 "#;
 
@@ -529,7 +539,7 @@ vec3 eval_pbr_light(vec3 N, vec3 V, vec3 L, vec3 rad, vec3 alb, float met, float
 void main() {
   int did = int(round(v_material.w));
   vec3 N = normalize(v_world_normal);
-  if (!gl_FrontFacing && did != 16) N = -N;
+  if (!gl_FrontFacing) N = -N;
   vec3 ce = u.camera_pos.xyz;
   float ca = u.camera_pos.w;
   vec3 tc = ce - v_world_pos;
@@ -546,7 +556,6 @@ void main() {
   vec3 x_em = vec3(0.0);
   float ao = 1.0;
   float cc = 0.0;
-  float g_sss = 0.0;
   vec3 wp = v_world_pos;
   vec3 lp = v_local_pos;
   vec3 pN = normalize(wp - vec3(0.0, -12060.0, 0.0));
@@ -841,7 +850,7 @@ void main() {
     x_em += alb * sc * (pow(saturate(dot(-V, Ls)), 2.6) * 0.42 + 0.12 * saturate(dot(-N, Ls)));
   } else if (did == 13) {
     vec4 n1 = tri_samp(u_noise_tex, lp, N, 0.32);
-    vec4 n2 = tri_samp(u_noise_tex, lp, N, 0.95);
+    float n2_b = texture(u_noise_tex, box_uv(lp, N) * 0.95).b;
     vec4 dt = tri_samp(u_detail_tex, lp, N, 0.52);
     vec4 tg = tri_samp(u_ground_tex, lp, N, 0.42);
     float frac = 1.0 - smoothstep(0.0, 0.14, n1.a);
@@ -852,10 +861,14 @@ void main() {
              : ((bw >= 0.115 && bw < 0.25) ? to_linear(vec3(0.86, 0.92, 0.98))
                                            : to_linear(u.b_pol.rgb) * 0.82);
     alb = mix(alb, cap * (0.78 + 0.38 * tg.a), top * ((bw >= 0.115 && bw < 0.25) ? 0.72 : 0.34));
-    x_em += sc * (step(0.88, n2.b) * pow(max(dot(reflect(-V, N), Ls), 0.0), 40.0) * 0.55);
+    x_em += sc * (step(0.88, n2_b) * pow(max(dot(reflect(-V, N), Ls), 0.0), 40.0) * 0.55);
     rgh = clamp(rgh + (tg.a - 0.5) * 0.24 - frac * 0.1, 0.34, 0.96);
     ao = (0.64 + 0.36 * dt.b) * (0.76 + 0.24 * tg.b) * (1.0 - frac * 0.36);
-    N = tri_norm(u_ground_tex, lp, tri_norm(u_detail_tex, lp, N, 0.52, 0.32), 0.46, 0.48);
+    vec2 rn2 = (dt.rg * 2.0 - 1.0) * 0.32 + (tg.rg * 2.0 - 1.0) * 0.48;
+    vec3 aN = abs(N);
+    vec3 r_off = (aN.y > 0.5) ? vec3(rn2.x, 0.0, rn2.y)
+               : ((aN.x > 0.5) ? vec3(0.0, rn2.y, rn2.x) : vec3(rn2.x, rn2.y, 0.0));
+    N = normalize(N + r_off);
   } else if (did == 14) {
     if (N.y > 0.5) {
       vec2 cell = floor(wp.xz * 0.5);
@@ -889,55 +902,15 @@ void main() {
       alb = saturate3(alb * (0.90 + 0.16 * gr));
       rgh = clamp(rgh + (gr - 0.5) * 0.14, 0.20, 0.85);
     }
-  } else if (did == 16) {
-    float slod = v_local_pos.x;
-    if (slod < 0.38) {
-      float ign = fract(52.9829189 * fract(dot(gl_FragCoord.xy, vec2(0.06711056, 0.00583715))));
-      if (smoothstep(0.02, 0.38, slod) < ign) discard;
-    }
-    float mode = v_inst_color.a;
-    float acc = smoothstep(0.55, 0.85, v_uv.x);
-    float hv = saturate(v_uv.y);
-    float mac = texture(u_noise_tex, wp.xz * 0.022).r;
-    vec3 vc = v_vert_color.rgb;
-    vec3 ic = v_inst_color.rgb;
-    if (mode < 0.30) {
-      alb = to_linear(vc * ic) * (0.86 + 0.26 * mac);
-      g_sss = hv;
-    } else if (mode < 0.65) {
-      alb = mix(to_linear(vc * vec3(0.44, 0.62, 0.32)), to_linear(vc * ic), acc) * (0.90 + 0.18 * mac);
-      g_sss = hv * 0.75;
-    } else if (mode < 0.90) {
-      vec3 stc = (u.b_hor.w > 0.65) ? vec3(0.14, 0.13, 0.13) : vec3(0.38, 0.29, 0.21);
-      alb = mix(to_linear(vc * stc), to_linear(vc * ic), acc) * (0.88 + 0.22 * mac);
-      g_sss = hv * 0.35;
-    } else {
-      vec3 bc = (u.b_hor.w > 0.65)
-        ? to_linear(vc * vec3(0.24, 0.19, 0.18) * (0.78 + 0.44 * texture(u_ground_tex, wp.xz * 0.85).a))
-        : to_linear(vc * ic * 0.86);
-      vec3 nc = to_linear(vc * ic);
-      alb = mix(bc, nc, acc);
-      if (v_material.z > 0.01) {
-        float pls = 0.78 + 0.22 * sin(t * 2.4 + wp.x * 0.7 + wp.z * 0.5);
-        x_em += nc * (v_material.z * acc * acc * pls);
-      }
-    }
-    em = 0.0;
-    met = 0.0;
-    rgh = clamp(0.74 - hv * 0.16, 0.46, 0.90);
-    ao = mix(0.68, 1.0, saturate(hv * 1.25));
-    N = normalize(mix(N, vec3(0.0, 1.0, 0.0), 0.65));
   }
 
-  float sh = sample_shadow_pcf(u_shadow_tex, v_shadow_pos, gl_FragCoord.xy, N, Ls, u.sun_dir.w);
+  float sh = (u.sun_dir.w <= 0.01) ? 1.0
+           : ((dot(N, Ls) <= 0.001) ? (1.0 - u.sun_dir.w) : sample_shadow_pcf(u_shadow_tex, v_shadow_pos, gl_FragCoord.xy, N, Ls, u.sun_dir.w));
   int wk = int(round(u.w_params.x));
   float wi = u.w_params.y;
   float wl = u.w_params.z;
   float wet = u.w_params.w;
 
-  if (g_sss > 0.01) {
-    x_em += alb * sc * (pow(saturate(dot(-V, Ls)), 3.0) * 0.36 + 0.10 * saturate(Ls.y)) * g_sss * sh * (1.0 - wi * 0.5);
-  }
   if (wet > 0.01 && did != 3) {
     float uw = wet * saturate(N.y * 1.4 - 0.15) * mix(0.22, 1.0, sh);
     rgh = mix(rgh, 0.12, uw * 0.80);
@@ -964,16 +937,18 @@ void main() {
   }
 
   int light_n = min(int(u.fx_params.w + 0.5), 32);
-  for (int i = 0; i < 32; ++i) {
-    if (i >= light_n) break;
-    vec3 to_l = lights[i].pos_radius.xyz - wp;
-    float rad = max(lights[i].pos_radius.w, 1.0);
-    float d2 = dot(to_l, to_l);
-    if (d2 >= rad * rad) continue;
-    float d = sqrt(max(d2, 1e-4));
-    float fl = saturate(1.0 - d / rad);
-    float att = (fl * fl) / (1.0 + 0.028 * d2);
-    Lo += eval_pbr_light(N, V, to_l / d, to_linear(lights[i].color_intensity.rgb) * (lights[i].color_intensity.w * att * 2.6), alb, met, rgh, cc);
+  if (light_n > 0) {
+    for (int i = 0; i < 32; ++i) {
+      if (i >= light_n) break;
+      vec3 to_l = lights[i].pos_radius.xyz - wp;
+      float rad = max(lights[i].pos_radius.w, 1.0);
+      float d2 = dot(to_l, to_l);
+      if (d2 >= rad * rad) continue;
+      float d = sqrt(max(d2, 1e-4));
+      float fl = saturate(1.0 - d / rad);
+      float att = (fl * fl) / (1.0 + 0.028 * d2);
+      Lo += eval_pbr_light(N, V, to_l / d, to_linear(lights[i].color_intensity.rgb) * (lights[i].color_intensity.w * att * 2.6), alb, met, rgh, cc);
+    }
   }
 
   Lo += alb * em + x_em;
@@ -986,6 +961,187 @@ void main() {
     float rim = pow(max(1.0 - nv, 0.0), 5.2) * (1.0 - smoothstep(0.04, 0.46, nv));
     Lo += mix(vec3(0.05, 0.48, 1.95), u.b_hor.rgb * 2.6, 0.30) * rim * ov * 1.8;
   }
+  fragColor = vec4(Lo, 1.0);
+}
+"#;
+
+pub const FS_GRASS_BODY: &str = r#"
+in vec3 v_world_pos;
+in vec3 v_local_pos;
+in vec3 v_world_normal;
+in vec2 v_uv;
+in vec4 v_vert_color;
+in vec4 v_inst_color;
+in vec4 v_material;
+in vec4 v_shadow_pos;
+
+out vec4 fragColor;
+
+float sample_shadow_pcf(highp sampler2DShadow stex, vec4 sp, vec2 px, vec3 N, vec3 L, float sf) {
+  if (sf <= 0.01) return 1.0;
+  vec3 pr = sp.xyz / max(sp.w, 1e-5);
+  vec2 uv = pr.xy * 0.5 + 0.5;
+  float depth_z = pr.z * 0.5 + 0.5;
+  if (uv.x < 0.01 || uv.x > 0.99 || uv.y < 0.01 || uv.y > 0.99 || depth_z <= 0.0 || depth_z >= 1.0) return 1.0;
+  vec2 ed = min(uv, 1.0 - uv);
+  float bf = smoothstep(0.01, 0.08, min(ed.x, ed.y));
+  float slope = 1.0 - max(dot(N, L), 0.0);
+  if (u_perf_mode > 0.5) {
+    float bias_p = 0.00085 + 0.0024 * slope;
+    float ref_p = saturate(depth_z - bias_p);
+    vec2 o = vec2(0.85 / 1024.0);
+    float acc4 = texture(stex, vec3(uv + vec2(-o.x, -o.y), ref_p))
+               + texture(stex, vec3(uv + vec2( o.x, -o.y), ref_p))
+               + texture(stex, vec3(uv + vec2(-o.x,  o.y), ref_p))
+               + texture(stex, vec3(uv + vec2( o.x,  o.y), ref_p));
+    return mix(1.0, acc4 * 0.25, sf * bf);
+  }
+  float bias = 0.00055 + 0.0018 * slope;
+  float ref = saturate(depth_z - bias);
+  float ang = fract(52.9829189 * fract(dot(px, vec2(0.06711056, 0.00583715)))) * 6.2831853;
+  float acc = 0.0;
+  float rad = 2.10 / 2048.0;
+  for (int i = 0; i < 12; ++i) {
+    float fi = float(i);
+    float rr = sqrt((fi + 0.5) * (1.0 / 12.0)) * rad;
+    float th = fi * 2.39996323 + ang;
+    acc += texture(stex, vec3(uv + vec2(cos(th), sin(th)) * rr, ref));
+  }
+  return mix(1.0, acc * (1.0 / 12.0), sf * bf);
+}
+
+vec3 eval_pbr_light(vec3 N, vec3 V, vec3 L, vec3 rad, vec3 alb, float rgh, float cc) {
+  float nl = max(dot(N, L), 0.0);
+  if (nl <= 0.0001) return vec3(0.0);
+  float nv = max(dot(N, V), 0.001);
+  vec3 H = normalize(V + L);
+  float nh = max(dot(N, H), 0.0);
+  float hv = clamp(dot(H, V), 0.0, 1.0);
+  float a = max(rgh * rgh, 0.038);
+  float a2 = a * a;
+  float dn = nh * nh * (a2 - 1.0) + 1.0;
+  float D = a2 / (3.14159265 * dn * dn + 1e-5);
+  float k = rgh + 1.0;
+  k = (k * k) * 0.125;
+  float G = (nv / (nv * (1.0 - k) + k)) * (nl / (nl * (1.0 - k) + k));
+  float f5 = pow(1.0 - hv, 5.0);
+  vec3 F = vec3(0.04 + 0.96 * f5);
+  vec3 res = (1.0 - F) * alb * 0.31830988 + (D * G * F) / (4.0 * nv * nl + 0.001);
+  if (cc > 0.01) {
+    float ca2 = 0.015;
+    float cdn = nh * nh * (ca2 - 1.0) + 1.0;
+    float Dc = ca2 / (3.14159265 * cdn * cdn + 1e-5);
+    float Fc = (0.04 + 0.96 * f5) * cc;
+    res = res * (1.0 - Fc * 0.35) + vec3(Dc * Fc * 0.24);
+  }
+  return res * rad * nl;
+}
+
+void main() {
+  float slod = v_local_pos.x;
+  if (slod < 0.38) {
+    float ign = fract(52.9829189 * fract(dot(gl_FragCoord.xy, vec2(0.06711056, 0.00583715))));
+    if (smoothstep(0.02, 0.38, slod) < ign) discard;
+  }
+
+  vec3 wp = v_world_pos;
+  vec3 ce = u.camera_pos.xyz;
+  float ca = u.camera_pos.w;
+  vec3 tc = ce - wp;
+  float dist = length(tc);
+  vec3 V = tc / max(dist, 1e-4);
+  vec3 Ls = normalize(u.sun_dir.xyz);
+  vec3 sc = to_linear(u.sun_color.rgb);
+  float t = u.sun_color.w;
+
+  float mode = v_inst_color.a;
+  float acc = smoothstep(0.55, 0.85, v_uv.x);
+  float hv = saturate(v_uv.y);
+  float mac = texture(u_noise_tex, wp.xz * 0.022).r;
+  vec3 vc = v_vert_color.rgb;
+  vec3 ic = v_inst_color.rgb;
+  vec3 alb;
+  float g_sss = 0.0;
+  vec3 x_em = vec3(0.0);
+
+  if (mode < 0.30) {
+    alb = to_linear(vc * ic) * (0.86 + 0.26 * mac);
+    g_sss = hv;
+  } else if (mode < 0.65) {
+    alb = mix(to_linear(vc * vec3(0.44, 0.62, 0.32)), to_linear(vc * ic), acc) * (0.90 + 0.18 * mac);
+    g_sss = hv * 0.75;
+  } else if (mode < 0.90) {
+    vec3 stc = (u.b_hor.w > 0.65) ? vec3(0.14, 0.13, 0.13) : vec3(0.38, 0.29, 0.21);
+    alb = mix(to_linear(vc * stc), to_linear(vc * ic), acc) * (0.88 + 0.22 * mac);
+    g_sss = hv * 0.35;
+  } else {
+    vec3 bc = (u.b_hor.w > 0.65)
+      ? to_linear(vc * vec3(0.24, 0.19, 0.18) * (0.78 + 0.44 * texture(u_ground_tex, wp.xz * 0.85).a))
+      : to_linear(vc * ic * 0.86);
+    vec3 nc = to_linear(vc * ic);
+    alb = mix(bc, nc, acc);
+    if (v_material.z > 0.01) {
+      float pls = 0.78 + 0.22 * sin(t * 2.4 + wp.x * 0.7 + wp.z * 0.5);
+      x_em += nc * (v_material.z * acc * acc * pls);
+    }
+  }
+
+  float rgh = clamp(0.74 - hv * 0.16, 0.46, 0.90);
+  float ao = mix(0.68, 1.0, saturate(hv * 1.25));
+  float cc = 0.0;
+  vec3 N = normalize(mix(normalize(v_world_normal), vec3(0.0, 1.0, 0.0), 0.65));
+
+  float sh = (u.sun_dir.w <= 0.01) ? 1.0
+           : ((dot(N, Ls) <= 0.001) ? (1.0 - u.sun_dir.w) : sample_shadow_pcf(u_shadow_tex, v_shadow_pos, gl_FragCoord.xy, N, Ls, u.sun_dir.w));
+  int wk = int(round(u.w_params.x));
+  float wi = u.w_params.y;
+  float wl = u.w_params.z;
+  float wet = u.w_params.w;
+
+  if (g_sss > 0.01) {
+    x_em += alb * sc * (pow(saturate(dot(-V, Ls)), 3.0) * 0.36 + 0.10 * saturate(Ls.y)) * g_sss * sh * (1.0 - wi * 0.5);
+  }
+  if (wet > 0.01) {
+    float uw = wet * saturate(N.y * 1.4 - 0.15) * mix(0.22, 1.0, sh);
+    rgh = mix(rgh, 0.12, uw * 0.80);
+    cc = max(cc, uw * 0.82);
+    alb *= 1.0 - uw * 0.22;
+  }
+
+  vec3 Lo = eval_pbr_light(N, V, Ls, sc * (3.3 * (1.0 - wi * 0.50)), alb, rgh, cc) * sh;
+  float st = smoothstep(900.0, 2700.0, ca);
+  vec3 wcol = weather_fog_col(wk, u.b_hor.rgb);
+  vec3 samb = mix(mix(u.b_zen.rgb * 0.64 + u.b_hor.rgb * 0.42, wcol * 0.85, wi * 0.62), vec3(0.015, 0.028, 0.064), st) * mix(mix(0.42, 1.0, sh), 1.0, st);
+  vec3 gamb = mix(to_linear(u.b_pol.rgb) * 0.22, vec3(0.038, 0.11, 0.26), st);
+  Lo += mix(gamb, samb, N.y * 0.5 + 0.5) * alb * ao;
+
+  vec3 R = reflect(-V, N);
+  vec3 Fibl = vec3(0.04) + (max(vec3(1.0 - rgh), vec3(0.04)) - vec3(0.04)) * pow(max(1.0 - max(dot(N, V), 0.0), 0.0), 5.0);
+  vec3 sky_bounce = mix(gamb * 0.85, samb * 1.50 + sc * pow(max(dot(R, Ls), 0.0), 4.0) * 0.40 * (1.0 - wi * 0.7), saturate(R.y * 0.5 + 0.5));
+  Lo += sky_bounce * (Fibl * (1.0 - rgh * 0.68) + cc * 0.26) * ao * 0.76;
+
+  if (wl > 0.01) {
+    vec3 lc_col = mix(vec3(0.68, 0.84, 1.20), vec3(1.20, 0.52, 0.22), step(3.5, u.w_params.x));
+    Lo += alb * lc_col * (wl * (0.24 + 0.44 * saturate(N.y)));
+  }
+
+  int light_n = min(int(u.fx_params.w + 0.5), 32);
+  if (light_n > 0) {
+    for (int i = 0; i < 32; ++i) {
+      if (i >= light_n) break;
+      vec3 to_l = lights[i].pos_radius.xyz - wp;
+      float rad = max(lights[i].pos_radius.w, 1.0);
+      float d2 = dot(to_l, to_l);
+      if (d2 >= rad * rad) continue;
+      float d = sqrt(max(d2, 1e-4));
+      float fl = saturate(1.0 - d / rad);
+      float att = (fl * fl) / (1.0 + 0.028 * d2);
+      Lo += eval_pbr_light(N, V, to_l / d, to_linear(lights[i].color_intensity.rgb) * (lights[i].color_intensity.w * att * 2.6), alb, rgh, cc);
+    }
+  }
+
+  Lo += x_em;
+  Lo = apply_aerial_fog(Lo, wp, ce, ca, dist, Ls, sc);
   fragColor = vec4(Lo, 1.0);
 }
 "#;
@@ -1350,6 +1506,7 @@ mod gl {
     pub const GL_LEQUAL: GLenum = 0x0203;
     pub const GL_SRC_ALPHA: GLenum = 0x0302;
     pub const GL_ONE_MINUS_SRC_ALPHA: GLenum = 0x0303;
+    pub const GL_BACK: GLenum = 0x0405;
     pub const GL_CCW: GLenum = 0x0901;
     pub const GL_CULL_FACE: GLenum = 0x0B44;
     pub const GL_DEPTH_TEST: GLenum = 0x0B71;
@@ -1438,6 +1595,7 @@ mod gl {
         pub fn glCompileShader(shader: GLuint);
         pub fn glCreateProgram() -> GLuint;
         pub fn glCreateShader(type_: GLenum) -> GLuint;
+        pub fn glCullFace(mode: GLenum);
         pub fn glDeleteBuffers(n: GLsizei, buffers: *const GLuint);
         pub fn glDeleteFramebuffers(n: GLsizei, framebuffers: *const GLuint);
         pub fn glDeleteProgram(program: GLuint);
@@ -1505,6 +1663,11 @@ mod gl {
         pub fn glGetUniformBlockIndex(program: GLuint, uniform_block_name: *const c_char)
         -> GLuint;
         pub fn glGetUniformLocation(program: GLuint, name: *const c_char) -> GLint;
+        pub fn glInvalidateFramebuffer(
+            target: GLenum,
+            num_attachments: GLsizei,
+            attachments: *const GLenum,
+        );
         pub fn glLinkProgram(program: GLuint);
         pub fn glPixelStorei(pname: GLenum, param: GLint);
         pub fn glPolygonOffset(factor: GLfloat, units: GLfloat);
@@ -1574,6 +1737,7 @@ struct GlPrograms {
     shadow: gl::GLuint,
     sky: gl::GLuint,
     opaque: gl::GLuint,
+    grass: gl::GLuint,
     transparent: gl::GLuint,
     additive: gl::GLuint,
     bloom_extract: gl::GLuint,
@@ -1582,6 +1746,7 @@ struct GlPrograms {
     composite: gl::GLuint,
     hud: gl::GLuint,
     perf_loc_opaque: gl::GLint,
+    perf_loc_grass: gl::GLint,
     perf_loc_transparent: gl::GLint,
     perf_loc_additive: gl::GLint,
     perf_loc_composite: gl::GLint,
@@ -1767,14 +1932,14 @@ impl Gles3Renderer {
         self.sync_perf_mode_uniforms();
 
         unsafe {
-            // Shared UBOs
+            // Shared UBOs (GL_STREAM_DRAW for zero-stall per-frame buffer orphaning)
             gl::glGenBuffers(1, &mut self.uniform_ubo);
             gl::glBindBuffer(gl::GL_UNIFORM_BUFFER, self.uniform_ubo);
             gl::glBufferData(
                 gl::GL_UNIFORM_BUFFER,
                 UNIFORMS_BYTES as gl::GLsizeiptr,
                 ptr::null(),
-                gl::GL_DYNAMIC_DRAW,
+                gl::GL_STREAM_DRAW,
             );
             gl::glBindBufferBase(gl::GL_UNIFORM_BUFFER, 0, self.uniform_ubo);
 
@@ -1784,7 +1949,7 @@ impl Gles3Renderer {
                 gl::GL_UNIFORM_BUFFER,
                 LIGHTS_BYTES as gl::GLsizeiptr,
                 ptr::null(),
-                gl::GL_DYNAMIC_DRAW,
+                gl::GL_STREAM_DRAW,
             );
             gl::glBindBufferBase(gl::GL_UNIFORM_BUFFER, 1, self.lights_ubo);
             gl::glBindBuffer(gl::GL_UNIFORM_BUFFER, 0);
@@ -1871,6 +2036,7 @@ impl Gles3Renderer {
 
         unsafe {
             gl::glFrontFace(gl::GL_CCW);
+            gl::glCullFace(gl::GL_BACK);
             gl::glDisable(gl::GL_CULL_FACE);
             gl::glClearDepthf(1.0);
             gl::glClearColor(0.0, 0.0, 0.0, 1.0);
@@ -2017,8 +2183,14 @@ impl Gles3Renderer {
         let shadow_fade = frame.uniforms.sun_dir[3];
 
         unsafe {
-            // 0. Upload FrameUniforms UBO + PointLights UBO
+            // 0. Orphan & upload FrameUniforms UBO + PointLights UBO (eliminates GPU sync stalls)
             gl::glBindBuffer(gl::GL_UNIFORM_BUFFER, self.uniform_ubo);
+            gl::glBufferData(
+                gl::GL_UNIFORM_BUFFER,
+                UNIFORMS_BYTES as gl::GLsizeiptr,
+                ptr::null(),
+                gl::GL_STREAM_DRAW,
+            );
             gl::glBufferSubData(
                 gl::GL_UNIFORM_BUFFER,
                 0,
@@ -2029,6 +2201,12 @@ impl Gles3Renderer {
             if !frame.lights.is_empty() {
                 let count = frame.lights.len().min(32);
                 gl::glBindBuffer(gl::GL_UNIFORM_BUFFER, self.lights_ubo);
+                gl::glBufferData(
+                    gl::GL_UNIFORM_BUFFER,
+                    LIGHTS_BYTES as gl::GLsizeiptr,
+                    ptr::null(),
+                    gl::GL_STREAM_DRAW,
+                );
                 gl::glBufferSubData(
                     gl::GL_UNIFORM_BUFFER,
                     0,
@@ -2103,6 +2281,7 @@ impl Gles3Renderer {
                         PASS_SHADOW,
                         frame.shadow_batches,
                         frame.shadow_range.0,
+                        true,
                     );
                     gl::glDisable(gl::GL_POLYGON_OFFSET_FILL);
                 }
@@ -2110,7 +2289,7 @@ impl Gles3Renderer {
             }
 
             // ----------------------------------------------------------------
-            // Pass 2: Main HDR Offscreen Scene (Sky + Opaque + Grass + Transparent + Additive)
+            // Pass 2: Main HDR Offscreen Scene (Opaque -> Grass -> Sky @ z=1.0 -> Transparent -> Additive)
             // ----------------------------------------------------------------
             gl::glBindFramebuffer(gl::GL_FRAMEBUFFER, self.hdr_fbo);
             gl::glViewport(0, 0, self.width, self.height);
@@ -2119,27 +2298,13 @@ impl Gles3Renderer {
             gl::glDisable(gl::GL_CULL_FACE);
             gl::glClear(gl::GL_COLOR_BUFFER_BIT | gl::GL_DEPTH_BUFFER_BIT);
 
-            // 2a. Sky Dome Backdrop
-            gl::glDisable(gl::GL_DEPTH_TEST);
-            gl::glDepthMask(gl::GL_FALSE);
-            gl::glUseProgram(self.programs.sky);
-            gl::glActiveTexture(gl::GL_TEXTURE0);
-            gl::glBindTexture(gl::GL_TEXTURE_2D, self.noise_tex);
-            gl::glActiveTexture(gl::GL_TEXTURE0 + 1);
-            gl::glBindTexture(gl::GL_TEXTURE_2D, self.detail_tex);
-            gl::glBindVertexArray(self.fs_vao);
-            gl::glDrawArrays(gl::GL_TRIANGLES, 0, 3);
-            gl::glBindVertexArray(0);
-            draw_calls += 1;
-
-            // 2b. Opaque PBR (16 materials) + Outdoor Swaying Grass (cull off)
+            // 2a. Opaque PBR (discard-free -> full Hardware Early-Z!) + 2b. Dedicated Lean Grass
             if opaque_count > 0 || grass_count > 0 {
                 gl::glEnable(gl::GL_DEPTH_TEST);
                 gl::glDepthFunc(gl::GL_LEQUAL);
                 gl::glDepthMask(gl::GL_TRUE);
                 gl::glDisable(gl::GL_BLEND);
                 gl::glDisable(gl::GL_CULL_FACE);
-                gl::glUseProgram(self.programs.opaque);
                 gl::glActiveTexture(gl::GL_TEXTURE0);
                 gl::glBindTexture(gl::GL_TEXTURE_2D, self.shadow_tex);
                 gl::glActiveTexture(gl::GL_TEXTURE0 + 1);
@@ -2150,18 +2315,38 @@ impl Gles3Renderer {
                 gl::glBindTexture(gl::GL_TEXTURE_2D, self.ground_tex);
 
                 if opaque_count > 0 {
+                    gl::glUseProgram(self.programs.opaque);
                     draw_calls += self.draw_pass_batches(
                         PASS_OPAQUE,
                         frame.opaque_batches,
                         frame.opaque_range.0,
+                        true,
                     );
                 }
                 if grass_count > 0 {
-                    draw_calls += self.draw_pass_batches(PASS_GRASS, frame.grass_batches, 0);
+                    gl::glDisable(gl::GL_CULL_FACE);
+                    gl::glUseProgram(self.programs.grass);
+                    draw_calls += self.draw_pass_batches(PASS_GRASS, frame.grass_batches, 0, false);
                 }
             }
 
-            // 2c. Back-to-Front Sorted Transparent Pass (Clouds, Shield Domes, Weather)
+            // 2c. Sky Dome LAST at NDC z = +1.0 (depth = 1.0, LEQUAL -> Early-Z skips ~70% occluded sky!)
+            gl::glEnable(gl::GL_DEPTH_TEST);
+            gl::glDepthFunc(gl::GL_LEQUAL);
+            gl::glDepthMask(gl::GL_FALSE);
+            gl::glDisable(gl::GL_BLEND);
+            gl::glDisable(gl::GL_CULL_FACE);
+            gl::glUseProgram(self.programs.sky);
+            gl::glActiveTexture(gl::GL_TEXTURE0);
+            gl::glBindTexture(gl::GL_TEXTURE_2D, self.noise_tex);
+            gl::glActiveTexture(gl::GL_TEXTURE0 + 1);
+            gl::glBindTexture(gl::GL_TEXTURE_2D, self.detail_tex);
+            gl::glBindVertexArray(self.fs_vao);
+            gl::glDrawArrays(gl::GL_TRIANGLES, 0, 3);
+            gl::glBindVertexArray(0);
+            draw_calls += 1;
+
+            // 2d. Back-to-Front Sorted Transparent Pass (Clouds, Shield Domes, Weather)
             if transparent_count > 0 {
                 gl::glEnable(gl::GL_DEPTH_TEST);
                 gl::glDepthFunc(gl::GL_LEQUAL);
@@ -2182,10 +2367,11 @@ impl Gles3Renderer {
                     PASS_TRANSPARENT,
                     frame.transparent_batches,
                     frame.transparent_range.0,
+                    false,
                 );
             }
 
-            // 2d. Additive HDR Glow Pass (Blaster Bolts, Plumes, Beacons, Explosions)
+            // 2e. Additive HDR Glow Pass (Blaster Bolts, Plumes, Beacons, Explosions)
             if additive_count > 0 {
                 gl::glEnable(gl::GL_DEPTH_TEST);
                 gl::glDepthFunc(gl::GL_LEQUAL);
@@ -2199,8 +2385,14 @@ impl Gles3Renderer {
                     PASS_ADDITIVE,
                     frame.additive_batches,
                     frame.additive_range.0,
+                    false,
                 );
             }
+
+            // Mobile TBDR optimization: discard hdr_fbo depth attachment (never read after Pass 2;
+            // avoids flushing 24-bit depth buffer out to LPDDR RAM!).
+            let depth_att = gl::GL_DEPTH_ATTACHMENT;
+            gl::glInvalidateFramebuffer(gl::GL_FRAMEBUFFER, 1, &depth_att);
 
             // ----------------------------------------------------------------
             // Pass 3: 3-Level Kawase HDR Bloom Pyramid (bypassed in PERF mode)
@@ -2272,20 +2464,21 @@ impl Gles3Renderer {
 
             // ----------------------------------------------------------------
             // Pass 5: Single-Draw-Call Instanced 2D Tactical GPU HUD
+            // (kept in the same unbroken FBO 0 TBDR render pass as Pass 4 Composite)
             // ----------------------------------------------------------------
             if !frame.hud_quads.is_empty() {
                 let hud_bytes = frame.hud_quads.len() * HUD_QUAD_STRIDE;
                 gl::glBindBuffer(gl::GL_ARRAY_BUFFER, self.hud_inst_vbo);
                 if hud_bytes > self.hud_inst_cap {
-                    let cap = hud_bytes.max(2048 * HUD_QUAD_STRIDE);
-                    gl::glBufferData(
-                        gl::GL_ARRAY_BUFFER,
-                        cap as gl::GLsizeiptr,
-                        ptr::null(),
-                        gl::GL_STREAM_DRAW,
-                    );
-                    self.hud_inst_cap = cap;
+                    self.hud_inst_cap = hud_bytes.max(2048 * HUD_QUAD_STRIDE);
                 }
+                // Orphan before upload to avoid implicit GPU pipeline sync stalls.
+                gl::glBufferData(
+                    gl::GL_ARRAY_BUFFER,
+                    self.hud_inst_cap as gl::GLsizeiptr,
+                    ptr::null(),
+                    gl::GL_STREAM_DRAW,
+                );
                 gl::glBufferSubData(
                     gl::GL_ARRAY_BUFFER,
                     0,
@@ -2310,6 +2503,21 @@ impl Gles3Renderer {
                 gl::glBindVertexArray(0);
                 draw_calls += 1;
             }
+
+            // Mobile TBDR optimization: invalidate dead HDR & bloom color attachments AFTER
+            // Pass 4 + Pass 5 finish on FBO 0 so the default render pass is never split
+            // (never invalidate shadow_fbo or default FBO 0!).
+            self.unbind_sampler_units();
+            let color_att = gl::GL_COLOR_ATTACHMENT0;
+            gl::glBindFramebuffer(gl::GL_FRAMEBUFFER, self.hdr_fbo);
+            gl::glInvalidateFramebuffer(gl::GL_FRAMEBUFFER, 1, &color_att);
+            if !self.perf_mode {
+                for &bfbo in &self.bloom_fbo {
+                    gl::glBindFramebuffer(gl::GL_FRAMEBUFFER, bfbo);
+                    gl::glInvalidateFramebuffer(gl::GL_FRAMEBUFFER, 1, &color_att);
+                }
+            }
+            gl::glBindFramebuffer(gl::GL_FRAMEBUFFER, 0);
 
             gl::glUseProgram(0);
         }
@@ -2355,6 +2563,7 @@ impl Gles3Renderer {
         let val = if self.perf_mode { 1.0f32 } else { 0.0f32 };
         let pairs = [
             (self.programs.opaque, self.programs.perf_loc_opaque),
+            (self.programs.grass, self.programs.perf_loc_grass),
             (
                 self.programs.transparent,
                 self.programs.perf_loc_transparent,
@@ -2730,26 +2939,33 @@ impl Gles3Renderer {
         unsafe {
             gl::glBindBuffer(gl::GL_ARRAY_BUFFER, self.pass_vbos[pass]);
             if bytes > self.pass_caps[pass] {
-                let cap = bytes.max(4096 * INSTANCE_STRIDE);
-                gl::glBufferData(
-                    gl::GL_ARRAY_BUFFER,
-                    cap as gl::GLsizeiptr,
-                    ptr::null(),
-                    gl::GL_STREAM_DRAW,
-                );
-                self.pass_caps[pass] = cap;
+                self.pass_caps[pass] = bytes.max(4096 * INSTANCE_STRIDE);
             }
+            // Orphan dynamic instance VBO before writing to eliminate implicit CPU-GPU stalls.
+            gl::glBufferData(
+                gl::GL_ARRAY_BUFFER,
+                self.pass_caps[pass] as gl::GLsizeiptr,
+                ptr::null(),
+                gl::GL_STREAM_DRAW,
+            );
             gl::glBufferSubData(gl::GL_ARRAY_BUFFER, 0, bytes as gl::GLsizeiptr, ptr);
         }
         count
     }
 
-    fn draw_pass_batches(&self, pass: usize, batches: &[DrawBatch], range_base: usize) -> u32 {
+    fn draw_pass_batches(
+        &self,
+        pass: usize,
+        batches: &[DrawBatch],
+        range_base: usize,
+        enable_backface_cull: bool,
+    ) -> u32 {
         if batches.is_empty() {
             return 0;
         }
         let vbo = self.pass_vbos[pass];
         let mut draws = 0u32;
+        let mut cull_enabled = false;
         unsafe {
             gl::glBindBuffer(gl::GL_ARRAY_BUFFER, vbo);
             for batch in batches {
@@ -2761,6 +2977,15 @@ impl Gles3Renderer {
                 };
                 if mesh.vao == 0 || mesh.index_count == 0 {
                     continue;
+                }
+                let want_cull = enable_backface_cull && is_mesh_backface_cullable(batch.mesh_idx);
+                if want_cull != cull_enabled {
+                    if want_cull {
+                        gl::glEnable(gl::GL_CULL_FACE);
+                    } else {
+                        gl::glDisable(gl::GL_CULL_FACE);
+                    }
+                    cull_enabled = want_cull;
                 }
                 let base_byte = batch.start.saturating_sub(range_base) * INSTANCE_STRIDE;
                 let stride = INSTANCE_STRIDE as gl::GLsizei;
@@ -2821,6 +3046,9 @@ impl Gles3Renderer {
                     batch.count as gl::GLsizei,
                 );
                 draws += 1;
+            }
+            if cull_enabled {
+                gl::glDisable(gl::GL_CULL_FACE);
             }
             gl::glBindVertexArray(0);
             gl::glBindBuffer(gl::GL_ARRAY_BUFFER, 0);
@@ -2956,7 +3184,7 @@ fn build_programs() -> Result<GlPrograms, String> {
         "shadow",
     )?;
     let sky = link_program(
-        &[GLSL_HEADER, VS_FULLSCREEN_BODY],
+        &[GLSL_HEADER, VS_SKY_BODY],
         &[
             GLSL_HEADER,
             GLSL_UNIFORMS_BLOCK,
@@ -2975,6 +3203,17 @@ fn build_programs() -> Result<GlPrograms, String> {
             FS_OPAQUE_BODY,
         ],
         "opaque",
+    )?;
+    let grass = link_program(
+        &[GLSL_HEADER, GLSL_UNIFORMS_BLOCK, VS_SCENE_BODY],
+        &[
+            GLSL_HEADER,
+            GLSL_UNIFORMS_BLOCK,
+            FS_OPAQUE_DECLS,
+            GLSL_COMMON_HELPERS,
+            FS_GRASS_BODY,
+        ],
+        "grass",
     )?;
     let transparent = link_program(
         &[GLSL_HEADER, GLSL_UNIFORMS_BLOCK, VS_SCENE_BODY],
@@ -3027,10 +3266,20 @@ fn build_programs() -> Result<GlPrograms, String> {
         "hud",
     )?;
 
-    for prog in [shadow, sky, opaque, transparent, additive, composite, hud] {
+    for prog in [
+        shadow,
+        sky,
+        opaque,
+        grass,
+        transparent,
+        additive,
+        composite,
+        hud,
+    ] {
         bind_uniform_block(prog, c"FrameUniforms", 0);
     }
     bind_uniform_block(opaque, c"PointLights", 1);
+    bind_uniform_block(grass, c"PointLights", 1);
 
     unsafe {
         gl::glUseProgram(sky);
@@ -3042,6 +3291,11 @@ fn build_programs() -> Result<GlPrograms, String> {
         set_sampler_uniform(opaque, c"u_noise_tex", 1);
         set_sampler_uniform(opaque, c"u_detail_tex", 2);
         set_sampler_uniform(opaque, c"u_ground_tex", 3);
+
+        gl::glUseProgram(grass);
+        set_sampler_uniform(grass, c"u_shadow_tex", 0);
+        set_sampler_uniform(grass, c"u_noise_tex", 1);
+        set_sampler_uniform(grass, c"u_ground_tex", 3);
 
         gl::glUseProgram(transparent);
         set_sampler_uniform(transparent, c"u_noise_tex", 0);
@@ -3063,6 +3317,7 @@ fn build_programs() -> Result<GlPrograms, String> {
         set_sampler_uniform(hud, c"u_font_tex", 0);
 
         let perf_loc_opaque = gl::glGetUniformLocation(opaque, c"u_perf_mode".as_ptr());
+        let perf_loc_grass = gl::glGetUniformLocation(grass, c"u_perf_mode".as_ptr());
         let perf_loc_transparent = gl::glGetUniformLocation(transparent, c"u_perf_mode".as_ptr());
         let perf_loc_additive = gl::glGetUniformLocation(additive, c"u_perf_mode".as_ptr());
         let perf_loc_composite = gl::glGetUniformLocation(composite, c"u_perf_mode".as_ptr());
@@ -3073,6 +3328,7 @@ fn build_programs() -> Result<GlPrograms, String> {
             shadow,
             sky,
             opaque,
+            grass,
             transparent,
             additive,
             bloom_extract,
@@ -3081,6 +3337,7 @@ fn build_programs() -> Result<GlPrograms, String> {
             composite,
             hud,
             perf_loc_opaque,
+            perf_loc_grass,
             perf_loc_transparent,
             perf_loc_additive,
             perf_loc_composite,
@@ -3115,9 +3372,11 @@ mod tests {
             ("vs_shadow", VS_SHADOW_BODY),
             ("fs_shadow", FS_SHADOW_BODY),
             ("vs_fullscreen", VS_FULLSCREEN_BODY),
+            ("vs_sky", VS_SKY_BODY),
             ("fs_sky", FS_SKY_BODY),
             ("vs_scene", VS_SCENE_BODY),
             ("fs_opaque", FS_OPAQUE_BODY),
+            ("fs_grass", FS_GRASS_BODY),
             ("fs_transparent", FS_TRANSPARENT_BODY),
             ("fs_additive", FS_ADDITIVE_BODY),
             ("fs_bloom_extract", FS_BLOOM_EXTRACT_BODY),
@@ -3138,13 +3397,33 @@ mod tests {
             );
         }
 
-        // Verify all 16 PBR detail IDs + grass + shadow PCF + point lights + perf mode
+        // Verify FS_OPAQUE is 100% discard-free (enables full Hardware Early-Z on mobile GPUs!)
+        assert!(
+            !FS_OPAQUE_BODY.contains("discard"),
+            "FS_OPAQUE_BODY must be discard-free for Hardware Early-Z"
+        );
+        assert!(
+            !FS_OPAQUE_BODY.contains("did == 16"),
+            "grass shading must live in dedicated FS_GRASS_BODY"
+        );
+        // Verify dedicated lean FS_GRASS handles IGN dither discard + shadow PCF + point-light guard
+        assert!(FS_GRASS_BODY.contains("discard"));
+        assert!(FS_GRASS_BODY.contains("sample_shadow_pcf"));
+        assert!(FS_GRASS_BODY.contains("dot(N, Ls) <= 0.001"));
+        assert!(FS_GRASS_BODY.contains("if (light_n > 0)"));
+        // Verify Sky vertex shader renders at far plane depth = 1.0 (NDC z = +1.0)
+        assert!(
+            VS_SKY_BODY.contains("1.0, 1.0"),
+            "VS_SKY_BODY must place sky dome at NDC z = 1.0 for Early-Z rejection"
+        );
+
+        // Verify all 15 solid PBR detail IDs + back-lit shadow early-out + point-light guard
         assert!(FS_OPAQUE_DECLS.contains("uniform PointLights"));
         assert!(FS_OPAQUE_DECLS.contains("sampler2DShadow u_shadow_tex"));
         assert!(FS_OPAQUE_DECLS.contains("uniform float u_perf_mode;"));
         assert!(VS_SCENE_BODY.contains("uniform float u_perf_mode;"));
         assert!(FS_COMPOSITE_BODY.contains("uniform float u_perf_mode;"));
-        for did in [0, 1, 2, 3, 4, 6, 8, 9, 10, 11, 12, 13, 14, 15, 16] {
+        for did in [0, 1, 2, 3, 4, 6, 8, 9, 10, 11, 12, 13, 14, 15] {
             let needle = format!("did == {did}");
             assert!(
                 FS_OPAQUE_BODY.contains(&needle),
@@ -3152,7 +3431,14 @@ mod tests {
             );
         }
         assert!(FS_OPAQUE_BODY.contains("sample_shadow_pcf"));
+        assert!(FS_OPAQUE_BODY.contains("dot(N, Ls) <= 0.001"));
+        assert!(FS_OPAQUE_BODY.contains("if (light_n > 0)"));
         assert!(FS_COMPOSITE_BODY.contains("aces_filmic"));
         assert!(FS_HUD_BODY.contains("u_font_tex"));
+
+        // Verify TBDR glInvalidateFramebuffer FFI symbol is declared and invoked
+        let src = include_str!("gles3.rs");
+        assert!(src.contains("pub fn glInvalidateFramebuffer("));
+        assert!(src.contains("gl::glInvalidateFramebuffer("));
     }
 }

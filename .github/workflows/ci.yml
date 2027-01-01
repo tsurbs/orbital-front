@@ -76,9 +76,13 @@ jobs:
           fi
 
       - name: Run WASM Clippy (wasm32-unknown-unknown)
+        env:
+          RUSTFLAGS: "-C target-feature=+simd128"
         run: cargo clippy --manifest-path web/wasm/Cargo.toml --target wasm32-unknown-unknown -- -D warnings
 
       - name: Build WASM release cdylib and report size
+        env:
+          RUSTFLAGS: "-C target-feature=+simd128"
         run: |
           cargo build --manifest-path web/wasm/Cargo.toml --target wasm32-unknown-unknown --release
           WASM="web/wasm/target/wasm32-unknown-unknown/release/orbital_front_web.wasm"

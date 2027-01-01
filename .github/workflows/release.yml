@@ -45,6 +45,8 @@ jobs:
           codesign --verify --verbose target/release/orbital-front
 
       - name: Build static web bundle (dist-web)
+        env:
+          RUSTFLAGS: "-C target-feature=+simd128"
         run: ./scripts/build_web.sh
 
       - name: Package release artifacts and SHA256SUMS.txt

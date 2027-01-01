@@ -21,13 +21,13 @@
 
 use core::mem::size_of;
 
-use crate::math::{Mat4, Mat4Ext, Vec3, clamp, deg_to_rad, lerp, smoothstep};
+use crate::math::{Mat4, Mat4Ext, Vec3, Vec4, clamp, deg_to_rad, lerp, smoothstep};
 use crate::procgen::grass::GRASS_MESH_COUNT;
 use crate::render::grass::{
     CHUNK_COUNT, GRASS_MAX_ALTITUDE, GrassDrawSlice, GrassField, GrassInstance,
 };
 use crate::render::hud::{HudQuad, build_hud_quads};
-use crate::types::{MeshId, PointLight, RenderInstance, SceneSnapshot, Vertex};
+use crate::types::{MeshData, MeshId, PointLight, RenderInstance, SceneSnapshot, Vertex};
 
 pub const SHADOW_MAP_SIZE: usize = 2048;
 pub const MAX_POINT_LIGHTS: usize = 32;
@@ -83,6 +83,188 @@ pub struct CameraBasis {
     pub aspect: f32,
     pub tan_half_fov: f32,
     pub shadow_fade: f32,
+    pub view_proj: Mat4,
+    pub shadow_vp: Mat4,
+    pub ndc_z_gl: bool,
+}
+
+/// Local-space conservative bounding sphere computed from actual `MeshData` vertices.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct BoundingSphere {
+    pub center: Vec3,
+    pub radius: f32,
+}
+
+impl BoundingSphere {
+    /// Computes an exact conservative bounding sphere around all vertices of `data`.
+    #[inline(never)]
+    pub fn from_mesh(data: &MeshData) -> Option<Self> {
+        if data.vertices.is_empty() {
+            return None;
+        }
+        let mut min = Vec3::splat(f32::INFINITY);
+        let mut max = Vec3::splat(f32::NEG_INFINITY);
+        for v in &data.vertices {
+            let p = Vec3::from_array(v.position);
+            min = min.min(p);
+            max = max.max(p);
+        }
+        let center = (min + max) * 0.5;
+        let mut max_r2 = 0.0f32;
+        for v in &data.vertices {
+            let d = Vec3::from_array(v.position) - center;
+            max_r2 = max_r2.max(d.length_squared());
+        }
+        Some(Self {
+            center,
+            radius: max_r2.sqrt(),
+        })
+    }
+
+    /// Transforms this local-space sphere into world space using `model`, conservatively
+    /// scaling radius by max column norm plus a 5% + 0.5 m safety margin.
+    #[inline]
+    pub fn transform(self, model: &Mat4) -> (Vec3, f32) {
+        let world_center = model.transform_point3(self.center);
+        let sx = model.x_axis.truncate().length_squared();
+        let sy = model.y_axis.truncate().length_squared();
+        let sz = model.z_axis.truncate().length_squared();
+        let max_scale = sx.max(sy).max(sz).sqrt();
+        let world_radius = self.radius * max_scale * 1.05 + 0.5;
+        (world_center, world_radius)
+    }
+}
+
+/// Six normalized clip-space frustum planes (`dot(p.xyz, x) + p.w >= 0` is inside).
+#[derive(Debug, Clone, Copy)]
+pub struct Frustum {
+    pub planes: [Vec4; 6],
+}
+
+impl Frustum {
+    /// Extracts the 6 normalized frustum planes from a `view_proj` or `shadow_vp` matrix
+    /// via Gribb-Hartmann row combinations.
+    ///
+    /// - `ndc_z_gl = true` (OpenGL / WebGL2): NDC Z in `[-1, +1]`.
+    /// - `ndc_z_gl = false` (Metal): NDC Z in `[0, +1]` (reversed-Z infinite camera or `[0, 1]` ortho).
+    #[inline(never)]
+    pub fn from_matrix(m: Mat4, ndc_z_gl: bool) -> Self {
+        let r0 = m.row(0);
+        let r1 = m.row(1);
+        let r2 = m.row(2);
+        let r3 = m.row(3);
+
+        let raw = if ndc_z_gl {
+            [r3 + r0, r3 - r0, r3 + r1, r3 - r1, r3 + r2, r3 - r2]
+        } else {
+            [r3 + r0, r3 - r0, r3 + r1, r3 - r1, r2, r3 - r2]
+        };
+
+        let planes = core::array::from_fn(|i| {
+            let v = raw[i];
+            let len = Vec3::new(v.x, v.y, v.z).length();
+            if len > 1e-6 {
+                v / len
+            } else {
+                // Infinite far plane (Metal reversed-Z): always passes sphere test.
+                Vec4::new(0.0, 0.0, 0.0, 1.0)
+            }
+        });
+        Self { planes }
+    }
+
+    /// Returns `true` if the sphere `(center, radius)` intersects or lies inside the frustum.
+    #[inline]
+    pub fn intersects_sphere(&self, center: Vec3, radius: f32) -> bool {
+        if !radius.is_finite() {
+            return true;
+        }
+        for p in &self.planes {
+            let dist = p.x * center.x + p.y * center.y + p.z * center.z + p.w;
+            if dist < -radius {
+                return false;
+            }
+        }
+        true
+    }
+}
+
+/// Front-to-back / large-occluder-first draw order so terrain, buildings, bunkers, towers,
+/// cruisers, and boulders fill the depth buffer early for maximum Hardware Early-Z rejection,
+/// while distant `PlanetSphere` draws last among opaque meshes.
+pub const OPAQUE_DRAW_ORDER: [usize; MeshId::COUNT] = [
+    // 1. Primary terrain & architectural occluders
+    MeshId::Terrain.index(),
+    MeshId::Cube.index(),
+    MeshId::Bunker.index(),
+    MeshId::Tower.index(),
+    MeshId::LandingPad.index(),
+    MeshId::CapitalCruiserHull.index(),
+    MeshId::CapitalSubsystem.index(),
+    MeshId::CommandPostBase.index(),
+    MeshId::Asteroid.index(),
+    // 2. Large vehicles & battle wrecks
+    MeshId::HoverTank.index(),
+    MeshId::VanguardFighter.index(),
+    MeshId::DominionFighter.index(),
+    MeshId::TankWreck.index(),
+    MeshId::FighterWreck.index(),
+    MeshId::ShellCrater.index(),
+    // 3. Cover, props & tree trunks
+    MeshId::JerseyBarrier.index(),
+    MeshId::SandbagPile.index(),
+    MeshId::SupplyCrate.index(),
+    MeshId::FuelBarrel.index(),
+    MeshId::TechConsole.index(),
+    MeshId::Cylinder.index(),
+    MeshId::Cone.index(),
+    MeshId::TreeTrunk.index(),
+    MeshId::FallenLog.index(),
+    MeshId::TreeStump.index(),
+    MeshId::DeadSnag.index(),
+    // 4. Foliage canopies & thin structures
+    MeshId::PineCanopy.index(),
+    MeshId::BroadleafCanopy.index(),
+    MeshId::PalmCanopy.index(),
+    MeshId::ShrubCluster.index(),
+    MeshId::MetalFence.index(),
+    MeshId::AntennaMast.index(),
+    MeshId::CommDish.index(),
+    MeshId::LampPost.index(),
+    // 5. Small characters & misc
+    MeshId::TrooperBody.index(),
+    MeshId::TrooperHead.index(),
+    MeshId::TrooperLimb.index(),
+    MeshId::TrooperRifle.index(),
+    MeshId::CommandPostBeacon.index(),
+    MeshId::BlasterBolt.index(),
+    MeshId::ExplosionSphere.index(),
+    MeshId::CloudPuff.index(),
+    MeshId::ShieldDome.index(),
+    // 6. Giant distant planet backdrop LAST (Early-Z rejects occluded planet pixels)
+    MeshId::PlanetSphere.index(),
+];
+
+/// Bitmask of strictly verified closed watertight CCW outward solid meshes safe for
+/// `GL_CULL_FACE` (`GL_BACK`) in opaque and shadow passes (zero open edges, positive
+/// signed volume, non-enterable). Open/thin/canopy/terrain/grass meshes keep culling OFF.
+pub const MESH_BACKFACE_CULLABLE_MASK: u64 = (1u64 << MeshId::TrooperLimb.index())
+    | (1u64 << MeshId::Bunker.index())
+    | (1u64 << MeshId::Asteroid.index())
+    | (1u64 << MeshId::Cube.index())
+    | (1u64 << MeshId::Cylinder.index())
+    | (1u64 << MeshId::Cone.index())
+    | (1u64 << MeshId::PlanetSphere.index())
+    | (1u64 << MeshId::SupplyCrate.index())
+    | (1u64 << MeshId::SandbagPile.index())
+    | (1u64 << MeshId::JerseyBarrier.index())
+    | (1u64 << MeshId::TankWreck.index())
+    | (1u64 << MeshId::TechConsole.index());
+
+/// Returns `true` if `mesh_idx` is in the strictly verified watertight solid backface-cullable set.
+#[inline]
+pub const fn is_mesh_backface_cullable(mesh_idx: usize) -> bool {
+    mesh_idx < 64 && ((MESH_BACKFACE_CULLABLE_MASK & (1u64 << mesh_idx)) != 0)
 }
 
 /// Builds the texel-snapped directional sun shadow view-projection matrix.
@@ -233,13 +415,50 @@ pub fn build_frame_uniforms(
         aspect,
         tan_half_fov,
         shadow_fade,
+        view_proj,
+        shadow_vp,
+        ndc_z_gl,
     };
 
     (uniforms, basis, light_count)
 }
 
+/// Frustum-culls point lights against the camera frustum, writes up to `MAX_POINT_LIGHTS`
+/// visible lights into `out`, and updates `uniforms.fx_params[3]` to the visible light count.
+#[inline(never)]
+pub fn pack_point_lights(
+    lights: &[PointLight],
+    basis: &CameraBasis,
+    uniforms: &mut FrameUniforms,
+    out: &mut Vec<PointLight>,
+) -> usize {
+    out.clear();
+    if lights.is_empty() {
+        uniforms.fx_params[3] = 0.0;
+        return 0;
+    }
+    let frustum = Frustum::from_matrix(basis.view_proj, basis.ndc_z_gl);
+    for &light in lights {
+        let pos = Vec3::new(
+            light.pos_radius[0],
+            light.pos_radius[1],
+            light.pos_radius[2],
+        );
+        let rad = light.pos_radius[3].max(1.0);
+        if frustum.intersects_sphere(pos, rad + 1.0) {
+            out.push(light);
+            if out.len() >= MAX_POINT_LIGHTS {
+                break;
+            }
+        }
+    }
+    uniforms.fx_params[3] = out.len() as f32;
+    out.len()
+}
+
 /// Reusable per-frame CPU batch packer (zero steady-state heap allocations).
 pub struct FramePacker {
+    mesh_bounds: [Option<BoundingSphere>; MeshId::COUNT],
     opaque_buckets: [Vec<GpuInstance>; MeshId::COUNT],
     shadow_buckets: [Vec<GpuInstance>; MeshId::COUNT],
     additive_buckets: [Vec<GpuInstance>; MeshId::COUNT],
@@ -255,6 +474,10 @@ pub struct FramePacker {
     pub additive_range: (usize, usize),
     pub grass_draws: Vec<GrassDrawSlice>,
     pub hud_quads: Vec<HudQuad>,
+    pub culled_opaque: u32,
+    pub culled_shadow: u32,
+    pub culled_transparent: u32,
+    pub culled_additive: u32,
 }
 
 impl Default for FramePacker {
@@ -267,6 +490,7 @@ impl FramePacker {
     #[inline(never)]
     pub fn new() -> Self {
         Self {
+            mesh_bounds: [None; MeshId::COUNT],
             opaque_buckets: core::array::from_fn(|_| Vec::new()),
             shadow_buckets: core::array::from_fn(|_| Vec::new()),
             additive_buckets: core::array::from_fn(|_| Vec::new()),
@@ -282,16 +506,47 @@ impl FramePacker {
             additive_range: (0, 0),
             grass_draws: Vec::with_capacity(CHUNK_COUNT * 2),
             hud_quads: Vec::with_capacity(1024),
+            culled_opaque: 0,
+            culled_shadow: 0,
+            culled_transparent: 0,
+            culled_additive: 0,
         }
     }
 
-    /// Partitions `snapshot.opaque` and `snapshot.additive` into contiguous
-    /// `[shadow | opaque | transparent | additive]` runs inside `self.staged_instances`.
+    /// Updates the conservative local bounding sphere for a single `MeshId`
+    /// (called at startup and whenever `Terrain` / `PlanetSphere` hot-swaps).
+    #[inline]
+    pub fn set_mesh_bounds(&mut self, id: MeshId, data: &MeshData) {
+        self.mesh_bounds[id.index()] = BoundingSphere::from_mesh(data);
+    }
+
+    /// Updates local bounding spheres for all `MeshId` entries from a `(MeshId, MeshData)` slice.
+    pub fn set_mesh_bounds_from_pairs(&mut self, meshes: &[(MeshId, MeshData)]) {
+        for (id, data) in meshes {
+            self.set_mesh_bounds(*id, data);
+        }
+    }
+
+    /// Updates local bounding spheres from an indexed slice (`0..MeshId::COUNT`).
+    pub fn set_mesh_bounds_from_slice(&mut self, meshes: &[MeshData]) {
+        for (idx, data) in meshes.iter().take(MeshId::COUNT).enumerate() {
+            self.mesh_bounds[idx] = BoundingSphere::from_mesh(data);
+        }
+    }
+
+    #[inline]
+    pub fn mesh_bounds(&self, id: MeshId) -> Option<BoundingSphere> {
+        self.mesh_bounds[id.index()]
+    }
+
+    /// Frustum-culls and partitions `snapshot.opaque` and `snapshot.additive` into contiguous
+    /// `[shadow | opaque | transparent | additive]` runs inside `self.staged_instances`,
+    /// ordering opaque & shadow batches large-occluder-first for maximum Hardware Early-Z.
     #[inline(never)]
     pub fn prepare_instance_batches(
         &mut self,
         snapshot: &SceneSnapshot,
-        camera_eye: Vec3,
+        basis: &CameraBasis,
         record_shadows: bool,
     ) -> u32 {
         for b in &mut self.opaque_buckets {
@@ -309,6 +564,18 @@ impl FramePacker {
         self.opaque_batches.clear();
         self.transparent_batches.clear();
         self.additive_batches.clear();
+        self.culled_opaque = 0;
+        self.culled_shadow = 0;
+        self.culled_transparent = 0;
+        self.culled_additive = 0;
+
+        let camera_eye = basis.eye;
+        let cam_frustum = Frustum::from_matrix(basis.view_proj, basis.ndc_z_gl);
+        let shadow_frustum = if record_shadows {
+            Some(Frustum::from_matrix(basis.shadow_vp, basis.ndc_z_gl))
+        } else {
+            None
+        };
 
         let is_transparent = |inst: &RenderInstance| -> bool {
             inst.mesh == MeshId::CloudPuff
@@ -325,35 +592,73 @@ impl FramePacker {
             }
         };
 
-        let mut total = 0u32;
-
         for inst in &snapshot.opaque {
-            total += 1;
-            let gpu = to_gpu(inst);
-            if is_transparent(inst) {
-                let p = inst.model.w_axis.truncate();
-                let dist_sq = (p - camera_eye).length_squared();
-                self.transparent_items
-                    .push((dist_sq, inst.mesh.index(), gpu));
+            let idx = inst.mesh.index();
+            let never_cull_cam = matches!(inst.mesh, MeshId::Terrain | MeshId::PlanetSphere);
+            let world_sphere = if never_cull_cam {
+                None
             } else {
-                let idx = inst.mesh.index();
-                self.opaque_buckets[idx].push(gpu);
-                if record_shadows && inst.cast_shadow && inst.mesh != MeshId::PlanetSphere {
-                    self.shadow_buckets[idx].push(gpu);
+                self.mesh_bounds[idx].map(|bs| bs.transform(&inst.model))
+            };
+            let cam_visible = world_sphere.is_none_or(|(c, r)| cam_frustum.intersects_sphere(c, r));
+
+            if is_transparent(inst) {
+                if cam_visible {
+                    let p = inst.model.w_axis.truncate();
+                    let dist_sq = (p - camera_eye).length_squared();
+                    self.transparent_items.push((dist_sq, idx, to_gpu(inst)));
+                } else {
+                    self.culled_transparent += 1;
+                }
+            } else {
+                let mut gpu_cached: Option<GpuInstance> = None;
+                if cam_visible {
+                    let gpu = to_gpu(inst);
+                    self.opaque_buckets[idx].push(gpu);
+                    gpu_cached = Some(gpu);
+                } else {
+                    self.culled_opaque += 1;
+                }
+
+                // Shadow casters are culled against the sun's ortho shadow frustum independently
+                // of the camera frustum so off-screen structures behind the camera still cast shadows!
+                if let Some(ref sh_frustum) = shadow_frustum
+                    && inst.cast_shadow
+                    && inst.mesh != MeshId::PlanetSphere
+                {
+                    let shadow_visible = inst.mesh == MeshId::Terrain
+                        || world_sphere.is_none_or(|(c, r)| sh_frustum.intersects_sphere(c, r));
+                    if shadow_visible {
+                        let gpu = gpu_cached.unwrap_or_else(|| to_gpu(inst));
+                        self.shadow_buckets[idx].push(gpu);
+                    } else {
+                        self.culled_shadow += 1;
+                    }
                 }
             }
         }
 
         for inst in &snapshot.additive {
-            total += 1;
-            let gpu = to_gpu(inst);
-            if is_transparent(inst) {
-                let p = inst.model.w_axis.truncate();
-                let dist_sq = (p - camera_eye).length_squared();
-                self.transparent_items
-                    .push((dist_sq, inst.mesh.index(), gpu));
+            let idx = inst.mesh.index();
+            let world_sphere = if matches!(inst.mesh, MeshId::Terrain | MeshId::PlanetSphere) {
+                None
             } else {
-                self.additive_buckets[inst.mesh.index()].push(gpu);
+                self.mesh_bounds[idx].map(|bs| bs.transform(&inst.model))
+            };
+            let cam_visible = world_sphere.is_none_or(|(c, r)| cam_frustum.intersects_sphere(c, r));
+
+            if is_transparent(inst) {
+                if cam_visible {
+                    let p = inst.model.w_axis.truncate();
+                    let dist_sq = (p - camera_eye).length_squared();
+                    self.transparent_items.push((dist_sq, idx, to_gpu(inst)));
+                } else {
+                    self.culled_transparent += 1;
+                }
+            } else if cam_visible {
+                self.additive_buckets[idx].push(to_gpu(inst));
+            } else {
+                self.culled_additive += 1;
             }
         }
 
@@ -361,9 +666,10 @@ impl FramePacker {
         self.transparent_items
             .sort_unstable_by(|a, b| b.0.total_cmp(&a.0));
 
-        // Pack into one contiguous GPU staging buffer and record per-pass ranges & draw batches.
+        // Pack into one contiguous GPU staging buffer using large-occluder-first ordering.
         let shadow_start = self.staged_instances.len();
-        for (mesh_idx, bucket) in self.shadow_buckets.iter().enumerate() {
+        for &mesh_idx in &OPAQUE_DRAW_ORDER {
+            let bucket = &self.shadow_buckets[mesh_idx];
             if !bucket.is_empty() {
                 let start = self.staged_instances.len();
                 self.staged_instances.extend_from_slice(bucket);
@@ -377,7 +683,8 @@ impl FramePacker {
         self.shadow_range = (shadow_start, self.staged_instances.len() - shadow_start);
 
         let opaque_start = self.staged_instances.len();
-        for (mesh_idx, bucket) in self.opaque_buckets.iter().enumerate() {
+        for &mesh_idx in &OPAQUE_DRAW_ORDER {
+            let bucket = &self.opaque_buckets[mesh_idx];
             if !bucket.is_empty() {
                 let start = self.staged_instances.len();
                 self.staged_instances.extend_from_slice(bucket);
@@ -427,7 +734,7 @@ impl FramePacker {
         }
         self.additive_range = (additive_start, self.staged_instances.len() - additive_start);
 
-        total
+        (self.opaque_range.1 + self.transparent_range.1 + self.additive_range.1) as u32
     }
 
     /// Frustum- and distance-culls outdoor grass chunks into `self.grass_draws` and returns
@@ -515,6 +822,17 @@ const _: () = {
     assert!(size_of::<FrameUniforms>() == 416);
     assert!(size_of::<PointLight>() == 32);
     assert!(size_of::<HudQuad>() == 64);
+
+    // Compile-time verification that OPAQUE_DRAW_ORDER is an exact permutation of 0..MeshId::COUNT.
+    let mut seen = [false; MeshId::COUNT];
+    let mut i = 0;
+    while i < MeshId::COUNT {
+        let idx = OPAQUE_DRAW_ORDER[i];
+        assert!(idx < MeshId::COUNT);
+        assert!(!seen[idx]);
+        seen[idx] = true;
+        i += 1;
+    }
 };
 
 #[cfg(test)]
@@ -659,7 +977,8 @@ mod tests {
             false,
         ));
 
-        let total = packer.prepare_instance_batches(&snap, Vec3::ZERO, true);
+        let (_, basis, _) = build_frame_uniforms(&snap, 1280, 720, true);
+        let total = packer.prepare_instance_batches(&snap, &basis, true);
         assert_eq!(total, 6);
         // Shadow: 2 bunkers only (PlanetSphere excluded from shadow map)
         assert_eq!(packer.shadow_range, (0, 2));
@@ -686,5 +1005,275 @@ mod tests {
             packer.additive_batches[0].mesh_idx,
             MeshId::BlasterBolt.index()
         );
+    }
+
+    #[test]
+    fn frustum_culling_handles_all_six_planes_for_gl_and_metal() {
+        let snap = SceneSnapshot {
+            camera_eye: Vec3::new(0.0, 10.0, 0.0),
+            camera_target: Vec3::new(0.0, 10.0, -50.0),
+            camera_up: Vec3::Y,
+            camera_fov_deg: 60.0,
+            ..SceneSnapshot::default()
+        };
+
+        for ndc_z_gl in [true, false] {
+            let (_, basis, _) = build_frame_uniforms(&snap, 1280, 720, ndc_z_gl);
+            let f = Frustum::from_matrix(basis.view_proj, ndc_z_gl);
+
+            // Directly in front of camera -> visible
+            assert!(
+                f.intersects_sphere(Vec3::new(0.0, 10.0, -50.0), 2.0),
+                "front sphere must be visible (ndc_z_gl={ndc_z_gl})"
+            );
+            // Behind camera -> culled
+            assert!(
+                !f.intersects_sphere(Vec3::new(0.0, 10.0, 20.0), 2.0),
+                "behind-camera sphere must be culled (ndc_z_gl={ndc_z_gl})"
+            );
+            // Far left / right / above / below frustum -> culled
+            assert!(!f.intersects_sphere(Vec3::new(-200.0, 10.0, -50.0), 2.0));
+            assert!(!f.intersects_sphere(Vec3::new(200.0, 10.0, -50.0), 2.0));
+            assert!(!f.intersects_sphere(Vec3::new(0.0, 200.0, -50.0), 2.0));
+            assert!(!f.intersects_sphere(Vec3::new(0.0, -200.0, -50.0), 2.0));
+            // Large sphere overlapping near edge from slightly behind -> visible
+            assert!(f.intersects_sphere(Vec3::new(0.0, 10.0, 3.0), 10.0));
+        }
+    }
+
+    #[test]
+    fn shadow_culling_keeps_offscreen_casters_and_culls_distant_ones() {
+        let map = crate::terrain_math::MapSpec::generate(
+            42,
+            crate::terrain_math::MapOverrides::default(),
+        );
+        let meshes = crate::procgen::build_all_meshes(&map);
+        let mut packer = FramePacker::new();
+        packer.set_mesh_bounds_from_pairs(&meshes);
+
+        let mut snap = SceneSnapshot {
+            camera_eye: Vec3::new(0.0, 10.0, 0.0),
+            camera_target: Vec3::new(0.0, 10.0, -50.0),
+            camera_up: Vec3::Y,
+            camera_fov_deg: 60.0,
+            camera_altitude: 10.0,
+            sun_dir: Vec3::new(0.4, 0.8, 0.4).normalize(),
+            ..SceneSnapshot::default()
+        };
+
+        // 1. Visible bunker in front of camera
+        snap.opaque.push(RenderInstance::new(
+            MeshId::Bunker,
+            Mat4::from_translation(Vec3::new(0.0, 0.0, -40.0)),
+            [1.0; 4],
+            [0.4, 0.5, 0.0, 2.0],
+            true,
+        ));
+        // 2. Behind camera by 25m -> culled from camera, MUST remain in shadow pass!
+        snap.opaque.push(RenderInstance::new(
+            MeshId::Bunker,
+            Mat4::from_translation(Vec3::new(0.0, 0.0, 25.0)),
+            [1.0; 4],
+            [0.4, 0.5, 0.0, 2.0],
+            true,
+        ));
+        // 3. Far away (1200m behind camera) -> culled from BOTH camera and shadow pass!
+        snap.opaque.push(RenderInstance::new(
+            MeshId::Bunker,
+            Mat4::from_translation(Vec3::new(0.0, 0.0, 1200.0)),
+            [1.0; 4],
+            [0.4, 0.5, 0.0, 2.0],
+            true,
+        ));
+
+        let (_, basis, _) = build_frame_uniforms(&snap, 1280, 720, true);
+        let vis = packer.prepare_instance_batches(&snap, &basis, true);
+        assert_eq!(vis, 1, "only the in-front bunker is camera-visible");
+        assert_eq!(packer.opaque_range.1, 1);
+        assert_eq!(packer.culled_opaque, 2);
+        assert_eq!(
+            packer.shadow_range.1, 2,
+            "in-front AND nearby behind-camera bunkers must cast shadows"
+        );
+        assert_eq!(
+            packer.culled_shadow, 1,
+            "1200m distant bunker must be culled from shadow pass"
+        );
+    }
+
+    #[test]
+    fn opaque_batches_draw_large_occluders_first_and_planet_last() {
+        let mut packer = FramePacker::new();
+        let mut snap = SceneSnapshot {
+            camera_eye: Vec3::ZERO,
+            camera_target: Vec3::new(0.0, 0.0, -50.0),
+            ..SceneSnapshot::default()
+        };
+        for mesh in [
+            MeshId::PlanetSphere,
+            MeshId::TrooperBody,
+            MeshId::Bunker,
+            MeshId::Cube,
+            MeshId::Terrain,
+        ] {
+            snap.opaque.push(RenderInstance::new(
+                mesh,
+                Mat4::from_translation(Vec3::new(0.0, 0.0, -30.0)),
+                [1.0; 4],
+                [0.2, 0.6, 0.0, 0.0],
+                false,
+            ));
+        }
+
+        let (_, basis, _) = build_frame_uniforms(&snap, 1280, 720, true);
+        packer.prepare_instance_batches(&snap, &basis, false);
+        let order: Vec<usize> = packer.opaque_batches.iter().map(|b| b.mesh_idx).collect();
+        assert_eq!(
+            order,
+            vec![
+                MeshId::Terrain.index(),
+                MeshId::Cube.index(),
+                MeshId::Bunker.index(),
+                MeshId::TrooperBody.index(),
+                MeshId::PlanetSphere.index(),
+            ]
+        );
+    }
+
+    #[test]
+    fn real_mesh_bounding_spheres_strictly_contain_all_vertices() {
+        let map = crate::terrain_math::MapSpec::generate(
+            42,
+            crate::terrain_math::MapOverrides::default(),
+        );
+        let meshes = crate::procgen::build_all_meshes(&map);
+        for (id, data) in &meshes {
+            let bs = BoundingSphere::from_mesh(data)
+                .unwrap_or_else(|| panic!("missing bounding sphere for {id:?}"));
+            assert!(bs.radius > 0.0 && bs.radius.is_finite());
+            for (vi, v) in data.vertices.iter().enumerate() {
+                let d = (Vec3::from_array(v.position) - bs.center).length();
+                assert!(
+                    d <= bs.radius + 1e-4,
+                    "{id:?} v{vi} outside bounding sphere: d={d} > r={}",
+                    bs.radius
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn pack_point_lights_culls_offscreen_lights_and_updates_uniform_count() {
+        let mut snap = SceneSnapshot {
+            camera_eye: Vec3::new(0.0, 10.0, 0.0),
+            camera_target: Vec3::new(0.0, 10.0, -50.0),
+            camera_up: Vec3::Y,
+            camera_fov_deg: 60.0,
+            ..SceneSnapshot::default()
+        };
+        // Visible light in front
+        snap.lights.push(PointLight::new(
+            Vec3::new(0.0, 10.0, -30.0),
+            15.0,
+            [1.0, 0.5, 0.2],
+            2.0,
+        ));
+        // Off-screen light far behind camera
+        snap.lights.push(PointLight::new(
+            Vec3::new(0.0, 10.0, 150.0),
+            15.0,
+            [0.2, 0.6, 1.0],
+            2.0,
+        ));
+        let (mut u, basis, raw_cnt) = build_frame_uniforms(&snap, 1280, 720, true);
+        assert_eq!(raw_cnt, 2);
+        let mut out = Vec::with_capacity(MAX_POINT_LIGHTS);
+        let vis = pack_point_lights(&snap.lights, &basis, &mut u, &mut out);
+        assert_eq!(vis, 1);
+        assert_eq!(out.len(), 1);
+        assert_eq!(u.fx_params[3], 1.0);
+    }
+
+    #[test]
+    fn busy_combat_frame_culling_benchmark_and_positive_determinants() {
+        use std::time::Instant;
+
+        let mut sim = crate::sim::Simulation::new(42);
+        sim.game_phase = crate::types::GamePhase::Playing;
+        let input = crate::types::InputState::default();
+        for _ in 0..120 {
+            let _ = sim.step(1.0 / 60.0, &input);
+        }
+        let snap = sim.build_snapshot(
+            &crate::observability::TelemetrySnapshot::default(),
+            16.0 / 9.0,
+        );
+        let meshes = crate::procgen::build_all_meshes(&sim.world.map);
+
+        // Verify zero negative-determinant model matrices (guarantees backface culling never flips)
+        for inst in snap.opaque.iter().chain(snap.additive.iter()) {
+            let det = inst.model.determinant();
+            assert!(
+                det > 0.0,
+                "negative/zero model determinant ({det}) on {:?}",
+                inst.mesh
+            );
+        }
+
+        let (mut u_after, basis, raw_lights) = build_frame_uniforms(&snap, 1280, 720, true);
+        let mut visible_lights = Vec::with_capacity(MAX_POINT_LIGHTS);
+        let culled_lights =
+            pack_point_lights(&snap.lights, &basis, &mut u_after, &mut visible_lights);
+
+        // BEFORE: unculled (no mesh bounds)
+        let mut packer_before = FramePacker::new();
+        let t0 = Instant::now();
+        for _ in 0..50 {
+            let _ = packer_before.prepare_instance_batches(&snap, &basis, true);
+        }
+        let before_us = t0.elapsed().as_secs_f64() * 1e6 / 50.0;
+
+        // AFTER: frustum-culled with exact MeshData bounding spheres
+        let mut packer_after = FramePacker::new();
+        packer_after.set_mesh_bounds_from_pairs(&meshes);
+        let t1 = Instant::now();
+        for _ in 0..50 {
+            let _ = packer_after.prepare_instance_batches(&snap, &basis, true);
+        }
+        let after_us = t1.elapsed().as_secs_f64() * 1e6 / 50.0;
+
+        eprintln!(
+            "BENCH combat frame: opaque {} -> {} (-{:.1}%), shadow {} -> {} (-{:.1}%), transparent {} -> {}, additive {} -> {}, lights {} -> {}, pack_cpu {:.1}us -> {:.1}us",
+            packer_before.opaque_range.1,
+            packer_after.opaque_range.1,
+            100.0
+                * (1.0
+                    - packer_after.opaque_range.1 as f64
+                        / packer_before.opaque_range.1.max(1) as f64),
+            packer_before.shadow_range.1,
+            packer_after.shadow_range.1,
+            100.0
+                * (1.0
+                    - packer_after.shadow_range.1 as f64
+                        / packer_before.shadow_range.1.max(1) as f64),
+            packer_before.transparent_range.1,
+            packer_after.transparent_range.1,
+            packer_before.additive_range.1,
+            packer_after.additive_range.1,
+            raw_lights,
+            culled_lights,
+            before_us,
+            after_us,
+        );
+
+        assert!(
+            packer_after.opaque_range.1 < packer_before.opaque_range.1,
+            "camera frustum culling must reduce submitted opaque instances in combat"
+        );
+        assert!(
+            packer_after.shadow_range.1 < packer_before.shadow_range.1,
+            "shadow ortho culling must reduce submitted shadow casters in combat"
+        );
+        assert!(packer_after.opaque_range.1 > 0);
     }
 }
