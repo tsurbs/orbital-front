@@ -1002,6 +1002,9 @@ pub mod menu_layout {
         DeadzoneMinus,
         DeadzonePlus,
         InvertYToggle,
+        AimAssistMinus,
+        AimAssistPlus,
+        AimAssistCycle,
         ResetDefaults,
         Back,
     }
@@ -1017,25 +1020,31 @@ pub mod menu_layout {
                 Self::DeadzoneMinus => 22,
                 Self::DeadzonePlus => 23,
                 Self::InvertYToggle => 24,
+                Self::AimAssistMinus => 25,
+                Self::AimAssistPlus => 26,
+                Self::AimAssistCycle => 27,
                 Self::ResetDefaults => 30,
                 Self::Back => 31,
             }
         }
     }
 
-    /// Pure-math layout and hit-testing for the GPU Controls Remapping Overlay (PRD 055).
+    /// Pure-math layout and hit-testing for the GPU Controls Remapping Overlay (PRD 055 & PRD 060).
     #[derive(Debug, Clone, Copy)]
     pub struct ControlsLayout {
         pub scale: f32,
         pub modal: UiRect,
         pub tabs: [UiRect; 3],
         pub action_rows: [UiRect; 10],
-        pub tuning_cards: [UiRect; 3],
+        pub tuning_cards: [UiRect; 4],
         pub sens_minus: UiRect,
         pub sens_plus: UiRect,
         pub deadzone_minus: UiRect,
         pub deadzone_plus: UiRect,
         pub invert_toggle: UiRect,
+        pub aim_assist_minus: UiRect,
+        pub aim_assist_value: UiRect,
+        pub aim_assist_plus: UiRect,
         pub reset_btn: UiRect,
         pub back_btn: UiRect,
     }
@@ -1062,9 +1071,12 @@ pub mod menu_layout {
                 UiRect::new(inner_x, row_y0 + (i as f32) * 36.0, inner_w, 32.0)
             });
 
-            let tuning_cards = core::array::from_fn(|i| {
-                UiRect::new(inner_x, my + 132.0 + (i as f32) * 88.0, inner_w, 72.0)
-            });
+            let tuning_cards = [
+                UiRect::new(inner_x, my + 110.0, inner_w, 72.0),
+                UiRect::new(inner_x, my + 190.0, inner_w, 72.0),
+                UiRect::new(inner_x, my + 270.0, inner_w, 68.0),
+                UiRect::new(inner_x, my + 346.0, inner_w, 76.0),
+            ];
             let ctrl_right = inner_x + inner_w - 16.0;
             let sens_plus = UiRect::new(ctrl_right - 44.0, tuning_cards[0].y + 18.0, 44.0, 36.0);
             let sens_minus = UiRect::new(ctrl_right - 188.0, tuning_cards[0].y + 18.0, 44.0, 36.0);
@@ -1073,7 +1085,17 @@ pub mod menu_layout {
             let deadzone_minus =
                 UiRect::new(ctrl_right - 188.0, tuning_cards[1].y + 18.0, 44.0, 36.0);
             let invert_toggle =
-                UiRect::new(ctrl_right - 188.0, tuning_cards[2].y + 18.0, 188.0, 36.0);
+                UiRect::new(ctrl_right - 188.0, tuning_cards[2].y + 16.0, 188.0, 36.0);
+            let aim_assist_minus =
+                UiRect::new(ctrl_right - 188.0, tuning_cards[3].y + 20.0, 40.0, 36.0);
+            let aim_assist_plus =
+                UiRect::new(ctrl_right - 40.0, tuning_cards[3].y + 20.0, 40.0, 36.0);
+            let aim_assist_value = UiRect::new(
+                aim_assist_minus.x + aim_assist_minus.w + 6.0,
+                tuning_cards[3].y + 20.0,
+                aim_assist_plus.x - (aim_assist_minus.x + aim_assist_minus.w + 12.0),
+                36.0,
+            );
 
             let footer_y = my + 490.0;
             let reset_btn = UiRect::new(inner_x, footer_y, 196.0, 36.0);
@@ -1090,6 +1112,9 @@ pub mod menu_layout {
                 deadzone_minus,
                 deadzone_plus,
                 invert_toggle,
+                aim_assist_minus,
+                aim_assist_value,
+                aim_assist_plus,
                 reset_btn,
                 back_btn,
             }
@@ -1134,6 +1159,15 @@ pub mod menu_layout {
                 }
                 if self.invert_toggle.contains(mp_logical) {
                     return Some(ControlsHit::InvertYToggle);
+                }
+                if self.aim_assist_minus.contains(mp_logical) {
+                    return Some(ControlsHit::AimAssistMinus);
+                }
+                if self.aim_assist_plus.contains(mp_logical) {
+                    return Some(ControlsHit::AimAssistPlus);
+                }
+                if self.aim_assist_value.contains(mp_logical) {
+                    return Some(ControlsHit::AimAssistCycle);
                 }
             } else {
                 for (i, r) in self.action_rows.iter().enumerate() {
@@ -2378,6 +2412,8 @@ pub struct InputState {
     pub gamepad: GamepadState,
     pub gamepad_connected: bool,
     pub using_gamepad: bool,
+    /// True when the active input mode is mobile touch (Web PWA touch or Native Android touch).
+    pub using_touch: bool,
     /// Smooth analog touch-joystick movement (`x = strafe`, `y = forward`) in unit disk (PRD 057).
     pub touch_move: Vec2,
     // Fixed-size zero-alloc ASCII text input for Online Lobby room-code typing (PRD 048)
@@ -2408,6 +2444,7 @@ impl Default for InputState {
             gamepad: GamepadState::default(),
             gamepad_connected: false,
             using_gamepad: false,
+            using_touch: false,
             touch_move: Vec2::ZERO,
             typed_chars: [0; 8],
             typed_len: 0,
@@ -2464,6 +2501,24 @@ impl InputState {
         self.touch_move = Vec2::ZERO;
     }
 
+    /// Returns `true` when aim assist is permitted (Controller or Mobile Touch; never Mouse/KB).
+    #[inline]
+    pub fn aim_assist_eligible(&self) -> bool {
+        self.using_gamepad || self.using_touch
+    }
+
+    /// Updates touch input-mode flag (`true` enters touch mode and clears `using_gamepad`;
+    /// `false` clears `using_touch` for genuine desktop mouse/keyboard input).
+    #[inline]
+    pub fn set_touch_mode(&mut self, active: bool) {
+        if active {
+            self.using_touch = true;
+            self.using_gamepad = false;
+        } else {
+            self.using_touch = false;
+        }
+    }
+
     /// Sets smooth analog mobile touch-joystick movement (`strafe` right +, `forward` up +)
     /// without tripping `using_gamepad` so HUD prompts never flicker to Xbox glyphs.
     #[allow(dead_code)]
@@ -2473,6 +2528,8 @@ impl InputState {
             self.touch_move = Vec2::ZERO;
             return;
         }
+        self.using_touch = true;
+        self.using_gamepad = false;
         let sx = if strafe.is_finite() {
             strafe.clamp(-1.0, 1.0)
         } else {
@@ -2489,9 +2546,6 @@ impl InputState {
             v /= len_sq.sqrt();
         }
         self.touch_move = v;
-        if len_sq > 0.01 {
-            self.using_gamepad = false;
-        }
     }
 
     /// Applies a polled (or virtual test) Xbox controller snapshot and updates input-mode flags.
@@ -2503,6 +2557,7 @@ impl InputState {
             self.using_gamepad = false;
         } else if active {
             self.using_gamepad = true;
+            self.using_touch = false;
         }
     }
 
@@ -3006,6 +3061,24 @@ mod tests {
                 cl.hit_test(cl.to_logical(cl.invert_toggle.center() * cl.scale), 2),
                 Some(menu_layout::ControlsHit::InvertYToggle)
             );
+            assert_eq!(
+                cl.hit_test(cl.to_logical(cl.aim_assist_minus.center() * cl.scale), 2),
+                Some(menu_layout::ControlsHit::AimAssistMinus)
+            );
+            assert_eq!(
+                cl.hit_test(cl.to_logical(cl.aim_assist_value.center() * cl.scale), 2),
+                Some(menu_layout::ControlsHit::AimAssistCycle)
+            );
+            assert_eq!(
+                cl.hit_test(cl.to_logical(cl.aim_assist_plus.center() * cl.scale), 2),
+                Some(menu_layout::ControlsHit::AimAssistPlus)
+            );
+            for i in 0..cl.tuning_cards.len() {
+                if i + 1 < cl.tuning_cards.len() {
+                    assert!(cl.tuning_cards[i].y + cl.tuning_cards[i].h < cl.tuning_cards[i + 1].y);
+                }
+            }
+            assert!(cl.tuning_cards[3].y + cl.tuning_cards[3].h < cl.reset_btn.y);
             assert_eq!(
                 cl.hit_test(cl.to_logical(cl.reset_btn.center() * cl.scale), 0),
                 Some(menu_layout::ControlsHit::ResetDefaults)

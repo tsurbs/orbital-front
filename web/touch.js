@@ -129,6 +129,13 @@ export function createTouchController({
     return typeof getExports === 'function' ? getExports() : null;
   }
 
+  function notifyTouchMode(active) {
+    const exp = exportsSafe();
+    if (exp && typeof exp.of_touch_mode === 'function') {
+      exp.of_touch_mode(active ? 1 : 0);
+    }
+  }
+
   function setKeyHeld(keyIdx, down) {
     const exp = exportsSafe();
     if (down) {
@@ -310,7 +317,9 @@ export function createTouchController({
   }
 
   function enableTouchMode() {
-    if (enabled || forceDisabled) return;
+    if (forceDisabled) return;
+    notifyTouchMode(true);
+    if (enabled) return;
     enabled = true;
     document.body.classList.add('touch-active');
     syncTouchCursorLock();
@@ -400,6 +409,7 @@ export function createTouchController({
     (ev) => {
       if (forceDisabled) return;
       lastTouchMs = performance.now();
+      notifyTouchMode(true);
       const exp = exportsSafe();
       if (!exp) return;
       ev.preventDefault();
@@ -471,6 +481,7 @@ export function createTouchController({
     if (!el) return;
 
     const press = () => {
+      notifyTouchMode(true);
       if (typeof onUserGesture === 'function') onUserGesture();
       if (opts.clearZoom) setZoom(false);
       el.classList.add('pressed');
@@ -534,6 +545,7 @@ export function createTouchController({
         ev.preventDefault();
         ev.stopPropagation();
         lastTouchMs = performance.now();
+        notifyTouchMode(true);
         if (typeof onUserGesture === 'function') onUserGesture();
         if (fireTouchId !== null || ev.changedTouches.length === 0) return;
         const t = ev.changedTouches[0];
@@ -553,6 +565,7 @@ export function createTouchController({
         ev.preventDefault();
         ev.stopPropagation();
         lastTouchMs = performance.now();
+        notifyTouchMode(true);
         if (fireTouchId === null) return;
         const exp = exportsSafe();
         if (!exp) return;
@@ -592,6 +605,7 @@ export function createTouchController({
     btnFire.addEventListener('mousedown', (ev) => {
       ev.stopPropagation();
       if (performance.now() - lastTouchMs < SYNTHETIC_MOUSE_GUARD_MS) return;
+      notifyTouchMode(true);
       if (typeof onUserGesture === 'function') onUserGesture();
       btnFire.classList.add('pressed');
       const exp = exportsSafe();
@@ -618,6 +632,7 @@ export function createTouchController({
         ev.preventDefault();
         ev.stopPropagation();
         lastTouchMs = performance.now();
+        notifyTouchMode(true);
         if (typeof onUserGesture === 'function') onUserGesture();
         setZoom(!zoomActive);
       },
@@ -626,6 +641,7 @@ export function createTouchController({
     btnZoom.addEventListener('mousedown', (ev) => {
       ev.stopPropagation();
       if (performance.now() - lastTouchMs < SYNTHETIC_MOUSE_GUARD_MS) return;
+      notifyTouchMode(true);
       if (typeof onUserGesture === 'function') onUserGesture();
       setZoom(!zoomActive);
     });
@@ -740,6 +756,8 @@ export function createTouchController({
       if (gameplayChanged) {
         if (!inGameplay) {
           clearTouchInputs();
+        } else if (enabled) {
+          notifyTouchMode(true);
         }
         syncTouchCursorLock();
         syncBodyClasses();

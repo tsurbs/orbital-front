@@ -304,6 +304,7 @@ impl PlatformWindow {
                             }
                             if let Some(key) = map_macos_keycode(code) {
                                 input.set_key(key, true);
+                                input.using_touch = false;
                             }
                             // Suppress unhandled NSWindow key beep during gameplay.
                             forward_to_app = false;
@@ -324,6 +325,7 @@ impl PlatformWindow {
                     }
                     NSEventType::LeftMouseDown => {
                         input.set_mouse_left(true);
+                        input.using_touch = false;
                         self.update_mouse_pos(&event, input);
                     }
                     NSEventType::LeftMouseUp => {
@@ -332,6 +334,7 @@ impl PlatformWindow {
                     }
                     NSEventType::RightMouseDown => {
                         input.set_mouse_right(true);
+                        input.using_touch = false;
                         self.update_mouse_pos(&event, input);
                     }
                     NSEventType::RightMouseUp => {
@@ -341,6 +344,7 @@ impl PlatformWindow {
                     NSEventType::OtherMouseDown => {
                         if event.buttonNumber() == 2 {
                             input.set_mouse_middle(true);
+                            input.using_touch = false;
                         }
                         self.update_mouse_pos(&event, input);
                     }
@@ -368,6 +372,7 @@ impl PlatformWindow {
                         input.mouse_delta.y += delta.y;
                         if delta.length_squared() > 4.0 {
                             input.using_gamepad = false;
+                            input.using_touch = false;
                         }
                         self.update_mouse_pos(&event, input);
                     }
@@ -382,6 +387,7 @@ impl PlatformWindow {
                         input.scroll_delta += sy;
                         if sx.abs() > 0.05 || sy.abs() > 0.05 {
                             input.using_gamepad = false;
+                            input.using_touch = false;
                         }
                     }
                     _ => {}

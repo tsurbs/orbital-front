@@ -771,6 +771,9 @@ function attachInputListeners() {
       ev.preventDefault();
     }
     if (keyIdx !== undefined) {
+      if (typeof state.exports.of_touch_mode === 'function') {
+        state.exports.of_touch_mode(0);
+      }
       state.exports.of_key(keyIdx, 1);
     }
   });
@@ -818,6 +821,9 @@ function attachInputListeners() {
       dy = 0;
       state.lockSettleEvents -= 1;
     }
+    if (Math.hypot(dx, dy) > 1.0 && typeof state.exports.of_touch_mode === 'function') {
+      state.exports.of_touch_mode(0);
+    }
     state.exports.of_mouse_move(x, y, dx, dy);
   });
 
@@ -828,6 +834,9 @@ function attachInputListeners() {
     canvas.focus({ preventScroll: true });
 
     const [x, y] = eventToCanvasPx(ev);
+    if (typeof state.exports.of_touch_mode === 'function') {
+      state.exports.of_touch_mode(0);
+    }
     state.exports.of_mouse_move(x, y, 0, 0);
     state.exports.of_mouse_button(ev.button >>> 0, 1);
 
@@ -844,6 +853,9 @@ function attachInputListeners() {
     if (!state.ready) return;
     if (state.touch && state.touch.isSyntheticMouseSuppressed()) return;
     const [x, y] = eventToCanvasPx(ev);
+    if (typeof state.exports.of_touch_mode === 'function') {
+      state.exports.of_touch_mode(0);
+    }
     state.exports.of_mouse_move(x, y, 0, 0);
     state.exports.of_mouse_button(ev.button >>> 0, 0);
   });
@@ -853,6 +865,9 @@ function attachInputListeners() {
     ev.preventDefault();
     const precise = ev.deltaMode === 0 ? 1 : 0;
     const dy = ev.deltaMode === 2 ? -ev.deltaY * 4.0 : -ev.deltaY;
+    if (typeof state.exports.of_touch_mode === 'function') {
+      state.exports.of_touch_mode(0);
+    }
     state.exports.of_wheel(dy, precise);
   }, { passive: false });
 

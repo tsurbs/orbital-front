@@ -617,6 +617,15 @@ pub extern "C" fn of_touch_move(active: u32, strafe: f32, forward: f32) {
     }
 }
 
+/// Explicitly toggles mobile touch input mode (`1` = touch active, `0` = desktop M+KB active).
+#[unsafe(no_mangle)]
+pub extern "C" fn of_touch_mode(active: u32) {
+    let mut guard = lock_engine();
+    if let Some(eng) = guard.as_deref_mut() {
+        eng.input.set_touch_mode(active != 0);
+    }
+}
+
 #[unsafe(no_mangle)]
 pub extern "C" fn of_set_cursor_locked(locked: u32) {
     let mut guard = lock_engine();
