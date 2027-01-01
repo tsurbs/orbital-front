@@ -727,6 +727,7 @@ pub unsafe extern "C" fn Java_com_theourban_orbitalfront_NativeBridge_nativeInit
         input: InputState {
             window_width: w,
             window_height: h,
+            using_touch: true,
             ..InputState::default()
         },
         config_path: cfg_path,
@@ -1075,8 +1076,8 @@ pub extern "C" fn Java_com_theourban_orbitalfront_NativeBridge_nativeMouseMove(
         };
         eng.input.mouse_delta.x += fx;
         eng.input.mouse_delta.y += fy;
-        if fx * fx + fy * fy > 4.0 {
-            eng.input.using_gamepad = false;
+        if fx * fx + fy * fy > 0.01 {
+            eng.input.set_touch_mode(true);
         }
     }
 }
@@ -1092,6 +1093,9 @@ pub extern "C" fn Java_com_theourban_orbitalfront_NativeBridge_nativeMouseButton
     let Some(eng) = guard.as_deref_mut() else {
         return;
     };
+    if down != 0 {
+        eng.input.set_touch_mode(true);
+    }
     match btn {
         0 => eng.input.set_mouse_left(down != 0),
         1 => eng.input.set_mouse_middle(down != 0),

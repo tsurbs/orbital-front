@@ -14,6 +14,103 @@ pub const DEADZONE_MIN: f32 = 0.05;
 pub const DEADZONE_MAX: f32 = 0.35;
 pub const DEADZONE_DEFAULT: f32 = STICK_DEADZONE;
 
+/// Configurable aim-assist strength for Controller and Mobile Touch players (PRD 060).
+/// Mouse & Keyboard is always 100% pure regardless of this setting.
+#[repr(u8)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum AimAssistLevel {
+    Off = 0,
+    Light = 1,
+    #[default]
+    Standard = 2,
+    Strong = 3,
+}
+
+impl AimAssistLevel {
+    pub const DEFAULT: Self = Self::Standard;
+
+    pub const ALL: [Self; 4] = [Self::Off, Self::Light, Self::Standard, Self::Strong];
+
+    /// Overall aim-assist strength multiplier (`0.0`, `0.55`, `1.0`, `1.35`).
+    #[inline]
+    pub const fn strength(self) -> f32 {
+        match self {
+            Self::Off => 0.0,
+            Self::Light => 0.55,
+            Self::Standard => 1.0,
+            Self::Strong => 1.35,
+        }
+    }
+
+    /// Minimum crosshair speed multiplier directly on an infantry target.
+    #[inline]
+    pub const fn min_slowdown(self) -> f32 {
+        match self {
+            Self::Off => 1.0,
+            Self::Light => 0.72,
+            Self::Standard => 0.52,
+            Self::Strong => 0.42,
+        }
+    }
+
+    /// Relative multiplier for ADS initial snap angular coverage.
+    #[inline]
+    pub const fn snap_scale(self) -> f32 {
+        match self {
+            Self::Off => 0.0,
+            Self::Light => 0.55,
+            Self::Standard => 1.0,
+            Self::Strong => 1.25,
+        }
+    }
+
+    /// Relative multiplier for subtle bullet-magnetism cone half-angle.
+    #[inline]
+    pub const fn magnetism_scale(self) -> f32 {
+        match self {
+            Self::Off => 0.0,
+            Self::Light => 0.60,
+            Self::Standard => 1.0,
+            Self::Strong => 1.30,
+        }
+    }
+
+    /// Pure uppercase ASCII (`32..=95`) display label.
+    #[inline]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Off => "OFF",
+            Self::Light => "LIGHT",
+            Self::Standard => "STANDARD",
+            Self::Strong => "STRONG",
+        }
+    }
+
+    #[inline]
+    pub const fn config_token(self) -> &'static str {
+        self.label()
+    }
+
+    #[inline(never)]
+    pub fn from_config_token(tok: &str) -> Option<Self> {
+        match tok {
+            "OFF" => Some(Self::Off),
+            "LIGHT" => Some(Self::Light),
+            "STANDARD" => Some(Self::Standard),
+            "STRONG" => Some(Self::Strong),
+            _ => None,
+        }
+    }
+
+    /// Steps cleanly through `[Off, Light, Standard, Strong]` wrapping around modulo 4.
+    #[inline]
+    pub const fn step(self, delta: i8) -> Self {
+        let cur = self as i8;
+        let next = (cur + delta).rem_euclid(4) as usize;
+        Self::ALL[next]
+    }
+}
+
 /// Core gameplay actions remappable across both Controller and Keyboard/Mouse.
 #[repr(u8)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -258,6 +355,7 @@ pub struct ControlBindings {
     pub look_sensitivity: f32,
     pub deadzone: f32,
     pub invert_y: bool,
+    pub aim_assist: AimAssistLevel,
 }
 
 impl Default for ControlBindings {
@@ -296,6 +394,7 @@ impl ControlBindings {
             look_sensitivity: SENS_DEFAULT,
             deadzone: DEADZONE_DEFAULT,
             invert_y: false,
+            aim_assist: AimAssistLevel::DEFAULT,
         }
     }
 
@@ -456,6 +555,11 @@ impl ControlBindings {
     #[inline]
     pub fn toggle_invert_y(&mut self) {
         self.invert_y = !self.invert_y;
+    }
+
+    #[inline]
+    pub fn step_aim_assist(&mut self, delta: i8) {
+        self.aim_assist = self.aim_assist.step(delta);
     }
 
     #[inline]
@@ -719,6 +823,9 @@ pub fn serialize_bindings_into(bindings: &ControlBindings, out: &mut [u8]) -> us
         &mut pos,
         if bindings.invert_y { b"1\n" } else { b"0\n" },
     );
+    push_bytes(out, &mut pos, b"AIM_ASSIST=");
+    push_bytes(out, &mut pos, bindings.aim_assist.config_token().as_bytes());
+    push_bytes(out, &mut pos, b"\n");
     pos
 }
 
@@ -789,6 +896,10 @@ pub fn parse_bindings(text: &str) -> ControlBindings {
             } else if val == "0" || val == "FALSE" {
                 out.invert_y = false;
             }
+        } else if key == "AIM_ASSIST"
+            && let Some(level) = AimAssistLevel::from_config_token(val)
+        {
+            out.aim_assist = level;
         }
     }
     out
@@ -1026,15 +1137,24 @@ mod tests {
         custom.set_look_sensitivity(1.75);
         custom.set_deadzone(0.24);
         custom.invert_y = true;
+        custom.aim_assist = AimAssistLevel::Strong;
 
         let text = serialize_bindings(&custom);
         assert!(text.bytes().all(|b| b == b'\n' || (32..=95).contains(&b)));
+        assert!(text.contains("AIM_ASSIST=STRONG"));
         let parsed = parse_bindings(&text);
         assert_eq!(parsed, custom);
 
+        // Backwards-compatibility: legacy configs without AIM_ASSIST default to Standard
+        let legacy = "V1\nSENS=120\nDEADZONE=18\nINVERT_Y=1\n";
+        let leg_parsed = parse_bindings(legacy);
+        assert_eq!(leg_parsed.aim_assist, AimAssistLevel::Standard);
+        assert!((leg_parsed.look_sensitivity - 1.20).abs() < 1e-4);
+
         // Malformed / corrupt / out-of-range input falls back safely without panicking
-        let garbage = "\n# comment\nINVALID LINE\nGP.FIRE=NOT_A_BTN\nGP.JUMP=MENU\nKB.FIRE=ESC\nKB.MAP=BOGUS\nSENS=99999\nDEADZONE=1\nINVERT_Y=MAYBE\n";
+        let garbage = "\n# comment\nINVALID LINE\nGP.FIRE=NOT_A_BTN\nGP.JUMP=MENU\nKB.FIRE=ESC\nKB.MAP=BOGUS\nSENS=99999\nDEADZONE=1\nINVERT_Y=MAYBE\nAIM_ASSIST=AIMBOT\n";
         let safe = parse_bindings(garbage);
+        assert_eq!(safe.aim_assist, AimAssistLevel::Standard);
         assert_eq!(safe.gamepad_binding(GameAction::Fire), GamepadButton::Rt);
         assert_eq!(safe.gamepad_binding(GameAction::JumpJet), GamepadButton::A);
         assert_eq!(safe.kbm_binding(GameAction::Fire), KeyOrMouse::MouseLeft);
@@ -1083,7 +1203,33 @@ mod tests {
 
         // Clear on release & clear_held_inputs
         inp.set_touch_move(true, 0.8, 0.2);
+        assert!(inp.using_touch);
+        assert!(inp.aim_assist_eligible());
         inp.clear_held_inputs();
         assert_eq!(c.move_stick(&inp), Vec2::ZERO);
+    }
+
+    #[test]
+    fn aim_assist_level_cycling_strengths_and_ascii_labels() {
+        assert_eq!(AimAssistLevel::DEFAULT, AimAssistLevel::Standard);
+        assert_eq!(AimAssistLevel::Off.strength(), 0.0);
+        assert!((AimAssistLevel::Light.strength() - 0.55).abs() < 1e-4);
+        assert!((AimAssistLevel::Standard.strength() - 1.0).abs() < 1e-4);
+        assert!((AimAssistLevel::Strong.strength() - 1.35).abs() < 1e-4);
+
+        assert_eq!(AimAssistLevel::Off.step(1), AimAssistLevel::Light);
+        assert_eq!(AimAssistLevel::Light.step(1), AimAssistLevel::Standard);
+        assert_eq!(AimAssistLevel::Standard.step(1), AimAssistLevel::Strong);
+        assert_eq!(AimAssistLevel::Strong.step(1), AimAssistLevel::Off);
+        assert_eq!(AimAssistLevel::Off.step(-1), AimAssistLevel::Strong);
+        assert_eq!(AimAssistLevel::Standard.step(-1), AimAssistLevel::Light);
+
+        for lvl in AimAssistLevel::ALL {
+            assert!(lvl.label().bytes().all(|b| (32..=95).contains(&b)));
+            assert_eq!(
+                AimAssistLevel::from_config_token(lvl.config_token()),
+                Some(lvl)
+            );
+        }
     }
 }

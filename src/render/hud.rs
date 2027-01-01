@@ -4215,11 +4215,12 @@ fn draw_controls_overlay(b: &mut HudBuilder<'_>, hud: &HudState) {
     }
 
     if tab == 2 {
-        // Tab 3: Input Tuning (Look Sensitivity, Stick Deadzone, Invert Y)
+        // Tab 3: Input Tuning (Look Sensitivity, Stick Deadzone, Invert Y, Aim Assist)
         let sel = hud.controls_selected_row;
         let card0 = layout.tuning_cards[0];
         let card1 = layout.tuning_cards[1];
         let card2 = layout.tuning_cards[2];
+        let card3 = layout.tuning_cards[3];
 
         // 1. Look Sensitivity (0.40..=2.50)
         b.box_ui(
@@ -4407,14 +4408,14 @@ fn draw_controls_overlay(b: &mut HudBuilder<'_>, hud: &HudState) {
         );
         b.txt(
             card2.x + 18.0,
-            card2.y + 18.0,
+            card2.y + 15.0,
             TEXT_WHITE,
             "INVERT Y-AXIS",
             S13,
         );
         b.t1(
             card2.x + 18.0,
-            card2.y + 40.0,
+            card2.y + 37.0,
             TEXT_MUTED,
             "INVERTS VERTICAL PITCH ON FOOT, TANK & FLIGHT",
         );
@@ -4431,18 +4432,100 @@ fn draw_controls_overlay(b: &mut HudBuilder<'_>, hud: &HudState) {
             hov == Some(ControlsHit::InvertYToggle.as_u8()),
         );
 
+        // 4. Aim Assist (Controller & Mobile Touch only; Mouse & KB always pure)
+        let aa = hud.controls.aim_assist;
         b.box_ui(
-            card2.x,
-            m.y + 404.0,
-            card2.w,
-            46.0,
+            card3.x,
+            card3.y,
+            card3.w,
+            card3.h,
+            if sel == 3 { 0x0B20_38E6 } else { 0x0610_1EE0 },
+            if sel == 3 { CYAN_ACCENT } else { GLASS_BORDER },
+            BOX_PANEL,
+        );
+        b.txt(
+            card3.x + 18.0,
+            card3.y + 13.0,
+            TEXT_WHITE,
+            "AIM ASSIST (CTRL/TOUCH)",
+            S13,
+        );
+        b.t1(
+            card3.x + 18.0,
+            card3.y + 33.0,
+            TEXT_MUTED,
+            "CONTROLLER & TOUCH ONLY // MOUSE & KB ALWAYS PURE",
+        );
+        let aa_frac = (aa as u8 as f32) / 3.0;
+        let aa_col = match aa {
+            crate::controls::AimAssistLevel::Off => TEXT_MUTED,
+            crate::controls::AimAssistLevel::Light => CYAN_ACCENT,
+            crate::controls::AimAssistLevel::Standard => GREEN_ACCENT,
+            crate::controls::AimAssistLevel::Strong => AMBER_ACCENT,
+        };
+        b.bar(
+            card3.x + 18.0,
+            card3.y + 53.0,
+            440.0,
+            6.0,
+            aa_frac,
+            aa_col,
+            0,
+        );
+        draw_menu_button(
+            b,
+            layout.aim_assist_minus,
+            "-",
+            0x0B22_3CE6,
+            0x1540_6EF2,
+            CYAN_ACCENT,
+            TEXT_WHITE,
+            S15,
+            hov == Some(ControlsHit::AimAssistMinus.as_u8()),
+        );
+        draw_menu_button(
+            b,
+            layout.aim_assist_plus,
+            "+",
+            0x0B22_3CE6,
+            0x1540_6EF2,
+            CYAN_ACCENT,
+            TEXT_WHITE,
+            S15,
+            hov == Some(ControlsHit::AimAssistPlus.as_u8()),
+        );
+        draw_menu_button(
+            b,
+            layout.aim_assist_value,
+            aa.label(),
+            if aa == crate::controls::AimAssistLevel::Off {
+                0x1018_26E6
+            } else {
+                0x0A24_36E6
+            },
+            0x1438_52F2,
+            if aa == crate::controls::AimAssistLevel::Off {
+                GLASS_BORDER
+            } else {
+                aa_col
+            },
+            aa_col,
+            S12,
+            hov == Some(ControlsHit::AimAssistCycle.as_u8()),
+        );
+
+        b.box_ui(
+            card3.x,
+            m.y + 432.0,
+            card3.w,
+            38.0,
             0x050E_1CE0,
             ca(GLASS_BORDER, 110),
             BOX_CHIP,
         );
         b.txt(
             m.x + m.w * 0.5,
-            m.y + 422.0,
+            m.y + 446.0,
             TEXT_MUTED,
             "[UP/DOWN] SELECT   [LEFT/RIGHT] ADJUST   [R] RESET   [ESC] BACK",
             S10 | ALIGN_CENTER,
@@ -9300,9 +9383,19 @@ mod tests {
                 cl.deadzone_minus,
                 cl.deadzone_plus,
                 cl.invert_toggle,
+                cl.aim_assist_minus,
+                cl.aim_assist_value,
+                cl.aim_assist_plus,
                 cl.reset_btn,
                 cl.back_btn,
             ];
+            for i in 0..cl.tuning_cards.len() {
+                for j in (i + 1)..cl.tuning_cards.len() {
+                    assert!(!rects_overlap(cl.tuning_cards[i], cl.tuning_cards[j]));
+                }
+                assert!(!rects_overlap(cl.tuning_cards[i], cl.reset_btn));
+                assert!(!rects_overlap(cl.tuning_cards[i], cl.back_btn));
+            }
             for i in 0..tuning_btns.len() {
                 for j in (i + 1)..tuning_btns.len() {
                     assert!(!rects_overlap(tuning_btns[i], tuning_btns[j]));

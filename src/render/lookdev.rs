@@ -574,4 +574,18 @@ fn capture_controls_overlay() {
     let p2 = dir.join("02_controls_kbm_tab.png");
     renderer.render_to_png(&s2, &p2).expect("render kbm tab");
     eprintln!("[controls-qa] {}", p2.display());
+
+    // 3. Controls overlay — Tuning tab showing AIM ASSIST (CTRL/TOUCH) row cleanly
+    sim.gamepad_connected = true;
+    sim.using_gamepad = true;
+    sim.controls_open = true;
+    sim.controls_tab = 2;
+    sim.controls_selected_row = 3;
+    sim.controls_listening = None;
+    sim.controls_hovered = Some(crate::types::menu_layout::ControlsHit::AimAssistCycle.as_u8());
+    let s3 = sim.build_snapshot(&TelemetrySnapshot::default(), aspect);
+    renderer.update_grass(&sim.world, s3.camera_eye, s3.camera_altitude);
+    let p3 = dir.join("03_controls_tuning_tab.png");
+    renderer.render_to_png(&s3, &p3).expect("render tuning tab");
+    eprintln!("[controls-qa] {}", p3.display());
 }

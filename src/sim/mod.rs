@@ -1,3 +1,4 @@
+pub mod aim_assist;
 pub mod capture;
 pub mod combat;
 pub mod cruiser_ops;
@@ -35,6 +36,10 @@ use crate::world::{
     ProjectileSource, Trooper, World, push_explosion,
 };
 
+use aim_assist::{
+    AimAssistRemotes, AimAssistState, AssistDomain, InfantryAssistParams, apply_bullet_magnetism,
+    step_infantry_aim_assist,
+};
 use combat::{
     MatchState, step_conquest, step_cruiser_exterior_turrets, step_projectiles_and_explosions,
     trooper_ground_pos,
@@ -44,8 +49,8 @@ use cruiser_ops::step_capital_ship_dynamics;
 use flight::{
     FlightControlParams, LockMode, TargetLockState, build_target_info,
     compute_locked_target_info_for, compute_target_screen_pips_for, damp, damp_vec3,
-    evaluate_infantry_friction, handle_destroyed_player_starfighter, locked_target_pos,
-    step_manual_target_lock, step_player_starfighter, try_board_starfighter,
+    handle_destroyed_player_starfighter, locked_target_pos, step_manual_target_lock,
+    step_player_starfighter, try_board_starfighter,
 };
 use tank::{handle_destroyed_player_tank, step_player_hover_tank, try_board_hover_tank};
 
@@ -164,6 +169,8 @@ pub struct Simulation {
     pub cursor_locked: bool,
     pub gamepad_connected: bool,
     pub using_gamepad: bool,
+    pub using_touch: bool,
+    pub aim_assist_state: AimAssistState,
     gamepad_sprint_latched: bool,
     pub look_sensitivity: f32,
     pub invert_flight_pitch: bool,
@@ -252,6 +259,8 @@ impl Simulation {
             cursor_locked: false,
             gamepad_connected: false,
             using_gamepad: false,
+            using_touch: false,
+            aim_assist_state: AimAssistState::default(),
             gamepad_sprint_latched: false,
             look_sensitivity: 1.0,
             invert_flight_pitch: false,
@@ -458,7 +467,7 @@ impl Simulation {
         }
 
         let row_count: u8 = if self.controls_tab == 2 {
-            3
+            4
         } else {
             GameAction::COUNT as u8
         };
@@ -516,6 +525,17 @@ impl Simulation {
                         self.controls.toggle_invert_y();
                         changed = true;
                     }
+                    Some(menu_layout::ControlsHit::AimAssistMinus) => {
+                        self.controls_selected_row = 3;
+                        self.controls.step_aim_assist(-1);
+                        changed = true;
+                    }
+                    Some(menu_layout::ControlsHit::AimAssistPlus)
+                    | Some(menu_layout::ControlsHit::AimAssistCycle) => {
+                        self.controls_selected_row = 3;
+                        self.controls.step_aim_assist(1);
+                        changed = true;
+                    }
                     _ => {}
                 }
             } else if step_dir != 0 {
@@ -528,16 +548,23 @@ impl Simulation {
                         self.controls.adjust_deadzone(0.02 * (step_dir as f32));
                         changed = true;
                     }
-                    _ => {
+                    2 => {
                         self.controls.toggle_invert_y();
                         changed = true;
                     }
+                    _ => {
+                        self.controls.step_aim_assist(step_dir);
+                        changed = true;
+                    }
                 }
-            } else if self.controls_selected_row == 2
-                && (input.just_pressed(Key::Enter) || gp.pressed(GamepadButton::A))
-            {
-                self.controls.toggle_invert_y();
-                changed = true;
+            } else if input.just_pressed(Key::Enter) || gp.pressed(GamepadButton::A) {
+                if self.controls_selected_row == 2 {
+                    self.controls.toggle_invert_y();
+                    changed = true;
+                } else if self.controls_selected_row == 3 {
+                    self.controls.step_aim_assist(1);
+                    changed = true;
+                }
             }
 
             if changed {
@@ -811,6 +838,7 @@ impl Simulation {
         let haptics_enabled = self.haptics_enabled;
         let gp_conn = self.gamepad_connected;
         let using_gp = self.using_gamepad;
+        let using_touch = self.using_touch;
         let mut controls = self.controls;
         controls.set_look_sensitivity(look_sens);
         controls.invert_y = invert_pitch;
@@ -827,6 +855,7 @@ impl Simulation {
         self.haptics_enabled = haptics_enabled;
         self.gamepad_connected = gp_conn;
         self.using_gamepad = using_gp;
+        self.using_touch = using_touch;
         self.controls = controls;
         self.controls_persist_enabled = controls_persist;
         self.controls_dirty = controls_dirty;
@@ -1053,6 +1082,7 @@ impl Simulation {
         self.cursor_locked = input.cursor_locked;
         self.gamepad_connected = input.gamepad_connected;
         self.using_gamepad = input.using_gamepad;
+        self.using_touch = input.using_touch;
         let gp = &input.gamepad;
 
         if input.just_pressed(Key::F3) {
@@ -1857,6 +1887,7 @@ impl Simulation {
                     self.ads_factor = lerp(self.ads_factor, 0.0, clamp(dt * 12.0, 0.0, 1.0));
                     self.recon_overcharge_timer = (self.recon_overcharge_timer - dt).max(0.0);
                     self.stamina = (self.stamina + 0.34 * dt).min(1.0);
+                    self.aim_assist_state.reset();
                     let ctrl = FlightControlParams {
                         mouse_delta: self.smooth_mouse_delta,
                         kb_axis,
@@ -1867,12 +1898,17 @@ impl Simulation {
                         controls: self.controls,
                     };
                     let mut ship_haptic = None;
+                    let aa_remotes = AimAssistRemotes {
+                        remotes: &self.mp.remotes,
+                        mp_time: self.mp.mp_time,
+                    };
                     self.interact_prompt = step_player_starfighter(
                         dt,
                         &mut self.world,
                         ship_id,
                         input,
                         ctrl,
+                        aa_remotes,
                         &mut sounds,
                         &mut self.reentry_sound_cooldown,
                         &mut self.fire_bloom,
@@ -1886,6 +1922,7 @@ impl Simulation {
                     self.ads_factor = lerp(self.ads_factor, 0.0, clamp(dt * 12.0, 0.0, 1.0));
                     self.recon_overcharge_timer = (self.recon_overcharge_timer - dt).max(0.0);
                     self.stamina = (self.stamina + 0.34 * dt).min(1.0);
+                    self.aim_assist_state.reset();
                     self.interact_prompt = None;
                     let ctrl = FlightControlParams {
                         mouse_delta: self.smooth_mouse_delta,
@@ -1897,12 +1934,17 @@ impl Simulation {
                         controls: self.controls,
                     };
                     let mut tank_haptic = None;
+                    let aa_remotes = AimAssistRemotes {
+                        remotes: &self.mp.remotes,
+                        mp_time: self.mp.mp_time,
+                    };
                     step_player_hover_tank(
                         dt,
                         &mut self.world,
                         tank_id,
                         input,
                         ctrl,
+                        aa_remotes,
                         &mut self.ground_lock,
                         &mut sounds,
                         &mut self.fire_bloom,
@@ -1933,6 +1975,7 @@ impl Simulation {
                 // Transition to Respawn if player died this tick (default cursor to frontline CP!)
                 if !self.world.player().alive {
                     self.ground_lock.clear();
+                    self.aim_assist_state.reset();
                     if !self.mp.is_online_match() {
                         self.deduct_player_ticket();
                     }
@@ -2261,13 +2304,9 @@ impl Simulation {
             }
         }
 
-        // Subtle direct-aim crosshair friction on foot (zero rotational nose-pull, PRD 032)
+        // Standard 4-pillar aim assist for Controller & Touch (strictly zeroed for Mouse & KB, PRD 060)
         let gp_move = self.controls.move_stick(input);
         let gp_look = self.controls.look_stick(input);
-        let friction = {
-            let p = self.world.player();
-            evaluate_infantry_friction(&self.world, p.eye_pos(), p.aim_dir(), p.faction)
-        };
 
         let mdx = if input.has_precise_scroll && self.smooth_mouse_delta.x.abs() < 0.12 {
             0.0
@@ -2297,13 +2336,6 @@ impl Simulation {
         } else {
             1.0
         };
-        let yaw_delta = -mdx * 0.0026 * sens * friction
-            - kb_axis.x * 2.0 * sens * dt
-            - gp_look.x * 2.45 * gp_sens * friction * dt;
-        let pitch_delta = (-mdy * 0.0026 * sens * friction
-            + kb_axis.y * 1.6 * sens * dt
-            + gp_look.y * 1.85 * gp_sens * friction * dt)
-            * pitch_sign;
 
         let kb_fwd = (if input.is_down(Key::W) { 1.0 } else { 0.0 })
             - (if input.is_down(Key::S) { 1.0 } else { 0.0 });
@@ -2311,6 +2343,54 @@ impl Simulation {
             - (if input.is_down(Key::A) { 1.0 } else { 0.0 });
         let fwd_in = clamp(kb_fwd + gp_move.y, -1.0, 1.0);
         let right_in = clamp(kb_right + gp_move.x, -1.0, 1.0);
+        let wants_aim = self.controls.action_down(GameAction::ZoomAds, input);
+        let wants_fire = self.controls.action_down(GameAction::Fire, input);
+
+        let raw_user_yaw = -mdx * 0.0026 * sens - gp_look.x * 2.45 * gp_sens * dt;
+        let raw_user_pitch = (-mdy * 0.0026 * sens + gp_look.y * 1.85 * gp_sens * dt) * pitch_sign;
+        let move_mag = Vec2::new(right_in, fwd_in).length();
+        let look_mag = gp_look.length().max(Vec2::new(mdx, mdy).length() / 12.0);
+        let assist = {
+            let p = self.world.player();
+            let aa_remotes = AimAssistRemotes {
+                remotes: &self.mp.remotes,
+                mp_time: self.mp.mp_time,
+            };
+            step_infantry_aim_assist(
+                &self.world,
+                aa_remotes,
+                &mut self.aim_assist_state,
+                InfantryAssistParams {
+                    dt,
+                    eligible: input.aim_assist_eligible(),
+                    level: self.controls.aim_assist,
+                    origin: p.eye_pos(),
+                    aim_dir: p.aim_dir(),
+                    cur_yaw: p.yaw,
+                    cur_pitch: p.pitch,
+                    faction: p.faction,
+                    cruiser_idx: p.on_cruiser_hangar,
+                    is_marksman,
+                    ads_factor: self.ads_factor,
+                    wants_aim,
+                    is_firing: wants_fire,
+                    move_mag,
+                    look_mag,
+                    user_yaw_delta: raw_user_yaw,
+                    user_pitch_delta: raw_user_pitch,
+                },
+            )
+        };
+
+        let yaw_delta = -mdx * 0.0026 * sens * assist.slowdown
+            - kb_axis.x * 2.0 * sens * dt
+            - gp_look.x * 2.45 * gp_sens * assist.slowdown * dt
+            + assist.yaw_delta;
+        let pitch_delta = (-mdy * 0.0026 * sens * assist.slowdown
+            + kb_axis.y * 1.6 * sens * dt
+            + gp_look.y * 1.85 * gp_sens * assist.slowdown * dt)
+            * pitch_sign
+            + assist.pitch_delta;
 
         let mut fire_primary = false;
         let mut fire_charge = 0.0f32;
@@ -2323,8 +2403,6 @@ impl Simulation {
         let is_sprinting_now;
         let is_dodging_now;
         let is_aiming_now;
-        let wants_aim = self.controls.action_down(GameAction::ZoomAds, input);
-        let wants_fire = self.controls.action_down(GameAction::Fire, input);
         let pressed_fire = self.controls.action_pressed(GameAction::Fire, input);
         let jump_pressed = self.controls.action_pressed(GameAction::JumpJet, input);
         let jump_down = self.controls.action_down(GameAction::JumpJet, input);
@@ -2764,7 +2842,7 @@ impl Simulation {
         }
 
         if fire_primary {
-            let (faction, aim, right_h, muzzle, airborne) = {
+            let (faction, eye_pos, base_aim, right_h, muzzle, airborne, cruiser_idx) = {
                 let p = self.world.player();
                 let scoped_marksman = p.class == InfantryClass::Marksman && self.ads_factor > 0.65;
                 let aim = if scoped_marksman {
@@ -2774,8 +2852,9 @@ impl Simulation {
                     p.aim_dir()
                 };
                 let right_h = p.right_horizontal();
+                let eye = p.eye_pos();
                 let muzzle = if scoped_marksman {
-                    p.eye_pos() + aim * 0.7
+                    eye + aim * 0.7
                 } else {
                     let side_off = if active_spec.behavior == weapons::FireBehavior::TwinAlternating
                     {
@@ -2783,9 +2862,39 @@ impl Simulation {
                     } else {
                         0.24
                     };
-                    p.eye_pos() + right_h * side_off + aim * 0.7
+                    eye + right_h * side_off + aim * 0.7
                 };
-                (p.faction, aim, right_h, muzzle, !p.grounded)
+                (
+                    p.faction,
+                    eye,
+                    aim,
+                    right_h,
+                    muzzle,
+                    !p.grounded,
+                    p.on_cruiser_hangar,
+                )
+            };
+            // Pillar 4: Subtle bullet magnetism for direct-fire primary weapons on controller/touch ONLY
+            let aim = if active_spec.gravity == 0.0 {
+                let aa_remotes = AimAssistRemotes {
+                    remotes: &self.mp.remotes,
+                    mp_time: self.mp.mp_time,
+                };
+                apply_bullet_magnetism(
+                    &self.world,
+                    aa_remotes,
+                    input.aim_assist_eligible(),
+                    self.controls.aim_assist,
+                    eye_pos,
+                    muzzle,
+                    base_aim,
+                    faction,
+                    AssistDomain::Infantry { cruiser_idx },
+                    is_marksman,
+                    self.ads_factor,
+                )
+            } else {
+                base_aim
             };
             self.fire_bloom = (self.fire_bloom + active_spec.recoil_bloom).min(1.0);
             self.cam_rig.recoil_pitch =
@@ -21951,14 +22060,23 @@ mod tests {
             KeyOrMouse::Key(Key::H)
         );
 
-        // 3. Switch to Tuning tab [3], click Sensitivity +, Deadzone +, Invert Y toggle
+        // 3. Switch to Tuning tab [3], click Sensitivity +, Deadzone +, Invert Y toggle, and Aim Assist +
         inp.set_key(Key::Num3, true);
         sim.step(dt, &inp);
         inp.begin_frame();
         inp.set_key(Key::Num3, false);
         assert_eq!(sim.controls_tab, 2);
+        assert_eq!(
+            sim.controls.aim_assist,
+            crate::controls::AimAssistLevel::Standard
+        );
 
-        for target in [cl.sens_plus, cl.deadzone_plus, cl.invert_toggle] {
+        for target in [
+            cl.sens_plus,
+            cl.deadzone_plus,
+            cl.invert_toggle,
+            cl.aim_assist_plus,
+        ] {
             inp.mouse_pos = target.center() * cl.scale;
             inp.set_mouse_left(true);
             sim.step(dt, &inp);
@@ -21969,6 +22087,22 @@ mod tests {
         assert!((sim.look_sensitivity - 1.10).abs() < 1e-4);
         assert!((sim.controls.deadzone - 0.16).abs() < 1e-4);
         assert!(sim.controls.invert_y && sim.invert_flight_pitch);
+        assert_eq!(
+            sim.controls.aim_assist,
+            crate::controls::AimAssistLevel::Strong
+        );
+        // Click Aim Assist minus twice -> Strong -> Standard -> Light
+        for _ in 0..2 {
+            inp.mouse_pos = cl.aim_assist_minus.center() * cl.scale;
+            inp.set_mouse_left(true);
+            sim.step(dt, &inp);
+            inp.begin_frame();
+            inp.set_mouse_left(false);
+        }
+        assert_eq!(
+            sim.controls.aim_assist,
+            crate::controls::AimAssistLevel::Light
+        );
 
         // 4. Close via Escape -> returns to Title; deploy into Playing -> verify remapped Fire (Key::H & RB) fires!
         inp.set_key(Key::Escape, true);
