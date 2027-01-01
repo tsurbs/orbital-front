@@ -249,6 +249,7 @@ object HttpWsBridge {
     private const val CONNECT_TIMEOUT_MS: Int = 8_000
     private const val READ_TIMEOUT_MS: Int = 8_000
     private const val MAX_HTTP_BODY_BYTES: Int = 4 * 1024 * 1024
+    private const val MAX_WS_MESSAGE_BYTES: Int = 8 * 1024 * 1024
 
     private val threadSeq = AtomicInteger(1)
     private val ioExecutor: ExecutorService = Executors.newCachedThreadPool(
@@ -503,6 +504,9 @@ object HttpWsBridge {
                     }
                     WebSocketCodec.OP_CONTINUATION -> {
                         if (fragOpcode >= 0) {
+                            if (fragBuf.size() + frame.payload.size > MAX_WS_MESSAGE_BYTES) {
+                                throw IOException("WebSocket fragmented message exceeds limit")
+                            }
                             fragBuf.write(frame.payload)
                             if (frame.fin) {
                                 val combined = fragBuf.toByteArray()

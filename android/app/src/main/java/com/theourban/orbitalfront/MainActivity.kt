@@ -18,6 +18,8 @@ import android.view.WindowInsets
 import android.view.WindowInsetsController
 import android.view.WindowManager
 import android.view.inputmethod.EditorInfo
+import android.view.inputmethod.InputConnection
+import android.view.inputmethod.InputConnectionWrapper
 import android.view.inputmethod.InputMethodManager
 import android.widget.EditText
 import android.widget.FrameLayout
@@ -45,9 +47,31 @@ class MainActivity : Activity(), GLSurfaceView.Renderer {
 
     private var lastFrameNs: Long = 0L
     private var lastFlags: Int = -1
+    @Volatile
     private var currentPerfMode: Boolean = true
     private var inLobbyTextInput: Boolean = false
     private var suppressTextWatcher: Boolean = false
+
+    /**
+     * Hidden EditText that intercepts OEM IME `deleteSurroundingText` calls on an empty buffer
+     * (e.g. Samsung Keyboard / SwiftKey) and forwards them directly to `NativeBridge.nativeBackspace`.
+     */
+    private inner class LobbyHiddenEditText(context: Context) : EditText(context) {
+        override fun onCreateInputConnection(outAttrs: EditorInfo): InputConnection? {
+            val base = super.onCreateInputConnection(outAttrs) ?: return null
+            return object : InputConnectionWrapper(base, true) {
+                override fun deleteSurroundingText(beforeLength: Int, afterLength: Int): Boolean {
+                    if (inLobbyTextInput && beforeLength > 0 && length() == 0) {
+                        repeat(beforeLength.coerceAtMost(8)) {
+                            NativeBridge.nativeBackspace()
+                        }
+                        return true
+                    }
+                    return super.deleteSurroundingText(beforeLength, afterLength)
+                }
+            }
+        }
+    }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -139,7 +163,7 @@ class MainActivity : Activity(), GLSurfaceView.Renderer {
         applyImmersiveFullscreen()
     }
 
-    private fun buildHiddenLobbyInput(): EditText = EditText(this).apply {
+    private fun buildHiddenLobbyInput(): EditText = LobbyHiddenEditText(this).apply {
         alpha = 0f
         isCursorVisible = false
         setBackgroundColor(Color.TRANSPARENT)
@@ -244,8 +268,8 @@ class MainActivity : Activity(), GLSurfaceView.Renderer {
             val nextGameplay = (flags and NativeBridge.FLAG_IN_GAMEPLAY) != 0
             val nextLobbyText = (flags and NativeBridge.FLAG_IN_LOBBY_TEXT_INPUT) != 0
             val nextPerf = (flags and NativeBridge.FLAG_PERF_MODE) != 0
-            currentPerfMode = nextPerf
             runOnUiThread {
+                currentPerfMode = nextPerf
                 touchOverlay.updateState(nextGameplay, nextPerf)
                 if (nextLobbyText != inLobbyTextInput) {
                     inLobbyTextInput = nextLobbyText
