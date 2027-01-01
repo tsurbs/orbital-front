@@ -2378,6 +2378,8 @@ pub struct InputState {
     pub gamepad: GamepadState,
     pub gamepad_connected: bool,
     pub using_gamepad: bool,
+    /// Smooth analog touch-joystick movement (`x = strafe`, `y = forward`) in unit disk (PRD 057).
+    pub touch_move: Vec2,
     // Fixed-size zero-alloc ASCII text input for Online Lobby room-code typing (PRD 048)
     pub typed_chars: [u8; 8],
     pub typed_len: u8,
@@ -2406,6 +2408,7 @@ impl Default for InputState {
             gamepad: GamepadState::default(),
             gamepad_connected: false,
             using_gamepad: false,
+            touch_move: Vec2::ZERO,
             typed_chars: [0; 8],
             typed_len: 0,
             backspace_pressed: false,
@@ -2458,6 +2461,37 @@ impl InputState {
         self.mouse_right_down = false;
         self.mouse_middle_down = false;
         self.gamepad.clear_held();
+        self.touch_move = Vec2::ZERO;
+    }
+
+    /// Sets smooth analog mobile touch-joystick movement (`strafe` right +, `forward` up +)
+    /// without tripping `using_gamepad` so HUD prompts never flicker to Xbox glyphs.
+    #[allow(dead_code)]
+    #[inline]
+    pub fn set_touch_move(&mut self, active: bool, strafe: f32, forward: f32) {
+        if !active {
+            self.touch_move = Vec2::ZERO;
+            return;
+        }
+        let sx = if strafe.is_finite() {
+            strafe.clamp(-1.0, 1.0)
+        } else {
+            0.0
+        };
+        let sy = if forward.is_finite() {
+            forward.clamp(-1.0, 1.0)
+        } else {
+            0.0
+        };
+        let mut v = Vec2::new(sx, sy);
+        let len_sq = v.length_squared();
+        if len_sq > 1.0 {
+            v /= len_sq.sqrt();
+        }
+        self.touch_move = v;
+        if len_sq > 0.01 {
+            self.using_gamepad = false;
+        }
     }
 
     /// Applies a polled (or virtual test) Xbox controller snapshot and updates input-mode flags.

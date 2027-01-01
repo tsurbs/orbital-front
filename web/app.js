@@ -4,6 +4,7 @@
 // URL invite links (?room=XK42&name=PILOT&server=wss://...), and browser WebSocket/fetch multiplayer.
 
 import { WebGL2Renderer } from './webgl2.js';
+import { createTouchController, isMobileOrTouchDevice } from './touch.js';
 
 const WASM_URL = './orbital_front_web.wasm';
 const WORKLET_URL = './audio-worklet.js';
@@ -145,6 +146,7 @@ const state = {
     count: 0,
     lastDevice: 'none',
   },
+  touch: null,
   lastError: null,
 };
 
@@ -598,7 +600,11 @@ function resolveInitialPerfMode() {
     if (norm === '1' || norm === 'true') return true;
     if (norm === '0' || norm === 'false') return false;
   }
-  return readStoredGfxMode() === 'perf';
+  const stored = readStoredGfxMode();
+  if (stored === 'perf') return true;
+  if (stored === 'high') return false;
+  // Auto-default mobile/touch devices to PERF mode for smooth 60 FPS out of the box.
+  return isMobileOrTouchDevice();
 }
 
 function updateGfxButton() {
@@ -673,6 +679,19 @@ function syncCanvasSize() {
 
 function updateGameplayUiState() {
   document.body.classList.toggle('in-gameplay', state.cursorLockedWanted);
+  if (state.touch) {
+    state.touch.setGameState(state.cursorLockedWanted, state.inLobbyTextInput);
+  }
+}
+
+function registerServiceWorker() {
+  if (!('serviceWorker' in navigator)) return;
+  const isLocal =
+    window.location.hostname === 'localhost' || window.location.hostname === '127.0.0.1';
+  if (!window.isSecureContext && !isLocal) return;
+  navigator.serviceWorker.register('./sw.js', { scope: './' }).catch(() => {
+    // Ignore registration errors in restricted/private browser contexts.
+  });
 }
 
 function requestPointerLockSafe() {
@@ -715,6 +734,7 @@ function eventToCanvasPx(ev) {
 function attachInputListeners() {
   window.addEventListener('keydown', (ev) => {
     if (!state.ready) return;
+    if (ev.target && ev.target.id === 'mobile-kbd') return;
     void audio.ensureStarted();
 
     // Let browser/OS shortcuts (Cmd+R, Cmd+W, Cmd+Shift+I, Ctrl+R) pass through.
@@ -757,6 +777,7 @@ function attachInputListeners() {
 
   window.addEventListener('keyup', (ev) => {
     if (!state.ready) return;
+    if (ev.target && ev.target.id === 'mobile-kbd') return;
     const keyIdx = CODE_TO_KEY_IDX[ev.code];
     if (keyIdx !== undefined) {
       state.exports.of_key(keyIdx, 0);
@@ -788,6 +809,7 @@ function attachInputListeners() {
 
   window.addEventListener('mousemove', (ev) => {
     if (!state.ready) return;
+    if (state.touch && state.touch.isSyntheticMouseSuppressed()) return;
     const [x, y] = eventToCanvasPx(ev);
     let dx = ev.movementX || 0;
     let dy = ev.movementY || 0;
@@ -801,6 +823,7 @@ function attachInputListeners() {
 
   canvas.addEventListener('mousedown', (ev) => {
     if (!state.ready) return;
+    if (state.touch && state.touch.isSyntheticMouseSuppressed()) return;
     void audio.ensureStarted();
     canvas.focus({ preventScroll: true });
 
@@ -808,7 +831,8 @@ function attachInputListeners() {
     state.exports.of_mouse_move(x, y, 0, 0);
     state.exports.of_mouse_button(ev.button >>> 0, 1);
 
-    if (state.cursorLockedWanted && document.pointerLockElement !== canvas) {
+    const touchEnabled = state.touch && state.touch.getStats().enabled;
+    if (state.cursorLockedWanted && !touchEnabled && document.pointerLockElement !== canvas) {
       requestPointerLockSafe();
     }
     if (ev.button === 1 || ev.button === 2) {
@@ -818,6 +842,7 @@ function attachInputListeners() {
 
   window.addEventListener('mouseup', (ev) => {
     if (!state.ready) return;
+    if (state.touch && state.touch.isSyntheticMouseSuppressed()) return;
     const [x, y] = eventToCanvasPx(ev);
     state.exports.of_mouse_move(x, y, 0, 0);
     state.exports.of_mouse_button(ev.button >>> 0, 0);
@@ -1507,14 +1532,19 @@ function frameLoop(now) {
   }
 
   const wantLock = (flags & FLAG_CURSOR_LOCKED) !== 0;
-  if (wantLock !== state.cursorLockedWanted) {
+  const nextLobbyText = (flags & FLAG_IN_LOBBY_TEXT_INPUT) !== 0;
+  const lockChanged = wantLock !== state.cursorLockedWanted;
+  const lobbyChanged = nextLobbyText !== state.inLobbyTextInput;
+  state.inLobbyTextInput = nextLobbyText;
+  if (lockChanged) {
     state.cursorLockedWanted = wantLock;
     if (!wantLock && document.pointerLockElement === canvas) {
       exitPointerLockSafe();
     }
+  }
+  if (lockChanged || lobbyChanged) {
     updateGameplayUiState();
   }
-  state.inLobbyTextInput = (flags & FLAG_IN_LOBBY_TEXT_INPUT) !== 0;
 
   state.lastRenderStats = state.renderer.render(state.exports, state.memory);
   state.frames += 1;
@@ -1569,6 +1599,9 @@ window.__orbitalFront = {
       audioMuted: audio.muted,
       gamepad: { ...state.lastGamepad },
       haptics: { ...state.haptics },
+      touch: state.touch
+        ? state.touch.getStats()
+        : { active: false, enabled: false, fullscreen: false, portrait: window.innerHeight > window.innerWidth },
       wasmMemoryBytes: state.memory ? state.memory.buffer.byteLength : 0,
       lastError: state.lastError,
     };
@@ -1605,6 +1638,16 @@ async function boot() {
     renderer.uploadAllMeshes(state.exports, state.memory);
 
     attachInputListeners();
+    state.touch = createTouchController({
+      canvas,
+      getExports: () => state.exports,
+      eventToCanvasPx,
+      onUserGesture: () => {
+        void audio.ensureStarted();
+      },
+      onSyncCanvasSize: syncCanvasSize,
+    });
+    registerServiceWorker();
     state.ready = true;
     setProgress(100, 'READY FOR DEPLOYMENT');
 

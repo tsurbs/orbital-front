@@ -578,17 +578,23 @@ impl ControlBindings {
         self.kbm_pressed(action, input) || self.gamepad_pressed(action, input)
     }
 
-    /// Returns processed Left Stick vector respecting custom `deadzone`.
+    /// Returns processed Left Stick + mobile touch-joystick vector respecting custom `deadzone`.
     #[inline]
     pub fn move_stick(&self, input: &InputState) -> Vec2 {
-        if !input.gamepad.connected {
-            return Vec2::ZERO;
-        }
-        if (self.deadzone - STICK_DEADZONE).abs() < 1e-4 {
+        let gp = if !input.gamepad.connected {
+            Vec2::ZERO
+        } else if (self.deadzone - STICK_DEADZONE).abs() < 1e-4 {
             input.gamepad.move_stick
         } else {
             let raw = input.gamepad.raw_move_stick;
             apply_radial_deadzone(raw.x, raw.y, self.deadzone)
+        };
+        let combined = gp + input.touch_move;
+        let len_sq = combined.length_squared();
+        if len_sq > 1.0 {
+            combined / len_sq.sqrt()
+        } else {
+            combined
         }
     }
 
@@ -1056,5 +1062,28 @@ mod tests {
         assert!(ControlBindings::defaults().move_stick(&inp).length() > 0.05);
         assert_eq!(p.move_stick(&inp), Vec2::ZERO);
         assert_eq!(p.look_stick(&inp), Vec2::ZERO);
+    }
+
+    #[test]
+    fn touch_move_feeds_smooth_analog_stick_without_tripping_gamepad() {
+        let c = ControlBindings::defaults();
+        let mut inp = InputState::default();
+        inp.set_touch_move(true, 0.35, -0.50);
+        let mv = c.move_stick(&inp);
+        assert!((mv.x - 0.35).abs() < 1e-4);
+        assert!((mv.y - (-0.50)).abs() < 1e-4);
+        assert!(!inp.using_gamepad);
+
+        // Diagonal / non-finite values clamp safely inside the unit disk
+        inp.set_touch_move(true, 1.0, 1.0);
+        let diag = c.move_stick(&inp);
+        assert!((diag.length() - 1.0).abs() < 1e-4);
+        inp.set_touch_move(true, f32::NAN, f32::INFINITY);
+        assert_eq!(c.move_stick(&inp), Vec2::ZERO);
+
+        // Clear on release & clear_held_inputs
+        inp.set_touch_move(true, 0.8, 0.2);
+        inp.clear_held_inputs();
+        assert_eq!(c.move_stick(&inp), Vec2::ZERO);
     }
 }

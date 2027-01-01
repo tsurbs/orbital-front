@@ -610,6 +610,14 @@ pub extern "C" fn of_gamepad(
 }
 
 #[unsafe(no_mangle)]
+pub extern "C" fn of_touch_move(active: u32, strafe: f32, forward: f32) {
+    let mut guard = lock_engine();
+    if let Some(eng) = guard.as_deref_mut() {
+        eng.input.set_touch_move(active != 0, strafe, forward);
+    }
+}
+
+#[unsafe(no_mangle)]
 pub extern "C" fn of_set_cursor_locked(locked: u32) {
     let mut guard = lock_engine();
     if let Some(eng) = guard.as_deref_mut() {
