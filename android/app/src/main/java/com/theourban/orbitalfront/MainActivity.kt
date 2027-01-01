@@ -118,6 +118,9 @@ class MainActivity : Activity(), GLSurfaceView.Renderer {
                 currentPerfMode = next
                 NativeBridge.nativeSetPerfMode(next)
             },
+            onTouchActivity = {
+                gamepadHandler.onTouchActivity()
+            },
         )
 
         lobbyEditText = buildHiddenLobbyInput()
@@ -268,9 +271,10 @@ class MainActivity : Activity(), GLSurfaceView.Renderer {
             val nextGameplay = (flags and NativeBridge.FLAG_IN_GAMEPLAY) != 0
             val nextLobbyText = (flags and NativeBridge.FLAG_IN_LOBBY_TEXT_INPUT) != 0
             val nextPerf = (flags and NativeBridge.FLAG_PERF_MODE) != 0
+            val nextHaptics = (flags and NativeBridge.FLAG_HAPTICS_ENABLED) != 0
             runOnUiThread {
                 currentPerfMode = nextPerf
-                touchOverlay.updateState(nextGameplay, nextPerf)
+                touchOverlay.updateState(nextGameplay, nextPerf, nextHaptics)
                 if (nextLobbyText != inLobbyTextInput) {
                     inLobbyTextInput = nextLobbyText
                     if (nextLobbyText) {

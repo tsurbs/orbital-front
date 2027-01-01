@@ -69,6 +69,7 @@ export function createTouchController({
   getExports,
   eventToCanvasPx,
   onUserGesture,
+  onTouchActivity,
   onSyncCanvasSize,
 }) {
   const touchHudEl = document.getElementById('touch-hud');
@@ -360,6 +361,7 @@ export function createTouchController({
       if (forceDisabled) return;
       lastTouchMs = performance.now();
       enableTouchMode();
+      if (typeof onTouchActivity === 'function') onTouchActivity();
       if (typeof onUserGesture === 'function') onUserGesture();
 
       const exp = exportsSafe();
@@ -446,7 +448,6 @@ export function createTouchController({
     if (forceDisabled) return;
     lastTouchMs = performance.now();
     const exp = exportsSafe();
-    ev.preventDefault();
 
     for (let i = 0; i < ev.changedTouches.length; ++i) {
       const t = ev.changedTouches[i];
@@ -471,8 +472,8 @@ export function createTouchController({
     }
   }
 
-  canvas.addEventListener('touchend', handleCanvasTouchEnd, { passive: false });
-  canvas.addEventListener('touchcancel', handleCanvasTouchEnd, { passive: false });
+  canvas.addEventListener('touchend', handleCanvasTouchEnd, { passive: true });
+  canvas.addEventListener('touchcancel', handleCanvasTouchEnd, { passive: true });
 
   // --------------------------------------------------------------------------
   // Action Buttons & Top Utility Pills
@@ -498,6 +499,7 @@ export function createTouchController({
         ev.preventDefault();
         ev.stopPropagation();
         lastTouchMs = performance.now();
+        if (typeof onTouchActivity === 'function') onTouchActivity();
         if (buttonTouchIds.has(el) || ev.changedTouches.length === 0) return;
         buttonTouchIds.set(el, ev.changedTouches[0].identifier);
         press();
@@ -506,7 +508,6 @@ export function createTouchController({
     );
 
     const onEnd = (ev) => {
-      ev.preventDefault();
       ev.stopPropagation();
       lastTouchMs = performance.now();
       const id = buttonTouchIds.get(el);
@@ -519,8 +520,8 @@ export function createTouchController({
         }
       }
     };
-    el.addEventListener('touchend', onEnd, { passive: false });
-    el.addEventListener('touchcancel', onEnd, { passive: false });
+    el.addEventListener('touchend', onEnd, { passive: true });
+    el.addEventListener('touchcancel', onEnd, { passive: true });
 
     // Desktop ?touch=1 QA mouse click fallback (guarded against real touch synthesis)
     el.addEventListener('mousedown', (ev) => {
@@ -546,6 +547,7 @@ export function createTouchController({
         ev.stopPropagation();
         lastTouchMs = performance.now();
         notifyTouchMode(true);
+        if (typeof onTouchActivity === 'function') onTouchActivity();
         if (typeof onUserGesture === 'function') onUserGesture();
         if (fireTouchId !== null || ev.changedTouches.length === 0) return;
         const t = ev.changedTouches[0];
@@ -585,7 +587,6 @@ export function createTouchController({
     );
 
     const onFireEnd = (ev) => {
-      ev.preventDefault();
       ev.stopPropagation();
       lastTouchMs = performance.now();
       if (fireTouchId === null) return;
@@ -599,8 +600,8 @@ export function createTouchController({
         }
       }
     };
-    btnFire.addEventListener('touchend', onFireEnd, { passive: false });
-    btnFire.addEventListener('touchcancel', onFireEnd, { passive: false });
+    btnFire.addEventListener('touchend', onFireEnd, { passive: true });
+    btnFire.addEventListener('touchcancel', onFireEnd, { passive: true });
 
     btnFire.addEventListener('mousedown', (ev) => {
       ev.stopPropagation();
@@ -633,6 +634,7 @@ export function createTouchController({
         ev.stopPropagation();
         lastTouchMs = performance.now();
         notifyTouchMode(true);
+        if (typeof onTouchActivity === 'function') onTouchActivity();
         if (typeof onUserGesture === 'function') onUserGesture();
         setZoom(!zoomActive);
       },

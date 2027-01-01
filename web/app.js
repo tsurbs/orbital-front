@@ -132,6 +132,7 @@ const state = {
   gamepadWasConnected: false,
   gamepadBaselines: new Map(),
   activeGamepad: null,
+  touchInputActive: false,
   lastGamepad: {
     connected: false,
     id: '',
@@ -1396,6 +1397,18 @@ function pollGamepad() {
     mask: mapped.mask,
   };
 
+  const hasGamepadActivity =
+    Math.abs(mapped.lx) > 0.15 ||
+    Math.abs(mapped.ly) > 0.15 ||
+    Math.abs(mapped.rx) > 0.15 ||
+    Math.abs(mapped.ry) > 0.15 ||
+    mapped.lt > 0.1 ||
+    mapped.rt > 0.1 ||
+    mapped.mask !== 0;
+  if (hasGamepadActivity) {
+    state.touchInputActive = false;
+  }
+
   state.exports.of_gamepad(
     1,
     mapped.lx,
@@ -1414,12 +1427,12 @@ function pollGamepad() {
 // Crisp multi-beat mobile vibration arrays [buzzMs, pauseMs, buzzMs] keyed by
 // packed cueTag (cue_id + 1, 1..=22) for signature high-impact events (PRD 062).
 const MOBILE_HAPTIC_WAVEFORMS = Object.freeze({
-  1: [38, 28, 52],  // KillConfirm
-  2: [45, 25, 75],  // ShieldBreak
-  3: [35, 35, 65],  // CpCapture
-  15: [24, 20, 32], // HeadshotConfirm
+  1: [38, 28, 52],   // KillConfirm
+  2: [45, 25, 75],   // ShieldBreak
+  3: [35, 35, 65],   // CpCapture
+  15: [28, 20, 34],  // HeadshotConfirm
   21: [85, 35, 110], // SubsystemDestroy
-  22: [90, 30, 70], // PlayerEliminated
+  22: [90, 30, 70],  // PlayerEliminated
 });
 
 function dispatchWebHaptic(packed) {
@@ -1433,9 +1446,11 @@ function dispatchWebHaptic(packed) {
   let device = 'none';
 
   const gp = state.activeGamepad;
+  const useGamepad = Boolean(
+    gp && gp.connected && state.lastGamepad.connected && !state.touchInputActive,
+  );
   if (
-    gp &&
-    gp.connected &&
+    useGamepad &&
     gp.vibrationActuator &&
     typeof gp.vibrationActuator.playEffect === 'function'
   ) {
@@ -1454,8 +1469,7 @@ function dispatchWebHaptic(packed) {
       // Ignore browser actuator rejections (e.g., unfocused tab or unsupported effect).
     }
   } else if (
-    gp &&
-    gp.connected &&
+    useGamepad &&
     gp.hapticActuators &&
     gp.hapticActuators[0] &&
     typeof gp.hapticActuators[0].pulse === 'function'
@@ -1479,7 +1493,7 @@ function dispatchWebHaptic(packed) {
       if (waveform) {
         navigator.vibrate(waveform);
       } else {
-        navigator.vibrate(Math.max(14, Math.min(duration, 140)));
+        navigator.vibrate(Math.max(28, Math.min(duration, 180)));
       }
     } catch {
       // Ignore vibration rejections outside user gesture.
@@ -1676,6 +1690,9 @@ async function boot() {
       eventToCanvasPx,
       onUserGesture: () => {
         void audio.ensureStarted();
+      },
+      onTouchActivity: () => {
+        state.touchInputActive = true;
       },
       onSyncCanvasSize: syncCanvasSize,
     });

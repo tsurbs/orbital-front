@@ -41,7 +41,7 @@ class GamepadHandler(
         if (!isGamepadDevice(device)) return false
 
         connected = true
-        activeDeviceId = event.deviceId
+        markGamepadActive(event.deviceId)
 
         val rawLx = centeredAxis(event, device, MotionEvent.AXIS_X)
         val rawLy = centeredAxis(event, device, MotionEvent.AXIS_Y)
@@ -90,7 +90,7 @@ class GamepadHandler(
         val bit = keyCodeToBit(event.keyCode) ?: return false
 
         connected = true
-        activeDeviceId = event.deviceId
+        markGamepadActive(event.deviceId)
 
         val down = event.action == KeyEvent.ACTION_DOWN
         if (down) {
@@ -104,6 +104,18 @@ class GamepadHandler(
 
         pushState()
         return true
+    }
+
+    /**
+     * Clears `activeDeviceId` when touch input resumes so haptics immediately route back to the
+     * phone's built-in vibrator even if a Bluetooth controller remains paired nearby.
+     */
+    fun onTouchActivity() {
+        activeDeviceId = -1
+    }
+
+    internal fun markGamepadActive(deviceId: Int) {
+        activeDeviceId = deviceId
     }
 
     fun reset() {
