@@ -420,6 +420,8 @@ impl PlatformWindow {
             input.window_width = self.drawable_w;
             input.window_height = self.drawable_h;
             input.cursor_locked = self.cursor_locked;
+            input.has_hardware_keyboard = true;
+            input.using_touch = false;
             true
         })
     }

@@ -6,7 +6,7 @@ pub mod transport;
 pub mod ws_android;
 #[cfg(target_os = "macos")]
 pub mod ws_macos;
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(any(target_arch = "wasm32", target_os = "android")))]
 pub mod ws_plain;
 #[cfg(target_arch = "wasm32")]
 pub mod ws_wasm;

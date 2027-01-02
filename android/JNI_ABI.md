@@ -56,7 +56,7 @@ object HttpWsBridge {
 
 ## 3. Kotlin → Rust Entrypoints (`com.theourban.orbitalfront.NativeBridge`)
 
-Declare all 21 `external fun` methods on `object NativeBridge` in package `com.theourban.orbitalfront`:
+Declare all 22 `external fun` methods on `object NativeBridge` in package `com.theourban.orbitalfront`:
 
 ```kotlin
 package com.theourban.orbitalfront
@@ -93,7 +93,8 @@ object NativeBridge {
         mask: Int,
     )
 
-    // Performance Mode & Haptics
+    // Hardware Keyboard, Performance Mode & Haptics
+    @JvmStatic external fun nativeSetHardwareKeyboard(connected: Boolean)
     @JvmStatic external fun nativeSetPerfMode(perf: Boolean)
     @JvmStatic external fun nativeTakeHaptic(): Int
 
@@ -125,6 +126,7 @@ object NativeBridge {
 | `Java_com_theourban_orbitalfront_NativeBridge_nativeMouseMove` | `(FFFF)V` | `x, y`: top-left surface pixels (`0..width`, `0..height`); `dx, dy`: relative drag pixels for touch-look / mouse aim (automatically active whenever `in_gameplay` is true or a button is held). |
 | `Java_com_theourban_orbitalfront_NativeBridge_nativeMouseButton` | `(IZ)V` | `0` = left (menu tap / fire), `1` = middle, `2` = right (zoom / ADS). |
 | `Java_com_theourban_orbitalfront_NativeBridge_nativeGamepad` | `(ZFFFFFFI)V` | Hardware Bluetooth/USB gamepad state. **`ly` and `ry` use `+1.0 = up`, `-1.0 = down`** (negate Android `AXIS_Y` and `AXIS_RZ`!). `lt`/`rt` in `[0.0, 1.0]`. `mask` bits in Section 6. |
+| `Java_com_theourban_orbitalfront_NativeBridge_nativeSetHardwareKeyboard` | `(Z)V` | Updates physical hardware keyboard presence/activity (`true` = external keyboard connected or typed -> enables keyboard prompts & 3-tab Controls; `false` = touch-only mobile UI with zero keyboard clutter). |
 | `Java_com_theourban_orbitalfront_NativeBridge_nativeSetPerfMode` | `(Z)V` | Call on **GL thread** (e.g. via `glSurfaceView.queueEvent { ... }`)! Live-switches `PERF` (`1024` 4-tap PCF shadows, bloom off, `0.55x` grass fade) vs `HIGH` (`2048` 12-tap Vogel PCF, 3-level Kawase bloom, `1.0x` grass fade). |
 | `Java_com_theourban_orbitalfront_NativeBridge_nativeTakeHaptic` | `()I` | Returns and clears the latest packed 32-bit haptic cue (`0` = none). Bit layout in Section 7. |
 | `Java_com_theourban_orbitalfront_NativeBridge_nativeNetHttpDone` | `(II[BI)V` | Safe to call from any OkHttp thread. `status = 0` indicates network failure (`body` may hold UTF-8 error message). |

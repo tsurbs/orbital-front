@@ -772,6 +772,12 @@ function attachInputListeners() {
       ev.preventDefault();
     }
     if (keyIdx !== undefined) {
+      if (ev.isTrusted !== false) {
+        state.touchInputActive = false;
+        if (typeof state.exports.of_set_hardware_keyboard === 'function') {
+          state.exports.of_set_hardware_keyboard(1);
+        }
+      }
       if (typeof state.exports.of_touch_mode === 'function') {
         state.exports.of_touch_mode(0);
       }
@@ -1676,6 +1682,14 @@ async function boot() {
     const seedParam = Number.parseInt(params.get('seed') || '', 10);
     const seed = Number.isFinite(seedParam) && seedParam > 0 ? (seedParam >>> 0) : 42;
     state.exports.of_init(seed, state.width, state.height);
+    const initialTouch = isMobileOrTouchDevice();
+    state.touchInputActive = initialTouch;
+    if (typeof state.exports.of_set_hardware_keyboard === 'function') {
+      state.exports.of_set_hardware_keyboard(initialTouch ? 0 : 1);
+    }
+    if (typeof state.exports.of_touch_mode === 'function') {
+      state.exports.of_touch_mode(initialTouch ? 1 : 0);
+    }
     loadStoredControlsIntoWasm();
     applyUrlParams();
 

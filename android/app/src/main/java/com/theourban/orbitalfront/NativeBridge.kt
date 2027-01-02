@@ -88,7 +88,8 @@ object NativeBridge {
         mask: Int,
     )
 
-    // Performance Mode & Haptics
+    // Hardware Keyboard, Performance Mode & Haptics
+    @JvmStatic external fun nativeSetHardwareKeyboard(connected: Boolean)
     @JvmStatic external fun nativeSetPerfMode(perf: Boolean)
     @JvmStatic external fun nativeTakeHaptic(): Int
 

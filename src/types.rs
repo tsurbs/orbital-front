@@ -1227,10 +1227,11 @@ pub mod menu_layout {
         }
     }
 
-    /// Pure-math layout and hit-testing for the GPU Controls Remapping Overlay (PRD 055 & PRD 060).
+    /// Pure-math layout and hit-testing for the GPU Controls Remapping Overlay (PRD 055, PRD 060 & PRD 064).
     #[derive(Debug, Clone, Copy)]
     pub struct ControlsLayout {
         pub scale: f32,
+        pub show_kbm_tab: bool,
         pub modal: UiRect,
         pub tabs: [UiRect; 3],
         pub action_rows: [UiRect; 10],
@@ -1250,6 +1251,11 @@ pub mod menu_layout {
     impl ControlsLayout {
         #[inline(never)]
         pub fn from_logical(vw: f32, vh: f32, scale: f32) -> Self {
+            Self::from_logical_for(vw, vh, scale, true)
+        }
+
+        #[inline(never)]
+        pub fn from_logical_for(vw: f32, vh: f32, scale: f32, show_kbm_tab: bool) -> Self {
             let mw = 760.0;
             let mh = 544.0;
             let mx = (vw - mw) * 0.5;
@@ -1257,12 +1263,21 @@ pub mod menu_layout {
             let inner_x = mx + 22.0;
             let inner_w = mw - 44.0; // 716.0
 
-            let tab_w = 232.0;
             let tab_gap = 10.0;
             let tab_y = my + 62.0;
-            let tabs = core::array::from_fn(|i| {
-                UiRect::new(inner_x + (i as f32) * (tab_w + tab_gap), tab_y, tab_w, 34.0)
-            });
+            let tabs = if show_kbm_tab {
+                let tab_w = 232.0;
+                core::array::from_fn(|i| {
+                    UiRect::new(inner_x + (i as f32) * (tab_w + tab_gap), tab_y, tab_w, 34.0)
+                })
+            } else {
+                let tab_w = (inner_w - tab_gap) * 0.5; // 353.0
+                [
+                    UiRect::new(inner_x, tab_y, tab_w, 34.0),
+                    UiRect::new(0.0, 0.0, 0.0, 0.0),
+                    UiRect::new(inner_x + tab_w + tab_gap, tab_y, tab_w, 34.0),
+                ]
+            };
 
             let row_y0 = my + 110.0;
             let action_rows = core::array::from_fn(|i| {
@@ -1301,6 +1316,7 @@ pub mod menu_layout {
 
             Self {
                 scale,
+                show_kbm_tab,
                 modal: UiRect::new(mx, my, mw, mh),
                 tabs,
                 action_rows,
@@ -1320,8 +1336,13 @@ pub mod menu_layout {
 
         #[inline(never)]
         pub fn from_screen(width_px: f32, height_px: f32) -> Self {
+            Self::from_screen_for(width_px, height_px, true)
+        }
+
+        #[inline(never)]
+        pub fn from_screen_for(width_px: f32, height_px: f32, show_kbm_tab: bool) -> Self {
             let (vw, vh, s) = screen_metrics(width_px, height_px);
-            Self::from_logical(vw, vh, s)
+            Self::from_logical_for(vw, vh, s, show_kbm_tab)
         }
 
         #[inline]
@@ -1332,6 +1353,9 @@ pub mod menu_layout {
         #[inline(never)]
         pub fn hit_test(&self, mp_logical: Vec2, tab: u8) -> Option<ControlsHit> {
             for (i, r) in self.tabs.iter().enumerate() {
+                if i == 1 && !self.show_kbm_tab {
+                    continue;
+                }
                 if r.contains(mp_logical) {
                     return Some(ControlsHit::Tab(i as u8));
                 }
@@ -2236,9 +2260,11 @@ pub struct HudState {
     pub minimap_boxes: Vec<MinimapBox>,
     pub map_buildings: Vec<FloorplanRect>,
     pub hangar_mouths: [Option<(Vec2, Vec2, Faction)>; 2],
-    // Native Xbox Controller HUD prompts (PRD 034)
+    // Native Xbox Controller & Input-Mode HUD prompts (PRD 034 & PRD 064)
     pub gamepad_connected: bool,
     pub using_gamepad: bool,
+    pub using_touch: bool,
+    pub has_hardware_keyboard: bool,
     // Multi-Dimensional Weapon Arsenal & Live Award Upgrades (PRD 033)
     pub weapon_variant: WeaponVariant,
     pub weapon_name: &'static str,
@@ -2396,6 +2422,8 @@ impl Default for HudState {
             hangar_mouths: [None, None],
             gamepad_connected: false,
             using_gamepad: false,
+            using_touch: false,
+            has_hardware_keyboard: true,
             weapon_variant: WeaponVariant::PrimaryA,
             weapon_name: "PULSE RIFLE",
             weapon_tier: AwardTier::Mk1,
@@ -2432,6 +2460,21 @@ impl Default for HudState {
             controls_hovered: None,
             controls_notice: "",
         }
+    }
+}
+
+impl HudState {
+    /// True when the player is actively using touch without a gamepad, so HUD screens
+    /// suppress all keyboard key hints and render clean touch-native labels (PRD 064).
+    #[inline]
+    pub const fn is_touch_only(&self) -> bool {
+        self.using_touch && !self.using_gamepad
+    }
+
+    /// True when desktop/keyboard UI (such as the `KEYBOARD & MOUSE` Controls tab) should be shown.
+    #[inline]
+    pub const fn show_keyboard_ui(&self) -> bool {
+        !self.using_touch || self.has_hardware_keyboard
     }
 }
 
@@ -2620,6 +2663,8 @@ pub struct InputState {
     pub using_gamepad: bool,
     /// True when the active input mode is mobile touch (Web PWA touch or Native Android touch).
     pub using_touch: bool,
+    /// True on desktop/macOS or when a physical hardware keyboard is connected/used on mobile (PRD 064).
+    pub has_hardware_keyboard: bool,
     /// Smooth analog touch-joystick movement (`x = strafe`, `y = forward`) in unit disk (PRD 057).
     pub touch_move: Vec2,
     // Fixed-size zero-alloc ASCII text input for Online Lobby room-code typing (PRD 048)
@@ -2651,6 +2696,7 @@ impl Default for InputState {
             gamepad_connected: false,
             using_gamepad: false,
             using_touch: false,
+            has_hardware_keyboard: !cfg!(target_os = "android"),
             touch_move: Vec2::ZERO,
             typed_chars: [0; 8],
             typed_len: 0,
@@ -2711,6 +2757,21 @@ impl InputState {
     #[inline]
     pub fn aim_assist_eligible(&self) -> bool {
         self.using_gamepad || self.using_touch
+    }
+
+    /// Updates physical hardware keyboard presence/activity (PRD 064).
+    /// When `connected` is `true`, clears `using_touch` so keyboard prompts & Controls tab appear.
+    /// When `connected` is `false`, clears `has_hardware_keyboard` and restores touch mode if no gamepad is active.
+    #[allow(dead_code)]
+    #[inline]
+    pub fn set_hardware_keyboard(&mut self, connected: bool) {
+        self.has_hardware_keyboard = connected;
+        if connected {
+            self.using_touch = false;
+            self.using_gamepad = false;
+        } else if !self.using_gamepad {
+            self.using_touch = true;
+        }
     }
 
     /// Updates touch input-mode flag (`true` enters touch mode and clears `using_gamepad`;
@@ -2988,6 +3049,7 @@ pub struct EngineAudioState {
     pub muted: bool,
 }
 
+#[cfg(not(any(target_arch = "wasm32", target_os = "android")))]
 #[derive(Debug, Clone)]
 pub struct CaptureShot {
     pub name: String,

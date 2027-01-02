@@ -106,7 +106,7 @@ vec3 hash33(vec3 p) {
   return fract((p.xxy + p.yxx) * p.zyx);
 }
 
-float noise3(vec3 p) {
+float vnoise3(vec3 p) {
   vec3 i = floor(p);
   vec3 f = fract(p);
   vec3 u3 = f * f * (3.0 - 2.0 * f);
@@ -1325,8 +1325,8 @@ void main() {
   float re = saturate(u.fx_params.x);
   if (re > 0.005) {
     float outer = smoothstep(0.84, 1.42, r);
-    float slo = noise3(vec3(dir * 5.2, r * 2.0 - t * 5.2));
-    float shi = pow(max(noise3(vec3(dir * 18.0, r * 1.4 - t * 9.0)), 0.0), 2.4);
+    float slo = vnoise3(vec3(dir * 5.2, r * 2.0 - t * 5.2));
+    float shi = pow(max(vnoise3(vec3(dir * 18.0, r * 1.4 - t * 9.0)), 0.0), 2.4);
     float fil = outer * (0.24 * slo + 1.25 * shi * (0.45 + 0.75 * slo)) * re;
     col += mix(vec3(1.85, 0.26, 0.02), vec3(3.6, 1.65, 0.48), saturate(shi * 1.4)) * fil * 0.95;
   }
@@ -1334,7 +1334,7 @@ void main() {
   float sf = saturate(u.fx_params.z);
   if (sf > 0.01) {
     float ed = smoothstep(0.68, 1.38, r);
-    float rays = pow(max(noise3(vec3(dir * 15.0, t * 7.5 - r * 2.4)), 0.0), 3.2);
+    float rays = pow(max(vnoise3(vec3(dir * 15.0, t * 7.5 - r * 2.4)), 0.0), 3.2);
     col += vec3(0.32, 0.72, 1.20) * ed * rays * sf * 0.62;
     col *= 1.0 - ed * sf * 0.10;
   }

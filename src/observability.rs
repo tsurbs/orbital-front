@@ -1,15 +1,15 @@
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(any(target_arch = "wasm32", target_os = "android")))]
 use std::ffi::OsString;
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(any(target_arch = "wasm32", target_os = "android")))]
 use std::fs::File;
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(any(target_arch = "wasm32", target_os = "android")))]
 use std::io::Write;
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(any(target_arch = "wasm32", target_os = "android")))]
 use std::path::PathBuf;
 
 use crate::math::Vec3;
 pub use crate::terrain_math::MapOverrides;
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(any(target_arch = "wasm32", target_os = "android")))]
 use crate::terrain_math::{
     BiomeId, BuildingDensity, IndoorLayoutKind, MAX_CPS, MIN_CPS, MapArchetype, MapSize,
     SymmetryMode, WeatherKind, parse_seed_str,
@@ -18,7 +18,7 @@ use crate::types::AltitudeRegime;
 pub use crate::types::TelemetrySnapshot;
 
 /// Parsed CLI configuration for ORBITAL FRONT.
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(any(target_arch = "wasm32", target_os = "android")))]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Config {
     pub capture_dir: Option<PathBuf>,
@@ -37,7 +37,7 @@ pub struct Config {
     pub mp_no_bots: bool,
 }
 
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(any(target_arch = "wasm32", target_os = "android")))]
 impl Default for Config {
     fn default() -> Self {
         Self {
@@ -59,7 +59,7 @@ impl Default for Config {
     }
 }
 
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(any(target_arch = "wasm32", target_os = "android")))]
 impl Config {
     pub const fn usage() -> &'static str {
         "ORBITAL FRONT — Continuous Space-to-Ground Battlefront Homage\n\
@@ -112,7 +112,7 @@ impl Config {
     }
 }
 
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(any(target_arch = "wasm32", target_os = "android")))]
 #[inline(never)]
 fn err_msg(prefix: &str, detail: &str) -> String {
     let mut s = String::with_capacity(prefix.len() + detail.len());
@@ -121,7 +121,7 @@ fn err_msg(prefix: &str, detail: &str) -> String {
     s
 }
 
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(any(target_arch = "wasm32", target_os = "android")))]
 #[inline(never)]
 fn parse_u64_decimal(s: &str) -> Option<u64> {
     if s.is_empty() {
@@ -137,7 +137,7 @@ fn parse_u64_decimal(s: &str) -> Option<u64> {
     Some(acc)
 }
 
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(any(target_arch = "wasm32", target_os = "android")))]
 #[inline(never)]
 fn opt_flag_value(
     pargs: &mut pico_args::Arguments,
@@ -151,7 +151,7 @@ fn opt_flag_value(
     }
 }
 
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(any(target_arch = "wasm32", target_os = "android")))]
 #[inline(never)]
 fn err_invalid(flag: &str, detail: &str) -> String {
     let mut s = String::with_capacity(16 + flag.len() + detail.len());
@@ -162,7 +162,7 @@ fn err_invalid(flag: &str, detail: &str) -> String {
     s
 }
 
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(any(target_arch = "wasm32", target_os = "android")))]
 #[inline(never)]
 fn parse_u32_opt(
     pargs: &mut pico_args::Arguments,
@@ -182,7 +182,7 @@ fn parse_u32_opt(
     Ok(Some(parsed))
 }
 
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(any(target_arch = "wasm32", target_os = "android")))]
 #[inline(never)]
 fn parse_args_slice(args: &[String]) -> Result<Config, String> {
     let mut cfg = Config::default();
@@ -520,37 +520,37 @@ fn push_kv_fixed(out: &mut String, key: &str, val: f32, decimals: u8) {
 
 /// Structured JSONL telemetry logger and live HUD telemetry provider.
 pub struct Telemetry {
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(not(any(target_arch = "wasm32", target_os = "android")))]
     writer: Option<File>,
     histogram: FrameHistogram,
     latest: FrameMetrics,
     frame_seq: u64,
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(not(any(target_arch = "wasm32", target_os = "android")))]
     log_every_n_frames: u64,
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(not(any(target_arch = "wasm32", target_os = "android")))]
     out_buf: String,
 }
 
 impl Telemetry {
-    /// Creates an in-memory telemetry tracker (no filesystem output; works on all targets including `wasm32`).
+    /// Creates an in-memory telemetry tracker (no filesystem output; works on all targets including `wasm32` & Android).
     #[inline(never)]
     pub fn new_in_memory(log_every_n_frames: u64) -> Self {
-        #[cfg(target_arch = "wasm32")]
+        #[cfg(any(target_arch = "wasm32", target_os = "android"))]
         let _ = log_every_n_frames;
         Self {
-            #[cfg(not(target_arch = "wasm32"))]
+            #[cfg(not(any(target_arch = "wasm32", target_os = "android")))]
             writer: None,
             histogram: FrameHistogram::new(),
             latest: FrameMetrics::default(),
             frame_seq: 0,
-            #[cfg(not(target_arch = "wasm32"))]
+            #[cfg(not(any(target_arch = "wasm32", target_os = "android")))]
             log_every_n_frames: log_every_n_frames.max(1),
-            #[cfg(not(target_arch = "wasm32"))]
+            #[cfg(not(any(target_arch = "wasm32", target_os = "android")))]
             out_buf: String::new(),
         }
     }
 
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(not(any(target_arch = "wasm32", target_os = "android")))]
     #[inline(never)]
     pub fn new(log_path: Option<&PathBuf>, log_every_n_frames: u64) -> Result<Self, String> {
         let writer = if let Some(path) = log_path {
@@ -577,14 +577,14 @@ impl Telemetry {
         })
     }
 
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(not(any(target_arch = "wasm32", target_os = "android")))]
     fn flush_if_large(&mut self) {
         if self.out_buf.len() >= 3584 {
             self.flush_buf();
         }
     }
 
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(not(any(target_arch = "wasm32", target_os = "android")))]
     #[inline(never)]
     fn flush_buf(&mut self) {
         if !self.out_buf.is_empty()
@@ -602,10 +602,10 @@ impl Telemetry {
         self.histogram
             .push(metrics.frame_ms, metrics.draw_calls, metrics.instances);
 
-        #[cfg(target_arch = "wasm32")]
+        #[cfg(any(target_arch = "wasm32", target_os = "android"))]
         let _ = sim_time;
 
-        #[cfg(not(target_arch = "wasm32"))]
+        #[cfg(not(any(target_arch = "wasm32", target_os = "android")))]
         if self.writer.is_some() && self.frame_seq.is_multiple_of(self.log_every_n_frames) {
             let fps = if metrics.frame_ms > 1e-4 {
                 1000.0 / metrics.frame_ms
@@ -631,10 +631,10 @@ impl Telemetry {
 
     #[inline(never)]
     pub fn record_event(&mut self, sim_time: f32, category: &str, name: &str, detail: &str) {
-        #[cfg(target_arch = "wasm32")]
+        #[cfg(any(target_arch = "wasm32", target_os = "android"))]
         let _ = (sim_time, category, name, detail);
 
-        #[cfg(not(target_arch = "wasm32"))]
+        #[cfg(not(any(target_arch = "wasm32", target_os = "android")))]
         {
             if self.writer.is_none() {
                 return;
@@ -706,7 +706,7 @@ impl Telemetry {
 
     #[inline(never)]
     pub fn flush_summary(&mut self) {
-        #[cfg(not(target_arch = "wasm32"))]
+        #[cfg(not(any(target_arch = "wasm32", target_os = "android")))]
         {
             let line = self.summary_json();
             self.out_buf.push_str(&line);
