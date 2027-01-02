@@ -938,6 +938,63 @@ impl Simulation {
         self.rebuild_map(seed, ovr, GamePhase::Title);
     }
 
+    /// Pure single-player map config field cycler shared by Title keyboard/gamepad shortcuts
+    /// and interactive `MapConfigGrid` tile clicks/taps (PRD 063).
+    #[inline(never)]
+    fn cycle_sp_map_config_field(
+        &self,
+        field: menu_layout::MapConfigField,
+    ) -> Option<(u64, MapOverrides)> {
+        let seed = self.world.seed;
+        let mut ovr = self.map_overrides;
+        match field {
+            menu_layout::MapConfigField::Mode => {
+                ovr.building_density = Some(self.world.map.building_density.next());
+                Some((seed, ovr))
+            }
+            menu_layout::MapConfigField::Size => {
+                ovr.map_size = Some(self.world.map.map_size.next());
+                Some((seed, ovr))
+            }
+            menu_layout::MapConfigField::Terrain => {
+                if self.world.map.is_indoor() {
+                    ovr.indoor_layout = Some(self.world.map.indoor_layout.next());
+                    ovr.building_density = Some(crate::terrain_math::BuildingDensity::Indoor);
+                } else {
+                    ovr.archetype = Some(self.world.map.archetype.next());
+                }
+                Some((seed, ovr))
+            }
+            menu_layout::MapConfigField::Biome => {
+                ovr.biome = Some(self.world.map.biome.next());
+                Some((seed, ovr))
+            }
+            menu_layout::MapConfigField::Weather => {
+                if self.world.map.is_indoor() {
+                    None
+                } else {
+                    ovr.weather = Some(self.world.map.weather.next());
+                    Some((seed, ovr))
+                }
+            }
+            menu_layout::MapConfigField::Seed => {
+                let next_seed = seed
+                    .wrapping_mul(6_364_136_223_846_793_005)
+                    .wrapping_add(1_442_695_040_888_963_407)
+                    % 99_999
+                    + 1;
+                let base_ovr = MapOverrides {
+                    symmetry: ovr.symmetry,
+                    building_density: ovr.building_density,
+                    map_size: ovr.map_size,
+                    player_faction: ovr.player_faction,
+                    ..MapOverrides::default()
+                };
+                Some((next_seed, base_ovr))
+            }
+        }
+    }
+
     #[inline]
     pub fn is_class_unlocked(&self, class: InfantryClass) -> bool {
         match class {
@@ -1429,27 +1486,28 @@ impl Simulation {
         match self.game_phase {
             GamePhase::Title => {
                 let mut reroll: Option<(u64, MapOverrides, GamePhase, bool)> = None;
+                let mut ui_feedback = false;
                 let mut ovr = self.map_overrides;
                 let seed = self.world.seed;
-                let hover_online = menu_layout::hit_test_title_online(
+                let layout = menu_layout::TitleLayout::from_screen(
                     input.window_width as f32,
                     input.window_height as f32,
-                    input.mouse_pos,
                 );
-                let hover_controls = menu_layout::hit_test_title_controls(
-                    input.window_width as f32,
-                    input.window_height as f32,
-                    input.mouse_pos,
-                );
-                self.hovered_menu_btn = if hover_online {
-                    Some(0)
-                } else if hover_controls {
-                    Some(1)
+                let hovered = layout.hit_test(layout.to_logical(input.mouse_pos));
+                self.hovered_menu_btn = hovered.map(menu_layout::TitleButton::as_u8);
+                let clicked = |btn: menu_layout::TitleButton| {
+                    input.mouse_left_pressed && hovered == Some(btn)
+                };
+                let clicked_field = if input.mouse_left_pressed {
+                    match hovered {
+                        Some(menu_layout::TitleButton::MapField(field)) => Some(field),
+                        _ => None,
+                    }
                 } else {
                     None
                 };
                 if (input.just_pressed(Key::P) && !esc_key)
-                    || (input.mouse_left_pressed && hover_online)
+                    || clicked(menu_layout::TitleButton::Online)
                 {
                     self.game_phase = GamePhase::Lobby;
                     self.hovered_menu_btn = None;
@@ -1457,62 +1515,86 @@ impl Simulation {
                     return (Vec::new(), self.build_engine_audio_state());
                 } else if input.just_pressed(Key::K)
                     || gp.pressed(GamepadButton::View)
-                    || (input.mouse_left_pressed && hover_controls)
+                    || clicked(menu_layout::TitleButton::Controls)
                 {
                     self.open_controls_overlay();
                     self.push_haptic(HapticCue::UiSelect);
                     return (Vec::new(), self.build_engine_audio_state());
-                } else if input.just_pressed(Key::N) || gp.pressed(GamepadButton::X) {
-                    let next_seed = seed
-                        .wrapping_mul(6_364_136_223_846_793_005)
-                        .wrapping_add(1_442_695_040_888_963_407)
-                        % 99_999
-                        + 1;
-                    let base_ovr = MapOverrides {
-                        symmetry: ovr.symmetry,
-                        building_density: ovr.building_density,
-                        map_size: ovr.map_size,
-                        player_faction: ovr.player_faction,
-                        ..MapOverrides::default()
-                    };
-                    reroll = Some((next_seed, base_ovr, GamePhase::Title, false));
-                } else if input.just_pressed(Key::F) || gp.pressed(GamepadButton::Lb) {
+                } else if input.just_pressed(Key::F)
+                    || gp.pressed(GamepadButton::Lb)
+                    || clicked(menu_layout::TitleButton::SwitchSide)
+                {
                     ovr.player_faction =
                         Some(crate::world::toggle_playable(self.world.map.player_faction));
                     reroll = Some((seed, ovr, GamePhase::Title, false));
+                    ui_feedback = true;
+                } else if let Some(field) = clicked_field {
+                    if let Some((next_seed, next_ovr)) = self.cycle_sp_map_config_field(field) {
+                        reroll = Some((next_seed, next_ovr, GamePhase::Title, false));
+                        ui_feedback = true;
+                    }
+                } else if input.just_pressed(Key::N) || gp.pressed(GamepadButton::X) {
+                    if let Some((next_seed, next_ovr)) =
+                        self.cycle_sp_map_config_field(menu_layout::MapConfigField::Seed)
+                    {
+                        reroll = Some((next_seed, next_ovr, GamePhase::Title, false));
+                        ui_feedback = true;
+                    }
                 } else if input.just_pressed(Key::B) || gp.pressed(GamepadButton::Y) {
-                    ovr.biome = Some(self.world.map.biome.next());
-                    reroll = Some((seed, ovr, GamePhase::Title, false));
+                    if let Some((next_seed, next_ovr)) =
+                        self.cycle_sp_map_config_field(menu_layout::MapConfigField::Biome)
+                    {
+                        reroll = Some((next_seed, next_ovr, GamePhase::Title, false));
+                        ui_feedback = true;
+                    }
                 } else if input.just_pressed(Key::M) || gp.pressed(GamepadButton::DpadUp) {
                     ovr.archetype = Some(self.world.map.archetype.next());
                     if self.world.map.is_indoor() {
                         ovr.building_density = Some(crate::terrain_math::BuildingDensity::Mixed);
                     }
                     reroll = Some((seed, ovr, GamePhase::Title, false));
+                    ui_feedback = true;
                 } else if input.just_pressed(Key::W) || gp.pressed(GamepadButton::Rb) {
-                    ovr.weather = Some(self.world.map.weather.next());
-                    reroll = Some((seed, ovr, GamePhase::Title, false));
+                    if let Some((next_seed, next_ovr)) =
+                        self.cycle_sp_map_config_field(menu_layout::MapConfigField::Weather)
+                    {
+                        reroll = Some((next_seed, next_ovr, GamePhase::Title, false));
+                        ui_feedback = true;
+                    }
                 } else if input.just_pressed(Key::D) || gp.pressed(GamepadButton::DpadRight) {
-                    ovr.building_density = Some(self.world.map.building_density.next());
-                    reroll = Some((seed, ovr, GamePhase::Title, false));
+                    if let Some((next_seed, next_ovr)) =
+                        self.cycle_sp_map_config_field(menu_layout::MapConfigField::Mode)
+                    {
+                        reroll = Some((next_seed, next_ovr, GamePhase::Title, false));
+                        ui_feedback = true;
+                    }
                 } else if input.just_pressed(Key::S) || gp.pressed(GamepadButton::DpadLeft) {
-                    ovr.map_size = Some(self.world.map.map_size.next());
-                    reroll = Some((seed, ovr, GamePhase::Title, false));
+                    if let Some((next_seed, next_ovr)) =
+                        self.cycle_sp_map_config_field(menu_layout::MapConfigField::Size)
+                    {
+                        reroll = Some((next_seed, next_ovr, GamePhase::Title, false));
+                        ui_feedback = true;
+                    }
                 } else if input.just_pressed(Key::L) || gp.pressed(GamepadButton::DpadDown) {
                     if self.world.map.is_indoor() {
                         ovr.indoor_layout = Some(self.world.map.indoor_layout.next());
                     }
                     ovr.building_density = Some(crate::terrain_math::BuildingDensity::Indoor);
                     reroll = Some((seed, ovr, GamePhase::Title, false));
+                    ui_feedback = true;
                 } else if input.just_pressed(Key::Enter)
-                    || input.primary_fire_pressed()
                     || input.just_pressed(Key::Space)
                     || gp.pressed(GamepadButton::A)
+                    || clicked(menu_layout::TitleButton::Deploy)
                 {
                     reroll = Some((seed, ovr, GamePhase::Playing, true));
                 }
                 if let Some((next_seed, next_ovr, next_phase, starting)) = reroll {
                     self.rebuild_map(next_seed, next_ovr, next_phase);
+                    if ui_feedback {
+                        AudioCue::push_ui(&mut sounds, SoundEvent::CaptureTick);
+                        self.push_haptic(HapticCue::UiSelect);
+                    }
                     if starting {
                         if input.mouse_left_pressed {
                             self.suppress_lmb_until_release = input.mouse_left_down;
@@ -17700,9 +17782,15 @@ mod tests {
                 "seed {seed}: preview battle on Title must advance AIs away from home CPs (max={max_preview_dist:.1}m)"
             );
 
-            // Deploy from Title -> Playing (Enter or Click)
-            let mut deploy = InputState::default();
+            // Deploy from Title -> Playing (Enter or Click on Deploy button)
+            let mut deploy = InputState {
+                window_width: 1280,
+                window_height: 720,
+                ..InputState::default()
+            };
             if click_deploy {
+                let tl = menu_layout::TitleLayout::from_screen(1280.0, 720.0);
+                deploy.mouse_pos = tl.button_center_px(menu_layout::TitleButton::Deploy);
                 deploy.set_mouse_left(true);
             } else {
                 deploy.set_key(Key::Enter, true);
@@ -22673,5 +22761,175 @@ mod tests {
         assert_eq!(sim.controls, ControlBindings::defaults());
         assert!(!sim.invert_flight_pitch);
         assert!((sim.look_sensitivity - 1.0).abs() < 1e-4);
+    }
+
+    #[test]
+    fn title_shared_map_config_tiles_side_switch_and_touch_safe_deploy() {
+        use crate::terrain_math::{BiomeId, BuildingDensity, MapArchetype, MapSize, WeatherKind};
+        use menu_layout::{MapConfigField, TitleButton, TitleLayout};
+
+        let mut sim = Simulation::new_with_overrides(
+            42,
+            MapOverrides {
+                archetype: Some(MapArchetype::CanyonCitadel),
+                building_density: Some(BuildingDensity::Outdoor),
+                map_size: Some(MapSize::Small),
+                biome: Some(BiomeId::RedCanyon),
+                weather: Some(WeatherKind::Clear),
+                player_faction: Some(Faction::Vanguard),
+                ..MapOverrides::default()
+            },
+        );
+        assert_eq!(sim.game_phase, GamePhase::Title);
+
+        let w = 2400u32;
+        let h = 1080u32;
+        let tl = TitleLayout::from_screen(w as f32, h as f32);
+        let dt = 1.0 / 60.0;
+        let click_at = |sim: &mut Simulation, pos: Vec2| {
+            let mut inp = InputState {
+                window_width: w,
+                window_height: h,
+                mouse_pos: pos,
+                ..InputState::default()
+            };
+            inp.set_mouse_left(true);
+            sim.step(dt, &inp)
+        };
+
+        // 1. Touch-safe miss protection: clicking empty background space or near-miss gap does NOT deploy!
+        let rev0 = sim.map_generation_rev;
+        let (cues_miss, _) = click_at(&mut sim, Vec2::new(w as f32 * 0.5, h as f32 * 0.45));
+        assert_eq!(sim.game_phase, GamePhase::Title);
+        assert_eq!(sim.map_generation_rev, rev0);
+        assert!(cues_miss.is_empty());
+
+        // 2. Clicking each of the 6 MapConfigField tiles mutates the exact property, increments rev, plays click + haptic
+        let mut rev = sim.map_generation_rev;
+
+        // Mode: Outdoor -> Mixed
+        let (cues, _) = click_at(
+            &mut sim,
+            tl.button_center_px(TitleButton::MapField(MapConfigField::Mode)),
+        );
+        assert_eq!(sim.game_phase, GamePhase::Title);
+        assert_eq!(sim.world.map.building_density, BuildingDensity::Mixed);
+        assert_eq!(sim.map_generation_rev, rev + 1);
+        assert!(cues.iter().any(|c| c.event == SoundEvent::CaptureTick));
+        assert_eq!(sim.take_haptic(), Some(HapticCue::UiSelect));
+        rev = sim.map_generation_rev;
+
+        // Size: Small -> Medium
+        let (cues, _) = click_at(
+            &mut sim,
+            tl.button_center_px(TitleButton::MapField(MapConfigField::Size)),
+        );
+        assert_eq!(sim.game_phase, GamePhase::Title);
+        assert_eq!(sim.world.map.map_size, MapSize::Medium);
+        assert_eq!(sim.map_generation_rev, rev + 1);
+        assert!(cues.iter().any(|c| c.event == SoundEvent::CaptureTick));
+        assert_eq!(sim.take_haptic(), Some(HapticCue::UiSelect));
+        rev = sim.map_generation_rev;
+
+        // Terrain (outdoor/mixed): CanyonCitadel -> CalderaBasin
+        let arch0 = sim.world.map.archetype;
+        let (cues, _) = click_at(
+            &mut sim,
+            tl.button_center_px(TitleButton::MapField(MapConfigField::Terrain)),
+        );
+        assert_eq!(sim.game_phase, GamePhase::Title);
+        assert_eq!(sim.world.map.archetype, arch0.next());
+        assert_eq!(sim.map_generation_rev, rev + 1);
+        assert!(cues.iter().any(|c| c.event == SoundEvent::CaptureTick));
+        assert_eq!(sim.take_haptic(), Some(HapticCue::UiSelect));
+        rev = sim.map_generation_rev;
+
+        // Biome: RedCanyon -> CryoTundra
+        let biome0 = sim.world.map.biome;
+        let (cues, _) = click_at(
+            &mut sim,
+            tl.button_center_px(TitleButton::MapField(MapConfigField::Biome)),
+        );
+        assert_eq!(sim.game_phase, GamePhase::Title);
+        assert_eq!(sim.world.map.biome, biome0.next());
+        assert_eq!(sim.map_generation_rev, rev + 1);
+        assert!(cues.iter().any(|c| c.event == SoundEvent::CaptureTick));
+        assert_eq!(sim.take_haptic(), Some(HapticCue::UiSelect));
+        rev = sim.map_generation_rev;
+
+        // Weather (outdoors): Clear -> Rainstorm
+        let weather0 = sim.world.map.weather;
+        let (cues, _) = click_at(
+            &mut sim,
+            tl.button_center_px(TitleButton::MapField(MapConfigField::Weather)),
+        );
+        assert_eq!(sim.game_phase, GamePhase::Title);
+        assert_eq!(sim.world.map.weather, weather0.next());
+        assert_eq!(sim.map_generation_rev, rev + 1);
+        assert!(cues.iter().any(|c| c.event == SoundEvent::CaptureTick));
+        assert_eq!(sim.take_haptic(), Some(HapticCue::UiSelect));
+        rev = sim.map_generation_rev;
+
+        // Seed: rolls new deterministic seed
+        let seed0 = sim.world.seed;
+        let (cues, _) = click_at(
+            &mut sim,
+            tl.button_center_px(TitleButton::MapField(MapConfigField::Seed)),
+        );
+        assert_eq!(sim.game_phase, GamePhase::Title);
+        assert_ne!(sim.world.seed, seed0);
+        assert_eq!(sim.map_generation_rev, rev + 1);
+        assert!(cues.iter().any(|c| c.event == SoundEvent::CaptureTick));
+        assert_eq!(sim.take_haptic(), Some(HapticCue::UiSelect));
+        rev = sim.map_generation_rev;
+
+        // 3. Mode -> Indoor, then Terrain tile cycles IndoorLayoutKind and Weather tile is a safe indoor no-op
+        click_at(
+            &mut sim,
+            tl.button_center_px(TitleButton::MapField(MapConfigField::Mode)),
+        );
+        assert_eq!(sim.world.map.building_density, BuildingDensity::Indoor);
+        assert!(sim.world.map.is_indoor());
+        assert_eq!(sim.map_generation_rev, rev + 1);
+        let _ = sim.take_haptic();
+        rev = sim.map_generation_rev;
+
+        let layout0 = sim.world.map.indoor_layout;
+        click_at(
+            &mut sim,
+            tl.button_center_px(TitleButton::MapField(MapConfigField::Terrain)),
+        );
+        assert_eq!(sim.game_phase, GamePhase::Title);
+        assert!(sim.world.map.is_indoor());
+        assert_eq!(sim.world.map.indoor_layout, layout0.next());
+        assert_eq!(sim.map_generation_rev, rev + 1);
+        assert_eq!(sim.take_haptic(), Some(HapticCue::UiSelect));
+        rev = sim.map_generation_rev;
+
+        // Weather click in indoor mode does not rebuild or deploy
+        click_at(
+            &mut sim,
+            tl.button_center_px(TitleButton::MapField(MapConfigField::Weather)),
+        );
+        assert_eq!(sim.game_phase, GamePhase::Title);
+        assert_eq!(sim.map_generation_rev, rev);
+
+        // 4. Clicking SwitchSide flips Vanguard -> Dominion -> Vanguard while staying on Title
+        assert_eq!(sim.world.map.player_faction, Faction::Vanguard);
+        let (cues_side, _) = click_at(&mut sim, tl.button_center_px(TitleButton::SwitchSide));
+        assert_eq!(sim.game_phase, GamePhase::Title);
+        assert_eq!(sim.world.map.player_faction, Faction::Dominion);
+        assert_eq!(sim.world.player().faction, Faction::Dominion);
+        assert_eq!(sim.map_generation_rev, rev + 1);
+        assert!(cues_side.iter().any(|c| c.event == SoundEvent::CaptureTick));
+        assert_eq!(sim.take_haptic(), Some(HapticCue::UiSelect));
+
+        // 5. Clicking Deploy enters GamePhase::Playing cleanly with click-fire guard active!
+        let (cues_deploy, eng_deploy) =
+            click_at(&mut sim, tl.button_center_px(TitleButton::Deploy));
+        assert_eq!(sim.game_phase, GamePhase::Playing);
+        assert!(cues_deploy.is_empty());
+        assert!(!eng_deploy.muted);
+        assert!(sim.world.player().fire_cooldown >= 0.14);
     }
 }
