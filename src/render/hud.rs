@@ -3788,14 +3788,14 @@ fn draw_telemetry_card(b: &mut HudBuilder<'_>, hud: &HudState) {
 
 fn draw_title_overlay(b: &mut HudBuilder<'_>, hud: &HudState) {
     const OPS: [Op; 5] = [
-        op_rect(F_VW, 0.0, 0.0, 0.0, 142.0, DARK_PILL, 194, 0.0),
-        op_rect(F_VW | F_BOT, 0.0, -130.0, 0.0, 130.0, DARK_PILL, 199, 0.0),
-        op_rect(F_VW, 0.0, 142.0, 0.0, 1.5, CYAN_ACCENT, 97, 0.0),
-        op_rect(F_VW | F_BOT, 0.0, -131.5, 0.0, 1.5, CYAN_ACCENT, 97, 0.0),
-        op_rect(0, -230.0, 66.0, 460.0, 2.25, CYAN_ACCENT, 0, 1.0),
+        op_rect(F_VW, 0.0, 0.0, 0.0, 140.0, DARK_PILL, 194, 0.0),
+        op_rect(F_VW | F_BOT, 0.0, -178.0, 0.0, 178.0, DARK_PILL, 204, 0.0),
+        op_rect(F_VW, 0.0, 140.0, 0.0, 1.5, CYAN_ACCENT, 97, 0.0),
+        op_rect(F_VW | F_BOT, 0.0, -179.5, 0.0, 1.5, CYAN_ACCENT, 97, 0.0),
+        op_rect(0, -230.0, 64.0, 460.0, 2.25, CYAN_ACCENT, 0, 1.0),
     ];
     const TITLE_ROWS: [(f32, u8, u32, &str); 2] = [
-        (20.0, S52, TEXT_WHITE, "ORBITAL FRONT"),
+        (18.0, S52, TEXT_WHITE, "ORBITAL FRONT"),
         (
             -24.0,
             S10,
@@ -3804,6 +3804,7 @@ fn draw_title_overlay(b: &mut HudBuilder<'_>, hud: &HudState) {
         ),
     ];
     let cx = b.vw * 0.5;
+    let layout = menu_layout::TitleLayout::from_logical(b.vw, b.vh, b.s);
     b.run_ops(cx, 0.0, 0, &OPS);
     b.draw_centered_rows(0.0, &TITLE_ROWS);
     b.txt(
@@ -3812,7 +3813,7 @@ fn draw_title_overlay(b: &mut HudBuilder<'_>, hud: &HudState) {
         TEXT_MUTED,
         gp_str(
             hud,
-            "[A] DEPLOY  [DPAD] MODE/MAP  [X] SEED  [Y] BIOME  [RB] WEATHER",
+            "[A] DEPLOY  [DPAD] MODE/MAP  [X] SEED  [Y] BIOME  [RB] WEATHER  [LB] SIDE",
             "WASD MOVE/FLY  IJKL/MOUSE AIM  F/LMB FIRE  X LOCK  Q/RMB MSL  Z/ALT ADS  C ROLL  E BOARD  [/] SENS  T INV",
         ),
         S12 | ALIGN_CENTER,
@@ -3821,7 +3822,7 @@ fn draw_title_overlay(b: &mut HudBuilder<'_>, hud: &HudState) {
         b.set_str("XBOX PAD");
         b.text_box(
             b.vw - 16.0,
-            66.0,
+            96.0,
             18.0,
             16.0,
             GLASS_DARK,
@@ -3831,22 +3832,21 @@ fn draw_title_overlay(b: &mut HudBuilder<'_>, hud: &HudState) {
         );
     }
 
-    // Top-right clickable [P] ONLINE multiplayer action button (symmetric with SIDE chip)
-    let online_rect = menu_layout::title_online_rect(b.vw);
+    // Top-right clickable [P] ONLINE multiplayer action button (symmetric with top-left SIDE button)
     draw_menu_button(
         b,
-        online_rect,
+        layout.online_btn,
         "[P] ONLINE",
         0x0C30_26E6,
         0x144E_3DF4,
         GREEN_ACCENT,
         GREEN_ACCENT,
         S13,
-        hud.hovered_menu_btn == Some(0),
+        hud.hovered_menu_btn == Some(menu_layout::TitleButton::Online.as_u8()),
     );
     b.txt(
         b.vw - 16.0,
-        52.0,
+        63.0,
         TEXT_MUTED,
         "GOOGLE CLOUD // MULTIPLAYER",
         S10 | ALIGN_RIGHT,
@@ -3897,85 +3897,103 @@ fn draw_title_overlay(b: &mut HudBuilder<'_>, hud: &HudState) {
         false,
         false,
     );
-    b.flush(cx, 78.0, CYAN_ACCENT, S12 | ALIGN_CENTER);
+    b.flush(cx, 76.0, CYAN_ACCENT, S12 | ALIGN_CENTER);
 
-    let side_col = faction_col(hud.player_faction);
-    let side_lbl_col = faction_label_col(hud.player_faction);
-    let side_chip = if hud.player_faction == Faction::Dominion {
-        "SIDE: DOMINION"
-    } else {
-        "SIDE: VANGUARD"
-    };
-    b.set_str(side_chip);
-    b.text_box(
-        16.0,
-        14.0,
-        22.0,
-        18.0,
-        if hud.player_faction == Faction::Dominion {
-            0x360C_0EE6
+    // Top-left interactive SIDE: VANGUARD / DOMINION button (symmetric with [P] ONLINE)
+    let is_dom = hud.player_faction == Faction::Dominion;
+    draw_menu_button(
+        b,
+        layout.side_btn,
+        if is_dom {
+            "SIDE: DOMINION"
         } else {
-            0x0B24_42E6
+            "SIDE: VANGUARD"
         },
-        side_col,
-        side_lbl_col,
-        tb_meta(BOX_PANEL, ALIGN_LEFT, 10),
+        if is_dom { 0x360C_0EE6 } else { 0x0B24_42E6 },
+        if is_dom { 0x5218_1CF4 } else { 0x1642_72F4 },
+        faction_col(hud.player_faction),
+        faction_label_col(hud.player_faction),
+        S13,
+        hud.hovered_menu_btn == Some(menu_layout::TitleButton::SwitchSide.as_u8()),
     );
     b.t1(
         16.0,
-        40.0,
+        63.0,
         TEXT_MUTED,
         gp_str(hud, "[LB] SWITCH SIDE", "[F] SWITCH SIDE"),
     );
 
-    b.txt(
-        cx,
-        108.0,
-        AMBER_ACCENT,
-        gp_str(
-            hud,
-            "[DPAD R/L] MODE/SIZE  [DPAD U/D] MAP/LAYOUT  [X] SEED  [Y] BIOME  [RB] WEATHER  [LB] SIDE",
-            if hud.is_indoor_base {
-                "[D] MODE  [S] SIZE  [L] LAYOUT  [N] SEED  [B] BIOME  [M] TERRAIN  [F] SIDE  [P] ONLINE"
-            } else {
-                "[D] MODE  [S] SIZE  [M] TERRAIN  [N] SEED  [B] BIOME  [W] WEATHER  [F] SIDE  [P] ONLINE"
-            },
-        ),
-        S12 | ALIGN_CENTER,
-    );
-
-    let cta_col = b.pulse_col(CYAN_ACCENT, false);
-    let cta_y = b.vh - 106.0;
-    b.set_str(gp_str(
-        hud,
-        "[A] DEPLOY TO BATTLE",
-        "[ENTER / CLICK] DEPLOY TO BATTLE",
-    ));
-    let cta_w = b.text_box(
-        cx,
-        cta_y,
-        40.0,
-        48.0,
-        0x0A24_42E0,
-        cta_col,
-        TEXT_WHITE,
-        tb_meta(BOX_PANEL, ALIGN_CENTER, 14),
-    );
-    b.rbox(cx - cta_w * 0.5, cta_y, cta_w, 40.0, cta_col, 5.0, 1.75);
-
-    // Bottom-right clickable [K] CONTROLS button (right-aligned with top-right [P] ONLINE)
-    let ctrl_rect = menu_layout::title_controls_rect(b.vw, b.vh);
+    // Top-left clickable [K] CONTROLS button (strictly below SIDE button & Sector Summary Banner)
     draw_menu_button(
         b,
-        ctrl_rect,
+        layout.controls_btn,
         gp_str(hud, "[VIEW] CONTROLS", "[K] CONTROLS"),
         0x0A20_38E6,
         0x153D_66F4,
         CYAN_ACCENT,
         CYAN_ACCENT,
         S12,
-        hud.hovered_menu_btn == Some(1),
+        hud.hovered_menu_btn == Some(menu_layout::TitleButton::Controls.as_u8()),
     );
+
+    // Shared 1x6 interactive Map Config tile strip (same renderer as Multiplayer Intermission!)
+    let terrain_lbl = if hud.is_indoor_base {
+        if hud.layout_label.is_empty() {
+            "INDOOR BASE"
+        } else {
+            hud.layout_label
+        }
+    } else {
+        hud.archetype_label
+    };
+    let cfg_view = MapConfigView {
+        density_label: hud.density_label,
+        size_label: hud.map_size_label,
+        terrain_label: terrain_lbl,
+        biome_label: hud.biome_label,
+        weather_label: hud.weather_label,
+        seed: hud.map_seed,
+        is_indoor: hud.is_indoor_base,
+        locked: false,
+        gamepad: hud.using_gamepad,
+        mp_keys: false,
+    };
+    draw_map_config_grid(
+        b,
+        &layout.map_grid,
+        &cfg_view,
+        menu_layout::TitleButton::hovered_map_field(hud.hovered_menu_btn),
+    );
+
+    // Primary clickable/tappable DEPLOY TO BATTLE CTA
+    let deploy_hovered = hud.hovered_menu_btn == Some(menu_layout::TitleButton::Deploy.as_u8());
+    draw_menu_button(
+        b,
+        layout.deploy_btn,
+        gp_str(
+            hud,
+            "[A] DEPLOY TO BATTLE",
+            "[ENTER / CLICK] DEPLOY TO BATTLE",
+        ),
+        0x0A24_42E8,
+        0x1644_74F5,
+        b.pulse_col(CYAN_ACCENT, false),
+        TEXT_WHITE,
+        S13,
+        deploy_hovered,
+    );
+    if !deploy_hovered {
+        let d = layout.deploy_btn;
+        b.rbox(
+            d.x,
+            d.y,
+            d.w,
+            d.h,
+            b.pulse_col(CYAN_ACCENT, false),
+            4.0,
+            1.5,
+        );
+    }
 }
 
 /// Draws a crisp clickable holographic menu button with distinct hover highlight.
@@ -6412,51 +6430,202 @@ fn draw_respawn_overlay(b: &mut HudBuilder<'_>, hud: &HudState) {
     }
 }
 
-/// Draws a crisp 2-line map configuration control tile for Online Intermission (PRD 053).
+/// Borrowed view of the 6 active map configuration fields rendered by `draw_map_config_grid`
+/// across both Single-Player Title and Multiplayer Intermission (PRD 063).
+struct MapConfigView<'a> {
+    density_label: &'a str,
+    size_label: &'a str,
+    terrain_label: &'a str,
+    biome_label: &'a str,
+    weather_label: &'a str,
+    seed: u64,
+    is_indoor: bool,
+    locked: bool,
+    gamepad: bool,
+    mp_keys: bool,
+}
+
+const MAP_TILE_OPEN: u8 = 0;
+const MAP_TILE_NA: u8 = 1;
+const MAP_TILE_LOCKED: u8 = 2;
+
+/// Draws a crisp 2-line interactive map configuration tile shared by Single-Player Title
+/// and Multiplayer Intermission (PRD 053 & PRD 063).
 #[inline(never)]
-fn draw_intermission_config_tile(
+fn draw_map_config_tile(
     b: &mut HudBuilder<'_>,
     r: menu_layout::UiRect,
     key_lbl: &str,
     val_lbl: &str,
-    locked: bool,
+    tile_state: u8,
     hovered: bool,
 ) {
-    let (bg, bd, style) = if locked {
+    let open = tile_state == MAP_TILE_OPEN;
+    let (bg, bd, style) = if tile_state == MAP_TILE_LOCKED {
         (0x1612_0EE0, ca(AMBER_ACCENT, 115), BOX_CHIP)
+    } else if tile_state == MAP_TILE_NA {
+        (0x0712_22D6, ca(GLASS_BORDER, 115), BOX_CHIP)
     } else if hovered {
         (0x1642_6CF2, b.pulse_col(CYAN_ACCENT, false), BOX_PANEL)
     } else {
         (0x091A_30E6, ca(CYAN_ACCENT, 160), BOX_PANEL)
     };
     b.box_ui(r.x, r.y, r.w, r.h, bg, bd, style);
-    if hovered && !locked {
+    if hovered && open {
         b.rbox(r.x, r.y, r.w, r.h, bd, 3.0, 1.5);
     }
-    b.t1(
-        r.x + 12.0,
-        r.y + 7.0,
-        if locked { AMBER_ACCENT } else { CYAN_ACCENT },
-        key_lbl,
-    );
-    b.txt(
-        r.x + 12.0,
-        r.y + 21.0,
-        if locked { TEXT_MUTED } else { TEXT_WHITE },
-        val_lbl,
-        S12,
-    );
-    if !locked {
+    let compact = r.w < 168.0;
+    let pad_x = if compact { 8.0 } else { 12.0 };
+    let val_sa = if compact { S11 } else { S12 };
+    let key_col = if tile_state == MAP_TILE_LOCKED {
+        AMBER_ACCENT
+    } else if tile_state == MAP_TILE_NA {
+        TEXT_MUTED
+    } else {
+        CYAN_ACCENT
+    };
+    let val_col = if open { TEXT_WHITE } else { TEXT_MUTED };
+    b.t1(r.x + pad_x, r.y + 7.0, key_col, key_lbl);
+    if !val_lbl.is_empty() {
+        b.txt(r.x + pad_x, r.y + 22.0, val_col, val_lbl, val_sa);
+    }
+    if open {
+        let chev_x = r.x + r.w - if compact { 11.0 } else { 14.0 };
         b.chevron(
-            r.x + r.w - 14.0,
+            chev_x,
             r.y + r.h * 0.5,
             1.0,
             0.0,
-            4.5,
+            if compact { 4.0 } else { 4.5 },
             1.6,
             if hovered { TEXT_WHITE } else { CYAN_ACCENT },
         );
     }
+}
+
+/// Renders all 6 map configuration tiles (`Mode`, `Size`, `Terrain/Layout`, `Biome`, `Weather`, `Seed`)
+/// using the shared `MapConfigGrid` geometry for both Single-Player Title and Multiplayer Intermission.
+#[inline(never)]
+fn draw_map_config_grid(
+    b: &mut HudBuilder<'_>,
+    grid: &menu_layout::MapConfigGrid,
+    view: &MapConfigView<'_>,
+    hovered_field: Option<menu_layout::MapConfigField>,
+) {
+    let base_state = if view.locked {
+        MAP_TILE_LOCKED
+    } else {
+        MAP_TILE_OPEN
+    };
+    let weather_state = if view.locked {
+        MAP_TILE_LOCKED
+    } else if view.is_indoor {
+        MAP_TILE_NA
+    } else {
+        MAP_TILE_OPEN
+    };
+    let terrain_key = if view.gamepad {
+        if view.is_indoor {
+            "[DPAD D] LAYOUT"
+        } else {
+            "[DPAD U] TERRAIN"
+        }
+    } else if view.is_indoor {
+        if view.mp_keys {
+            "[M] LAYOUT"
+        } else {
+            "[L] LAYOUT"
+        }
+    } else {
+        "[M] TERRAIN"
+    };
+    let fields: [(menu_layout::MapConfigField, &str, &str, u8); 5] = [
+        (
+            menu_layout::MapConfigField::Mode,
+            if view.gamepad {
+                "[DPAD R] MODE"
+            } else {
+                "[D] MODE"
+            },
+            view.density_label,
+            base_state,
+        ),
+        (
+            menu_layout::MapConfigField::Size,
+            if view.gamepad {
+                "[DPAD L] SIZE"
+            } else {
+                "[S] SIZE"
+            },
+            view.size_label,
+            base_state,
+        ),
+        (
+            menu_layout::MapConfigField::Terrain,
+            terrain_key,
+            view.terrain_label,
+            base_state,
+        ),
+        (
+            menu_layout::MapConfigField::Biome,
+            if view.gamepad {
+                "[Y] BIOME"
+            } else {
+                "[B] BIOME"
+            },
+            view.biome_label,
+            base_state,
+        ),
+        (
+            menu_layout::MapConfigField::Weather,
+            if view.gamepad {
+                "[RB] WEATHER"
+            } else {
+                "[W] WEATHER"
+            },
+            if view.is_indoor {
+                "INDOOR (N/A)"
+            } else {
+                view.weather_label
+            },
+            weather_state,
+        ),
+    ];
+    for (field, key_lbl, val_lbl, state) in fields {
+        draw_map_config_tile(
+            b,
+            grid.rect(field),
+            key_lbl,
+            val_lbl,
+            state,
+            hovered_field == Some(field),
+        );
+    }
+
+    // Seed tile (formatted with zero heap allocation)
+    let sr = grid.rect(menu_layout::MapConfigField::Seed);
+    let s_hov = hovered_field == Some(menu_layout::MapConfigField::Seed);
+    let seed_key = if view.gamepad { "[X] SEED" } else { "[N] SEED" };
+    draw_map_config_tile(b, sr, seed_key, "", base_state, s_hov);
+    let compact = sr.w < 168.0;
+    let pad_x = if compact { 8.0 } else { 12.0 };
+    let val_sa = if compact { S11 } else { S12 };
+    b.buf.len = 0;
+    b.buf.push_bytes(b"SEED ");
+    fmt_fixed_bytes(
+        &mut b.buf,
+        (view.seed % 1_000_000) as f32,
+        0,
+        0,
+        false,
+        false,
+    );
+    b.flush(
+        sr.x + pad_x,
+        sr.y + 22.0,
+        if view.locked { TEXT_MUTED } else { TEXT_WHITE },
+        val_sa,
+    );
 }
 
 /// Online Between-Rounds Intermission Menu with live map/side customization, lock badge,
@@ -6619,8 +6788,8 @@ fn draw_online_intermission_overlay(b: &mut HudBuilder<'_>, hud: &HudState) {
         S11 | ALIGN_CENTER,
     );
 
-    // Left Column Header + 2x3 Map Customization Grid
-    let lx = layout.mode_btn.x;
+    // Left Column Header + shared 2x3 Map Customization Grid
+    let lx = layout.map_grid.rect(menu_layout::MapConfigField::Mode).x;
     b.t1(lx, m.y + 125.0, CYAN_ACCENT, "NEXT ROUND MAP CONFIG");
     b.buf.len = 0;
     b.buf.push_bytes(b"ROOM ");
@@ -6632,75 +6801,23 @@ fn draw_online_intermission_overlay(b: &mut HudBuilder<'_>, hud: &HudState) {
     b.flush(lx + 486.0, m.y + 125.0, TEXT_MUTED, S10 | ALIGN_RIGHT);
 
     let hov = hud.hovered_menu_btn;
-    let locked = cfg.map_locked;
-    draw_intermission_config_tile(
+    let cfg_view = MapConfigView {
+        density_label: dens.label(),
+        size_label: size_lbl,
+        terrain_label: terrain_lbl,
+        biome_label: biome_lbl,
+        weather_label: weather_lbl,
+        seed: cfg.seed as u64,
+        is_indoor,
+        locked: cfg.map_locked,
+        gamepad: hud.using_gamepad,
+        mp_keys: true,
+    };
+    draw_map_config_grid(
         b,
-        layout.mode_btn,
-        "[D] MODE",
-        dens.label(),
-        locked,
-        hov == Some(menu_layout::IntermissionButton::Mode as u8),
-    );
-    draw_intermission_config_tile(
-        b,
-        layout.size_btn,
-        "[S] SIZE",
-        size_lbl,
-        locked,
-        hov == Some(menu_layout::IntermissionButton::Size as u8),
-    );
-    draw_intermission_config_tile(
-        b,
-        layout.terrain_btn,
-        if is_indoor {
-            "[M] LAYOUT"
-        } else {
-            "[M] TERRAIN"
-        },
-        terrain_lbl,
-        locked,
-        hov == Some(menu_layout::IntermissionButton::Terrain as u8),
-    );
-    draw_intermission_config_tile(
-        b,
-        layout.biome_btn,
-        "[B] BIOME",
-        biome_lbl,
-        locked,
-        hov == Some(menu_layout::IntermissionButton::Biome as u8),
-    );
-    draw_intermission_config_tile(
-        b,
-        layout.weather_btn,
-        "[W] WEATHER",
-        if is_indoor {
-            "INDOOR (N/A)"
-        } else {
-            weather_lbl
-        },
-        locked,
-        hov == Some(menu_layout::IntermissionButton::Weather as u8),
-    );
-
-    // Seed tile (formatted with zero heap alloc)
-    let sr = layout.seed_btn;
-    let s_hov = hov == Some(menu_layout::IntermissionButton::Seed as u8);
-    draw_intermission_config_tile(b, sr, "[N] SEED", "", locked, s_hov);
-    b.buf.len = 0;
-    b.buf.push_bytes(b"SEED ");
-    fmt_fixed_bytes(
-        &mut b.buf,
-        (cfg.seed % 1_000_000) as f32,
-        0,
-        0,
-        false,
-        false,
-    );
-    b.flush(
-        sr.x + 12.0,
-        sr.y + 21.0,
-        if locked { TEXT_MUTED } else { TEXT_WHITE },
-        S12,
+        &layout.map_grid,
+        &cfg_view,
+        menu_layout::IntermissionButton::hovered_map_field(hov),
     );
 
     // [F] SWITCH SIDE button (always available!)
@@ -9489,6 +9606,84 @@ mod tests {
                     modal_glyphs >= 120,
                     "expected controls modal glyphs >= 120 for tab={tab}, got {modal_glyphs}"
                 );
+            }
+        }
+    }
+
+    #[test]
+    fn title_shared_map_config_grid_renders_longest_labels_without_clipping() {
+        for &(w, h) in &[
+            (800.0f32, 600.0f32),
+            (1280.0, 720.0),
+            (2400.0, 1080.0),
+            (2560.0, 1440.0),
+        ] {
+            let tl = menu_layout::TitleLayout::from_screen(w, h);
+            let s = tl.scale;
+            for (is_indoor, using_gp) in [(false, false), (true, false), (false, true)] {
+                let hud = HudState {
+                    game_phase: GamePhase::Title,
+                    player_faction: Faction::Dominion,
+                    biome_label: "VERDANT HIGHLANDS",
+                    archetype_label: "MESA ARCHIPELAGO",
+                    layout_label: "THREE-LANE DECK",
+                    density_label: if is_indoor { "INDOOR" } else { "OUTDOOR" },
+                    map_size_label: "MEDIUM",
+                    weather_label: "VOLCANIC ASHFALL",
+                    map_seed: 999_999,
+                    is_indoor_base: is_indoor,
+                    using_gamepad: using_gp,
+                    gamepad_connected: using_gp,
+                    hovered_menu_btn: Some(
+                        menu_layout::TitleButton::MapField(menu_layout::MapConfigField::Biome)
+                            .as_u8(),
+                    ),
+                    ..HudState::default()
+                };
+                let mut quads = Vec::new();
+                build_hud_quads(&hud, Vec3::ZERO, w, h, 1.5, &mut quads);
+                assert!(
+                    quads.len() > 260,
+                    "title overlay must emit rich HUD quads at {w}x{h}"
+                );
+                let strip_y0 = tl.map_grid.rect(menu_layout::MapConfigField::Mode).y * s;
+                let strip_y1 = (tl.map_grid.rect(menu_layout::MapConfigField::Mode).y
+                    + tl.map_grid.rect(menu_layout::MapConfigField::Mode).h)
+                    * s;
+                let mut tile_glyph_counts = [0usize; menu_layout::MapConfigField::COUNT];
+                for q in &quads {
+                    assert!(q.rect.iter().all(|v| v.is_finite()));
+                    assert!(q.color.iter().all(|v| v.is_finite()));
+                    if q.params[0] == HUD_MODE_GLYPH
+                        && q.rect[1] >= strip_y0 - 1.0
+                        && q.rect[1] + q.rect[3] <= strip_y1 + 1.0
+                    {
+                        let gx0 = q.rect[0];
+                        let gx1 = q.rect[0] + q.rect[2];
+                        let mut matched = false;
+                        for field in menu_layout::MapConfigField::ALL {
+                            let r = tl.map_grid.rect(field);
+                            let rx0 = r.x * s;
+                            let rx1 = (r.x + r.w) * s;
+                            if gx0 >= rx0 + 4.0 * s && gx1 <= rx1 - 4.0 * s {
+                                tile_glyph_counts[field.index()] += 1;
+                                matched = true;
+                                break;
+                            }
+                        }
+                        assert!(
+                            matched,
+                            "title map tile glyph X [{gx0}..{gx1}] overflowed tile bounds at {w}x{h} (indoor={is_indoor}, gp={using_gp})"
+                        );
+                    }
+                }
+                for field in menu_layout::MapConfigField::ALL {
+                    assert!(
+                        tile_glyph_counts[field.index()] >= 8,
+                        "title map tile {field:?} emitted too few glyphs ({}) at {w}x{h}",
+                        tile_glyph_counts[field.index()]
+                    );
+                }
             }
         }
     }

@@ -967,30 +967,228 @@ pub mod menu_layout {
         }
     }
 
-    /// Top-right clickable `[P] ONLINE` button on `GamePhase::Title` (symmetric with top-left `SIDE:` panel).
+    /// Shared map configuration tile identifiers used by both Single-Player Title (`1x6` strip)
+    /// and Multiplayer Intermission (`2x3` grid) (PRD 063).
+    #[repr(u8)]
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub enum MapConfigField {
+        Mode = 0,
+        Size = 1,
+        Terrain = 2,
+        Biome = 3,
+        Weather = 4,
+        Seed = 5,
+    }
+
+    impl MapConfigField {
+        pub const COUNT: usize = 6;
+        pub const ALL: [Self; Self::COUNT] = [
+            Self::Mode,
+            Self::Size,
+            Self::Terrain,
+            Self::Biome,
+            Self::Weather,
+            Self::Seed,
+        ];
+
+        #[inline]
+        pub const fn index(self) -> usize {
+            self as usize
+        }
+    }
+
+    /// Shared 6-tile map configuration grid embedded by both `TitleLayout` and `IntermissionLayout` (PRD 063).
+    #[derive(Debug, Clone, Copy)]
+    pub struct MapConfigGrid {
+        pub tiles: [UiRect; MapConfigField::COUNT],
+    }
+
+    impl MapConfigGrid {
+        /// Builds a 2-column × 3-row tile grid (used by Multiplayer Intermission).
+        #[inline(never)]
+        pub fn grid_2x3(x: f32, y: f32, col_w: f32, row_h: f32, gap_x: f32, gap_y: f32) -> Self {
+            let tiles = core::array::from_fn(|i| {
+                let col = (i % 2) as f32;
+                let row = (i / 2) as f32;
+                UiRect::new(
+                    x + col * (col_w + gap_x),
+                    y + row * (row_h + gap_y),
+                    col_w,
+                    row_h,
+                )
+            });
+            Self { tiles }
+        }
+
+        /// Builds a single-row 1×6 horizontal tile strip (used by Single-Player Title).
+        #[inline(never)]
+        pub fn strip_1x6(x: f32, y: f32, total_w: f32, row_h: f32, gap_x: f32) -> Self {
+            let n = MapConfigField::COUNT as f32;
+            let tile_w = (total_w - gap_x * (n - 1.0)) / n;
+            let tiles = core::array::from_fn(|i| {
+                UiRect::new(x + (i as f32) * (tile_w + gap_x), y, tile_w, row_h)
+            });
+            Self { tiles }
+        }
+
+        #[inline]
+        pub const fn rect(self, field: MapConfigField) -> UiRect {
+            self.tiles[field.index()]
+        }
+
+        #[inline(never)]
+        pub fn hit_test(self, mp_logical: Vec2) -> Option<MapConfigField> {
+            MapConfigField::ALL
+                .into_iter()
+                .find(|&field| self.tiles[field.index()].contains(mp_logical))
+        }
+
+        #[inline]
+        pub fn field_center_px(self, field: MapConfigField, scale: f32) -> Vec2 {
+            self.rect(field).center() * scale
+        }
+    }
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub enum TitleButton {
+        Online,
+        Controls,
+        SwitchSide,
+        MapField(MapConfigField),
+        Deploy,
+    }
+
+    impl TitleButton {
+        #[inline]
+        pub const fn as_u8(self) -> u8 {
+            match self {
+                Self::Online => 0,
+                Self::Controls => 1,
+                Self::SwitchSide => 2,
+                Self::Deploy => 3,
+                Self::MapField(field) => 10 + (field as u8),
+            }
+        }
+
+        #[inline]
+        pub const fn hovered_map_field(hovered_menu_btn: Option<u8>) -> Option<MapConfigField> {
+            match hovered_menu_btn {
+                Some(10) => Some(MapConfigField::Mode),
+                Some(11) => Some(MapConfigField::Size),
+                Some(12) => Some(MapConfigField::Terrain),
+                Some(13) => Some(MapConfigField::Biome),
+                Some(14) => Some(MapConfigField::Weather),
+                Some(15) => Some(MapConfigField::Seed),
+                _ => None,
+            }
+        }
+    }
+
+    /// Pure-math logical layout and pixel-accurate hit-testing for `GamePhase::Title` (PRD 063).
+    #[derive(Debug, Clone, Copy)]
+    pub struct TitleLayout {
+        pub scale: f32,
+        pub side_btn: UiRect,
+        pub controls_btn: UiRect,
+        pub online_btn: UiRect,
+        pub map_grid: MapConfigGrid,
+        pub deploy_btn: UiRect,
+    }
+
+    impl TitleLayout {
+        #[inline(never)]
+        pub fn from_logical(vw: f32, vh: f32, scale: f32) -> Self {
+            let side_btn = UiRect::new(16.0, 14.0, 208.0, 44.0);
+            let controls_btn = UiRect::new(16.0, 94.0, 208.0, 36.0);
+            let online_btn = UiRect::new(vw - 224.0, 14.0, 208.0, 44.0);
+
+            let compact = vw < 1040.0;
+            let side_margin = if compact { 16.0 } else { 20.0 };
+            let gap_x = if compact { 8.0 } else { 10.0 };
+            let total_w = (vw - 2.0 * side_margin).min(1212.0);
+            let strip_x = (vw - total_w) * 0.5;
+            let map_grid = MapConfigGrid::strip_1x6(strip_x, vh - 166.0, total_w, 46.0, gap_x);
+
+            let deploy_w = 420.0;
+            let deploy_btn = UiRect::new((vw - deploy_w) * 0.5, vh - 108.0, deploy_w, 46.0);
+
+            Self {
+                scale,
+                side_btn,
+                controls_btn,
+                online_btn,
+                map_grid,
+                deploy_btn,
+            }
+        }
+
+        #[inline(never)]
+        pub fn from_screen(width_px: f32, height_px: f32) -> Self {
+            let (vw, vh, s) = screen_metrics(width_px, height_px);
+            Self::from_logical(vw, vh, s)
+        }
+
+        #[inline]
+        pub fn to_logical(&self, mouse_px: Vec2) -> Vec2 {
+            mouse_px / self.scale.max(0.01)
+        }
+
+        #[inline]
+        pub const fn button_rect(&self, btn: TitleButton) -> UiRect {
+            match btn {
+                TitleButton::Online => self.online_btn,
+                TitleButton::Controls => self.controls_btn,
+                TitleButton::SwitchSide => self.side_btn,
+                TitleButton::MapField(field) => self.map_grid.rect(field),
+                TitleButton::Deploy => self.deploy_btn,
+            }
+        }
+
+        #[inline]
+        pub fn button_center_px(&self, btn: TitleButton) -> Vec2 {
+            self.button_rect(btn).center() * self.scale
+        }
+
+        #[inline(never)]
+        pub fn hit_test(&self, mp_logical: Vec2) -> Option<TitleButton> {
+            if self.online_btn.contains(mp_logical) {
+                Some(TitleButton::Online)
+            } else if self.controls_btn.contains(mp_logical) {
+                Some(TitleButton::Controls)
+            } else if self.side_btn.contains(mp_logical) {
+                Some(TitleButton::SwitchSide)
+            } else if let Some(field) = self.map_grid.hit_test(mp_logical) {
+                Some(TitleButton::MapField(field))
+            } else if self.deploy_btn.contains(mp_logical) {
+                Some(TitleButton::Deploy)
+            } else {
+                None
+            }
+        }
+    }
+
+    /// Top-right clickable `[P] ONLINE` button on `GamePhase::Title` (symmetric with top-left `SIDE:` button).
     #[inline]
     pub fn title_online_rect(vw: f32) -> UiRect {
-        UiRect::new(vw - 224.0, 14.0, 208.0, 34.0)
+        TitleLayout::from_logical(vw, 720.0, 1.0).online_btn
     }
 
     #[inline(never)]
     pub fn hit_test_title_online(width_px: f32, height_px: f32, mouse_px: Vec2) -> bool {
-        let (vw, _vh, s) = screen_metrics(width_px, height_px);
-        let mp = mouse_px / s.max(0.01);
-        title_online_rect(vw).contains(mp)
+        let layout = TitleLayout::from_screen(width_px, height_px);
+        layout.online_btn.contains(layout.to_logical(mouse_px))
     }
 
     /// Top-left clickable `[K] CONTROLS` button on `GamePhase::Title` (cleanly below `SIDE:` & `[F] SWITCH SIDE`).
     #[inline]
-    pub fn title_controls_rect(_vw: f32, _vh: f32) -> UiRect {
-        UiRect::new(16.0, 96.0, 176.0, 32.0)
+    pub fn title_controls_rect(vw: f32, vh: f32) -> UiRect {
+        TitleLayout::from_logical(vw, vh, 1.0).controls_btn
     }
 
     #[inline(never)]
     pub fn hit_test_title_controls(width_px: f32, height_px: f32, mouse_px: Vec2) -> bool {
-        let (vw, vh, s) = screen_metrics(width_px, height_px);
-        let mp = mouse_px / s.max(0.01);
-        title_controls_rect(vw, vh).contains(mp)
+        let layout = TitleLayout::from_screen(width_px, height_px);
+        layout.controls_btn.contains(layout.to_logical(mouse_px))
     }
 
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1378,18 +1576,40 @@ pub mod menu_layout {
         LeaveMatch = 8,
     }
 
-    /// Pure-math layout and hit-testing for Online Between-Rounds Intermission (PRD 053).
+    impl IntermissionButton {
+        #[inline]
+        pub const fn from_map_field(field: MapConfigField) -> Self {
+            match field {
+                MapConfigField::Mode => Self::Mode,
+                MapConfigField::Size => Self::Size,
+                MapConfigField::Terrain => Self::Terrain,
+                MapConfigField::Biome => Self::Biome,
+                MapConfigField::Weather => Self::Weather,
+                MapConfigField::Seed => Self::Seed,
+            }
+        }
+
+        #[inline]
+        pub const fn hovered_map_field(hovered_menu_btn: Option<u8>) -> Option<MapConfigField> {
+            match hovered_menu_btn {
+                Some(0) => Some(MapConfigField::Mode),
+                Some(1) => Some(MapConfigField::Size),
+                Some(2) => Some(MapConfigField::Terrain),
+                Some(3) => Some(MapConfigField::Biome),
+                Some(4) => Some(MapConfigField::Weather),
+                Some(5) => Some(MapConfigField::Seed),
+                _ => None,
+            }
+        }
+    }
+
+    /// Pure-math layout and hit-testing for Online Between-Rounds Intermission (PRD 053 & PRD 063).
     #[derive(Debug, Clone, Copy)]
     pub struct IntermissionLayout {
         pub scale: f32,
         pub modal: UiRect,
         pub summary_bar: UiRect,
-        pub mode_btn: UiRect,
-        pub size_btn: UiRect,
-        pub terrain_btn: UiRect,
-        pub biome_btn: UiRect,
-        pub weather_btn: UiRect,
-        pub seed_btn: UiRect,
+        pub map_grid: MapConfigGrid,
         pub switch_side_btn: UiRect,
         pub ready_btn: UiRect,
         pub leave_btn: UiRect,
@@ -1405,21 +1625,12 @@ pub mod menu_layout {
             let mx = (vw - mw) * 0.5;
             let my = ((vh + 104.0 - mh) * 0.5).max(108.0);
             let lx = mx + 20.0;
-            let bw = 238.0;
-            let bh = 44.0;
-            let gx = 10.0;
-            let gy = 10.0;
-            let grid_y = my + 142.0;
+            let map_grid = MapConfigGrid::grid_2x3(lx, my + 142.0, 238.0, 44.0, 10.0, 10.0);
             Self {
                 scale,
                 modal: UiRect::new(mx, my, mw, mh),
                 summary_bar: UiRect::new(mx + 20.0, my + 82.0, mw - 40.0, 30.0),
-                mode_btn: UiRect::new(lx, grid_y, bw, bh),
-                size_btn: UiRect::new(lx + bw + gx, grid_y, bw, bh),
-                terrain_btn: UiRect::new(lx, grid_y + bh + gy, bw, bh),
-                biome_btn: UiRect::new(lx + bw + gx, grid_y + bh + gy, bw, bh),
-                weather_btn: UiRect::new(lx, grid_y + 2.0 * (bh + gy), bw, bh),
-                seed_btn: UiRect::new(lx + bw + gx, grid_y + 2.0 * (bh + gy), bw, bh),
+                map_grid,
                 switch_side_btn: UiRect::new(lx, my + 312.0, 486.0, 46.0),
                 ready_btn: UiRect::new(lx, my + 372.0, 310.0, 48.0),
                 leave_btn: UiRect::new(lx + 322.0, my + 372.0, 164.0, 48.0),
@@ -1441,23 +1652,18 @@ pub mod menu_layout {
 
         #[inline(never)]
         pub fn hit_test(&self, mp_logical: Vec2) -> Option<IntermissionButton> {
-            let items = [
-                (self.mode_btn, IntermissionButton::Mode),
-                (self.size_btn, IntermissionButton::Size),
-                (self.terrain_btn, IntermissionButton::Terrain),
-                (self.biome_btn, IntermissionButton::Biome),
-                (self.weather_btn, IntermissionButton::Weather),
-                (self.seed_btn, IntermissionButton::Seed),
-                (self.switch_side_btn, IntermissionButton::SwitchSide),
-                (self.ready_btn, IntermissionButton::Ready),
-                (self.leave_btn, IntermissionButton::LeaveMatch),
-            ];
-            for (rect, btn) in items {
-                if rect.contains(mp_logical) {
-                    return Some(btn);
-                }
+            if let Some(field) = self.map_grid.hit_test(mp_logical) {
+                return Some(IntermissionButton::from_map_field(field));
             }
-            None
+            if self.switch_side_btn.contains(mp_logical) {
+                Some(IntermissionButton::SwitchSide)
+            } else if self.ready_btn.contains(mp_logical) {
+                Some(IntermissionButton::Ready)
+            } else if self.leave_btn.contains(mp_logical) {
+                Some(IntermissionButton::LeaveMatch)
+            } else {
+                None
+            }
         }
     }
 }
@@ -3197,12 +3403,12 @@ mod tests {
             assert!(il.modal.y + il.modal.h <= vh);
             let il_rects = [
                 il.summary_bar,
-                il.mode_btn,
-                il.size_btn,
-                il.terrain_btn,
-                il.biome_btn,
-                il.weather_btn,
-                il.seed_btn,
+                il.map_grid.rect(menu_layout::MapConfigField::Mode),
+                il.map_grid.rect(menu_layout::MapConfigField::Size),
+                il.map_grid.rect(menu_layout::MapConfigField::Terrain),
+                il.map_grid.rect(menu_layout::MapConfigField::Biome),
+                il.map_grid.rect(menu_layout::MapConfigField::Weather),
+                il.map_grid.rect(menu_layout::MapConfigField::Seed),
                 il.switch_side_btn,
                 il.ready_btn,
                 il.leave_btn,
@@ -3226,13 +3432,21 @@ mod tests {
                     );
                 }
             }
+            for field in menu_layout::MapConfigField::ALL {
+                let mp = il.to_logical(il.map_grid.field_center_px(field, il.scale));
+                assert_eq!(il.map_grid.hit_test(mp), Some(field));
+                assert_eq!(
+                    il.hit_test(mp),
+                    Some(menu_layout::IntermissionButton::from_map_field(field))
+                );
+                assert_eq!(
+                    menu_layout::IntermissionButton::hovered_map_field(Some(
+                        menu_layout::IntermissionButton::from_map_field(field) as u8
+                    )),
+                    Some(field)
+                );
+            }
             for (r, btn) in [
-                (il.mode_btn, menu_layout::IntermissionButton::Mode),
-                (il.size_btn, menu_layout::IntermissionButton::Size),
-                (il.terrain_btn, menu_layout::IntermissionButton::Terrain),
-                (il.biome_btn, menu_layout::IntermissionButton::Biome),
-                (il.weather_btn, menu_layout::IntermissionButton::Weather),
-                (il.seed_btn, menu_layout::IntermissionButton::Seed),
                 (
                     il.switch_side_btn,
                     menu_layout::IntermissionButton::SwitchSide,
@@ -3395,6 +3609,132 @@ mod tests {
                 assert_eq!(l.hit_test_class(mp), Some(i));
             }
             assert!(l.hit_test_deploy(l.to_logical(l.deploy_btn.center() * l.scale)));
+        }
+    }
+
+    #[test]
+    fn title_layout_shared_map_config_grid_is_non_overlapping_and_touch_friendly() {
+        use menu_layout::{MapConfigField, TitleButton, TitleLayout, UiRect};
+
+        let rects_overlap = |a: UiRect, b: UiRect| {
+            a.x < b.x + b.w && a.x + a.w > b.x && a.y < b.y + b.h && a.y + a.h > b.y
+        };
+
+        for &(w, h) in &[
+            (800.0f32, 600.0f32),
+            (1280.0, 720.0),
+            (1920.0, 1080.0),
+            (2400.0, 1080.0),
+            (2560.0, 1440.0),
+            (2880.0, 1800.0),
+            (3024.0, 1964.0),
+        ] {
+            let tl = TitleLayout::from_screen(w, h);
+            let vw = w / tl.scale;
+            let vh = h / tl.scale;
+
+            let all_rects = [
+                tl.side_btn,
+                tl.controls_btn,
+                tl.online_btn,
+                tl.map_grid.rect(MapConfigField::Mode),
+                tl.map_grid.rect(MapConfigField::Size),
+                tl.map_grid.rect(MapConfigField::Terrain),
+                tl.map_grid.rect(MapConfigField::Biome),
+                tl.map_grid.rect(MapConfigField::Weather),
+                tl.map_grid.rect(MapConfigField::Seed),
+                tl.deploy_btn,
+            ];
+
+            for (i, r) in all_rects.iter().enumerate() {
+                assert!(
+                    r.x >= 0.0 && r.x + r.w <= vw && r.y >= 0.0 && r.y + r.h <= vh,
+                    "title rect {i} ({r:?}) out of bounds [{vw}x{vh}] at {w}x{h}"
+                );
+                for (j, other) in all_rects.iter().enumerate().skip(i + 1) {
+                    assert!(
+                        !rects_overlap(*r, *other),
+                        "title rects {i} and {j} overlap at {w}x{h}"
+                    );
+                }
+            }
+
+            // Touch target dimensions: >= 44 logical px tall for every map tile, side_btn, online_btn, deploy_btn
+            assert!(tl.side_btn.h >= 44.0);
+            assert!(tl.online_btn.h >= 44.0);
+            assert!(tl.deploy_btn.h >= 44.0);
+            assert!(tl.side_btn.y + tl.side_btn.h < tl.controls_btn.y);
+            assert!(
+                tl.controls_btn.y >= 90.0,
+                "controls_btn must clear Sector Summary Banner"
+            );
+            for field in MapConfigField::ALL {
+                let r = tl.map_grid.rect(field);
+                assert!(r.h >= 44.0, "map tile {field:?} too short at {w}x{h}");
+                if vw >= 1252.0 {
+                    assert!(
+                        r.w >= 192.0,
+                        "map tile {field:?} width {:.1} < 192 at {w}x{h}",
+                        r.w
+                    );
+                }
+                assert!(
+                    r.y + r.h < tl.deploy_btn.y,
+                    "map tile {field:?} must sit cleanly above deploy_btn at {w}x{h}"
+                );
+                let mp = tl.to_logical(tl.map_grid.field_center_px(field, tl.scale));
+                assert_eq!(tl.map_grid.hit_test(mp), Some(field));
+                assert_eq!(tl.hit_test(mp), Some(TitleButton::MapField(field)));
+                assert_eq!(
+                    TitleButton::hovered_map_field(Some(TitleButton::MapField(field).as_u8())),
+                    Some(field)
+                );
+            }
+
+            // Bottom-right Android/Web PERF pill clearance (`x = vw - 110..vw, y = vh - 60..vh`)
+            let perf_pill = UiRect::new(vw - 110.0, vh - 60.0, 110.0, 60.0);
+            for field in MapConfigField::ALL {
+                assert!(
+                    !rects_overlap(tl.map_grid.rect(field), perf_pill),
+                    "map tile {field:?} overlaps PERF pill at {w}x{h}"
+                );
+            }
+            assert!(
+                !rects_overlap(tl.deploy_btn, perf_pill),
+                "deploy_btn overlaps PERF pill at {w}x{h}"
+            );
+
+            // Live 3D battlefield center vista stays completely unobstructed (`y = 140..vh - 178`)
+            let center_vista = UiRect::new(0.0, 140.0, vw, vh - 178.0 - 140.0);
+            for (i, r) in all_rects.iter().enumerate() {
+                assert!(
+                    !rects_overlap(*r, center_vista),
+                    "title rect {i} intrudes on 3D center vista at {w}x{h}"
+                );
+            }
+
+            // Exact hit-testing for all TitleButton variants and dead-zone miss protection
+            for btn in [
+                TitleButton::Online,
+                TitleButton::Controls,
+                TitleButton::SwitchSide,
+                TitleButton::Deploy,
+            ] {
+                let mp = tl.to_logical(tl.button_center_px(btn));
+                assert_eq!(tl.hit_test(mp), Some(btn));
+            }
+            assert!(menu_layout::hit_test_title_online(
+                w,
+                h,
+                tl.button_center_px(TitleButton::Online)
+            ));
+            assert!(menu_layout::hit_test_title_controls(
+                w,
+                h,
+                tl.button_center_px(TitleButton::Controls)
+            ));
+            // Dead space in the live 3D battlefield center returns None (touch-safe miss protection)
+            assert_eq!(tl.hit_test(Vec2::new(vw * 0.5, vh * 0.5)), None);
         }
     }
 }
