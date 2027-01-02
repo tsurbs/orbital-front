@@ -2,12 +2,14 @@
 //! maps (PRD 043). Reuses the cell-grid, portal, timed `BlastDoor`, `PointLight`, `NavGraph`,
 //! and `FloorplanRect` minimap architecture from `floorplan.rs` at compact `8.0 m` CQC scale.
 
-use crate::math::{Aabb, Mat4, Quat, Vec2, Vec3};
-use crate::terrain_math::{BiomeId, BuildingDensity, MapSize, MapSpec};
-use crate::types::{Faction, FloorplanRect, MeshId, PointLight, RenderInstance};
+use crate::math::{Vec2, Vec3};
+use crate::terrain_math::{BuildingDensity, MapSize, MapSpec};
+use crate::types::{Faction, FloorplanRect, PointLight};
 
-use super::architecture::{
-    ArchBox, ArchBoxKind, ArchitectureWorld, BlastDoor, BuildingInstance, MAX_ARCH_VISUALS,
+use super::architecture::{ArchitectureWorld, BlastDoor, MAX_ARCH_VISUALS};
+use super::geom::{
+    ArchPalette, BoxEmitter, S_DECK, S_GLOW, S_SILL, S_TRIM, S_WALL, arch_palette,
+    dist_point_to_segment_2d, footprint_height_range, pad_runway_blocked, point_near_tank_lanes,
 };
 
 /// Grid cell width/depth for outdoor/mixed enterable outpost compounds (`8.0 m`).
@@ -253,6 +255,51 @@ impl OutpostGrid {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
+    #[inline(never)]
+    fn from_spec(
+        w: usize,
+        h: usize,
+        anchor: Vec2,
+        is_ruin: bool,
+        room_count: u8,
+        cells: &[(u8, u8, u8, u8)],
+        h_edges: &[(u8, u8, u8)],
+        v_edges: &[(u8, u8, u8)],
+    ) -> Self {
+        let mut g = Self::new(w, h, anchor, is_ruin);
+        for &(x, z, kind, rid) in cells {
+            g.set_cell(x as usize, z as usize, kind, rid);
+        }
+        g.room_count = room_count;
+        g.open_same_room_edges();
+        for &(x, ez, e) in h_edges {
+            g.set_h(x as usize, ez as usize, e);
+        }
+        for &(ex, z, e) in v_edges {
+            g.set_v(ex as usize, z as usize, e);
+        }
+        g
+    }
+
+    fn room_bounds(&self, rid: u8) -> Option<(usize, usize, usize, usize, u8)> {
+        let (mut min_x, mut min_z, mut max_x, mut max_z) = (usize::MAX, usize::MAX, 0usize, 0usize);
+        let mut kind = CELL_VOID;
+        for z in 0..self.h {
+            for x in 0..self.w {
+                let idx = z * MAX_OUTPOST_W + x;
+                if self.room_ids[idx] == rid && self.cells[idx] != CELL_VOID {
+                    min_x = min_x.min(x);
+                    min_z = min_z.min(z);
+                    max_x = max_x.max(x);
+                    max_z = max_z.max(z);
+                    kind = self.cells[idx];
+                }
+            }
+        }
+        (kind != CELL_VOID).then_some((min_x, min_z, max_x, max_z, kind))
+    }
+
     /// Rotates grid `(x, z) -> (z, w - 1 - x)` by `steps` 90-degree increments so canonical
     /// `+Z` front maps to `0: +Z, 1: +X, 2: -Z, 3: -X`.
     #[inline(never)]
@@ -309,38 +356,50 @@ fn dir_to_rot90(dir: Vec2) -> u8 {
     }
 }
 
-/// Template A: `3x3` Straddling Outpost (`24m x 24m`), front facade sits at `12.4 m` from CP
-/// facing `+Z` onto the CP plinth so its front rooms, doors, and slits lie inside the 28m CP ring!
+/// Template A: `3x3` Straddling Outpost (`24m x 24m`), front facade sits at `12.4 m` from CP.
 fn template_compact_3x3(variant: usize) -> OutpostGrid {
-    let mut g = OutpostGrid::new(
+    const CELLS: [(u8, u8, u8, u8); 9] = [
+        (0, 2, CELL_HALL, 1),
+        (1, 2, CELL_HALL, 1),
+        (2, 2, CELL_ROOM, 2),
+        (0, 1, CELL_CORR, 3),
+        (1, 1, CELL_CORR, 3),
+        (2, 1, CELL_ROOM, 2),
+        (0, 0, CELL_ROOM, 4),
+        (1, 0, CELL_ROOM, 4),
+        (2, 0, CELL_ROOM, 5),
+    ];
+    const H_EDGES: [(u8, u8, u8); 11] = [
+        (0, 2, EDGE_DOOR),
+        (1, 2, EDGE_WINDOW),
+        (0, 1, EDGE_DOOR),
+        (1, 1, EDGE_DOOR),
+        (2, 1, EDGE_DOOR),
+        (0, 3, EDGE_DOOR),
+        (1, 3, EDGE_DOOR),
+        (2, 3, EDGE_WINDOW),
+        (1, 0, EDGE_DOOR),
+        (0, 0, EDGE_WINDOW),
+        (2, 0, EDGE_WINDOW),
+    ];
+    const V_EDGES: [(u8, u8, u8); 6] = [
+        (2, 2, EDGE_DOOR),
+        (2, 1, EDGE_BLAST),
+        (0, 1, EDGE_DOOR),
+        (0, 2, EDGE_WINDOW),
+        (3, 1, EDGE_DOOR),
+        (3, 2, EDGE_WINDOW),
+    ];
+    let mut g = OutpostGrid::from_spec(
         3,
         3,
         Vec2::new(1.5 * OUTPOST_CELL, 3.0 * OUTPOST_CELL + 12.4),
         false,
+        5,
+        &CELLS,
+        &H_EDGES,
+        &V_EDGES,
     );
-    // Front row (z=2): Command Vestibule (0..2, 2), Front Bunker (2, 2)
-    g.set_cell(0, 2, CELL_HALL, 1);
-    g.set_cell(1, 2, CELL_HALL, 1);
-    g.set_cell(2, 2, CELL_ROOM, 2);
-    // Middle row (z=1): Spine Corridor (0..3, 1)
-    g.set_cell(0, 1, CELL_CORR, 3);
-    g.set_cell(1, 1, CELL_CORR, 3);
-    g.set_cell(2, 1, CELL_ROOM, 2);
-    // Rear row (z=0): Armory (0..2, 0), Comms Vault (2, 0)
-    g.set_cell(0, 0, CELL_ROOM, 4);
-    g.set_cell(1, 0, CELL_ROOM, 4);
-    g.set_cell(2, 0, CELL_ROOM, 5);
-    g.room_count = 5;
-    g.open_same_room_edges();
-
-    // Interior portals + timed BlastDoor
-    g.set_h(0, 2, EDGE_DOOR);
-    g.set_h(1, 2, EDGE_WINDOW);
-    g.set_v(2, 2, EDGE_DOOR);
-    g.set_v(2, 1, EDGE_BLAST);
-    g.set_h(0, 1, EDGE_DOOR);
-    g.set_h(1, 1, EDGE_DOOR);
-    g.set_h(2, 1, EDGE_DOOR);
     g.set_v(
         2,
         0,
@@ -350,220 +409,178 @@ fn template_compact_3x3(variant: usize) -> OutpostGrid {
             EDGE_WINDOW
         },
     );
-
-    // 4 exterior doorways (front facing CP + left + right + rear) + firing embrasures
-    g.set_h(0, 3, EDGE_DOOR);
-    g.set_h(1, 3, EDGE_DOOR);
-    g.set_h(2, 3, EDGE_WINDOW);
-    g.set_v(0, 1, EDGE_DOOR);
-    g.set_v(0, 2, EDGE_WINDOW);
-    g.set_v(3, 1, EDGE_DOOR);
-    g.set_v(3, 2, EDGE_WINDOW);
-    g.set_h(1, 0, EDGE_DOOR);
-    g.set_h(0, 0, EDGE_WINDOW);
-    g.set_h(2, 0, EDGE_WINDOW);
     g
 }
 
-/// Template B: `4x3` Straddling Tactical Outpost (`32m x 24m`), front facade at `12.4 m` from CP
-/// facing `+Z` so its Command Hall, corridors, doorways, and BlastDoor sit inside the 28m CP ring!
+/// Template B: `4x3` Straddling Tactical Outpost (`32m x 24m`), front facade at `12.4 m` from CP.
 fn template_tactical_4x3(variant: usize) -> OutpostGrid {
-    let mut g = OutpostGrid::new(
+    const CELLS: [(u8, u8, u8, u8); 12] = [
+        (1, 2, CELL_HALL, 1),
+        (2, 2, CELL_HALL, 1),
+        (0, 1, CELL_ROOM, 2),
+        (0, 2, CELL_ROOM, 2),
+        (3, 1, CELL_ROOM, 3),
+        (3, 2, CELL_ROOM, 3),
+        (1, 1, CELL_CORR, 4),
+        (2, 1, CELL_CORR, 4),
+        (0, 0, CELL_ROOM, 5),
+        (1, 0, CELL_ROOM, 5),
+        (2, 0, CELL_ROOM, 6),
+        (3, 0, CELL_ROOM, 6),
+    ];
+    const H_EDGES: [(u8, u8, u8); 14] = [
+        (1, 2, EDGE_DOOR),
+        (2, 2, EDGE_WINDOW),
+        (0, 1, EDGE_DOOR),
+        (1, 1, EDGE_DOOR),
+        (2, 1, EDGE_DOOR),
+        (3, 1, EDGE_DOOR),
+        (1, 3, EDGE_DOOR),
+        (2, 3, EDGE_DOOR),
+        (0, 3, EDGE_WINDOW),
+        (3, 3, EDGE_WINDOW),
+        (1, 0, EDGE_DOOR),
+        (2, 0, EDGE_WINDOW),
+        (0, 0, EDGE_WINDOW),
+        (3, 0, EDGE_WINDOW),
+    ];
+    const V_EDGES: [(u8, u8, u8); 7] = [
+        (2, 0, EDGE_DOOR),
+        (1, 2, EDGE_DOOR),
+        (3, 2, EDGE_DOOR),
+        (0, 1, EDGE_DOOR),
+        (0, 2, EDGE_WINDOW),
+        (4, 1, EDGE_WINDOW),
+        (4, 2, EDGE_DOOR),
+    ];
+    let mut g = OutpostGrid::from_spec(
         4,
         3,
         Vec2::new(2.0 * OUTPOST_CELL, 3.0 * OUTPOST_CELL + 12.4),
         false,
+        6,
+        &CELLS,
+        &H_EDGES,
+        &V_EDGES,
     );
-    // Front center Command Hall (cols 1..3, row 2) + flanking rooms (col 0, col 3)
-    g.set_cell(1, 2, CELL_HALL, 1);
-    g.set_cell(2, 2, CELL_HALL, 1);
-    g.set_cell(0, 1, CELL_ROOM, 2);
-    g.set_cell(0, 2, CELL_ROOM, 2);
-    g.set_cell(3, 1, CELL_ROOM, 3);
-    g.set_cell(3, 2, CELL_ROOM, 3);
-    // Interior Spine Corridor (cols 1..3, row 1)
-    g.set_cell(1, 1, CELL_CORR, 4);
-    g.set_cell(2, 1, CELL_CORR, 4);
-    // Rear rooms (row 0): West Vault (0..2, 0), East Comms (2..4, 0)
-    g.set_cell(0, 0, CELL_ROOM, 5);
-    g.set_cell(1, 0, CELL_ROOM, 5);
-    g.set_cell(2, 0, CELL_ROOM, 6);
-    g.set_cell(3, 0, CELL_ROOM, 6);
-    g.room_count = 6;
-    g.open_same_room_edges();
-
-    // Interior portals + timed BlastDoor
-    g.set_h(1, 2, EDGE_DOOR);
-    g.set_h(2, 2, EDGE_WINDOW);
-    g.set_h(0, 1, EDGE_DOOR);
-    g.set_h(1, 1, EDGE_DOOR);
-    g.set_h(2, 1, EDGE_DOOR);
-    g.set_h(3, 1, EDGE_DOOR);
-    g.set_v(2, 0, EDGE_DOOR);
-    if variant.is_multiple_of(2) {
-        g.set_v(1, 2, EDGE_DOOR);
-        g.set_v(1, 1, EDGE_DOOR);
-        g.set_v(3, 1, EDGE_BLAST);
-        g.set_v(3, 2, EDGE_DOOR);
-    } else {
-        g.set_v(1, 1, EDGE_BLAST);
-        g.set_v(1, 2, EDGE_DOOR);
-        g.set_v(3, 1, EDGE_DOOR);
-        g.set_v(3, 2, EDGE_DOOR);
-    }
-
-    // 5 exterior doorways + window slits across all 4 faces
-    g.set_h(1, 3, EDGE_DOOR);
-    g.set_h(2, 3, EDGE_DOOR);
-    g.set_h(0, 3, EDGE_WINDOW);
-    g.set_h(3, 3, EDGE_WINDOW);
-    g.set_v(0, 1, EDGE_DOOR);
-    g.set_v(0, 2, EDGE_WINDOW);
-    g.set_v(4, 1, EDGE_WINDOW);
-    g.set_v(4, 2, EDGE_DOOR);
-    g.set_h(1, 0, EDGE_DOOR);
-    g.set_h(2, 0, EDGE_WINDOW);
-    g.set_h(0, 0, EDGE_WINDOW);
-    g.set_h(3, 0, EDGE_WINDOW);
+    let even = variant.is_multiple_of(2);
+    g.set_v(1, 1, if even { EDGE_DOOR } else { EDGE_BLAST });
+    g.set_v(3, 1, if even { EDGE_BLAST } else { EDGE_DOOR });
     g
 }
 
-/// Template C: `5x4` U-Court Command Citadel (`32m x 40m` after wrapping `-X`, 14 interior cells!)
-/// Canonical orientation wraps 3 sides of the Central CP Courtyard; when rotated to `-X` (`rot90 = 1`),
-/// its main spine sits at `x in [-36.4..-12.4]` and its flanking arms at `x in [-12.4..-4.4]` on
-/// `z in [-20..-12]` and `[+12..+20]` — keeping the inner `r <= 11.5 m` CP plinth AND the entire
-/// `x = 0` (`+Z`/`-Z`) line AND `(+8, 0)` 100% open while 12+ interior rooms sit inside the 28m CP ring!
+/// Template C: `5x4` U-Court Command Citadel embracing 3 sides of the Central CP Courtyard.
 fn template_ucourt_citadel_5x4(variant: usize) -> OutpostGrid {
-    // Canonical `+Z`-facing grid: cols 0..5 (`x in -20..+20`), rows 0..4 (`z in -36.4..-4.4`),
-    // open CP courtyard = cols 1..4 (`x in -12..+12`), rows 2..4 (`z in -20.4..-4.4`),
-    // with North wall at `z = -20.4`? Even tighter: `z in [-28.4..+3.6]` rotated by `rot90 = 1`
-    // puts `z_old` -> `x_new`! Wait: let's place canonical `z` in `[-36.4..-4.4]` so `x_new = z_old`:
-    //   row 0: [-36.4..-28.4] (Rear Spine Corridor)
-    //   row 1: [-28.4..-20.4] -> wait: shift by +8 so row 0=[-28.4..-20.4], row 1=[-20.4..-12.4],
-    //   row 2=[-12.4..-4.4] (arms at cols 0 and 4!), row 3=[-4.4..+3.6] -> VOID so `x_max = -4.4`!
-    // Use 5x4 where rows 0..3 are [-36.4..-12.4] (3 full deep rows: Rear Rooms, Spine Corr, Command Hall)
-    // and row 3 = [-12.4..-4.4] has the two forward U-arms at col 0 & col 4 embracing the CP!
-    let mut g = OutpostGrid::new(
+    const CELLS: [(u8, u8, u8, u8); 17] = [
+        (0, 0, CELL_ROOM, 1),
+        (0, 1, CELL_ROOM, 1),
+        (0, 2, CELL_ROOM, 2),
+        (0, 3, CELL_ROOM, 2),
+        (4, 0, CELL_ROOM, 3),
+        (4, 1, CELL_ROOM, 3),
+        (4, 2, CELL_ROOM, 4),
+        (4, 3, CELL_ROOM, 4),
+        (1, 0, CELL_ROOM, 5),
+        (2, 0, CELL_ROOM, 5),
+        (3, 0, CELL_ROOM, 5),
+        (1, 1, CELL_CORR, 6),
+        (2, 1, CELL_CORR, 6),
+        (3, 1, CELL_CORR, 6),
+        (1, 2, CELL_HALL, 7),
+        (2, 2, CELL_HALL, 7),
+        (3, 2, CELL_HALL, 7),
+    ];
+    const H_EDGES: [(u8, u8, u8); 15] = [
+        (0, 2, EDGE_DOOR),
+        (4, 2, EDGE_DOOR),
+        (1, 1, EDGE_DOOR),
+        (3, 1, EDGE_DOOR),
+        (1, 2, EDGE_DOOR),
+        (2, 2, EDGE_BLAST),
+        (3, 2, EDGE_DOOR),
+        (1, 3, EDGE_WINDOW),
+        (2, 3, EDGE_DOOR),
+        (3, 3, EDGE_WINDOW),
+        (2, 0, EDGE_DOOR),
+        (0, 0, EDGE_WINDOW),
+        (4, 0, EDGE_WINDOW),
+        (0, 4, EDGE_DOOR),
+        (4, 4, EDGE_DOOR),
+    ];
+    const V_EDGES: [(u8, u8, u8); 8] = [
+        (1, 1, EDGE_DOOR),
+        (4, 1, EDGE_DOOR),
+        (1, 3, EDGE_DOOR),
+        (4, 3, EDGE_DOOR),
+        (0, 1, EDGE_DOOR),
+        (0, 2, EDGE_WINDOW),
+        (5, 1, EDGE_DOOR),
+        (5, 2, EDGE_WINDOW),
+    ];
+    let mut g = OutpostGrid::from_spec(
         5,
         4,
         Vec2::new(2.5 * OUTPOST_CELL, 4.0 * OUTPOST_CELL + 4.4),
         false,
+        7,
+        &CELLS,
+        &H_EDGES,
+        &V_EDGES,
     );
-    // West Wing (col 0, rows 0..4): NW Guardroom (0, 0..2), SW Forward Bastion Arm (0, 2..4)
-    g.set_cell(0, 0, CELL_ROOM, 1);
-    g.set_cell(0, 1, CELL_ROOM, 1);
-    g.set_cell(0, 2, CELL_ROOM, 2);
-    g.set_cell(0, 3, CELL_ROOM, 2);
-    // East Wing (col 4, rows 0..4): NE Comms (4, 0..2), SE Forward Bastion Arm (4, 2..4)
-    g.set_cell(4, 0, CELL_ROOM, 3);
-    g.set_cell(4, 1, CELL_ROOM, 3);
-    g.set_cell(4, 2, CELL_ROOM, 4);
-    g.set_cell(4, 3, CELL_ROOM, 4);
-    // Rear Vaults (cols 1..4, row 0)
-    g.set_cell(1, 0, CELL_ROOM, 5);
-    g.set_cell(2, 0, CELL_ROOM, 5);
-    g.set_cell(3, 0, CELL_ROOM, 5);
-    // Rear Spine Corridor (cols 1..4, row 1)
-    g.set_cell(1, 1, CELL_CORR, 6);
-    g.set_cell(2, 1, CELL_CORR, 6);
-    g.set_cell(3, 1, CELL_CORR, 6);
-    // Forward Command Hall overlooking CP courtyard (cols 1..4, row 2; front wall at `z = -12.4 m`!)
-    g.set_cell(1, 2, CELL_HALL, 7);
-    g.set_cell(2, 2, CELL_HALL, 7);
-    g.set_cell(3, 2, CELL_HALL, 7);
-    // Open CP Courtyard pocket: cols 1..4, row 3 (`x in -12..+12, z in -12.4..-4.4`) = VOID!
-    g.room_count = 7;
-    g.open_same_room_edges();
-
-    // Interior portals + 2 timed motorized BlastDoors
-    g.set_v(1, 1, EDGE_DOOR);
-    g.set_v(4, 1, EDGE_DOOR);
-    g.set_h(0, 2, EDGE_DOOR);
-    g.set_h(4, 2, EDGE_DOOR);
-    g.set_h(1, 1, EDGE_DOOR);
-    g.set_h(3, 1, EDGE_DOOR);
-    g.set_h(1, 2, EDGE_DOOR);
-    g.set_h(2, 2, EDGE_BLAST);
-    g.set_h(3, 2, EDGE_DOOR);
-    if variant.is_multiple_of(2) {
-        g.set_v(1, 2, EDGE_DOOR);
-        g.set_v(4, 2, EDGE_BLAST);
-    } else {
-        g.set_v(1, 2, EDGE_BLAST);
-        g.set_v(4, 2, EDGE_DOOR);
-    }
-
-    // Courtyard-facing doors & firing slits overlooking the CP plinth on 3 sides!
-    g.set_h(1, 3, EDGE_WINDOW);
-    g.set_h(2, 3, EDGE_DOOR);
-    g.set_h(3, 3, EDGE_WINDOW);
-    g.set_v(1, 3, EDGE_DOOR);
-    g.set_v(4, 3, EDGE_DOOR);
-
-    // Outer perimeter breach doorways (5) & firing slits
-    g.set_h(2, 0, EDGE_DOOR);
-    g.set_h(0, 0, EDGE_WINDOW);
-    g.set_h(4, 0, EDGE_WINDOW);
-    g.set_v(0, 1, EDGE_DOOR);
-    g.set_v(0, 2, EDGE_WINDOW);
-    g.set_h(0, 4, EDGE_DOOR);
-    g.set_v(5, 1, EDGE_DOOR);
-    g.set_v(5, 2, EDGE_WINDOW);
-    g.set_h(4, 4, EDGE_DOOR);
+    let even = variant.is_multiple_of(2);
+    g.set_v(1, 2, if even { EDGE_DOOR } else { EDGE_BLAST });
+    g.set_v(4, 2, if even { EDGE_BLAST } else { EDGE_DOOR });
     g
 }
 
-/// Template D: `4x3` or `3x3` Outdoor Flank Ruin / Bunker Complex (roofed armored bunker wing
-/// with timed BlastDoor & lights + open-sky battle-damaged ruin courtyard wing).
+/// Template D: `4x3` or `3x3` Outdoor Flank Ruin / Bunker Complex.
 fn template_flank_ruin(compact: bool, variant: usize) -> OutpostGrid {
+    const CELLS: [(u8, u8, u8, u8); 12] = [
+        (0, 0, CELL_ROOM, 1),
+        (0, 1, CELL_ROOM, 1),
+        (0, 2, CELL_ROOM, 2),
+        (1, 0, CELL_CORR, 3),
+        (1, 1, CELL_CORR, 3),
+        (1, 2, CELL_CORR, 3),
+        (2, 0, CELL_RUIN, 4),
+        (2, 1, CELL_RUIN, 4),
+        (2, 2, CELL_RUIN, 5),
+        (3, 0, CELL_RUIN, 4),
+        (3, 1, CELL_RUIN, 6),
+        (3, 2, CELL_RUIN, 6),
+    ];
+    const H_EDGES: [(u8, u8, u8); 10] = [
+        (0, 2, EDGE_DOOR),
+        (2, 2, EDGE_DOOR),
+        (1, 0, EDGE_DOOR),
+        (1, 3, EDGE_DOOR),
+        (0, 0, EDGE_WINDOW),
+        (0, 3, EDGE_WINDOW),
+        (2, 0, EDGE_RUIN_WALL),
+        (3, 1, EDGE_DOOR),
+        (3, 0, EDGE_RUIN_WALL),
+        (3, 3, EDGE_RUIN_WALL),
+    ];
+    const V_EDGES: [(u8, u8, u8); 7] = [
+        (1, 0, EDGE_BLAST),
+        (1, 2, EDGE_DOOR),
+        (2, 1, EDGE_DOOR),
+        (2, 2, EDGE_DOOR),
+        (0, 1, EDGE_WINDOW),
+        (0, 2, EDGE_DOOR),
+        (3, 2, EDGE_DOOR),
+    ];
     let w = if compact { 3 } else { 4 };
-    let h = 3;
-    let mut g = OutpostGrid::new(
+    let mut g = OutpostGrid::from_spec(
         w,
-        h,
-        Vec2::new(
-            (w as f32) * 0.5 * OUTPOST_CELL,
-            (h as f32) * 0.5 * OUTPOST_CELL,
-        ),
+        3,
+        Vec2::new((w as f32) * 0.5 * OUTPOST_CELL, 1.5 * OUTPOST_CELL),
         true,
+        if compact { 5 } else { 6 },
+        &CELLS[..if compact { 9 } else { 12 }],
+        &H_EDGES[..if compact { 7 } else { 10 }],
+        &V_EDGES[..if compact { 6 } else { 7 }],
     );
-    g.set_cell(0, 0, CELL_ROOM, 1);
-    g.set_cell(0, 1, CELL_ROOM, 1);
-    g.set_cell(0, 2, CELL_ROOM, 2);
-    g.set_cell(1, 0, CELL_CORR, 3);
-    g.set_cell(1, 1, CELL_CORR, 3);
-    g.set_cell(1, 2, CELL_CORR, 3);
-    g.set_cell(2, 0, CELL_RUIN, 4);
-    g.set_cell(2, 1, CELL_RUIN, 4);
-    g.set_cell(2, 2, CELL_RUIN, 5);
-    if w == 4 {
-        g.set_cell(3, 0, CELL_RUIN, 4);
-        g.set_cell(3, 1, CELL_RUIN, 6);
-        g.set_cell(3, 2, CELL_RUIN, 6);
-        g.room_count = 6;
-    } else {
-        g.room_count = 5;
-    }
-    g.open_same_room_edges();
-
-    g.set_v(1, 0, EDGE_BLAST);
-    g.set_v(1, 2, EDGE_DOOR);
-    g.set_h(0, 2, EDGE_DOOR);
-    g.set_v(2, 1, EDGE_DOOR);
-    g.set_v(2, 2, EDGE_DOOR);
-    g.set_h(2, 2, EDGE_DOOR);
-    if w == 4 {
-        g.set_h(3, 1, EDGE_DOOR);
-        g.set_v(3, 2, EDGE_DOOR);
-    }
-
-    g.set_h(1, 0, EDGE_DOOR);
-    g.set_h(1, 3, EDGE_DOOR);
-    g.set_v(0, 1, EDGE_WINDOW);
-    g.set_v(0, 2, EDGE_DOOR);
-    g.set_h(0, 0, EDGE_WINDOW);
-    g.set_h(0, 3, EDGE_WINDOW);
-    g.set_h(2, 0, EDGE_RUIN_WALL);
     g.set_h(
         2,
         3,
@@ -576,209 +593,30 @@ fn template_flank_ruin(compact: bool, variant: usize) -> OutpostGrid {
     g.set_v(w, 0, EDGE_RUIN_WALL);
     g.set_v(w, 1, EDGE_DOOR);
     g.set_v(w, 2, EDGE_RUIN_WALL);
-    if w == 4 {
-        g.set_h(3, 0, EDGE_RUIN_WALL);
-        g.set_h(3, 3, EDGE_RUIN_WALL);
-    }
     g
 }
 
-struct OutpostPalette {
-    wall: [f32; 4],
-    trim: [f32; 4],
-    floor: [f32; 4],
-    glow: [f32; 4],
-    light_rgb: [f32; 3],
-}
-
-fn outpost_palette(biome: BiomeId, faction: Faction, is_ruin: bool) -> OutpostPalette {
-    let (mut wall, trim, floor, base_glow) = match biome {
-        BiomeId::RedCanyon => (
-            [0.72, 0.63, 0.52, 1.0],
-            [0.34, 0.32, 0.34, 1.0],
-            [0.44, 0.42, 0.40, 1.0],
-            [1.0, 0.72, 0.34, 1.0],
-        ),
-        BiomeId::CryoTundra => (
-            [0.72, 0.78, 0.84, 1.0],
-            [0.28, 0.34, 0.42, 1.0],
-            [0.40, 0.45, 0.52, 1.0],
-            [0.32, 0.88, 1.0, 1.0],
-        ),
-        BiomeId::VolcanicAsh => (
-            [0.30, 0.28, 0.30, 1.0],
-            [0.18, 0.16, 0.18, 1.0],
-            [0.24, 0.23, 0.25, 1.0],
-            [1.0, 0.48, 0.14, 1.0],
-        ),
-        BiomeId::VerdantHigh => (
-            [0.74, 0.73, 0.67, 1.0],
-            [0.35, 0.38, 0.37, 1.0],
-            [0.47, 0.48, 0.46, 1.0],
-            [0.98, 0.86, 0.52, 1.0],
-        ),
-        BiomeId::DuskSaltFlat => (
-            [0.73, 0.67, 0.64, 1.0],
-            [0.38, 0.26, 0.28, 1.0],
-            [0.46, 0.42, 0.44, 1.0],
-            [1.0, 0.54, 0.34, 1.0],
-        ),
-    };
-    if is_ruin {
-        wall = [wall[0] * 0.82, wall[1] * 0.80, wall[2] * 0.78, 1.0];
-    }
-    let glow = match faction {
-        Faction::Vanguard => [0.28, 0.84, 1.0, 1.0],
-        Faction::Dominion => [1.0, 0.38, 0.26, 1.0],
-        Faction::Neutral => base_glow,
-    };
-    OutpostPalette {
-        wall,
-        trim,
-        floor,
-        glow,
-        light_rgb: [glow[0], glow[1], glow[2]],
-    }
-}
-
-struct OutpostEmitter<'a> {
-    arch: &'a mut ArchitectureWorld,
-    origin: Vec3,
-    box_start: usize,
-    aabb_min: Vec3,
-    aabb_max: Vec3,
-    is_roofed: bool,
-}
-
-impl<'a> OutpostEmitter<'a> {
-    fn begin(arch: &'a mut ArchitectureWorld, origin: Vec3) -> Self {
-        Self {
-            box_start: arch.boxes.len(),
-            arch,
-            origin,
-            aabb_min: Vec3::splat(f32::INFINITY),
-            aabb_max: Vec3::splat(f32::NEG_INFINITY),
-            is_roofed: false,
-        }
-    }
-
-    #[inline(never)]
-    fn emit(
-        &mut self,
-        min: [f32; 3],
-        max: [f32; 3],
-        kind: Option<ArchBoxKind>,
-        col: [f32; 4],
-        mat: [f32; 4],
-        shadow: bool,
-    ) {
-        let bmin = Vec3::from_array(min);
-        let bmax = Vec3::from_array(max);
-        let scale = bmax - bmin;
-        if scale.x <= 1e-3 || scale.y <= 1e-3 || scale.z <= 1e-3 {
-            return;
-        }
-        let lc = (bmin + bmax) * 0.5;
-        let wpos = self.origin + lc;
-        if let Some(k) = kind {
-            if k == ArchBoxKind::FloorDeck && bmin.y >= 2.0 {
-                self.is_roofed = true;
-            }
-            self.arch.boxes.push(ArchBox {
-                min: bmin,
-                max: bmax,
-                kind: k,
-            });
-            self.aabb_min = self.aabb_min.min(self.origin + bmin);
-            self.aabb_max = self.aabb_max.max(self.origin + bmax);
-        }
-        self.arch.visuals.push(RenderInstance::new(
-            MeshId::Cube,
-            Mat4::from_scale_rotation_translation(scale, Quat::IDENTITY, wpos),
-            col,
-            mat,
-            shadow,
-        ));
-    }
-
-    fn wall(&mut self, min: [f32; 3], max: [f32; 3], col: [f32; 4]) {
-        self.emit(
-            min,
-            max,
-            Some(ArchBoxKind::SolidWall),
-            col,
-            [0.32, 0.54, 0.0, 2.0],
-            true,
-        );
-    }
-
-    fn trim(&mut self, min: [f32; 3], max: [f32; 3], col: [f32; 4]) {
-        self.emit(
-            min,
-            max,
-            Some(ArchBoxKind::SolidWall),
-            col,
-            [0.54, 0.38, 0.0, 2.0],
-            true,
-        );
-    }
-
-    fn sill(&mut self, min: [f32; 3], max: [f32; 3], col: [f32; 4]) {
-        self.emit(
-            min,
-            max,
-            Some(ArchBoxKind::WindowSlit),
-            col,
-            [0.38, 0.50, 0.0, 2.0],
-            true,
-        );
-    }
-
-    fn deck(&mut self, min: [f32; 3], max: [f32; 3], col: [f32; 4]) {
-        self.emit(
-            min,
-            max,
-            Some(ArchBoxKind::FloorDeck),
-            col,
-            [0.56, 0.30, 0.0, 14.0],
-            true,
-        );
-    }
-
-    fn glow(&mut self, min: [f32; 3], max: [f32; 3], col: [f32; 4]) {
-        self.emit(min, max, None, col, [0.0, 0.9, 2.5, 3.0], false);
-    }
-
-    fn finish(self) {
-        let box_len = (self.arch.boxes.len() - self.box_start) as u16;
-        if box_len == 0 {
-            return;
-        }
-        self.arch.buildings.push(BuildingInstance {
-            origin: self.origin,
-            yaw: 0.0,
-            rot: Quat::IDENTITY,
-            inv_rot: Quat::IDENTITY,
-            world_aabb: Aabb::new(self.aabb_min, self.aabb_max),
-            box_start: self.box_start as u16,
-            box_len,
-            is_roofed: self.is_roofed,
-            is_compound: true,
-        });
-    }
-}
+const OUTPOST_MATS: [[f32; 4]; 7] = [
+    [0.32, 0.54, 0.0, 2.0],
+    [0.54, 0.38, 0.0, 2.0],
+    [0.38, 0.50, 0.0, 2.0],
+    [0.56, 0.30, 0.0, 14.0],
+    [0.54, 0.38, 0.0, 2.0],
+    [0.0, 0.9, 2.5, 3.0],
+    [0.0; 4],
+];
 
 #[allow(clippy::too_many_arguments)]
 #[inline(never)]
 fn emit_outpost_edge(
-    em: &mut OutpostEmitter<'_>,
+    em: &mut BoxEmitter<'_>,
     axis_x: bool,
     pos: f32,
     s0: f32,
     s1: f32,
     edge: u8,
     is_exterior: bool,
-    pal: &OutpostPalette,
+    pal: &ArchPalette,
 ) {
     if edge == EDGE_OPEN {
         return;
@@ -790,101 +628,141 @@ fn emit_outpost_edge(
     } else {
         ceil
     };
-    let put_box = |em: &mut OutpostEmitter<'_>,
-                   kind: u8,
+    let put_box = |em: &mut BoxEmitter<'_>,
+                   style: u8,
                    a: f32,
                    b: f32,
                    y0: f32,
                    y1: f32,
                    ht: f32,
-                   col: [f32; 4]| {
+                   col: &[f32; 4]| {
         let (mn, mx) = if axis_x {
             ([a, y0, pos - ht], [b, y1, pos + ht])
         } else {
             ([pos - ht, y0, a], [pos + ht, y1, b])
         };
-        match kind {
-            0 => em.wall(mn, mx, col),
-            1 => em.trim(mn, mx, col),
-            2 => em.sill(mn, mx, col),
-            _ => em.glow(mn, mx, col),
-        }
+        em.emit(style, mn, mx, col);
     };
 
     match edge {
         EDGE_SOLID => {
             put_box(
                 em,
-                0,
+                S_WALL,
                 s0 - 0.14,
                 s1 + 0.14,
                 -3.4,
                 top,
                 WALL_HALF_T,
-                pal.wall,
+                &pal.wall,
             );
         }
         EDGE_RUIN_WALL => {
             put_box(
                 em,
-                0,
+                S_WALL,
                 s0 - 0.12,
                 mid - 1.35,
                 -3.4,
                 3.1,
                 WALL_HALF_T,
-                pal.wall,
+                &pal.wall,
             );
             put_box(
                 em,
-                2,
+                S_SILL,
                 mid - 1.35,
                 mid + 1.45,
                 -3.0,
                 1.15,
                 WALL_HALF_T,
-                pal.trim,
+                &pal.trim,
             );
             put_box(
                 em,
-                0,
+                S_WALL,
                 mid + 1.45,
                 s1 + 0.12,
                 -3.4,
                 2.25,
                 WALL_HALF_T,
-                pal.wall,
+                &pal.wall,
             );
         }
         EDGE_WINDOW => {
             let hw = WIN_W * 0.5;
-            put_box(em, 0, s0 - 0.14, mid - hw, -3.4, top, WALL_HALF_T, pal.wall);
-            put_box(em, 0, mid + hw, s1 + 0.14, -3.4, top, WALL_HALF_T, pal.wall);
-            put_box(em, 2, mid - hw, mid + hw, -3.0, 1.18, WALL_HALF_T, pal.trim);
             put_box(
                 em,
-                1,
+                S_WALL,
+                s0 - 0.14,
+                mid - hw,
+                -3.4,
+                top,
+                WALL_HALF_T,
+                &pal.wall,
+            );
+            put_box(
+                em,
+                S_WALL,
+                mid + hw,
+                s1 + 0.14,
+                -3.4,
+                top,
+                WALL_HALF_T,
+                &pal.wall,
+            );
+            put_box(
+                em,
+                S_SILL,
+                mid - hw,
+                mid + hw,
+                -3.0,
+                1.18,
+                WALL_HALF_T,
+                &pal.trim,
+            );
+            put_box(
+                em,
+                S_TRIM,
                 mid - hw - 0.08,
                 mid + hw + 0.08,
                 2.68,
                 top,
                 WALL_HALF_T,
-                pal.trim,
+                &pal.trim,
             );
         }
         EDGE_DOOR | EDGE_BLAST => {
             let hw = DOOR_W * 0.5;
-            put_box(em, 0, s0 - 0.14, mid - hw, -3.4, top, WALL_HALF_T, pal.wall);
-            put_box(em, 0, mid + hw, s1 + 0.14, -3.4, top, WALL_HALF_T, pal.wall);
             put_box(
                 em,
-                1,
+                S_WALL,
+                s0 - 0.14,
+                mid - hw,
+                -3.4,
+                top,
+                WALL_HALF_T,
+                &pal.wall,
+            );
+            put_box(
+                em,
+                S_WALL,
+                mid + hw,
+                s1 + 0.14,
+                -3.4,
+                top,
+                WALL_HALF_T,
+                &pal.wall,
+            );
+            put_box(
+                em,
+                S_TRIM,
                 mid - hw - 0.08,
                 mid + hw + 0.08,
                 DOOR_H,
                 top,
                 WALL_HALF_T + 0.05,
-                pal.trim,
+                &pal.trim,
             );
             if edge == EDGE_BLAST {
                 let wc = if axis_x {
@@ -902,13 +780,13 @@ fn emit_outpost_edge(
             } else {
                 put_box(
                     em,
-                    3,
+                    S_GLOW,
                     mid - hw + 0.25,
                     mid + hw - 0.25,
                     DOOR_H - 0.14,
                     DOOR_H + 0.02,
                     WALL_HALF_T + 0.12,
-                    pal.glow,
+                    &pal.glow,
                 );
             }
         }
@@ -930,7 +808,7 @@ fn emit_outpost_compound(
     if arch.visuals.len() + 95 > MAX_ARCH_VISUALS {
         return false;
     }
-    let pal = outpost_palette(map.biome, faction, grid.is_ruin);
+    let pal = arch_palette(map.biome, faction, true, grid.is_ruin);
     let min_x = anchor_world.x - grid.anchor.x;
     let min_z = anchor_world.z - grid.anchor.y;
     let max_x = min_x + (grid.w as f32) * OUTPOST_CELL;
@@ -958,45 +836,30 @@ fn emit_outpost_compound(
     let mut ext_doors: Vec<Vec3> = Vec::with_capacity(8);
 
     {
-        let mut em = OutpostEmitter::begin(arch, b_origin);
+        let mut em = BoxEmitter::begin(arch, b_origin, 0.0, &OUTPOST_MATS, 0b001_1111, true);
 
         // 1. Floor & roof slabs merged per room rectangle (keeps open courtyard strictly void!)
         for rid in 1..=grid.room_count {
-            let mut rmin_x = usize::MAX;
-            let mut rmin_z = usize::MAX;
-            let mut rmax_x = 0usize;
-            let mut rmax_z = 0usize;
-            let mut rkind = CELL_VOID;
-            for z in 0..grid.h {
-                for x in 0..grid.w {
-                    let idx = z * MAX_OUTPOST_W + x;
-                    if grid.room_ids[idx] == rid && grid.cells[idx] != CELL_VOID {
-                        rmin_x = rmin_x.min(x);
-                        rmin_z = rmin_z.min(z);
-                        rmax_x = rmax_x.max(x);
-                        rmax_z = rmax_z.max(z);
-                        rkind = grid.cells[idx];
-                    }
-                }
-            }
-            if rkind == CELL_VOID {
+            let Some((rmin_x, rmin_z, rmax_x, rmax_z, rkind)) = grid.room_bounds(rid) else {
                 continue;
-            }
+            };
             let x0 = ox + (rmin_x as f32) * OUTPOST_CELL;
             let z0 = oz + (rmin_z as f32) * OUTPOST_CELL;
             let x1 = ox + ((rmax_x + 1) as f32) * OUTPOST_CELL;
             let z1 = oz + ((rmax_z + 1) as f32) * OUTPOST_CELL;
             // Deep foundation plinth (-4.8m) prevents any floating edge on sloped hillsides
-            em.deck(
+            em.emit(
+                S_DECK,
                 [x0 - 0.25, -4.8, z0 - 0.25],
                 [x1 + 0.25, 0.12, z1 + 0.25],
-                pal.floor,
+                &pal.floor,
             );
             if rkind != CELL_RUIN {
-                em.deck(
+                em.emit(
+                    S_DECK,
                     [x0 - 0.10, OUTPOST_CEIL, z0 - 0.10],
                     [x1 + 0.10, OUTPOST_ROOF_TOP, z1 + 0.10],
-                    pal.trim,
+                    &pal.trim,
                 );
             }
         }
@@ -1079,10 +942,11 @@ fn emit_outpost_compound(
 
                 if ck != CELL_RUIN && !seen_rid[rid] {
                     seen_rid[rid] = true;
-                    em.glow(
+                    em.emit(
+                        S_GLOW,
                         [cx - 1.5, OUTPOST_CEIL - 0.12, cz - 0.22],
                         [cx + 1.5, OUTPOST_CEIL - 0.02, cz + 0.22],
-                        pal.glow,
+                        &pal.glow,
                     );
                     if lit_rooms < 4 {
                         let lpos = b_origin + Vec3::new(cx, OUTPOST_CEIL - 0.7, cz);
@@ -1106,10 +970,11 @@ fn emit_outpost_compound(
                     let sz = if z.is_multiple_of(2) { -1.0f32 } else { 1.0 };
                     let bx = cx + sx * 2.88;
                     let bz = cz + sz * 2.88;
-                    em.sill(
+                    em.emit(
+                        S_SILL,
                         [bx - 0.62, 0.12, bz - 0.62],
                         [bx + 0.62, 1.22, bz + 0.62],
-                        pal.trim,
+                        &pal.trim,
                     );
                 }
             }
@@ -1120,26 +985,9 @@ fn emit_outpost_compound(
 
     // 4. Push room/corridor FloorplanRects for corner minimap & [M]/[Tab] expanded map
     for rid in 1..=grid.room_count {
-        let mut rmin_x = usize::MAX;
-        let mut rmin_z = usize::MAX;
-        let mut rmax_x = 0usize;
-        let mut rmax_z = 0usize;
-        let mut rkind = CELL_VOID;
-        for z in 0..grid.h {
-            for x in 0..grid.w {
-                let idx = z * MAX_OUTPOST_W + x;
-                if grid.room_ids[idx] == rid && grid.cells[idx] != CELL_VOID {
-                    rmin_x = rmin_x.min(x);
-                    rmin_z = rmin_z.min(z);
-                    rmax_x = rmax_x.max(x);
-                    rmax_z = rmax_z.max(z);
-                    rkind = grid.cells[idx];
-                }
-            }
-        }
-        if rkind == CELL_VOID {
+        let Some((rmin_x, rmin_z, rmax_x, rmax_z, rkind)) = grid.room_bounds(rid) else {
             continue;
-        }
+        };
         let hud_kind = match rkind {
             CELL_CORR => 0u8,
             CELL_HALL => 1u8,
@@ -1432,69 +1280,41 @@ fn ruin_site_valid(
 ) -> Option<f32> {
     let r_bound = hx.hypot(hz);
     let cp_pad = if relaxed { 12.0 } else { 18.0 };
-    for cp in map.cps() {
-        if (cx - cp.x).hypot(cz - cp.z) < cp_pad + r_bound {
-            return None;
-        }
+    if map
+        .cps()
+        .iter()
+        .any(|cp| (cx - cp.x).hypot(cz - cp.z) < cp_pad + r_bound)
+    {
+        return None;
     }
-    let pad_extra = if relaxed { 2.5 } else { 6.0 };
-    for pad in &map.landing_pads {
-        let dx = cx - pad.x;
-        let dz = cz - pad.z;
-        if dx.hypot(dz) < pad.radius + r_bound + pad_extra {
-            return None;
-        }
-        if !relaxed {
-            let (sy, cy) = pad.yaw.sin_cos();
-            let fwd = Vec2::new(-sy, -cy);
-            let right = Vec2::new(-fwd.y, fwd.x);
-            let rel = Vec2::new(dx, dz);
-            let along = rel.dot(fwd);
-            let lat = rel.dot(right).abs();
-            if (-8.0..=56.0).contains(&along) && lat <= 14.0 + r_bound {
-                return None;
-            }
-        }
+    let (pad_extra, lat_max) = if relaxed {
+        (2.5, 0.0)
+    } else {
+        (6.0, 14.0 + r_bound)
+    };
+    if map
+        .landing_pads
+        .iter()
+        .any(|pad| pad_runway_blocked(pad, cx, cz, r_bound + pad_extra, -8.0, 56.0, lat_max))
+    {
+        return None;
     }
     let p = Vec2::new(cx, cz);
-    let tank_buf = if relaxed { 4.2 } else { 6.5 };
-    for lane in &map.tank_lanes {
-        for k in 0..lane.len() {
-            let a = lane[k];
-            let b = lane[(k + 1) % lane.len()];
-            let ab = b - a;
-            let len_sq = ab.length_squared().max(1.0);
-            let t = ((p - a).dot(ab) / len_sq).clamp(0.0, 1.0);
-            if (p - (a + ab * t)).length() < tank_buf + r_bound {
-                return None;
-            }
-        }
+    if point_near_tank_lanes(map, p, (if relaxed { 4.2 } else { 6.5 }) + r_bound) {
+        return None;
     }
-    if !relaxed {
-        for (ci, c) in map.corridors().iter().enumerate() {
-            let ab = c.b - c.a;
-            let len_sq = ab.length_squared().max(1.0);
-            let t = ((p - c.a).dot(ab) / len_sq).clamp(0.0, 1.0);
-            let min_c = if ci < 2 { 10.0 } else { 6.5 };
-            if (p - (c.a + ab * t)).length() < min_c + hx.min(hz) {
-                return None;
-            }
-        }
+    if !relaxed
+        && map.corridors().iter().enumerate().any(|(ci, c)| {
+            dist_point_to_segment_2d(p, c.a, c.b) < (if ci < 2 { 10.0 } else { 6.5 }) + hx.min(hz)
+        })
+    {
+        return None;
     }
     if arch.overlaps_rect(cx, cz, 0.0, hx, hz, if relaxed { 2.5 } else { 4.5 }) {
         return None;
     }
-
-    let hc = map.terrain_height(cx, cz);
-    let mut h_min = hc;
-    let mut h_max = hc;
-    for &(lx, lz) in &[(-hx, -hz), (hx, -hz), (-hx, hz), (hx, hz), (0.0, 0.0)] {
-        let h = map.terrain_height(cx + lx, cz + lz);
-        h_min = h_min.min(h);
-        h_max = h_max.max(h);
-    }
-    let max_dh = if relaxed { 10.5 } else { 4.8 };
-    let min_ny = if relaxed { 0.58 } else { 0.78 };
+    let (hc, h_min, h_max) = footprint_height_range(map, cx, cz, 0.0, hx, hz);
+    let (max_dh, min_ny) = if relaxed { (10.5, 0.58) } else { (4.8, 0.78) };
     if h_max - h_min > max_dh || map.terrain_normal(cx, cz).y < min_ny {
         return None;
     }

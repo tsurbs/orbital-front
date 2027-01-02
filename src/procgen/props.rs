@@ -72,47 +72,38 @@ pub fn build_asteroid() -> MeshData {
 /// `MeshId::BlasterBolt`: Sleek elongated tapered double-cone plasma bolt
 /// (`length = 6.0` along `-Z`, `radius = 0.22`, `alpha = 0.10` intense HDR emissive core).
 pub fn build_blaster_bolt() -> MeshData {
+    use crate::procgen::builder::{CylSpec, SMOOTH, pal_id as p};
+    const SEGS: [CylSpec; 3] = [
+        (
+            [0.0, 0.0, -3.0],
+            [0.0, 0.0, -0.7],
+            0.0,
+            0.22,
+            8,
+            SMOOTH,
+            p::gn(10),
+        ),
+        (
+            [0.0, 0.0, -0.7],
+            [0.0, 0.0, 0.5],
+            0.22,
+            0.18,
+            8,
+            SMOOTH,
+            p::gn(10),
+        ),
+        (
+            [0.0, 0.0, 0.5],
+            [0.0, 0.0, 3.0],
+            0.18,
+            0.0,
+            8,
+            SMOOTH,
+            p::gn(14),
+        ),
+    ];
     let mut b = MeshBuilder::with_capacity(96, 160);
-    let core_col = [1.0, 0.99, 0.96, 0.10];
-    let tail_col = [0.96, 0.92, 0.88, 0.14];
-
-    // Forward spear tip: z = -3.0 (apex) -> z = -0.7 (widest hot plasma head)
-    b.add_cylinder_between(
-        Vec3::new(0.0, 0.0, -3.0),
-        Vec3::new(0.0, 0.0, -0.7),
-        0.0,
-        0.22,
-        8,
-        false,
-        false,
-        true,
-        core_col,
-    );
-    // Bright cylindrical core sleeve: z = -0.7 -> z = +0.5
-    b.add_cylinder_between(
-        Vec3::new(0.0, 0.0, -0.7),
-        Vec3::new(0.0, 0.0, 0.5),
-        0.22,
-        0.18,
-        8,
-        false,
-        false,
-        true,
-        core_col,
-    );
-    // Tapered trailing plasma wake: z = +0.5 -> z = +3.0 (apex)
-    b.add_cylinder_between(
-        Vec3::new(0.0, 0.0, 0.5),
-        Vec3::new(0.0, 0.0, 3.0),
-        0.18,
-        0.0,
-        8,
-        false,
-        false,
-        true,
-        tail_col,
-    );
-
+    b.add_cylinders(&SEGS);
     b.build()
 }
 

@@ -10,15 +10,15 @@
 //!   its chamber role & wing, apply the rolled `OwnershipRegime`, and pick a guaranteed walkable
 //!   hero room for the Title preview camera.
 
-use crate::math::{Aabb, Mat4, Quat, Rng, Vec2, Vec3, clamp};
+use crate::math::{Rng, Vec2, Vec3, clamp};
 use crate::terrain_math::{
     BiomeId, IndoorLayoutKind, MAX_CPS, MIN_CPS, MapSize, MapSpec, OwnershipRegime,
 };
-use crate::types::{Faction, FloorplanRect, MeshId, PointLight, RenderInstance};
+use crate::types::{Faction, FloorplanRect, PointLight};
 
-use super::architecture::{
-    ArchBox, ArchBoxKind, ArchitectureWorld, BlastDoor, BuildingInstance, HangarBaySpec,
-    MAX_NAV_NODES,
+use super::architecture::{ArchitectureWorld, BlastDoor, HangarBaySpec, MAX_NAV_NODES};
+use super::geom::{
+    BoxEmitter, S_DECK, S_DECOR as S_DTRIM, S_GLOW, S_SHIELD, S_SILL, S_TRIM, S_WALL,
 };
 
 pub const MAX_GRID_W: usize = 19;
@@ -1830,141 +1830,26 @@ const fn indoor_palette(biome: BiomeId) -> IndoorPalette {
     INDOOR_PALETTES[biome as usize]
 }
 
-struct ChunkEmitter<'a> {
-    arch: &'a mut ArchitectureWorld,
-    box_start: usize,
-    aabb_min: Vec3,
-    aabb_max: Vec3,
-    is_roofed: bool,
-}
+const INDOOR_MATS: [[f32; 4]; 7] = [
+    [0.38, 0.48, 0.0, 2.0],
+    [0.62, 0.32, 0.0, 2.0],
+    [0.44, 0.44, 0.0, 2.0],
+    [0.58, 0.28, 0.0, 14.0],
+    [0.60, 0.34, 0.0, 2.0],
+    [0.0, 0.9, 2.4, 3.0],
+    [0.0; 4],
+];
 
-const S_WALL: u8 = 0;
-const S_TRIM: u8 = 1;
-const S_SILL: u8 = 2;
-const S_DECK: u8 = 3;
-const S_DTRIM: u8 = 4;
-const S_GLOW: u8 = 5;
-const S_SHIELD: u8 = 6;
-
-impl<'a> ChunkEmitter<'a> {
-    fn begin(arch: &'a mut ArchitectureWorld) -> Self {
-        Self {
-            box_start: arch.boxes.len(),
-            arch,
-            aabb_min: Vec3::splat(f32::INFINITY),
-            aabb_max: Vec3::splat(f32::NEG_INFINITY),
-            is_roofed: false,
-        }
-    }
-
-    #[inline(never)]
-    fn emit(&mut self, style: u8, min: [f32; 3], max: [f32; 3], col: &[f32; 4]) {
-        const KINDS: [Option<ArchBoxKind>; 7] = [
-            Some(ArchBoxKind::SolidWall),
-            Some(ArchBoxKind::SolidWall),
-            Some(ArchBoxKind::WindowSlit),
-            Some(ArchBoxKind::FloorDeck),
-            None,
-            None,
-            Some(ArchBoxKind::HangarShield),
-        ];
-        const MATS: [[f32; 4]; 7] = [
-            [0.38, 0.48, 0.0, 2.0],
-            [0.62, 0.32, 0.0, 2.0],
-            [0.44, 0.44, 0.0, 2.0],
-            [0.58, 0.28, 0.0, 14.0],
-            [0.60, 0.34, 0.0, 2.0],
-            [0.0, 0.9, 2.4, 3.0],
-            [0.0; 4],
-        ];
-        let s = (style as usize).min(6);
-        let bmin = Vec3::from_array(min);
-        let bmax = Vec3::from_array(max);
-        let center = (bmin + bmax) * 0.5;
-        let scale = bmax - bmin;
-        if scale.x <= 1e-4 || scale.y <= 1e-4 || scale.z <= 1e-4 {
-            return;
-        }
-        if let Some(k) = KINDS[s] {
-            if k == ArchBoxKind::FloorDeck && bmin.y >= 2.0 {
-                self.is_roofed = true;
-            }
-            self.arch.boxes.push(ArchBox {
-                min: bmin,
-                max: bmax,
-                kind: k,
-            });
-            let off = Vec3::new(0.0, BASE_FLOOR_Y, 0.0);
-            self.aabb_min = self.aabb_min.min(bmin + off);
-            self.aabb_max = self.aabb_max.max(bmax + off);
-        }
-        if col[3] > 0.01 {
-            self.arch.visuals.push(RenderInstance::new(
-                MeshId::Cube,
-                Mat4::from_scale_rotation_translation(
-                    scale,
-                    Quat::IDENTITY,
-                    center + Vec3::new(0.0, BASE_FLOOR_Y, 0.0),
-                ),
-                *col,
-                MATS[s],
-                s < 4,
-            ));
-        }
-    }
-
-    #[inline(never)]
-    fn emit_rel(&mut self, style: u8, cx: f32, cz: f32, z_sign: f32, b: [f32; 6], col: &[f32; 4]) {
-        let za = cz + b[2] * z_sign;
-        let zb = cz + b[5] * z_sign;
-        self.emit(
-            style,
-            [cx + b[0], b[1], za.min(zb)],
-            [cx + b[3], b[4], za.max(zb)],
-            col,
-        );
-    }
-
-    #[inline(never)]
-    fn emit_table(
-        &mut self,
-        cx: f32,
-        cz: f32,
-        z_sign: f32,
-        items: &[(u8, u8, [i16; 6])],
-        cols: &[&[f32; 4]],
-    ) {
-        for &(style, ci, cm) in items {
-            let b = [
-                cm[0] as f32 * 0.01,
-                cm[1] as f32 * 0.01,
-                cm[2] as f32 * 0.01,
-                cm[3] as f32 * 0.01,
-                cm[4] as f32 * 0.01,
-                cm[5] as f32 * 0.01,
-            ];
-            self.emit_rel(style, cx, cz, z_sign, b, cols[ci as usize]);
-        }
-    }
-
-    #[inline(never)]
-    fn finish(self) {
-        let box_len = (self.arch.boxes.len() - self.box_start) as u16;
-        if box_len == 0 {
-            return;
-        }
-        self.arch.buildings.push(BuildingInstance {
-            origin: Vec3::new(0.0, BASE_FLOOR_Y, 0.0),
-            yaw: 0.0,
-            rot: Quat::IDENTITY,
-            inv_rot: Quat::IDENTITY,
-            world_aabb: Aabb::new(self.aabb_min, self.aabb_max),
-            box_start: self.box_start as u16,
-            box_len,
-            is_roofed: self.is_roofed,
-            is_compound: false,
-        });
-    }
+#[inline]
+fn begin_chunk(arch: &mut ArchitectureWorld) -> BoxEmitter<'_> {
+    BoxEmitter::begin(
+        arch,
+        Vec3::new(0.0, BASE_FLOOR_Y, 0.0),
+        0.0,
+        &INDOOR_MATS,
+        0b000_1111,
+        false,
+    )
 }
 
 #[inline(never)]
@@ -2090,7 +1975,7 @@ pub fn build_indoor_base(map: &MapSpec) -> ArchitectureWorld {
         };
         let cols: [&[f32; 4]; 5] = [&pal.trim, &r_glow, &VAN_GLOW, &DOM_GLOW, &ZERO_COL];
 
-        let mut em = ChunkEmitter::begin(&mut arch);
+        let mut em = begin_chunk(&mut arch);
         em.emit(
             S_DECK,
             [x0 - 0.2, -1.2, z0 - 0.2],
@@ -2105,12 +1990,12 @@ pub fn build_indoor_base(map: &MapSpec) -> ArchitectureWorld {
         );
 
         match room.kind {
-            CellKind::Atrium => em.emit_table(cx, cz, 1.0, &ATRIUM_STATIC, &cols),
+            CellKind::Atrium => em.emit_cm_table(cx, cz, 1.0, &ATRIUM_STATIC, &cols),
             CellKind::HangarBay => {
                 let is_van = ri == fp.van_hangar_room;
                 let z_sign = if is_van { -1.0 } else { 1.0 };
                 let mouth_z = cz + z_sign * 12.0;
-                em.emit_table(cx, cz, z_sign, &HANGAR_STATIC, &cols);
+                em.emit_cm_table(cx, cz, z_sign, &HANGAR_STATIC, &cols);
                 em.arch.hangar_bays[usize::from(!is_van)] = Some(HangarBaySpec {
                     faction: room.faction,
                     min: Vec3::new(x0, BASE_FLOOR_Y, z0),
@@ -2124,7 +2009,7 @@ pub fn build_indoor_base(map: &MapSpec) -> ArchitectureWorld {
             }
             CellKind::WingCommand => {
                 if room.w >= 2 && room.h >= 2 {
-                    em.emit_table(cx, cz, 1.0, &WING_STATIC, &cols);
+                    em.emit_cm_table(cx, cz, 1.0, &WING_STATIC, &cols);
                 }
                 if room.w >= 3 || room.h >= 3 {
                     // Add architectural accent corner pillars for larger wing vaults/fortresses
@@ -2256,7 +2141,7 @@ pub fn build_indoor_base(map: &MapSpec) -> ArchitectureWorld {
                 kind: CellKind::Corridor as u8,
             });
 
-            let mut em = ChunkEmitter::begin(&mut arch);
+            let mut em = begin_chunk(&mut arch);
             em.emit(
                 S_DECK,
                 [rx0 - 0.15, -1.2, rz0 - 0.15],
@@ -2315,7 +2200,7 @@ pub fn build_indoor_base(map: &MapSpec) -> ArchitectureWorld {
     let van_h = fp.rooms[fp.van_hangar_room];
     let dom_h = fp.rooms[fp.dom_hangar_room];
     for quad in 0..4usize {
-        let mut em = ChunkEmitter::begin(&mut arch);
+        let mut em = begin_chunk(&mut arch);
         for axis_i in 0..2u8 {
             let axis_x = axis_i != 0;
             let z_lim = gh + usize::from(axis_x);
@@ -2404,7 +2289,7 @@ pub fn build_indoor_base(map: &MapSpec) -> ArchitectureWorld {
 #[allow(clippy::too_many_arguments)]
 #[inline(never)]
 fn emit_wall_edge(
-    em: &mut ChunkEmitter<'_>,
+    em: &mut BoxEmitter<'_>,
     axis_x: bool,
     pos: f32,
     span0: f32,

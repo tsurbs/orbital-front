@@ -1,5 +1,103 @@
-use crate::math::{PI, Quat, TAU, Vec2, Vec3, clamp, lerp};
+use crate::math::{PI, Quat, QuatExt, TAU, Vec2, Vec3, clamp, lerp};
 use crate::types::{MeshData, Vertex};
+
+/// Bitflags for `CylSpec` / `PrismYSpec` (`cap0`, `cap1`, `smooth`).
+pub const CAP0: u8 = 1;
+pub const CAP1: u8 = 2;
+pub const SMOOTH: u8 = 4;
+pub const CAPS: u8 = CAP0 | CAP1;
+pub const CAPS_SMOOTH: u8 = CAP0 | CAP1 | SMOOTH;
+
+/// Compact palette color codes for data-driven mesh tables (`lo = palette id`, `hi = alpha_pct`
+/// when non-zero, else `1.0`). Saves 14 bytes per primitive in `.rodata` vs inline `[f32; 4]`.
+pub mod pal_id {
+    pub const A1: u16 = 0; // ARMOR_PRIMARY
+    pub const A2: u16 = 1; // ARMOR_SECONDARY
+    pub const TI: u16 = 2; // TITANIUM
+    pub const GM: u16 = 3; // GUNMETAL
+    pub const CH: u16 = 4; // CHARCOAL
+    pub const DR: u16 = 5; // DARK_RECESS
+    pub const GL: u16 = 6; // CANOPY_GLASS
+    pub const CL: u16 = 7; // CONCRETE_LIGHT
+    pub const CM: u16 = 8; // CONCRETE_MID
+    pub const CD: u16 = 9; // CONCRETE_DARK
+    pub const WL: u16 = 10; // WHITE_LO
+    pub const WM: u16 = 11; // WHITE_MID
+    pub const WH: u16 = 12; // WHITE_HI
+    pub const HW: u16 = 13; // HEARTWOOD
+    pub const HC: u16 = 14; // HULL_CHAR
+    pub const HS: u16 = 15; // HULL_SCORCH
+    pub const HM: u16 = 16; // HULL_METAL
+    pub const HD: u16 = 17; // HULL_DARK
+    pub const HT: u16 = 18; // HULL_TINT
+    pub const CC: u16 = 19; // CHAR_COL
+    pub const EMB: u16 = 20; // Wreck ember glow base
+    pub const HW2: u16 = 21; // Stump heartwood
+
+    #[inline]
+    pub const fn gn(alpha_pct: u8) -> u16 {
+        22 | ((alpha_pct as u16) << 8)
+    }
+    #[inline]
+    pub const fn gc(alpha_pct: u8) -> u16 {
+        23 | ((alpha_pct as u16) << 8)
+    }
+    #[inline]
+    pub const fn gr(alpha_pct: u8) -> u16 {
+        24 | ((alpha_pct as u16) << 8)
+    }
+    #[inline]
+    pub const fn ga(alpha_pct: u8) -> u16 {
+        25 | ((alpha_pct as u16) << 8)
+    }
+    #[inline]
+    pub const fn emb(alpha_pct: u8) -> u16 {
+        EMB | ((alpha_pct as u16) << 8)
+    }
+
+    #[inline(never)]
+    pub fn decode(code: u16) -> [f32; 4] {
+        const RGBS: [[f32; 3]; 26] = [
+            [0.92, 0.94, 0.97], // 0 A1
+            [0.74, 0.78, 0.84], // 1 A2
+            [0.96, 0.98, 1.00], // 2 TI
+            [0.28, 0.31, 0.36], // 3 GM
+            [0.18, 0.20, 0.24], // 4 CH
+            [0.10, 0.12, 0.15], // 5 DR
+            [0.06, 0.12, 0.20], // 6 GL
+            [0.64, 0.67, 0.72], // 7 CL
+            [0.46, 0.49, 0.54], // 8 CM
+            [0.30, 0.33, 0.38], // 9 CD
+            [0.68, 0.66, 0.64], // 10 WL
+            [0.88, 0.87, 0.85], // 11 WM
+            [1.00, 0.99, 0.97], // 12 WH
+            [1.00, 0.94, 0.84], // 13 HW
+            [0.24, 0.23, 0.24], // 14 HC
+            [0.16, 0.15, 0.16], // 15 HS
+            [0.36, 0.35, 0.34], // 16 HM
+            [0.28, 0.28, 0.30], // 17 HD
+            [0.68, 0.68, 0.70], // 18 HT
+            [0.15, 0.14, 0.15], // 19 CC
+            [1.00, 0.40, 0.11], // 20 EMB
+            [1.00, 0.94, 0.82], // 21 HW2
+            [0.96, 0.98, 1.00], // 22 glow_neutral
+            [0.78, 0.95, 1.00], // 23 glow_cyan
+            [1.00, 0.46, 0.40], // 24 glow_crimson
+            [1.00, 0.80, 0.42], // 25 glow_amber
+        ];
+        let rgb = RGBS[(code & 0xFF) as usize];
+        let hi = (code >> 8) as u8;
+        let a = if hi == 0 { 1.0 } else { (hi as f32) * 0.01 };
+        [rgb[0], rgb[1], rgb[2], a]
+    }
+}
+
+/// Compact table specs for data-driven procedural mesh construction.
+pub type BoxSpec = ([f32; 3], [f32; 3], u16);
+pub type RotBoxSpec = ([f32; 3], [f32; 3], [f32; 3], u16);
+pub type CylSpec = ([f32; 3], [f32; 3], f32, f32, u8, u8, u16);
+pub type PrismYSpec = ([f32; 2], f32, f32, f32, f32, u8, f32, u8, u16);
+pub type TaperedBoxSpec = ([f32; 3], [f32; 2], [f32; 3], [f32; 2], u16);
 
 /// Shared high-contrast sci-fi vertex color palette.
 /// Main faction-tinted armor stays neutral-bright (`~0.85..1.0`) because the Metal shader
@@ -72,6 +170,11 @@ impl MeshBuilder {
     #[inline]
     pub fn index_count(&self) -> usize {
         self.indices.len()
+    }
+
+    #[inline]
+    pub fn mark(&self) -> (usize, usize) {
+        (self.vertices.len(), self.indices.len())
     }
 
     #[inline]
@@ -462,37 +565,113 @@ impl MeshBuilder {
             }
         }
 
-        if cap0 && r0 > 1e-6 {
-            let n = -dir;
-            let c_idx = self.push_vertex(p0, n, [0.5, 0.5], color);
+        for &(enabled, center, r, normal, flip) in
+            &[(cap0, p0, r0, -dir, true), (cap1, p1, r1, dir, false)]
+        {
+            if !enabled || r <= 1e-6 {
+                continue;
+            }
+            let c_idx = self.push_vertex(center, normal, [0.5, 0.5], color);
             let ring_start = self.vertices.len() as u32;
             for i in 0..sides {
                 let a = (i as f32 / sides as f32) * TAU;
                 let (s, c) = a.sin_cos();
-                let pos = p0 + (tangent * c + bitangent * s) * r0;
-                self.push_vertex(pos, n, [0.5 + 0.5 * c, 0.5 + 0.5 * s], color);
+                let pos = center + (tangent * c + bitangent * s) * r;
+                self.push_vertex(pos, normal, [0.5 + 0.5 * c, 0.5 + 0.5 * s], color);
             }
             for i in 0..sides as u32 {
                 let next = (i + 1) % (sides as u32);
-                self.push_tri_indices(c_idx, ring_start + next, ring_start + i);
+                if flip {
+                    self.push_tri_indices(c_idx, ring_start + next, ring_start + i);
+                } else {
+                    self.push_tri_indices(c_idx, ring_start + i, ring_start + next);
+                }
             }
         }
+    }
 
-        if cap1 && r1 > 1e-6 {
-            let n = dir;
-            let c_idx = self.push_vertex(p1, n, [0.5, 0.5], color);
-            let ring_start = self.vertices.len() as u32;
-            for i in 0..sides {
-                let a = (i as f32 / sides as f32) * TAU;
-                let (s, c) = a.sin_cos();
-                let pos = p1 + (tangent * c + bitangent * s) * r1;
-                self.push_vertex(pos, n, [0.5 + 0.5 * c, 0.5 + 0.5 * s], color);
-            }
-            for i in 0..sides as u32 {
-                let next = (i + 1) % (sides as u32);
-                self.push_tri_indices(c_idx, ring_start + i, ring_start + next);
-            }
+    #[inline(never)]
+    pub fn add_boxes(&mut self, specs: &[BoxSpec]) {
+        for &(pos, size, col) in specs {
+            self.add_box(
+                Vec3::from_array(pos),
+                Vec3::from_array(size),
+                pal_id::decode(col),
+            );
         }
+    }
+
+    #[inline(never)]
+    pub fn add_rot_boxes(&mut self, specs: &[RotBoxSpec]) {
+        for &(pos, size, euler, col) in specs {
+            let rot = Quat::from_euler_yxz(euler[0], euler[1], euler[2]);
+            self.add_box_rot(
+                Vec3::from_array(pos),
+                Vec3::from_array(size),
+                rot,
+                pal_id::decode(col),
+            );
+        }
+    }
+
+    #[inline(never)]
+    pub fn add_cylinders(&mut self, specs: &[CylSpec]) {
+        for &(p0, p1, r0, r1, sides, flags, col) in specs {
+            self.add_cylinder_between(
+                Vec3::from_array(p0),
+                Vec3::from_array(p1),
+                r0,
+                r1,
+                sides as usize,
+                (flags & CAP0) != 0,
+                (flags & CAP1) != 0,
+                (flags & SMOOTH) != 0,
+                pal_id::decode(col),
+            );
+        }
+    }
+
+    #[inline(never)]
+    pub fn add_prisms_y(&mut self, specs: &[PrismYSpec]) {
+        for &(xz, y0, y1, r0, r1, sides, yaw, flags, col) in specs {
+            self.add_prism_y(
+                Vec2::from_array(xz),
+                y0,
+                y1,
+                r0,
+                r1,
+                sides as usize,
+                yaw,
+                (flags & CAP0) != 0,
+                (flags & CAP1) != 0,
+                (flags & SMOOTH) != 0,
+                pal_id::decode(col),
+            );
+        }
+    }
+
+    #[inline(never)]
+    pub fn add_tapered_boxes(&mut self, specs: &[TaperedBoxSpec]) {
+        for &(c0, s0, c1, s1, col) in specs {
+            self.add_tapered_box(
+                Vec3::from_array(c0),
+                Vec2::from_array(s0),
+                Vec3::from_array(c1),
+                Vec2::from_array(s1),
+                pal_id::decode(col),
+            );
+        }
+    }
+
+    /// Lofts a static slice of chamfered octagonal rings `[cx, cy, z, hw, hh, bx, by]` without
+    /// per-call heap ring allocations.
+    #[inline(never)]
+    pub fn add_bevel_loft(&mut self, rings: &[[f32; 7]], cap0: bool, cap1: bool, col: [f32; 4]) {
+        let built: Vec<Vec<Vec3>> = rings
+            .iter()
+            .map(|r| xy_bevel_rect_ring(r[0], r[1], r[2], r[3], r[4], r[5], r[6]))
+            .collect();
+        self.add_loft_rings(&built, cap0, cap1, col);
     }
 
     /// Convenience vertical prism/cylinder centered on `(x, z)` from `y0` to `y1`,
