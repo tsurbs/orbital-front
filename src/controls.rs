@@ -751,7 +751,7 @@ pub fn first_pressed_kbm_bindable(input: &InputState) -> Option<KeyOrMouse> {
 // ============================================================================
 
 #[inline(never)]
-fn push_u32_ascii(out: &mut [u8], pos: &mut usize, mut val: u32) {
+pub(crate) fn push_u32_ascii(out: &mut [u8], pos: &mut usize, mut val: u32) {
     let mut digits = [0u8; 10];
     let mut n = 0usize;
     if val == 0 {
@@ -774,7 +774,7 @@ fn push_u32_ascii(out: &mut [u8], pos: &mut usize, mut val: u32) {
 }
 
 #[inline(never)]
-fn push_bytes(out: &mut [u8], pos: &mut usize, src: &[u8]) {
+pub(crate) fn push_bytes(out: &mut [u8], pos: &mut usize, src: &[u8]) {
     for &b in src {
         if *pos >= out.len() {
             break;
@@ -838,7 +838,7 @@ pub fn serialize_bindings(bindings: &ControlBindings) -> String {
 }
 
 #[inline(never)]
-fn parse_u32_ascii(s: &str) -> Option<u32> {
+pub(crate) fn parse_u32_ascii(s: &str) -> Option<u32> {
     let bytes = s.as_bytes();
     if bytes.is_empty() || bytes.len() > 6 {
         return None;
