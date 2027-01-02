@@ -480,8 +480,7 @@ fn draw_campaign_sector_map_overlay(b: &mut HudBuilder<'_>, hud: &HudState, ch: 
     }
 
     // Draw planet nodes
-    for i in 0..n {
-        let p = &ch.planets[i];
+    for (i, p) in ch.planets.iter().enumerate().take(n) {
         let pt = layout.map_point(p.map_pos);
         let col = owner_color(p.owner);
         let r = match p.tier {
@@ -645,9 +644,13 @@ fn draw_campaign_sector_map_overlay(b: &mut HudBuilder<'_>, hud: &HudState, ch: 
 
         // 1-2 Selectable Site Cards
         let sc = (p.site_count as usize).min(2);
-        for si in 0..sc {
-            let site = &p.sites[si];
-            let card = layout.site_cards[si];
+        for (si, (site, &card)) in p
+            .sites
+            .iter()
+            .zip(layout.site_cards.iter())
+            .enumerate()
+            .take(sc)
+        {
             let is_sel = ch.selected_site as usize == si;
             let is_hov = hov == Some(Hit::Site(si as u8).as_u8());
             let bd = if is_sel {

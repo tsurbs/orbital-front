@@ -1292,8 +1292,13 @@ pub mod menu_layout {
             if self.drop_btn.contains(mp_logical) {
                 return Some(CampaignMapHit::DropIn);
             }
-            for s in 0..(site_count as usize).min(2) {
-                if self.site_cards[s].contains(mp_logical) {
+            for (s, card) in self
+                .site_cards
+                .iter()
+                .enumerate()
+                .take((site_count as usize).min(2))
+            {
+                if card.contains(mp_logical) {
                     return Some(CampaignMapHit::Site(s as u8));
                 }
             }
