@@ -1,4 +1,5 @@
 pub mod architecture;
+pub mod city;
 pub mod cover;
 pub mod dressing;
 pub mod entities;
@@ -51,6 +52,7 @@ pub struct World {
     pub natural_visuals: Vec<RenderInstance>,
     pub natural_visual_meta: Vec<VisualCullMeta>,
     pub dressing: DressingWorld,
+    pub city_skyline: Vec<RenderInstance>,
     pub clouds: Vec<CloudBank>,
     pub asteroids: Vec<AsteroidProp>,
     pub capital_ships: Vec<CapitalShip>,
@@ -126,6 +128,7 @@ impl World {
         let natural_visual_meta = nat.visual_meta;
         let dressing =
             DressingWorld::generate(&map, &command_posts, &arch, &structures, &natural_obstacles);
+        let city_skyline = city::generate_city_skyline(&map);
         let clouds = build_cloud_deck(&map, &mut rng_props);
         let capital_ships = vec![
             CapitalShip::new(
@@ -159,6 +162,7 @@ impl World {
             natural_visuals,
             natural_visual_meta,
             dressing,
+            city_skyline,
             clouds,
             asteroids,
             capital_ships,
@@ -173,6 +177,12 @@ impl World {
 
         world.populate_initial_units(&mut rng_units);
         world
+    }
+
+    /// Appends visual-only perimeter city skyline monoliths (`city_skyline == true` `Mixed` maps).
+    #[inline]
+    pub fn emit_city_skyline(&self, out: &mut Vec<RenderInstance>) {
+        out.extend_from_slice(&self.city_skyline);
     }
 
     fn alloc_id(&mut self) -> u32 {
