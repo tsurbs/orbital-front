@@ -1204,6 +1204,172 @@ fn orbital_breakout_altitude_bands_auto_charge_and_manual_jump_triggers() {
         "mid-battle orbital breakout must award salvage CR"
     );
     assert!(sim.campaign.dirty);
+    let snap_saved = sim
+        .saved_campaign
+        .as_ref()
+        .expect("ongoing campaign must mirror save snapshot");
+    assert!(
+        !snap_saved.warp.active && snap_saved.warp.alpha == 0.0,
+        "mirrored saved_campaign snapshot must never store active WarpState"
+    );
+}
+
+#[test]
+fn warp_out_race_guards_prevent_stuck_white_overlay_and_clobbered_victory_or_respawn() {
+    use crate::campaign::CampaignEndState;
+    use crate::types::TelemetrySnapshot;
+
+    let dt = 1.0 / 60.0;
+    let tel = TelemetrySnapshot::default();
+    let mut input = InputState {
+        window_width: 1280,
+        window_height: 720,
+        ..InputState::default()
+    };
+
+    // 1. BLOCKER 1 regression: Exiting Veteran Homeworld Defeat debrief DURING the 0.45..1.30 s
+    //    opaque warp hold must reset warp_alpha to 0.0 (never freeze opaque white over Campaign Entry!)
+    let mut sim = Simulation::new(42);
+    sim.start_new_campaign(
+        0xB10C_0001,
+        SectorSize::Small,
+        CampaignDiff::Veteran,
+        Faction::Vanguard,
+    );
+    let hw = sim.campaign.player_homeworld();
+    sim.campaign.defense_node = Some(hw);
+    assert!(sim.launch_campaign_battle(hw as usize, 0));
+    let _ = board_first_friendly_starfighter_at_alt(&mut sim, 3_000.0);
+
+    input.set_key(Key::Enter, true);
+    let _ = sim.step(dt, &input);
+    input.begin_frame();
+    input.set_key(Key::Enter, false);
+    // Step right to the exact swap tick (`0.45 s` -> `GamePhase::Defeat` while `warp.alpha == 1.0`)
+    for _ in 0..32 {
+        let _ = sim.step(dt, &input);
+        input.begin_frame();
+        if sim.game_phase == GamePhase::Defeat {
+            break;
+        }
+    }
+    assert_eq!(sim.game_phase, GamePhase::Defeat);
+    assert!(
+        sim.campaign.warp.active && (sim.campaign.warp.alpha - 1.0).abs() < 1e-4,
+        "Defeat debrief entered during opaque warp hold"
+    );
+
+    // Immediately double-tap Enter on Defeat debrief during the opaque hold!
+    input.set_key(Key::Enter, true);
+    let _ = sim.step(dt, &input);
+    input.begin_frame();
+    input.set_key(Key::Enter, false);
+    assert_eq!(sim.game_phase, GamePhase::Campaign);
+    assert!(sim.campaign_ui.entry_open);
+    assert!(
+        !sim.campaign.warp.active && sim.campaign.warp.alpha == 0.0,
+        "exiting Defeat debrief must clear warp state immediately"
+    );
+    let entry_snap = sim.build_snapshot(&tel, 16.0 / 9.0);
+    assert_eq!(
+        entry_snap.hud.warp_alpha, 0.0,
+        "Campaign Entry HUD must never have stuck white warp_alpha"
+    );
+
+    // 2. BLOCKER 2a regression: Winning a battle during the 0.00..0.45 s ToHub ramp cancels warp
+    //    so Victory debrief is NEVER clobbered by a delayed retreat_campaign_battle_to_orbit!
+    let mut sim2 = Simulation::new(42);
+    sim2.start_new_campaign(
+        0xB10C_0002,
+        SectorSize::Small,
+        CampaignDiff::Standard,
+        Faction::Vanguard,
+    );
+    let target = (0..sim2.campaign.galaxy.planet_count as usize)
+        .find(|&i| sim2.campaign.is_planet_drop_ready(i))
+        .expect("drop-ready planet");
+    assert!(sim2.launch_campaign_battle(target, 0));
+    let _ = board_first_friendly_starfighter_at_alt(&mut sim2, 3_000.0);
+
+    input.set_key(Key::Enter, true);
+    let _ = sim2.step(dt, &input);
+    input.begin_frame();
+    input.set_key(Key::Enter, false);
+    assert!(sim2.campaign.warp.active && !sim2.campaign.warp.swapped);
+
+    // Step 10 ticks (~0.17 s) into ramp, then win battle!
+    for _ in 0..10 {
+        let _ = sim2.step(dt, &input);
+        input.begin_frame();
+    }
+    sim2.dominion_tickets = 0;
+    let _ = sim2.step(dt, &input);
+    input.begin_frame();
+    assert_eq!(sim2.game_phase, GamePhase::Victory);
+    assert!(
+        !sim2.campaign.warp.active,
+        "Victory during ToHub ramp must cancel warp"
+    );
+    for _ in 0..60 {
+        let _ = sim2.step(dt, &input);
+        input.begin_frame();
+    }
+    assert_eq!(
+        sim2.game_phase,
+        GamePhase::Victory,
+        "Victory debrief must stay active and never be overwritten by delayed retreat"
+    );
+    assert!(
+        sim2.campaign
+            .last_report
+            .is_some_and(|r| r.player_won && !r.retreated),
+        "PostBattleReport must reflect Victory, not retreat"
+    );
+
+    // 3. BLOCKER 2b regression: Player ship destroyed during 0.00..0.45 s ToHub ramp cancels warp
+    //    and keeps Respawn cleanly intact!
+    let mut sim3 = Simulation::new(42);
+    sim3.start_new_campaign(
+        0xB10C_0003,
+        SectorSize::Small,
+        CampaignDiff::Standard,
+        Faction::Vanguard,
+    );
+    let t3 = (0..sim3.campaign.galaxy.planet_count as usize)
+        .find(|&i| sim3.campaign.is_planet_drop_ready(i))
+        .expect("drop-ready planet");
+    assert!(sim3.launch_campaign_battle(t3, 0));
+    let ship_id = board_first_friendly_starfighter_at_alt(&mut sim3, 3_000.0);
+
+    input.set_key(Key::Enter, true);
+    let _ = sim3.step(dt, &input);
+    input.begin_frame();
+    input.set_key(Key::Enter, false);
+    for _ in 0..10 {
+        let _ = sim3.step(dt, &input);
+        input.begin_frame();
+    }
+    if let Some(s) = sim3.world.fighter_by_id_mut(ship_id) {
+        s.alive = false;
+        s.health = 0.0;
+    }
+    let _ = sim3.step(dt, &input);
+    input.begin_frame();
+    assert_eq!(sim3.game_phase, GamePhase::Respawn);
+    assert!(
+        !sim3.campaign.warp.active && sim3.campaign.warp.alpha == 0.0,
+        "Respawn during ToHub ramp must cancel warp cleanly"
+    );
+    for _ in 0..60 {
+        let _ = sim3.step(dt, &input);
+        input.begin_frame();
+    }
+    assert_eq!(
+        sim3.game_phase,
+        GamePhase::Respawn,
+        "Respawn must never be overwritten by a cancelled ToHub ramp"
+    );
+    assert_eq!(sim3.campaign.end_state, CampaignEndState::Ongoing);
 }
 
 #[test]

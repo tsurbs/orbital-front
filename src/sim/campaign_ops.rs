@@ -126,6 +126,7 @@ impl Simulation {
         if self.campaign.active && self.campaign.end_state == CampaignEndState::Ongoing {
             let mut snap = self.campaign.clone();
             snap.dirty = false;
+            snap.warp.reset();
             self.saved_campaign = Some(snap);
         } else if self.campaign.end_state != CampaignEndState::Ongoing {
             self.saved_campaign = None;
@@ -156,6 +157,7 @@ impl Simulation {
 
     #[inline(never)]
     pub(super) fn enter_campaign_from_title(&mut self) {
+        self.campaign.warp.reset();
         self.game_phase = GamePhase::Campaign;
         self.hovered_menu_btn = None;
         self.campaign_ui.entry_open = true;
@@ -460,6 +462,10 @@ impl Simulation {
     #[inline(never)]
     pub(super) fn step_playing_warp_out(&mut self, dt: f32, sounds: &mut Vec<AudioCue>) -> bool {
         if !self.campaign.warp.active || self.campaign.warp.swapped {
+            return false;
+        }
+        if self.game_phase != GamePhase::Playing {
+            self.campaign.warp.reset();
             return false;
         }
         let WarpKind::ToHub { from_node, patrol } = self.campaign.warp.kind else {
@@ -968,6 +974,7 @@ impl Simulation {
     /// you just fought over (or Campaign Entry when starting a fresh run after Victory / Defeat).
     #[inline(never)]
     pub(super) fn return_to_campaign_orbit_from_debrief(&mut self) {
+        self.campaign.warp.reset();
         self.hovered_menu_btn = None;
         if self.campaign.end_state != CampaignEndState::Ongoing {
             // Campaign ended -> clear saved run and offer fresh galaxy on Campaign Entry

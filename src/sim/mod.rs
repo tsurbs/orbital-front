@@ -711,6 +711,9 @@ impl Simulation {
         self.ground_lock.clear();
         self.aim_assist_state.reset();
         self.orbital_escape_charge = 0.0;
+        if self.campaign.warp.active && !self.campaign.warp.swapped {
+            self.campaign.warp.reset();
+        }
         if !online_match && !self.campaign_patrol {
             self.deduct_player_ticket();
         }
@@ -1196,6 +1199,9 @@ impl Simulation {
                 (self.vanguard_tickets, self.dominion_tickets)
             };
             if enemy_tickets <= 0 {
+                if self.campaign.warp.active && !self.campaign.warp.swapped {
+                    self.campaign.warp.reset();
+                }
                 self.game_phase = GamePhase::Victory;
                 self.map_expanded = false;
                 if self.campaign.active && self.campaign.active_battle.is_some() {
@@ -1206,6 +1212,9 @@ impl Simulation {
                     AudioCue::push_ui(&mut sounds, SoundEvent::Victory);
                 }
             } else if my_tickets <= 0 {
+                if self.campaign.warp.active && !self.campaign.warp.swapped {
+                    self.campaign.warp.reset();
+                }
                 self.game_phase = GamePhase::Defeat;
                 self.map_expanded = false;
                 if self.campaign.active && self.campaign.active_battle.is_some() {
