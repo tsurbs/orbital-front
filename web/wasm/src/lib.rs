@@ -16,6 +16,7 @@ pub use orbital_front::web::{
     of_lights_count, of_lights_ptr, of_mesh_count, of_mesh_indices_len, of_mesh_indices_ptr,
     of_mesh_verts_len, of_mesh_verts_ptr, of_mouse_button, of_mouse_move, of_noise_tex_ptr,
     of_rebuild_map_meshes, of_release_textures, of_resize, of_set_cursor_locked,
-    of_set_hardware_keyboard, of_set_server_url, of_tex_dim, of_text_char, of_touch_mode,
-    of_touch_move, of_uniforms_f32_len, of_uniforms_ptr, of_wheel,
+    of_set_hardware_keyboard, of_set_server_url, of_shader_count, of_shader_src_len,
+    of_shader_src_ptr, of_tex_dim, of_text_char, of_touch_mode, of_touch_move, of_uniforms_f32_len,
+    of_uniforms_ptr, of_wheel,
 };

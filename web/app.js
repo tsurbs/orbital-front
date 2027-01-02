@@ -1693,7 +1693,8 @@ async function boot() {
     loadStoredControlsIntoWasm();
     applyUrlParams();
 
-    setProgress(84, 'BAKING PROCEDURAL PBR TEXTURES...');
+    setProgress(84, 'COMPILING SHADERS & BAKING PBR TEXTURES...');
+    renderer.initPrograms(state.exports, state.memory);
     renderer.uploadTextures(state.exports, state.memory);
     renderer.uploadAllMeshes(state.exports, state.memory);
 
