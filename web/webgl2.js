@@ -80,7 +80,8 @@ const PROGRAM_SPECS = [
 
 // Strictly verified watertight CCW solid meshes safe for GL_CULL_FACE (matches frame_pack.rs).
 const CULL_MASK_LO = (1 << 3) | (1 << 11) | (1 << 14) | (1 << 18) | (1 << 19) | (1 << 20) | (1 << 23);
-const CULL_MASK_HI = (1 << (32 - 32)) | (1 << (34 - 32)) | (1 << (35 - 32)) | (1 << (40 - 32)) | (1 << (43 - 32));
+const CULL_MASK_HI = (1 << (32 - 32)) | (1 << (34 - 32)) | (1 << (35 - 32)) | (1 << (40 - 32)) | (1 << (43 - 32))
+  | (1 << (44 - 32)) | (1 << (45 - 32)) | (1 << (46 - 32)) | (1 << (47 - 32)) | (1 << (48 - 32));
 function isMeshBackfaceCullable(meshId) {
   if (meshId < 32) return ((CULL_MASK_LO >>> meshId) & 1) !== 0;
   if (meshId < 64) return ((CULL_MASK_HI >>> (meshId - 32)) & 1) !== 0;

@@ -2359,9 +2359,39 @@ fn campaign_touch_only_hud_has_zero_keyboard_prefixes_and_fits_title_and_warp_ho
         "Campaign Entry Confirm",
         sim.build_snapshot(&tel, 16.0 / 9.0).hud,
     ));
-    // Campaign 2D Sector Map across all 3 bay tabs + collapsed map toggle
+    // Campaign 3D Sector Flight Hub (default launch mode!) across flight, near drop-ready,
+    // active autopilot cruise, and slipstream 2.2X boost!
     sim.campaign_ui.entry_open = false;
     sim.campaign_ui.confirm_overwrite = false;
+    sim.campaign_ui.map_open = false;
+    touch_cases.push((
+        "Campaign 3D Hub Free-Roam",
+        sim.build_snapshot(&tel, 2400.0 / 1080.0).hud,
+    ));
+    let drop_node = (0..sim.campaign.galaxy.planet_count as usize)
+        .find(|&i| sim.campaign.is_planet_drop_ready(i))
+        .expect("drop-ready node");
+    sim.campaign_ui.selected_node = drop_node as u8;
+    let p_drop = sim.campaign.galaxy.planets[drop_node];
+    sim.campaign_ui.hub.ship_pos = p_drop.pos + Vec3::new(p_drop.radius_m + 180.0, 12.0, 0.0);
+    sim.campaign_ui.hub.approached_node = Some(drop_node as u8);
+    sim.campaign_ui.hub.in_slipstream = true;
+    touch_cases.push((
+        "Campaign 3D Hub Approach Drop",
+        sim.build_snapshot(&tel, 2400.0 / 1080.0).hud,
+    ));
+    sim.campaign_ui.hub.autopilot_target = Some(drop_node as u8);
+    sim.campaign_ui.hub.autopilot_elapsed = 1.5;
+    sim.campaign_ui.hub.autopilot_duration = 3.5;
+    touch_cases.push((
+        "Campaign 3D Hub Autopilot",
+        sim.build_snapshot(&tel, 2400.0 / 1080.0).hud,
+    ));
+    sim.campaign_ui.hub.autopilot_target = None;
+    sim.campaign_ui.hub.in_slipstream = false;
+
+    // Campaign 2D Sector Map across all 3 bay tabs
+    sim.campaign_ui.map_open = true;
     for tab in 0..3u8 {
         sim.campaign_ui.bay_tab = tab;
         touch_cases.push((
@@ -2369,12 +2399,6 @@ fn campaign_touch_only_hud_has_zero_keyboard_prefixes_and_fits_title_and_warp_ho
             sim.build_snapshot(&tel, 16.0 / 9.0).hud,
         ));
     }
-    sim.campaign_ui.map_open = false;
-    touch_cases.push((
-        "Campaign Map Collapsed",
-        sim.build_snapshot(&tel, 16.0 / 9.0).hud,
-    ));
-    sim.campaign_ui.map_open = true;
 
     // Campaign Pause
     sim.game_phase = GamePhase::Paused;

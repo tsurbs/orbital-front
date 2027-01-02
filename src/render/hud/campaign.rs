@@ -15,9 +15,9 @@ use super::widgets::{
 use crate::campaign::{
     COST_ELITE_LICENSE, COST_HULL_REPAIR, COST_JET_LICENSE, COST_MK2_MASTERY,
     COST_ORDER_COVERT_SABOTAGE, COST_ORDER_ORBITAL_BARRAGE, COST_ORDER_REINFORCEMENTS,
-    COST_SUBSYSTEM_REPAIR, CampaignEndState, FleetOrders, MAX_LANES, MAX_PLANETS, PlanetOwner,
-    PlanetPerk, PlanetTier, SUB_ALL_MASK, SUB_BRIDGE, SUB_ENGINES, SUB_SHIELD_GEN, SUB_TURRETS,
-    UNLOCK_ELITE, UNLOCK_JET,
+    COST_SUBSYSTEM_REPAIR, CampaignEndState, FleetOrders, HUB_APPROACH_RANGE_M, MAX_LANES,
+    MAX_PLANETS, PlanetOwner, PlanetPerk, PlanetTier, SUB_ALL_MASK, SUB_BRIDGE, SUB_ENGINES,
+    SUB_SHIELD_GEN, SUB_TURRETS, UNLOCK_ELITE, UNLOCK_JET,
 };
 use crate::types::{CampaignHud, Faction, GamePhase, HudState, menu_layout};
 
@@ -78,19 +78,306 @@ pub(super) fn draw_campaign_overlay(b: &mut HudBuilder<'_>, hud: &HudState) {
         return;
     }
     if !ch.map_open {
-        let layout = menu_layout::CampaignMapLayout::from_logical(b.vw, b.vh, b.s);
-        let hov = ch.hovered_btn == Some(menu_layout::CampaignMapHit::MapToggle.as_u8());
-        draw_menu_button(
-            b,
-            layout.map_toggle_btn,
-            mode_str(hud, "SECTOR MAP", "[X] SECTOR MAP", "[M] SECTOR MAP"),
-            BTN_PRIMARY,
-            S12,
-            hov,
-        );
+        draw_campaign_hub_overlay(b, hud, ch);
         return;
     }
     draw_campaign_sector_map_overlay(b, hud, ch);
+}
+
+/// 3D Free-Roam Sector Flight Hub HUD overlay (PRD 069 Slice 3):
+/// - `HUD_MODE_DIAMOND` pips for all visible planets (`< 400` total quads even at `N = 24`!).
+/// - Full floating dispatch cards ONLY for hovered / approached / selected `1-2` planets.
+/// - Clean corner `MAP`, `DROP IN` / `CRUISE`, and `TITLE` buttons with zero keyboard prefixes on touch.
+#[inline(never)]
+fn draw_campaign_hub_overlay(b: &mut HudBuilder<'_>, hud: &HudState, ch: &CampaignHud) {
+    use menu_layout::{CampaignHubHit as Hit, CampaignHubLayout};
+
+    let layout = CampaignHubLayout::from_logical(b.vw, b.vh, b.s);
+    let n = (ch.planet_count as usize).min(MAX_PLANETS);
+    let hov = ch.hovered_btn;
+    let sel_idx = (ch.selected_node as usize).min(n.saturating_sub(1));
+    let focus_idx = ch
+        .hub_approached_node
+        .map_or(sel_idx, |a| (a as usize).min(n.saturating_sub(1)));
+
+    // ------------------------------------------------------------------------
+    // 1. Projected 2D Diamond Pips for All Visible Worlds + Max 2 Detail Cards
+    // ------------------------------------------------------------------------
+    let mut cards_drawn = 0usize;
+    let hov_node = ch.hovered_node.map(|h| h as usize);
+    for (i, p) in ch.planets.iter().enumerate().take(n) {
+        let Some(sp) = p.screen_pos else {
+            continue;
+        };
+        let px = sp.x * b.vw;
+        let py = sp.y * b.vh;
+        // Keep pins clear of top header & bottom action strip
+        if py < 56.0 || py > b.vh - 76.0 {
+            continue;
+        }
+        let col = owner_color(p.owner);
+        let is_def = ch.defense_node == Some(i as u8);
+        let is_focus = i == focus_idx;
+        let is_hovered = hov_node == Some(i);
+        let is_sensor = ch.has_sensor_relay && ch.ai_target_node == Some(i as u8);
+
+        // Crisp `HUD_MODE_DIAMOND` pip (negative radius emits HUD_MODE_DIAMOND in HudBuilder::circle)
+        let r = if is_focus || is_hovered || is_def {
+            -7.5
+        } else {
+            -5.5
+        };
+        b.circle(px, py, r, col, 0.0);
+        if is_def {
+            b.circle(
+                px,
+                py,
+                -(12.5 + b.pulse * 2.5),
+                b.pulse_col(AMBER_ACCENT, true),
+                0.72,
+            );
+        } else if is_focus || is_hovered {
+            b.circle(px, py, -11.5, ELITE_GOLD, 0.76);
+        } else if p.drop_ready || is_sensor {
+            b.circle(
+                px,
+                py,
+                -8.8,
+                if is_sensor {
+                    AMBER_ACCENT
+                } else {
+                    ca(TEXT_WHITE, 165)
+                },
+                0.78,
+            );
+        }
+
+        // Full floating planet/dispatch card ONLY for hovered / approached / selected 1-2 worlds!
+        let show_card = cards_drawn < 2 && (is_focus || is_hovered || (is_def && cards_drawn == 0));
+        if show_card {
+            cards_drawn += 1;
+            let cw = 216.0f32;
+            let ch_box = 44.0f32;
+            let cx = if px + 18.0 + cw < b.vw - 16.0 {
+                px + 16.0
+            } else {
+                (px - 16.0 - cw).max(16.0)
+            };
+            let cy = (py - ch_box * 0.5).clamp(60.0, b.vh - 118.0);
+            let bd = if is_def {
+                b.pulse_col(AMBER_ACCENT, true)
+            } else if is_focus {
+                ELITE_GOLD
+            } else {
+                col
+            };
+            b.box_ui(cx, cy, cw, ch_box, GLASS_DARK, bd, BOX_CHIP);
+            b.txt(cx + 8.0, cy + 6.0, TEXT_WHITE, p.name(), S11);
+
+            // Compact distance tag on top-right of card
+            b.buf.clear();
+            b.buf.push_int(p.distance_m.round());
+            b.buf.push_str("M");
+            b.flush(cx + cw - 8.0, cy + 7.0, CYAN_ACCENT, S10 | ALIGN_RIGHT);
+
+            // 1-line Frontier Dispatch + Site Role tag
+            b.buf.clear();
+            b.buf.push_str(p.dispatch);
+            if p.site_count > 0 {
+                b.buf.push_str(" / ");
+                b.buf.push_str(p.sites[0].role.label());
+            }
+            b.flush(
+                cx + 8.0,
+                cy + 24.0,
+                if is_def { AMBER_ACCENT } else { TEXT_MUTED },
+                S10,
+            );
+        }
+    }
+
+    // ------------------------------------------------------------------------
+    // 2. Top Header Status Pill + Slipstream / Battle-Scar Indicators + TITLE
+    // ------------------------------------------------------------------------
+    let hp = layout.header_pill;
+    b.box_rect(hp, GLASS_DARK, CYAN_ACCENT, BOX_CHIP);
+    b.buf.clear();
+    b.buf.push_str(ch.player_faction.name());
+    b.buf.push_str(" // T");
+    b.buf.push_int(ch.turn as f32);
+    b.buf.push_str(" // ");
+    b.buf.push_int(ch.player_worlds as f32);
+    b.buf.push(b'/');
+    b.buf.push_int(ch.planet_count.max(1) as f32);
+    b.flush(hp.x + 12.0, hp.y + 12.0, TEXT_WHITE, S12);
+
+    b.buf.clear();
+    b.buf.push_int(ch.credits as f32);
+    b.buf.push_str(" CR");
+    b.flush(
+        hp.x + hp.w - 12.0,
+        hp.y + 12.0,
+        ELITE_GOLD,
+        S12 | ALIGN_RIGHT,
+    );
+
+    // Slipstream 2.2X / Boost indicator chip right below header
+    if ch.hub_in_slipstream {
+        b.chip_str(
+            hp.x,
+            hp.y + hp.h + 6.0,
+            18.0,
+            14.0,
+            0x0B2B_42E8,
+            CYAN_ACCENT,
+            CYAN_ACCENT,
+            tb_meta(BOX_CHIP, 0, 10),
+            "SLIPSTREAM 2.2X",
+        );
+    } else if ch.player_flagship.has_scars() {
+        b.chip_str(
+            hp.x,
+            hp.y + hp.h + 6.0,
+            18.0,
+            14.0,
+            0x3212_0EE6,
+            AMBER_ACCENT,
+            AMBER_ACCENT,
+            tb_meta(BOX_CHIP, 0, 10),
+            "FLAGSHIP SCARS",
+        );
+    } else if !ch.notice.is_empty() {
+        b.chip_str(
+            hp.x,
+            hp.y + hp.h + 6.0,
+            18.0,
+            14.0,
+            GLASS_DARK,
+            CYAN_ACCENT,
+            AMBER_ACCENT,
+            tb_meta(BOX_CHIP, 0, 10),
+            ch.notice,
+        );
+    }
+
+    draw_menu_button(
+        b,
+        layout.save_title_btn,
+        mode_str(hud, "TITLE", "[B] TITLE", "[ESC] TITLE"),
+        BTN_BACK,
+        S11,
+        hov == Some(Hit::SaveTitle.as_u8()),
+    );
+
+    // ------------------------------------------------------------------------
+    // 3. Bottom Corner Action Buttons (`MAP` + `DROP IN` / `CRUISE` / `AUTOPILOT`)
+    // ------------------------------------------------------------------------
+    draw_menu_button(
+        b,
+        layout.map_btn,
+        mode_str(hud, "MAP", "[X] MAP", "[M] MAP / BAY"),
+        BTN_PRIMARY,
+        S13,
+        hov == Some(Hit::MapBtn.as_u8()),
+    );
+
+    if let Some(ap_idx) = ch.hub_autopilot_target
+        && (ap_idx as usize) < n
+    {
+        let ap_btn = layout.drop_btn;
+        b.box_rect(ap_btn, 0x0924_3AE8, CYAN_ACCENT, BOX_PANEL);
+        b.bar(
+            ap_btn.x + 10.0,
+            ap_btn.y + ap_btn.h - 10.0,
+            ap_btn.w - 20.0,
+            4.0,
+            ch.hub_autopilot_frac,
+            CYAN_ACCENT,
+            0,
+        );
+        b.txt(
+            ap_btn.x + ap_btn.w * 0.5,
+            ap_btn.y + 10.0,
+            CYAN_ACCENT,
+            mode_str(
+                hud,
+                "CRUISING // TAP STOP",
+                "[B] CANCEL CRUISE",
+                "[ESC] CANCEL",
+            ),
+            S11 | ALIGN_CENTER,
+        );
+    } else if n > 0 {
+        let fp = &ch.planets[focus_idx];
+        let is_def = ch.defense_node == Some(focus_idx as u8);
+        let is_near = fp.distance_m <= HUB_APPROACH_RANGE_M;
+
+        if fp.drop_ready && is_near && fp.site_count >= 2 {
+            let si = (ch.selected_site as usize).min((fp.site_count as usize).saturating_sub(1));
+            let st = layout.site_toggle_btn;
+            let st_hov = hov == Some(Hit::SiteToggle.as_u8());
+            b.box_rect(
+                st,
+                if st_hov { 0x1438_5EE8 } else { GLASS_DARK },
+                CYAN_ACCENT,
+                BOX_CHIP,
+            );
+            b.buf.clear();
+            b.buf.push_str(fp.sites[si].name());
+            b.flush(
+                st.x + st.w * 0.5,
+                st.y + 10.0,
+                TEXT_WHITE,
+                S10 | ALIGN_CENTER,
+            );
+        }
+
+        if fp.drop_ready && is_near {
+            let (lbl, theme) = if is_def {
+                (
+                    mode_str(hud, "DEFEND", "[A] DEFEND", "[E] DEFEND"),
+                    BTN_AMBER,
+                )
+            } else {
+                (
+                    mode_str(hud, "DROP IN", "[A] DROP IN", "[E] DROP IN"),
+                    BTN_GOLD,
+                )
+            };
+            draw_menu_button(
+                b,
+                layout.drop_btn,
+                lbl,
+                theme,
+                S13,
+                hov == Some(Hit::DropBtn.as_u8()),
+            );
+        } else if !is_near {
+            draw_menu_button(
+                b,
+                layout.drop_btn,
+                mode_str(hud, "CRUISE", "[A] CRUISE", "[E] CRUISE"),
+                BTN_PRIMARY,
+                S13,
+                hov == Some(Hit::DropBtn.as_u8()),
+            );
+        }
+    }
+
+    // Compact bottom-center flight guide (100% PRD 064 touch-only clean!)
+    let hint = mode_str(
+        hud,
+        "DRAG ORBIT // TAP PLANET",
+        "[LS] FLY  [RT] BOOST",
+        "W/S THRUST  A/D TURN  SHIFT BOOST",
+    );
+    b.txt(
+        b.vw * 0.5,
+        b.vh - 28.0,
+        TEXT_MUTED,
+        hint,
+        S10 | ALIGN_CENTER,
+    );
 }
 
 #[inline(never)]
@@ -367,12 +654,12 @@ fn draw_campaign_sector_map_overlay(b: &mut HudBuilder<'_>, hud: &HudState, ch: 
     b.buf.push_sep(ch.diff.label());
     b.flush(hdr.x + 14.0, hdr.y + 28.0, TEXT_MUTED, S10);
 
-    // Credits chip left of SAVE & TITLE
+    // Credits chip left of 3D HUB toggle + SAVE & TITLE
     b.buf.clear();
     b.buf.push_str("CR ");
     b.buf.push_int(ch.credits as f32);
     b.text_box(
-        layout.save_title_btn.x - 10.0,
+        layout.map_toggle_btn.x - 10.0,
         hdr.y + 10.0,
         28.0,
         18.0,
@@ -384,13 +671,17 @@ fn draw_campaign_sector_map_overlay(b: &mut HudBuilder<'_>, hud: &HudState, ch: 
 
     draw_menu_button(
         b,
+        layout.map_toggle_btn,
+        mode_str(hud, "3D HUB", "[X] 3D HUB", "[M] 3D HUB"),
+        BTN_PRIMARY,
+        S11,
+        hov == Some(Hit::MapToggle.as_u8()),
+    );
+
+    draw_menu_button(
+        b,
         layout.save_title_btn,
-        mode_str(
-            hud,
-            "SAVE & TITLE",
-            "[B] SAVE & TITLE",
-            "[ESC] SAVE & TITLE",
-        ),
+        mode_str(hud, "SAVE & TITLE", "[B] SAVE & TITLE", "SAVE & TITLE"),
         BTN_BACK,
         S11,
         hov == Some(Hit::SaveTitle.as_u8()),

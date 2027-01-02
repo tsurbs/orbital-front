@@ -5,6 +5,7 @@
 //! persistence (`save`).
 
 pub mod galaxy;
+pub mod hub;
 pub mod rules;
 pub mod save;
 
@@ -12,6 +13,10 @@ pub use galaxy::{
     GALAXY_VER, Galaxy, LightingMood, MAX_LANES, MAX_PLANETS, MAX_SITES_PER_PLANET,
     MIN_PLANET_GAP_M, MapDensity, PlanetNode, PlanetOwner, PlanetPerk, PlanetTier,
     SECTOR_MAX_RADIUS_M, SectorSize, SectorTopology, SiteNode, SiteRole, generate_galaxy,
+};
+pub use hub::{
+    CampaignHubState, HUB_APPROACH_RANGE_M, HUB_MAX_INSTANCES_BUDGET, HUB_MAX_LIGHTS_BUDGET,
+    HUB_SLIPSTREAM_BOOST, HubStepOutcome,
 };
 pub use rules::{
     BattleOutcome, COST_ELITE_LICENSE, COST_HULL_REPAIR, COST_JET_LICENSE, COST_MK2_MASTERY,
@@ -49,6 +54,11 @@ pub struct WarpState {
 }
 
 impl WarpState {
+    /// End of ramp-up phase (`0.00..0.45 s`: FOV `70 -> 106`, `fx_params.z 0 -> 1`, `alpha 0 -> 1`).
+    pub const RAMP_END: f32 = 0.45;
+    /// End of opaque hold phase (`0.45..0.75 s`: `alpha == 1.0`, executes `rebuild_map` + GPU swap).
+    pub const HOLD_END: f32 = 0.75;
+    /// Total warp-dive duration (`1.30 s`; `0.75..1.30 s` fades `alpha 1 -> 0` + orbital descent pulse).
     pub const DEFAULT_DURATION: f32 = 1.30;
 
     #[inline]
@@ -66,6 +76,86 @@ impl WarpState {
     #[inline]
     pub fn reset(&mut self) {
         *self = Self::default();
+    }
+
+    /// Advances the `1.3 s` warp-dive clock and updates `alpha`.
+    /// Returns `true` on the exact tick when the opaque hold (`alpha == 1.0`) is reached and
+    /// `rebuild_map` + battle setup should execute (`!self.swapped`).
+    #[inline]
+    pub fn advance(&mut self, dt: f32) -> bool {
+        if !self.active {
+            self.alpha = 0.0;
+            return false;
+        }
+        let dur = self.duration.max(Self::DEFAULT_DURATION);
+        self.elapsed += dt.max(0.0);
+        if self.elapsed < Self::RAMP_END {
+            let t = (self.elapsed / Self::RAMP_END).clamp(0.0, 1.0);
+            self.alpha = t * t * (3.0 - 2.0 * t);
+            false
+        } else if self.elapsed < Self::HOLD_END {
+            self.alpha = 1.0;
+            !self.swapped
+        } else if self.elapsed < dur {
+            let u = ((self.elapsed - Self::HOLD_END) / (dur - Self::HOLD_END)).clamp(0.0, 1.0);
+            self.alpha = 1.0 - (u * u * (3.0 - 2.0 * u));
+            !self.swapped
+        } else {
+            self.reset();
+            false
+        }
+    }
+
+    /// Dynamic warp-dive camera FOV (`70° -> 106°` during ramp, `106°` hold, `106° -> base_fov` fade).
+    #[inline]
+    pub fn fov_deg(&self, base_fov: f32) -> f32 {
+        if !self.active {
+            return base_fov;
+        }
+        let dur = self.duration.max(Self::DEFAULT_DURATION);
+        if self.elapsed < Self::RAMP_END {
+            let t = (self.elapsed / Self::RAMP_END).clamp(0.0, 1.0);
+            let ease = t * t;
+            70.0 + (106.0 - 70.0) * ease
+        } else if self.elapsed < Self::HOLD_END {
+            106.0
+        } else {
+            let u = ((self.elapsed - Self::HOLD_END) / (dur - Self::HOLD_END)).clamp(0.0, 1.0);
+            let ease = u * u * (3.0 - 2.0 * u);
+            106.0 + (base_fov - 106.0) * ease
+        }
+    }
+
+    /// Hyperspace streak intensity (`fx_params.z`: `0 -> 1.0` ramp, `1.0` hold, `1.0 -> 0` fade).
+    #[inline]
+    pub fn speed_factor(&self) -> f32 {
+        if !self.active {
+            return 0.0;
+        }
+        let dur = self.duration.max(Self::DEFAULT_DURATION);
+        if self.elapsed < Self::RAMP_END {
+            (self.elapsed / Self::RAMP_END).clamp(0.0, 1.0)
+        } else if self.elapsed < Self::HOLD_END {
+            1.0
+        } else {
+            let u = ((self.elapsed - Self::HOLD_END) / (dur - Self::HOLD_END)).clamp(0.0, 1.0);
+            1.0 - u
+        }
+    }
+
+    /// Orbital descent heat pulse (`fx_params.x`: `0.6 -> 0.0` during post-swap fade-out).
+    #[inline]
+    pub fn reentry_intensity(&self) -> f32 {
+        if !self.active || self.elapsed < Self::RAMP_END {
+            return 0.0;
+        }
+        let dur = self.duration.max(Self::DEFAULT_DURATION);
+        if self.elapsed < Self::HOLD_END {
+            0.6
+        } else {
+            let u = ((self.elapsed - Self::HOLD_END) / (dur - Self::HOLD_END)).clamp(0.0, 1.0);
+            0.6 * (1.0 - u)
+        }
     }
 }
 

@@ -241,8 +241,13 @@ pub const OPAQUE_DRAW_ORDER: [usize; MeshId::COUNT] = [
     MeshId::ExplosionSphere.index(),
     MeshId::CloudPuff.index(),
     MeshId::ShieldDome.index(),
-    // 6. Giant distant planet backdrop LAST (Early-Z rejects occluded planet pixels)
+    // 6. Giant distant planet backdrop & 3D Campaign Hub biome planets LAST (Early-Z rejects occluded pixels)
     MeshId::PlanetSphere.index(),
+    MeshId::HubPlanetRedCanyon.index(),
+    MeshId::HubPlanetCryoTundra.index(),
+    MeshId::HubPlanetVolcanicAsh.index(),
+    MeshId::HubPlanetVerdantHigh.index(),
+    MeshId::HubPlanetDuskSalt.index(),
 ];
 
 /// Bitmask of strictly verified closed watertight CCW outward solid meshes safe for
@@ -259,7 +264,12 @@ pub const MESH_BACKFACE_CULLABLE_MASK: u64 = (1u64 << MeshId::TrooperLimb.index(
     | (1u64 << MeshId::SandbagPile.index())
     | (1u64 << MeshId::JerseyBarrier.index())
     | (1u64 << MeshId::TankWreck.index())
-    | (1u64 << MeshId::TechConsole.index());
+    | (1u64 << MeshId::TechConsole.index())
+    | (1u64 << MeshId::HubPlanetRedCanyon.index())
+    | (1u64 << MeshId::HubPlanetCryoTundra.index())
+    | (1u64 << MeshId::HubPlanetVolcanicAsh.index())
+    | (1u64 << MeshId::HubPlanetVerdantHigh.index())
+    | (1u64 << MeshId::HubPlanetDuskSalt.index());
 
 /// Returns `true` if `mesh_idx` is in the strictly verified watertight solid backface-cullable set.
 #[inline]
