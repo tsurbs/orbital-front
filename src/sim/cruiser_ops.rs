@@ -5,15 +5,17 @@
 //! `Engines`, `Bridge`, `Turrets`), hangar defense interceptor scrambles, and one-shot
 //! `-45` ticket shock with multi-stage hull breakup explosions.
 
-use crate::math::{Quat, QuatExt, Rng, Vec3, clamp, lerp};
+use crate::math::{Quat, QuatExt, Rng, Vec2, Vec3, clamp, lerp};
 use crate::platform::HapticCue;
-use crate::types::{AudioCue, Faction, SoundEvent};
+use crate::types::{AudioCue, Faction, InfantryClass, SoundEvent};
 use crate::world::{
     CapitalShip, EXTERIOR_TURRET_COUNT, ExteriorTurretKind, FighterAiRole, PilotKind, Projectile,
     ProjectileKind, ProjectileSource, Starfighter, World, push_explosion,
 };
 
 use super::combat::{MatchState, spatialize_cue};
+use super::scene_emit::wrap_angle_rad;
+use super::shields;
 
 pub const CRIPPLE_TICKET_SHOCK: i32 = 45;
 pub const CRIPPLE_PLAYER_SCORE: i32 = 500;
@@ -729,5 +731,221 @@ fn spawn_scrambled_wing(world: &mut World, faction: Faction, positions: &[Vec3],
         f.fire_cooldown = 0.8;
         f.decision_timer = 18.0;
         world.starfighters.push(f);
+    }
+}
+
+/// Steps shipboard Cruiser Marine Defenders inside `VCS RESOLUTE` and `IDS SOVEREIGN` (PRD 024).
+/// Marines patrol hangar doorways and Fore/Aft corridors, engage boarding intruders with interior
+/// wall LOS checks (respecting Infiltrator Optical Camo > 8m), and respawn while cruiser lives.
+#[inline(never)]
+pub(super) fn step_cruiser_marines(
+    dt: f32,
+    time: f32,
+    world: &mut World,
+    listener_pos: Vec3,
+    listener_right: Vec3,
+    sounds: &mut Vec<AudioCue>,
+) {
+    let patrol_pairs = &crate::world::MARINE_PATROL_PAIRS;
+    let count = world.troopers.len();
+    for idx in 1..count {
+        let Some(ci) = world.troopers[idx].cruiser_home else {
+            continue;
+        };
+        let slot = world.troopers[idx].target_cp % patrol_pairs.len();
+        let ship_alive = world.capital_ships.get(ci).is_some_and(|c| c.hull > 0.0);
+
+        if !world.troopers[idx].alive {
+            world.troopers[idx].respawn_timer -= dt;
+            if world.troopers[idx].respawn_timer <= 0.0 && ship_alive {
+                let spawn_pos =
+                    world.capital_ships[ci].local_to_world(Vec3::from_array(patrol_pairs[slot].0));
+                let cls = world.troopers[idx].class;
+                let t = &mut world.troopers[idx];
+                t.apply_class(cls);
+                t.alive = true;
+                t.position = spawn_pos;
+                t.velocity = Vec3::ZERO;
+                t.grounded = true;
+                t.on_cruiser_hangar = Some(ci);
+                t.spawn_invuln_timer = 1.0;
+            }
+            continue;
+        }
+
+        let (faction, class, pos, cur_yaw, fire_cd, strafe_sign) = {
+            let t = &mut world.troopers[idx];
+            t.fire_cooldown = (t.fire_cooldown - dt).max(0.0);
+            t.hit_flash = (t.hit_flash - dt).max(0.0);
+            t.spawn_invuln_timer = (t.spawn_invuln_timer - dt).max(0.0);
+            let m_regen =
+                crate::world::FactionProfile::for_faction(t.faction).shield_regen_rate * 0.65;
+            shields::tick_riot_shield(t, dt);
+            if t.shield_regen_delay > 0.0 {
+                t.shield_regen_delay -= dt;
+            } else if t.shield < t.max_shield {
+                t.shield = (t.shield + m_regen * dt).min(t.max_shield);
+            }
+            (
+                t.faction,
+                t.class,
+                t.position,
+                t.yaw,
+                t.fire_cooldown,
+                t.strafe_sign,
+            )
+        };
+        let eye = pos + Vec3::new(0.0, 1.58, 0.0);
+
+        // Scan for visible enemy boarders inside the same cruiser (respects Optical Camo > 8m!)
+        let mut target: Option<(Vec3, f32, bool)> = None;
+        for (oi, other) in world.troopers.iter().enumerate() {
+            if oi == idx
+                || !other.alive
+                || other.in_vehicle()
+                || other.faction == faction
+                || other.on_cruiser_hangar != Some(ci)
+            {
+                continue;
+            }
+            let d = pos.distance(other.position);
+            if d > 110.0 || other.is_hidden_from_at(d) {
+                continue;
+            }
+            let enemy_eye = other.position + Vec3::new(0.0, 1.35, 0.0);
+            let los = world.has_line_of_sight(eye, enemy_eye);
+            if target.is_none_or(|(_, bd, blos)| (los && !blos) || (los == blos && d < bd)) {
+                target = Some((enemy_eye, d, los));
+            }
+        }
+
+        let (p_a, p_b) = patrol_pairs[slot];
+        let phase = 0.5 + 0.5 * (time * 0.42 + (idx as f32) * 1.7).sin();
+        let patrol_local = Vec3::from_array(p_a).lerp(Vec3::from_array(p_b), phase);
+        let patrol_world = world.capital_ships[ci].local_to_world(patrol_local);
+
+        let (move_dir, look_dir, want_fire) = if let Some((tgt_pos, dist, los)) = target {
+            let to_t = (tgt_pos - eye).normalize_or_zero();
+            let flat = Vec3::new(to_t.x, 0.0, to_t.z).normalize_or_zero();
+            let right = Vec3::new(-flat.z, 0.0, flat.x);
+            let md = if !los || dist > 26.0 {
+                flat
+            } else if dist < 10.0 {
+                (-flat * 0.5 + right * strafe_sign).normalize_or_zero()
+            } else {
+                right * strafe_sign
+            };
+            (md, to_t, los && dist <= 85.0)
+        } else {
+            let to_p = patrol_world - pos;
+            let flat = Vec3::new(to_p.x, 0.0, to_p.z);
+            if flat.length_squared() > 2.25 {
+                let d = flat.normalize_or_zero();
+                (d, d, false)
+            } else {
+                (Vec3::ZERO, Vec3::ZERO, false)
+            }
+        };
+
+        let speed = if target.is_some() { 7.5 } else { 5.2 };
+        let desired_vel = Vec3::new(
+            move_dir.x * speed,
+            world.troopers[idx].velocity.y - 24.0 * dt,
+            move_dir.z * speed,
+        );
+        let mv = crate::physics::move_and_slide_infantry(
+            world,
+            pos,
+            desired_vel,
+            dt,
+            0.62,
+            1.85,
+            true,
+            1150.0,
+        );
+        let next_yaw = if look_dir.length_squared() > 0.01 {
+            let ty = (-look_dir.x).atan2(-look_dir.z);
+            wrap_angle_rad(cur_yaw + wrap_angle_rad(ty - cur_yaw) * clamp(dt * 9.0, 0.0, 1.0))
+        } else {
+            cur_yaw
+        };
+        let next_pitch = if look_dir.length_squared() > 0.01 {
+            clamp(look_dir.y, -0.65, 0.65).asin()
+        } else {
+            0.0
+        };
+
+        {
+            let t = &mut world.troopers[idx];
+            t.position = mv.position;
+            t.velocity = mv.velocity;
+            t.grounded = mv.grounded;
+            t.on_cruiser_hangar = mv.on_cruiser_hangar.or(Some(ci));
+            t.ai_state = if target.is_some() {
+                crate::world::InfantryAiState::EngageTarget
+            } else {
+                crate::world::InfantryAiState::CapturePost
+            };
+            t.yaw = next_yaw;
+            t.pitch = next_pitch;
+            t.walk_phase += Vec2::new(mv.velocity.x, mv.velocity.z).length() * dt * 1.15;
+        }
+
+        if want_fire && fire_cd <= 0.0 {
+            let m_prof = crate::world::FactionProfile::for_faction(faction);
+            let (base_cd, base_dmg, kind, col) = if class == InfantryClass::Heavy {
+                (
+                    0.22,
+                    11.0,
+                    ProjectileKind::HeavyBolt,
+                    if faction == Faction::Vanguard {
+                        [0.24, 0.86, 1.0, 1.0]
+                    } else {
+                        [1.0, 0.30, 0.22, 1.0]
+                    },
+                )
+            } else {
+                (
+                    0.34,
+                    14.0,
+                    ProjectileKind::InfantryBlaster,
+                    if faction == Faction::Vanguard {
+                        [0.26, 0.90, 1.0, 1.0]
+                    } else {
+                        [1.0, 0.34, 0.24, 1.0]
+                    },
+                )
+            };
+            let cd = base_cd * m_prof.rof_cd_mul;
+            let dmg = base_dmg * m_prof.damage_mul;
+            world.troopers[idx].fire_cooldown = cd;
+            let muzzle = mv.position + Vec3::new(0.0, 1.52, 0.0) + look_dir * 0.75;
+            world.spawn_projectile(Projectile {
+                position: muzzle,
+                origin: muzzle,
+                velocity: look_dir * 220.0,
+                faction,
+                kind,
+                owner_is_player: false,
+                source: ProjectileSource::CruiserMarine,
+                damage: dmg,
+                splash_radius: 0.0,
+                ttl: 1.2,
+                max_ttl: 1.2,
+                scale: Vec3::new(0.68, 0.68, 1.45),
+                color: col,
+                homing_target: None,
+            });
+            if let Some(cue) = spatialize_cue(
+                SoundEvent::BlasterFire,
+                muzzle,
+                listener_pos,
+                listener_right,
+                16.0,
+                130.0,
+            ) {
+                sounds.push(cue);
+            }
+        }
     }
 }
