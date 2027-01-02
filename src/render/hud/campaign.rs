@@ -156,7 +156,7 @@ fn draw_campaign_hub_overlay(b: &mut HudBuilder<'_>, hud: &HudState, ch: &Campai
         let show_card = cards_drawn < 2 && (is_focus || is_hovered || (is_def && cards_drawn == 0));
         if show_card {
             cards_drawn += 1;
-            let cw = 216.0f32;
+            let cw = 236.0f32;
             let ch_box = 44.0f32;
             let cx = if px + 18.0 + cw < b.vw - 16.0 {
                 px + 16.0
