@@ -312,10 +312,15 @@ pub enum MeshId {
     FighterWreck = 41,
     ShellCrater = 42,
     TechConsole = 43,
+    HubPlanetRedCanyon = 44,
+    HubPlanetCryoTundra = 45,
+    HubPlanetVolcanicAsh = 46,
+    HubPlanetVerdantHigh = 47,
+    HubPlanetDuskSalt = 48,
 }
 
 impl MeshId {
-    pub const COUNT: usize = 44;
+    pub const COUNT: usize = 49;
 
     pub const ALL: [Self; Self::COUNT] = [
         Self::Terrain,
@@ -362,11 +367,28 @@ impl MeshId {
         Self::FighterWreck,
         Self::ShellCrater,
         Self::TechConsole,
+        Self::HubPlanetRedCanyon,
+        Self::HubPlanetCryoTundra,
+        Self::HubPlanetVolcanicAsh,
+        Self::HubPlanetVerdantHigh,
+        Self::HubPlanetDuskSalt,
     ];
 
     #[inline]
     pub const fn index(self) -> usize {
         self as usize
+    }
+
+    /// Maps a planetary `BiomeId` to its dedicated 3D Sector Hub sphere mesh (`44..=48`).
+    #[inline]
+    pub const fn hub_planet(biome: crate::terrain_math::BiomeId) -> Self {
+        match biome {
+            crate::terrain_math::BiomeId::RedCanyon => Self::HubPlanetRedCanyon,
+            crate::terrain_math::BiomeId::CryoTundra => Self::HubPlanetCryoTundra,
+            crate::terrain_math::BiomeId::VolcanicAsh => Self::HubPlanetVolcanicAsh,
+            crate::terrain_math::BiomeId::VerdantHigh => Self::HubPlanetVerdantHigh,
+            crate::terrain_math::BiomeId::DuskSaltFlat => Self::HubPlanetDuskSalt,
+        }
     }
 }
 

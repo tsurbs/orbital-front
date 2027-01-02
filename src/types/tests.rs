@@ -720,5 +720,37 @@ fn campaign_entry_map_and_debrief_layouts_are_non_overlapping_across_resolutions
             dl.hit_test(dl.secondary_btn.center()),
             Some(EndgameButton::MainMenu)
         );
+
+        let hl = menu_layout::CampaignHubLayout::from_screen(w, h);
+        let hub_rects = [
+            hl.header_pill,
+            hl.save_title_btn,
+            hl.map_btn,
+            hl.drop_btn,
+            hl.site_toggle_btn,
+        ];
+        assert_contained_in(&hub_rects, bounds, "campaign 3d hub layout");
+        assert_no_overlaps(&hub_rects, "campaign 3d hub layout");
+        let perf_pill = UiRect::new(vw - 110.0, vh - 60.0, 110.0, 60.0);
+        let web_util_bar = UiRect::new(vw - 220.0, vh - 46.0, 220.0, 46.0);
+        assert!(!hl.drop_btn.overlaps(perf_pill) && !hl.drop_btn.overlaps(web_util_bar));
+        assert!(!hl.site_toggle_btn.overlaps(perf_pill));
+        assert!(hl.map_btn.h >= 44.0 && hl.drop_btn.h >= 44.0);
+        assert_eq!(
+            hl.hit_test(hl.map_btn.center(), true, true, false),
+            Some(menu_layout::CampaignHubHit::MapBtn)
+        );
+        assert_eq!(
+            hl.hit_test(hl.drop_btn.center(), true, true, false),
+            Some(menu_layout::CampaignHubHit::DropBtn)
+        );
+        assert_eq!(
+            hl.hit_test(hl.site_toggle_btn.center(), true, true, false),
+            Some(menu_layout::CampaignHubHit::SiteToggle)
+        );
+        assert_eq!(
+            hl.hit_test(hl.drop_btn.center(), true, false, true),
+            Some(menu_layout::CampaignHubHit::CancelAutopilot)
+        );
     }
 }

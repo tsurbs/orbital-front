@@ -1221,7 +1221,7 @@ pub mod menu_layout {
                 UiRect::new(cx + (i as f32) * (ord_w + ord_gap), cy + 12.0, ord_w, 126.0)
             });
 
-            let map_toggle_btn = UiRect::new(16.0, vh - 58.0, 180.0, 42.0);
+            let map_toggle_btn = UiRect::new(mx + mw - 306.0, my + 8.0, 130.0, 32.0);
 
             Self {
                 scale,
@@ -1289,6 +1289,9 @@ pub mod menu_layout {
             if self.save_title_btn.contains(mp_logical) {
                 return Some(CampaignMapHit::SaveTitle);
             }
+            if self.map_toggle_btn.contains(mp_logical) {
+                return Some(CampaignMapHit::MapToggle);
+            }
             if self.drop_btn.contains(mp_logical) {
                 return Some(CampaignMapHit::DropIn);
             }
@@ -1326,6 +1329,78 @@ pub mod menu_layout {
                 _ => hit_test_index(mp_logical, &self.order_btns)
                     .map(|i| CampaignMapHit::BuyOrder(i as u8)),
             }
+        }
+    }
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub enum CampaignHubHit {
+        SaveTitle = 0,
+        MapBtn = 1,
+        DropBtn = 2,
+        SiteToggle = 3,
+        CancelAutopilot = 4,
+    }
+
+    impl CampaignHubHit {
+        #[inline]
+        pub const fn as_u8(self) -> u8 {
+            self as u8
+        }
+    }
+
+    /// Pure-math layout and hit-testing for the 3D Free-Roam Sector Flight Hub HUD (PRD 069 Slice 3).
+    #[derive(Debug, Clone, Copy)]
+    pub struct CampaignHubLayout {
+        pub scale: f32,
+        pub vw: f32,
+        pub vh: f32,
+        pub header_pill: UiRect,
+        pub save_title_btn: UiRect,
+        pub map_btn: UiRect,
+        pub drop_btn: UiRect,
+        pub site_toggle_btn: UiRect,
+    }
+
+    impl CampaignHubLayout {
+        #[inline(never)]
+        pub fn from_logical(vw: f32, vh: f32, scale: f32) -> Self {
+            Self {
+                scale,
+                vw,
+                vh,
+                header_pill: UiRect::new(16.0, 14.0, 336.0, 38.0),
+                save_title_btn: UiRect::new(vw - 156.0, 14.0, 140.0, 36.0),
+                map_btn: UiRect::new(16.0, vh - 60.0, 184.0, 44.0),
+                // Clears Android bottom-right PERF pill (vw-110, vh-60) & Web #util-bar (vw-220, vh-46)
+                drop_btn: UiRect::new(vw - 226.0, vh - 120.0, 210.0, 48.0),
+                site_toggle_btn: UiRect::new(vw - 226.0, vh - 160.0, 210.0, 32.0),
+            }
+        }
+
+        #[inline(never)]
+        pub fn hit_test(
+            &self,
+            mp_logical: Vec2,
+            show_drop: bool,
+            show_site_toggle: bool,
+            autopilot_active: bool,
+        ) -> Option<CampaignHubHit> {
+            if self.save_title_btn.contains(mp_logical) {
+                return Some(CampaignHubHit::SaveTitle);
+            }
+            if self.map_btn.contains(mp_logical) {
+                return Some(CampaignHubHit::MapBtn);
+            }
+            if autopilot_active && self.drop_btn.contains(mp_logical) {
+                return Some(CampaignHubHit::CancelAutopilot);
+            }
+            if show_drop && self.drop_btn.contains(mp_logical) {
+                return Some(CampaignHubHit::DropBtn);
+            }
+            if show_site_toggle && self.site_toggle_btn.contains(mp_logical) {
+                return Some(CampaignHubHit::SiteToggle);
+            }
+            None
         }
     }
 
@@ -1372,6 +1447,7 @@ pub mod menu_layout {
         IntermissionLayout,
         CampaignEntryLayout,
         CampaignMapLayout,
+        CampaignHubLayout,
         CampaignDebriefLayout,
     );
 }

@@ -758,6 +758,9 @@ impl CampaignSiteHud {
 pub struct CampaignPlanetHud {
     pub id: u8,
     pub map_pos: Vec2,
+    pub screen_pos: Option<Vec2>,
+    pub distance_m: f32,
+    pub offscreen_angle: Option<f32>,
     pub name_buf: [u8; 24],
     pub name_len: u8,
     pub owner: PlanetOwner,
@@ -778,6 +781,9 @@ impl Default for CampaignPlanetHud {
         Self {
             id: 0,
             map_pos: Vec2::new(0.5, 0.5),
+            screen_pos: None,
+            distance_m: 0.0,
+            offscreen_angle: None,
             name_buf: [0; 24],
             name_len: 0,
             owner: PlanetOwner::Neutral,
@@ -853,6 +859,13 @@ pub struct CampaignHud {
     pub planets: [CampaignPlanetHud; MAX_PLANETS],
     pub lanes: [(u8, u8); MAX_LANES],
     pub notice: &'static str,
+    // 3D Sector Flight Hub telemetry & autopilot indicators (PRD 069 Slice 3)
+    pub hub_speed: f32,
+    pub hub_boosting: bool,
+    pub hub_in_slipstream: bool,
+    pub hub_approached_node: Option<u8>,
+    pub hub_autopilot_target: Option<u8>,
+    pub hub_autopilot_frac: f32,
 }
 
 impl Default for CampaignHud {
@@ -904,6 +917,12 @@ impl Default for CampaignHud {
             planets: [CampaignPlanetHud::default(); MAX_PLANETS],
             lanes: [(0, 0); MAX_LANES],
             notice: "",
+            hub_speed: 0.0,
+            hub_boosting: false,
+            hub_in_slipstream: false,
+            hub_approached_node: None,
+            hub_autopilot_target: None,
+            hub_autopilot_frac: 0.0,
         }
     }
 }

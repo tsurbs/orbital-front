@@ -6,7 +6,8 @@ use crate::math::{
     lerp, smoothstep,
 };
 use crate::types::{
-    Faction, InfantryClass, MeshId, PointLight, RenderInstance, SceneSnapshot, TelemetrySnapshot,
+    Faction, GamePhase, InfantryClass, MeshId, PointLight, RenderInstance, SceneSnapshot,
+    TelemetrySnapshot,
 };
 use crate::world::{
     CapitalShip, EXTERIOR_TURRET_COUNT, ExteriorTurretKind, HoverTank, PLANET_CENTER,
@@ -244,6 +245,27 @@ impl Simulation {
         cam_override: Option<&CameraOverride>,
     ) -> SceneSnapshot {
         let aspect = aspect.max(0.1);
+
+        // Lightweight 3D Free-Roam Sector Flight Hub: emit directly from CampaignHubState without
+        // touching World, terrain, foliage, or grass (PRD 069 Section 5.1).
+        if self.game_phase == GamePhase::Campaign
+            && self.campaign.active
+            && !self.campaign_ui.entry_open
+            && cam_override.is_none()
+        {
+            let mut snap = self.campaign_ui.hub.build_hub_snapshot(
+                &self.campaign,
+                self.campaign_ui.selected_node,
+                self.time,
+            );
+            let view = Mat4::look_at_rh(snap.camera_eye, snap.camera_target, snap.camera_up);
+            let proj =
+                Mat4::perspective_rev_z(deg_to_rad(snap.camera_fov_deg), aspect, 0.25, 45_000.0);
+            let view_proj = proj * view;
+            self.populate_hud(&mut snap, &view_proj, telemetry);
+            return snap;
+        }
+
         let cam = cam_override
             .copied()
             .unwrap_or_else(|| self.compute_active_camera());
@@ -837,7 +859,14 @@ impl Simulation {
             em.additive,
         );
 
-        // 14. Build Full HudState with normalized [0..1] world-to-screen projections & heading-rotated radar
+        // 14. Apply active post-swap warp-dive descent FOV/streaks/reentry fade & build HudState
+        if self.campaign.warp.active {
+            snap.camera_fov_deg = self.campaign.warp.fov_deg(snap.camera_fov_deg);
+            snap.speed_factor = snap.speed_factor.max(self.campaign.warp.speed_factor());
+            snap.reentry_intensity = snap
+                .reentry_intensity
+                .max(self.campaign.warp.reentry_intensity());
+        }
         let view = Mat4::look_at_rh(snap.camera_eye, snap.camera_target, snap.camera_up);
         let proj = Mat4::perspective_rev_z(deg_to_rad(snap.camera_fov_deg), aspect, 0.25, 45_000.0);
         let view_proj = proj * view;

@@ -110,7 +110,7 @@ fn end_to_end_headless_campaign_loop_launch_win_debrief_save_reload_continue() {
     assert_eq!(sim.game_phase, GamePhase::Campaign);
     assert!(sim.campaign_ui.entry_open);
 
-    // 2. Campaign Entry -> click LAUNCH -> starts Medium Vanguard campaign on 2D Sector Map
+    // 2. Campaign Entry -> click LAUNCH -> starts Medium Vanguard campaign directly in 3D Sector Flight Hub!
     let el = menu_layout::CampaignEntryLayout::from_screen(1280.0, 720.0);
     input.mouse_pos = el.launch_btn.center_px(el.scale);
     input.set_mouse_left(true);
@@ -119,8 +119,18 @@ fn end_to_end_headless_campaign_loop_launch_win_debrief_save_reload_continue() {
     input.set_mouse_left(false);
     assert!(sim.campaign.active);
     assert!(!sim.campaign_ui.entry_open);
-    assert!(sim.campaign_ui.map_open);
+    assert!(
+        !sim.campaign_ui.map_open,
+        "campaign launch must default to 3D Sector Flight Hub"
+    );
     assert!(sim.campaign.take_dirty());
+
+    // Open 2D Tactical Map & Bay with [M] to buy MK II + Fleet Orders
+    input.set_key(Key::M, true);
+    let _ = sim.step(1.0 / 60.0, &input);
+    input.begin_frame();
+    input.set_key(Key::M, false);
+    assert!(sim.campaign_ui.map_open);
 
     // 3. Buy MK II floor (slot 0 = Trooper, 250 CR) and Fleet Order (Reinforcements, 150 CR)
     sim.campaign.credits = 500;
@@ -176,7 +186,17 @@ fn end_to_end_headless_campaign_loop_launch_win_debrief_save_reload_continue() {
     let _ = sim.step(1.0 / 60.0, &input);
     input.begin_frame();
     input.set_mouse_left(false);
+    assert!(
+        sim.campaign.warp.active,
+        "DROP IN must engage 1.3 s warp-dive transition"
+    );
+    // Step through 1.3 s hyperspace warp-dive into battle
+    for _ in 0..90 {
+        let _ = sim.step(1.0 / 60.0, &input);
+        input.begin_frame();
+    }
     assert_eq!(sim.game_phase, GamePhase::Playing);
+    assert!(!sim.campaign.warp.active && sim.campaign.warp.alpha == 0.0);
     assert_eq!(sim.class_mastery[0], 250, "MK II floor applied to battle");
     assert!(
         sim.vanguard_tickets > sim.dominion_tickets,
@@ -201,7 +221,7 @@ fn end_to_end_headless_campaign_loop_launch_win_debrief_save_reload_continue() {
     assert_eq!(sim.campaign.weapon_variants[0], WeaponVariant::PrimaryB);
     assert!(sim.campaign.dirty);
 
-    // 6. Click LAUNCH TO ORBIT -> returns directly to GamePhase::Campaign
+    // 6. Click LAUNCH TO ORBIT -> returns directly to 3D Sector Flight Hub outside that world
     let dl = menu_layout::CampaignDebriefLayout::from_screen(1280.0, 720.0);
     input.mouse_pos = dl.primary_btn.center_px(dl.scale);
     input.set_mouse_left(true);
@@ -209,7 +229,7 @@ fn end_to_end_headless_campaign_loop_launch_win_debrief_save_reload_continue() {
     input.begin_frame();
     input.set_mouse_left(false);
     assert_eq!(sim.game_phase, GamePhase::Campaign);
-    assert!(!sim.campaign_ui.entry_open && sim.campaign_ui.map_open);
+    assert!(!sim.campaign_ui.entry_open && !sim.campaign_ui.map_open);
 
     // 7. Save -> Reload into fresh Simulation -> Title shows CONTINUE -> Continue restores state
     let saved_text = serialize_campaign(&sim.campaign);
@@ -321,6 +341,333 @@ fn campaign_export_import_buffer_round_trip_contract() {
     assert!(sim2.has_saved_campaign());
     let re_exported = serialize_campaign(sim2.campaign_for_save().expect("saved"));
     assert_eq!(re_exported, text);
+}
+
+#[test]
+fn warp_dive_holds_opaque_alpha_one_during_rebuild_map_and_fades_smoothly() {
+    use crate::types::TelemetrySnapshot;
+
+    let mut sim = Simulation::new(42);
+    sim.start_new_campaign(
+        0xCAFE_BEEF,
+        SectorSize::Medium,
+        CampaignDiff::Standard,
+        Faction::Vanguard,
+    );
+    let target = (0..sim.campaign.galaxy.planet_count as usize)
+        .find(|&i| sim.campaign.is_planet_drop_ready(i))
+        .expect("drop-ready planet");
+
+    let mut sounds = Vec::new();
+    let rev_before = sim.map_generation_rev;
+    assert!(sim.begin_campaign_warp_drop(target, 0, &mut sounds));
+    assert!(sim.campaign.warp.active);
+    assert!(!sounds.is_empty(), "warp trigger must emit thruster audio");
+    let haptics = sim.take_haptics();
+    assert!(haptics.trackpad.is_some() && haptics.rumble.is_some());
+
+    let input = InputState {
+        window_width: 1280,
+        window_height: 720,
+        ..InputState::default()
+    };
+    let tel = TelemetrySnapshot::default();
+    let dt = 1.0 / 60.0;
+    let mut saw_ramp_fov = false;
+    let mut saw_opaque_swap = false;
+    let mut saw_post_swap_hold = false;
+    let mut saw_reentry_fade = false;
+
+    for tick in 0..95 {
+        let prev_rev = sim.map_generation_rev;
+        let _ = sim.step(dt, &input);
+        let snap = sim.build_snapshot(&tel, 16.0 / 9.0);
+        let elapsed = (tick + 1) as f32 * dt;
+
+        if elapsed > 0.25 && elapsed < 0.42 {
+            assert_eq!(sim.game_phase, GamePhase::Campaign);
+            assert!(snap.camera_fov_deg > 78.0 && snap.speed_factor > 0.45);
+            saw_ramp_fov = true;
+        }
+        if sim.map_generation_rev > prev_rev {
+            assert_eq!(sim.map_generation_rev, rev_before + 1);
+            assert!(
+                (sim.campaign.warp.alpha - 1.0).abs() < 1e-4,
+                "warp.alpha must be 1.0 at exact rebuild_map tick, got {}",
+                sim.campaign.warp.alpha
+            );
+            assert!(
+                (snap.hud.warp_alpha - 1.0).abs() < 1e-4,
+                "HUD warp_alpha must be 1.0 at rebuild_map tick"
+            );
+            assert_eq!(sim.game_phase, GamePhase::Playing);
+            saw_opaque_swap = true;
+        }
+        if elapsed > 0.52 && elapsed < 0.72 {
+            assert!((sim.campaign.warp.alpha - 1.0).abs() < 1e-4);
+            saw_post_swap_hold = true;
+        }
+        if elapsed > 0.85 && elapsed < 1.15 {
+            assert!(sim.campaign.warp.alpha > 0.05 && sim.campaign.warp.alpha < 0.95);
+            assert!(snap.reentry_intensity > 0.05);
+            saw_reentry_fade = true;
+        }
+    }
+
+    assert!(saw_ramp_fov, "must ramp FOV & fx_params.z during 0..0.45 s");
+    assert!(saw_opaque_swap, "must execute rebuild_map at alpha == 1.0");
+    assert!(saw_post_swap_hold, "must hold alpha == 1.0 through 0.75 s");
+    assert!(
+        saw_reentry_fade,
+        "must fade alpha & reentry_intensity during 0.75..1.30 s"
+    );
+    assert!(!sim.campaign.warp.active);
+    assert_eq!(sim.campaign.warp.alpha, 0.0);
+}
+
+#[test]
+fn mobile_touch_drag_to_orbit_and_tap_planet_autopilot_cruise() {
+    use crate::math::Vec2;
+
+    let mut sim = Simulation::new(42);
+    sim.using_touch = true;
+    sim.has_hardware_keyboard = false;
+    sim.start_new_campaign(
+        0x4455_6677,
+        SectorSize::Medium,
+        CampaignDiff::Standard,
+        Faction::Vanguard,
+    );
+    assert!(!sim.campaign_ui.map_open);
+
+    let mut input = InputState {
+        window_width: 2400,
+        window_height: 1080,
+        using_touch: true,
+        has_hardware_keyboard: false,
+        ..InputState::default()
+    };
+
+    // 1. Mobile touch Drag-to-Orbit across empty space
+    let yaw_before = sim.campaign_ui.hub.ship_yaw;
+    input.mouse_pos = Vec2::new(1200.0, 540.0);
+    input.set_mouse_left(true);
+    let _ = sim.step(1.0 / 60.0, &input);
+    input.begin_frame();
+    for _ in 0..8 {
+        input.mouse_pos.x += 22.0;
+        input.mouse_pos.y -= 6.0;
+        input.mouse_delta = Vec2::new(22.0, -6.0);
+        let _ = sim.step(1.0 / 60.0, &input);
+        input.begin_frame();
+    }
+    input.set_mouse_left(false);
+    let _ = sim.step(1.0 / 60.0, &input);
+    input.begin_frame();
+
+    assert!(
+        (sim.campaign_ui.hub.ship_yaw - yaw_before).abs() > 0.25,
+        "touch drag on empty space must smoothly steer/orbit starfighter"
+    );
+    assert!(
+        sim.campaign_ui.hub.autopilot_target.is_none(),
+        "drag must not falsely trigger planet tap"
+    );
+
+    // 2. Tap any distant visible planet pin -> engages 3-5 s cinematic autopilot cruise!
+    let n = sim.campaign.galaxy.planet_count as usize;
+    let distant_pin = (0..n)
+        .filter_map(|i| {
+            let sp = sim.campaign_ui.hub.pin_screen[i]?;
+            let p = &sim.campaign.galaxy.planets[i];
+            let surf_d = (sim.campaign_ui.hub.ship_pos.distance(p.pos) - p.radius_m).max(0.0);
+            if surf_d > 420.0 && sp.y > 0.12 && sp.y < 0.85 {
+                Some((i as u8, sp))
+            } else {
+                None
+            }
+        })
+        .next()
+        .expect("must have at least one distant on-screen planet pin");
+
+    let (target_idx, norm_sp) = distant_pin;
+    let tap_px = Vec2::new(norm_sp.x * 2400.0, norm_sp.y * 1080.0);
+    input.mouse_pos = tap_px;
+    input.set_mouse_left(true);
+    let _ = sim.step(1.0 / 60.0, &input);
+    input.begin_frame();
+    input.set_mouse_left(false);
+    let _ = sim.step(1.0 / 60.0, &input);
+    input.begin_frame();
+
+    assert_eq!(
+        sim.campaign_ui.hub.autopilot_target,
+        Some(target_idx),
+        "tapping distant planet pin must engage autopilot cruise"
+    );
+    let dur = sim.campaign_ui.hub.autopilot_duration;
+    assert!(
+        (3.0..=5.0).contains(&dur),
+        "autopilot duration must be 3-5 s, got {dur:.2}"
+    );
+
+    // Step through autopilot arrival (5.2 s)
+    for _ in 0..315 {
+        let _ = sim.step(1.0 / 60.0, &input);
+        input.begin_frame();
+    }
+    let tp = &sim.campaign.galaxy.planets[target_idx as usize];
+    let final_surf_dist = (sim.campaign_ui.hub.ship_pos.distance(tp.pos) - tp.radius_m).max(0.0);
+    assert!(
+        sim.campaign_ui.hub.autopilot_target.is_none(),
+        "autopilot must complete within 5.2 s"
+    );
+    assert!(
+        final_surf_dist < 320.0,
+        "autopilot must deliver starfighter right into orbital Drop Ring, dist={final_surf_dist:.1}"
+    );
+    assert_eq!(sim.campaign_ui.hub.approached_node, Some(target_idx));
+    assert_eq!(sim.campaign_ui.selected_node, target_idx);
+}
+
+#[test]
+fn slice2_notes_retreat_defeat_shows_defeat_screen_and_finished_campaign_never_continues() {
+    use crate::campaign::CampaignEndState;
+
+    // 1. Retreat while defending Veteran Homeworld triggers CampaignEndState::Defeat -> GamePhase::Defeat!
+    let mut sim = Simulation::new(42);
+    sim.start_new_campaign(
+        0xBAD0_1234,
+        SectorSize::Small,
+        CampaignDiff::Veteran,
+        Faction::Vanguard,
+    );
+    let hw = sim.campaign.player_homeworld();
+    sim.campaign.defense_node = Some(hw);
+    assert!(sim.launch_campaign_battle(hw as usize, 0));
+    assert_eq!(sim.game_phase, GamePhase::Playing);
+
+    sim.retreat_campaign_battle_to_orbit();
+    assert_eq!(sim.campaign.end_state, CampaignEndState::Defeat);
+    assert_eq!(
+        sim.game_phase,
+        GamePhase::Defeat,
+        "retreat triggering CampaignEndState::Defeat must transition to GamePhase::Defeat"
+    );
+    assert!(
+        !sim.has_saved_campaign(),
+        "defeated campaign must clear saved_campaign"
+    );
+    assert!(
+        !sim.continue_saved_campaign(),
+        "CONTINUE must never reopen a defeated campaign"
+    );
+
+    // 2. Victory clears saved_campaign and blocks CONTINUE (including via load_saved_campaign)
+    let mut sim2 = Simulation::new(42);
+    sim2.start_new_campaign(
+        0xABCD_9876,
+        SectorSize::Small,
+        CampaignDiff::Standard,
+        Faction::Vanguard,
+    );
+    let n = sim2.campaign.galaxy.planet_count as usize;
+    let enemy_hw = sim2.campaign.enemy_homeworld() as usize;
+    // Flip all worlds except one neutral single-site planet so winning it crosses >= 75% victory!
+    let mut last_target = None;
+    for i in 0..n {
+        if i == enemy_hw {
+            sim2.campaign.owners[i] = PlanetOwner::Dominion;
+        } else if last_target.is_none() && sim2.campaign.galaxy.planets[i].site_count == 1 {
+            sim2.campaign.owners[i] = PlanetOwner::Neutral;
+            last_target = Some(i);
+        } else {
+            sim2.campaign.owners[i] = PlanetOwner::Vanguard;
+        }
+    }
+    let t = last_target.expect("single-site planet");
+    assert!(sim2.launch_campaign_battle(t, 0));
+    let rep = sim2.finish_campaign_battle(true, false).expect("report");
+    assert_eq!(rep.end_state, CampaignEndState::Victory);
+    assert_eq!(sim2.campaign.end_state, CampaignEndState::Victory);
+    assert!(sim2.saved_campaign.is_none());
+    assert!(!sim2.has_saved_campaign());
+
+    let finished_clone = sim2.campaign.clone();
+    assert!(!sim2.continue_saved_campaign());
+    sim2.load_saved_campaign(finished_clone);
+    assert!(!sim2.has_saved_campaign());
+    assert!(!sim2.continue_saved_campaign());
+}
+
+#[cfg(target_os = "macos")]
+#[ignore = "headless Metal PNG capture for Slice 3 3D Sector Flight Hub visual QA"]
+#[test]
+fn render_slice3_hub_qa_pngs() {
+    use crate::campaign::{SUB_BRIDGE, SUB_ENGINES};
+    use crate::procgen;
+    use crate::render::Renderer;
+    use crate::types::TelemetrySnapshot;
+    use std::path::PathBuf;
+
+    let out_dir = PathBuf::from(
+        std::env::var("ORBITAL_CAMPAIGN_QA_DIR").unwrap_or_else(|_| "/tmp/campaign_qa".to_string()),
+    );
+    std::fs::create_dir_all(&out_dir).expect("create QA dir");
+
+    let mut sim = Simulation::new(42);
+    let meshes = procgen::build_all_meshes(&sim.world.map);
+    let mut renderer = Renderer::new(1280, 720, true).expect("headless Metal renderer");
+    renderer.upload_meshes(&meshes);
+
+    let tel = TelemetrySnapshot::default();
+    let aspect = 1280.0 / 720.0;
+
+    // 1. 3D Sector Flight Hub (Desktop 1280x720) with biome planets, rings, halos, slipstream lanes,
+    // orbiting flagship cruiser, chase-cam starfighter, glowing Drop Ring, amber distress flare & pins!
+    sim.start_new_campaign(
+        0xCAFE_4242,
+        SectorSize::Medium,
+        CampaignDiff::Standard,
+        Faction::Vanguard,
+    );
+    // Pick a scenic ringed/drop-ready world to approach so Drop Ring + neighboring worlds shine!
+    let n = sim.campaign.galaxy.planet_count as usize;
+    let drop_node = (0..n)
+        .find(|&i| sim.campaign.is_planet_drop_ready(i) && sim.campaign.galaxy.planets[i].has_ring)
+        .or_else(|| (0..n).find(|&i| sim.campaign.is_planet_drop_ready(i)))
+        .expect("drop-ready planet");
+    let def_node = (0..n)
+        .find(|&i| i != drop_node && sim.campaign.owners[i] == PlanetOwner::Vanguard)
+        .unwrap_or(sim.campaign.player_homeworld() as usize);
+    sim.campaign.player_node = drop_node as u8;
+    sim.campaign.defense_node = Some(def_node as u8);
+    sim.campaign.player_flagship = crate::campaign::FlagshipStatus {
+        hull_frac: 0.72,
+        offline_sub_mask: SUB_BRIDGE | SUB_ENGINES,
+    };
+    sim.campaign_ui.selected_node = drop_node as u8;
+    sim.campaign_ui.map_open = false;
+    sim.campaign_ui
+        .hub
+        .spawn_at_planet(&sim.campaign, drop_node as u8);
+    sim.time = 3.2;
+    let hub_snap = sim.build_snapshot(&tel, aspect);
+    renderer
+        .render_to_png(&hub_snap, &out_dir.join("hub_3d_sector_desktop.png"))
+        .expect("render 3D hub desktop PNG");
+
+    // 2. 3D Sector Flight Hub in Touch-Only Mode (wide phone aspect 2400x1080)
+    let mut touch_renderer =
+        Renderer::new(2400, 1080, true).expect("headless Metal touch renderer");
+    touch_renderer.upload_meshes(&meshes);
+    sim.using_touch = true;
+    sim.using_gamepad = false;
+    sim.has_hardware_keyboard = false;
+    let touch_snap = sim.build_snapshot(&tel, 2400.0 / 1080.0);
+    touch_renderer
+        .render_to_png(&touch_snap, &out_dir.join("hub_3d_sector_touch.png"))
+        .expect("render 3D hub touch PNG");
 }
 
 #[cfg(target_os = "macos")]

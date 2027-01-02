@@ -1086,3 +1086,158 @@ fn slice1_polish_cripple_cooldown_saturates_and_fortified_mask_persists_with_v1_
         parse_campaign(&legacy_v1).expect("legacy V1 without FORTIFIED_MASK must parse");
     assert_eq!(loaded_legacy.fortified_mask, 0);
 }
+
+#[test]
+fn hub_n24_stress_budget_lights_instances_hud_quads_and_sector_bounds() {
+    use super::{CampaignHubState, MAX_LANES};
+    use crate::math::TAU;
+    use crate::render::hud::build_hud_quads;
+    use crate::sim::Simulation;
+    use crate::terrain_math::BiomeId;
+    use crate::types::{GamePhase, TelemetrySnapshot};
+    let _ = CampaignHubState::default();
+
+    let mut sim = Simulation::new(42);
+    sim.start_new_campaign(
+        0x2424_2424,
+        SectorSize::Large,
+        CampaignDiff::Standard,
+        Faction::Vanguard,
+    );
+
+    // Populate a maximal N = MAX_PLANETS (24) worst-case sector (rings, max asteroid belts,
+    // 36 hyperlanes, active distress raid, flagship scars) strictly inside r <= 3,200 m!
+    sim.campaign.galaxy.planet_count = MAX_PLANETS as u8;
+    for i in 0..MAX_PLANETS {
+        let ang = (i as f32 / MAX_PLANETS as f32) * TAU;
+        let ring_r = if i % 2 == 0 { 1_350.0 } else { 2_850.0 };
+        let y = ((i % 5) as f32 - 2.0) * 140.0;
+        let mut p = sim.campaign.galaxy.planets[i % 13];
+        p.id = i as u8;
+        p.pos = Vec3::new(ang.cos() * ring_r, y, ang.sin() * ring_r);
+        p.radius_m = 110.0 + ((i % 4) as f32) * 28.0;
+        p.has_ring = i % 2 == 0;
+        p.asteroid_belt_count = 18;
+        p.biome = BiomeId::ALL[i % BiomeId::ALL.len()];
+        p.site_count = if i % 3 == 0 { 2 } else { 1 };
+        p.tier = if i == 0 || i == 12 {
+            PlanetTier::Homeworld
+        } else if i % 4 == 0 {
+            PlanetTier::Core
+        } else {
+            PlanetTier::Frontier
+        };
+        sim.campaign.galaxy.planets[i] = p;
+        sim.campaign.owners[i] = match i % 3 {
+            0 => PlanetOwner::Vanguard,
+            1 => PlanetOwner::Dominion,
+            _ => PlanetOwner::Neutral,
+        };
+        assert!(
+            p.pos.length() <= SECTOR_MAX_RADIUS_M,
+            "planet {i} exceeds 3200 m sector radius"
+        );
+    }
+    let mut lane_idx = 0usize;
+    for i in 0..MAX_PLANETS {
+        if lane_idx < MAX_LANES {
+            sim.campaign.galaxy.lanes[lane_idx] = (i as u8, ((i + 1) % MAX_PLANETS) as u8);
+            lane_idx += 1;
+        }
+        if i % 2 == 0 && lane_idx < MAX_LANES {
+            sim.campaign.galaxy.lanes[lane_idx] = (i as u8, ((i + 4) % MAX_PLANETS) as u8);
+            lane_idx += 1;
+        }
+    }
+    sim.campaign.galaxy.lane_count = lane_idx as u8;
+    sim.campaign.defense_node = Some(1);
+    sim.campaign.player_flagship = FlagshipStatus {
+        hull_frac: 0.65,
+        offline_sub_mask: SUB_BRIDGE | SUB_ENGINES,
+    };
+    sim.campaign_ui.map_open = false;
+    sim.campaign_ui.entry_open = false;
+    sim.campaign_ui
+        .hub
+        .spawn_at_planet(&sim.campaign, sim.campaign.player_node);
+    sim.campaign_ui.hovered_node = Some(1);
+
+    let snap = sim.build_snapshot(&TelemetrySnapshot::default(), 16.0 / 9.0);
+    assert_eq!(snap.hud.game_phase, GamePhase::Campaign);
+    let total_instances = snap.opaque.len() + snap.additive.len();
+    assert!(
+        snap.lights.len() <= 20,
+        "N=24 hub point lights {} exceeded 20 budget",
+        snap.lights.len()
+    );
+    assert!(
+        total_instances < 400,
+        "N=24 hub instances {total_instances} exceeded 400 budget (opaque={}, additive={})",
+        snap.opaque.len(),
+        snap.additive.len()
+    );
+    assert!(
+        snap.camera_altitude >= 3_500.0,
+        "3D hub must render deep-space sky & stars"
+    );
+
+    let mut quads = Vec::new();
+    build_hud_quads(&snap.hud, snap.camera_eye, 1280.0, 720.0, 1.0, &mut quads);
+    assert!(
+        quads.len() < 400,
+        "N=24 hub HUD quads {} exceeded 400 budget",
+        quads.len()
+    );
+}
+
+#[test]
+fn hub_slipstream_lane_boost_and_free_roam_auto_bank_and_rim_clamp() {
+    use super::CampaignHubState;
+    use crate::types::{InputState, Key};
+
+    let state = CampaignState::new_campaign(
+        0x5511_9922,
+        SectorSize::Medium,
+        CampaignDiff::Standard,
+        Faction::Vanguard,
+    );
+    let mut hub = CampaignHubState::default();
+    let (a, b) = state.galaxy.lanes[0];
+    let pa = state.galaxy.planets[a as usize].pos;
+    let pb = state.galaxy.planets[b as usize].pos;
+    let mid = (pa + pb) * 0.5;
+
+    // 1. Place ship right on hyperlane midpoint -> slipstream activates & boosts speed > 1.8x base
+    hub.spawn_at_planet(&state, a);
+    hub.ship_pos = mid;
+    let mut input = InputState::default();
+    input.set_key(Key::W, true);
+    for _ in 0..90 {
+        let _ = hub.step(1.0 / 60.0, &state, &input, b, false, 1280.0, 720.0, 1.0);
+        hub.ship_pos = mid; // stay inside lane corridor while accelerating
+    }
+    assert!(hub.in_slipstream, "must detect slipstream hyperlane");
+    let slip_speed = hub.ship_speed;
+    assert!(
+        slip_speed > 440.0,
+        "2.2x slipstream cruise expected > 440 m/s, got {slip_speed:.1}"
+    );
+
+    // 2. Arcade auto-bank on A/D yaw + sector rim clamp <= 3,200 m
+    hub.ship_pos = Vec3::new(3_195.0, 0.0, 0.0);
+    hub.ship_yaw = -core::f32::consts::FRAC_PI_2; // facing +X
+    input.set_key(Key::A, true);
+    for _ in 0..20 {
+        let _ = hub.step(1.0 / 60.0, &state, &input, b, false, 1280.0, 720.0, 1.0);
+    }
+    assert!(
+        hub.ship_bank.abs() > 0.12,
+        "A/D yaw must auto-bank fighter smoothly, got bank={}",
+        hub.ship_bank
+    );
+    assert!(
+        hub.ship_pos.length() <= SECTOR_MAX_RADIUS_M + 1e-3,
+        "free-roam hub must keep fighter inside r <= 3200 m, got {}",
+        hub.ship_pos.length()
+    );
+}

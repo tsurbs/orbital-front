@@ -791,6 +791,11 @@ impl Simulation {
             return (sounds, self.build_engine_audio_state());
         }
 
+        // Complete post-swap hyperspace warp-dive fade-out during orbital descent (PRD 069 §5.2)
+        if self.campaign.warp.active && self.campaign.warp.swapped {
+            self.step_campaign_warp_fade(dt);
+        }
+
         let prev_score = self.player_score;
 
         let mut sounds: Vec<AudioCue> = Vec::with_capacity(8);
@@ -1553,6 +1558,35 @@ impl Simulation {
     }
 
     fn build_engine_audio_state(&self) -> EngineAudioState {
+        // Live starfighter cruise / warp-dive thruster audio inside the 3D Sector Flight Hub
+        if self.game_phase == GamePhase::Campaign
+            && self.campaign.active
+            && !self.campaign_ui.entry_open
+            && (!self.campaign_ui.map_open || self.campaign.warp.active)
+        {
+            let hub = &self.campaign_ui.hub;
+            let warp = &self.campaign.warp;
+            return EngineAudioState {
+                in_ship: true,
+                throttle: if warp.active {
+                    1.0
+                } else {
+                    hub.throttle.clamp(0.16, 1.0)
+                },
+                speed: if warp.active {
+                    420.0 + warp.speed_factor() * 340.0
+                } else {
+                    hub.ship_speed
+                },
+                boosting: warp.active || hub.boosting || hub.in_slipstream,
+                altitude: 4_500.0,
+                reentry_intensity: warp.reentry_intensity(),
+                weather_wind: 0.0,
+                rain_level: 0.0,
+                sheltered: false,
+                muted: false,
+            };
+        }
         let muted = matches!(
             self.game_phase,
             GamePhase::Title | GamePhase::Lobby | GamePhase::Campaign | GamePhase::Paused

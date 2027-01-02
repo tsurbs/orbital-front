@@ -807,7 +807,7 @@ impl Simulation {
         hud.campaign_has_save = self.has_saved_campaign();
         hud.warp_alpha = self.campaign.warp.alpha;
         if self.game_phase == GamePhase::Campaign || self.campaign.active {
-            hud.campaign_hud = Some(Box::new(self.build_campaign_hud()));
+            hud.campaign_hud = Some(Box::new(self.build_campaign_hud(Some(view_proj))));
         } else {
             hud.campaign_hud = None;
         }

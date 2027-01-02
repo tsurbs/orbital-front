@@ -2,6 +2,7 @@ pub mod builder;
 pub mod characters;
 pub mod dressing_props;
 pub mod grass;
+pub mod planets;
 pub mod props;
 pub mod ships;
 pub mod structures;
@@ -72,6 +73,26 @@ pub fn build_all_meshes(map: &MapSpec) -> Vec<(MeshId, MeshData)> {
         (MeshId::FighterWreck, dressing_props::build_fighter_wreck()),
         (MeshId::ShellCrater, dressing_props::build_shell_crater()),
         (MeshId::TechConsole, dressing_props::build_tech_console()),
+        (
+            MeshId::HubPlanetRedCanyon,
+            planets::build_hub_planet(crate::terrain_math::BiomeId::RedCanyon),
+        ),
+        (
+            MeshId::HubPlanetCryoTundra,
+            planets::build_hub_planet(crate::terrain_math::BiomeId::CryoTundra),
+        ),
+        (
+            MeshId::HubPlanetVolcanicAsh,
+            planets::build_hub_planet(crate::terrain_math::BiomeId::VolcanicAsh),
+        ),
+        (
+            MeshId::HubPlanetVerdantHigh,
+            planets::build_hub_planet(crate::terrain_math::BiomeId::VerdantHigh),
+        ),
+        (
+            MeshId::HubPlanetDuskSalt,
+            planets::build_hub_planet(crate::terrain_math::BiomeId::DuskSaltFlat),
+        ),
     ]
 }
 
@@ -464,6 +485,59 @@ mod tests {
                     signed_vol6 > 0.0,
                     "backface-cullable mesh {id:?} must have positive outward CCW volume (vol={})",
                     signed_vol6 / 6.0
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn five_hub_planet_biome_meshes_are_unit_spheres_cullable_and_distinct() {
+        use crate::terrain_math::BiomeId;
+        let map = MapSpec::generate(42, crate::terrain_math::MapOverrides::default());
+        let meshes = build_all_meshes(&map);
+        let mut avg_colors = Vec::new();
+        for biome in BiomeId::ALL {
+            let id = MeshId::hub_planet(biome);
+            assert!(
+                (44..=48).contains(&id.index()),
+                "hub planet mesh id {id:?} must live in 44..=48"
+            );
+            assert!(
+                crate::render::frame_pack::is_mesh_backface_cullable(id.index()),
+                "{id:?} must be set in MESH_BACKFACE_CULLABLE_MASK"
+            );
+            let data = &meshes[id.index()].1;
+            assert!(
+                data.vertices.len() >= 590 && data.vertices.len() <= 660,
+                "{id:?} unexpected vertex count {}",
+                data.vertices.len()
+            );
+            assert!(
+                data.indices.len() / 3 >= 1000 && data.indices.len() / 3 <= 1200,
+                "{id:?} unexpected tri count {}",
+                data.indices.len() / 3
+            );
+            let mut sum = [0.0f64; 3];
+            for v in &data.vertices {
+                let r = Vec3::from_array(v.position).length();
+                assert!((r - 1.0).abs() < 1e-4, "{id:?} vertex radius {r} != 1.0");
+                sum[0] += v.color[0] as f64;
+                sum[1] += v.color[1] as f64;
+                sum[2] += v.color[2] as f64;
+            }
+            let inv = 1.0 / (data.vertices.len() as f64);
+            avg_colors.push([sum[0] * inv, sum[1] * inv, sum[2] * inv]);
+        }
+        // Every pair of biomes must have clearly distinct average surface color
+        for i in 0..avg_colors.len() {
+            for j in (i + 1)..avg_colors.len() {
+                let dr = avg_colors[i][0] - avg_colors[j][0];
+                let dg = avg_colors[i][1] - avg_colors[j][1];
+                let db = avg_colors[i][2] - avg_colors[j][2];
+                let dist = (dr * dr + dg * dg + db * db).sqrt();
+                assert!(
+                    dist > 0.08,
+                    "hub planet biomes {i} and {j} too similar (rgb dist={dist:.3})"
                 );
             }
         }

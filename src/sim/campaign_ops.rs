@@ -2,13 +2,14 @@
 //! 2D tactical sector map projection, bay purchases, and persistence helpers (PRD 069).
 
 use crate::campaign::{
-    BattleOutcome, CampaignDiff, CampaignEndState, CampaignState, FlagshipStatus, FleetOrders,
-    MAX_LANES, MAX_PLANETS, MAX_SITES_PER_PLANET, PlanetPerk, PostBattleReport, SUB_BRIDGE,
-    SUB_ENGINES, SUB_SHIELD_GEN, SUB_TURRETS, SectorSize, apply_campaign_flagship_state,
-    build_battle_setup, buy_elite_license, buy_fleet_order, buy_hull_repair, buy_jet_license,
-    buy_mk2_mastery, buy_subsystem_repair, initial_class_mastery_from_mk2, resolve_battle_outcome,
+    BattleOutcome, CampaignDiff, CampaignEndState, CampaignHubState, CampaignState, FlagshipStatus,
+    FleetOrders, HUB_APPROACH_RANGE_M, HubStepOutcome, MAX_LANES, MAX_PLANETS,
+    MAX_SITES_PER_PLANET, PlanetPerk, PostBattleReport, SUB_BRIDGE, SUB_ENGINES, SUB_SHIELD_GEN,
+    SUB_TURRETS, SectorSize, apply_campaign_flagship_state, build_battle_setup, buy_elite_license,
+    buy_fleet_order, buy_hull_repair, buy_jet_license, buy_mk2_mastery, buy_subsystem_repair,
+    evaluate_end_state, initial_class_mastery_from_mk2, resolve_battle_outcome,
 };
-use crate::math::{Vec2, clamp};
+use crate::math::{Mat4, Vec2, Vec3, clamp, world_to_screen};
 use crate::platform::HapticCue;
 use crate::platform::gamepad::GamepadButton;
 use crate::types::{
@@ -18,7 +19,7 @@ use crate::types::{
 
 use super::Simulation;
 
-/// Transient UI & selection state for `GamePhase::Campaign` (hoisted across `rebuild_map`).
+/// Transient UI, 3D hub flight & selection state for `GamePhase::Campaign` (hoisted across `rebuild_map`).
 #[derive(Debug, Clone)]
 pub struct CampaignUiState {
     pub entry_open: bool,
@@ -35,13 +36,14 @@ pub struct CampaignUiState {
     pub hovered_btn: Option<u8>,
     pub notice: &'static str,
     pub notice_timer: f32,
+    pub hub: CampaignHubState,
 }
 
 impl Default for CampaignUiState {
     fn default() -> Self {
         Self {
             entry_open: true,
-            map_open: true,
+            map_open: false,
             confirm_overwrite: false,
             draft_size: SectorSize::Medium,
             draft_diff: CampaignDiff::Standard,
@@ -54,6 +56,7 @@ impl Default for CampaignUiState {
             hovered_btn: None,
             notice: "",
             notice_timer: 0.0,
+            hub: CampaignHubState::default(),
         }
     }
 }
@@ -68,26 +71,40 @@ fn next_campaign_seed(seed: u64) -> u64 {
 }
 
 impl Simulation {
-    /// Returns `true` when an active run or loaded saved campaign exists (Title shows `CONTINUE`).
+    /// Returns `true` when an ongoing active run or loaded saved campaign exists (Title shows `CONTINUE`).
+    /// Finished runs (`Victory | Defeat`) are never resumable.
     #[inline]
     pub fn has_saved_campaign(&self) -> bool {
-        self.campaign.active || self.saved_campaign.is_some()
+        (self.campaign.active && self.campaign.end_state == CampaignEndState::Ongoing)
+            || self
+                .saved_campaign
+                .as_ref()
+                .is_some_and(|s| s.end_state == CampaignEndState::Ongoing)
     }
 
-    /// Returns the canonical `CampaignState` to serialize for platform persistence.
+    /// Returns the canonical ongoing `CampaignState` to serialize for platform persistence.
     #[inline]
     pub fn campaign_for_save(&self) -> Option<&CampaignState> {
-        if self.campaign.active {
+        if self.campaign.active && self.campaign.end_state == CampaignEndState::Ongoing {
             Some(&self.campaign)
         } else {
-            self.saved_campaign.as_ref()
+            self.saved_campaign
+                .as_ref()
+                .filter(|s| s.end_state == CampaignEndState::Ongoing)
         }
     }
 
     /// Stores a loaded/imported campaign save into the lightweight Title preview slot without
     /// entering `GamePhase::Campaign` (so standalone skirmish remains unaffected until `CONTINUE`).
+    /// Rejects already-finished (`Victory | Defeat`) saves cleanly.
     #[inline(never)]
     pub fn load_saved_campaign(&mut self, mut state: CampaignState) {
+        let end = evaluate_end_state(&state);
+        state.end_state = end;
+        if end != CampaignEndState::Ongoing {
+            self.saved_campaign = None;
+            return;
+        }
         state.persist_enabled = self.campaign.persist_enabled;
         state.dirty = false;
         self.saved_campaign = Some(state);
@@ -95,10 +112,12 @@ impl Simulation {
 
     #[inline(never)]
     fn mirror_campaign_save_snapshot(&mut self) {
-        if self.campaign.active {
+        if self.campaign.active && self.campaign.end_state == CampaignEndState::Ongoing {
             let mut snap = self.campaign.clone();
             snap.dirty = false;
             self.saved_campaign = Some(snap);
+        } else if self.campaign.end_state != CampaignEndState::Ongoing {
+            self.saved_campaign = None;
         }
     }
 
@@ -129,7 +148,7 @@ impl Simulation {
         self.game_phase = GamePhase::Campaign;
         self.hovered_menu_btn = None;
         self.campaign_ui.entry_open = true;
-        self.campaign_ui.map_open = true;
+        self.campaign_ui.map_open = false;
         self.campaign_ui.confirm_overwrite = false;
         self.campaign_ui.hovered_btn = None;
         self.campaign_ui.hovered_node = None;
@@ -171,7 +190,7 @@ impl Simulation {
         }
     }
 
-    /// Starts a fresh Galactic Campaign run and opens the 2D Tactical Sector Map.
+    /// Starts a fresh Galactic Campaign run and drops directly into the 3D Sector Flight Hub.
     #[inline(never)]
     pub fn start_new_campaign(
         &mut self,
@@ -187,7 +206,7 @@ impl Simulation {
         self.mirror_campaign_save_snapshot();
 
         self.campaign_ui.entry_open = false;
-        self.campaign_ui.map_open = true;
+        self.campaign_ui.map_open = false;
         self.campaign_ui.confirm_overwrite = false;
         self.campaign_ui.bay_tab = 0;
         self.campaign_ui.hovered_btn = None;
@@ -195,18 +214,36 @@ impl Simulation {
         self.campaign_ui.selected_node = self.pick_default_campaign_node();
         self.campaign_ui.selected_site =
             self.pick_default_site_for_node(self.campaign_ui.selected_node);
-        self.campaign_ui.notice = "GALAXY GENERATED // SELECT TARGET";
+        self.campaign_ui
+            .hub
+            .spawn_at_planet(&self.campaign, self.campaign.player_node);
+        self.campaign_ui.notice = "GALAXY GENERATED // FREE-ROAM READY";
         self.campaign_ui.notice_timer = 2.6;
         self.game_phase = GamePhase::Campaign;
     }
 
-    /// Resumes an active or loaded saved campaign run and opens the 2D Tactical Sector Map.
+    /// Resumes an ongoing active or loaded saved campaign run in the 3D Sector Flight Hub.
+    /// Never reopens an already-finished (`Victory | Defeat`) campaign.
     #[inline(never)]
     pub fn continue_saved_campaign(&mut self) -> bool {
-        if !self.campaign.active {
-            let Some(saved) = self.saved_campaign.clone() else {
+        if self.campaign.active {
+            let end = evaluate_end_state(&self.campaign);
+            self.campaign.end_state = end;
+            if end != CampaignEndState::Ongoing {
+                self.campaign.active = false;
+                self.saved_campaign = None;
+                return false;
+            }
+        } else {
+            let Some(mut saved) = self.saved_campaign.clone() else {
                 return false;
             };
+            let end = evaluate_end_state(&saved);
+            saved.end_state = end;
+            if end != CampaignEndState::Ongoing {
+                self.saved_campaign = None;
+                return false;
+            }
             let persist = self.campaign.persist_enabled;
             self.campaign = saved;
             self.campaign.active = true;
@@ -214,34 +251,131 @@ impl Simulation {
             self.campaign.dirty = false;
         }
         self.campaign_ui.entry_open = false;
-        self.campaign_ui.map_open = true;
+        self.campaign_ui.map_open = false;
         self.campaign_ui.confirm_overwrite = false;
         self.campaign_ui.hovered_btn = None;
         self.campaign_ui.hovered_node = None;
         self.campaign_ui.selected_node = self.pick_default_campaign_node();
         self.campaign_ui.selected_site =
             self.pick_default_site_for_node(self.campaign_ui.selected_node);
+        self.campaign_ui
+            .hub
+            .spawn_at_planet(&self.campaign, self.campaign.player_node);
         self.campaign_ui.notice = "CAMPAIGN RESUMED";
         self.campaign_ui.notice_timer = 2.0;
         self.game_phase = GamePhase::Campaign;
         true
     }
 
-    /// Saves the active campaign snapshot cleanly and returns to `GamePhase::Title` without
-    /// erasing campaign progress or letting standalone skirmish overwrite campaign state.
+    /// Saves the active ongoing campaign snapshot cleanly and returns to `GamePhase::Title`
+    /// without erasing progress (clears `saved_campaign` if the run has already ended).
     #[inline(never)]
     pub fn save_campaign_and_return_to_title(&mut self) {
         if self.campaign.active {
             self.campaign.active_battle = None;
-            self.mirror_campaign_save_snapshot();
+            self.campaign.warp.reset();
+            if self.campaign.end_state == CampaignEndState::Ongoing {
+                self.mirror_campaign_save_snapshot();
+                self.campaign.dirty = true;
+            } else {
+                self.saved_campaign = None;
+                self.campaign.dirty = false;
+            }
             self.campaign.active = false;
-            self.campaign.dirty = true;
         }
         self.campaign_ui.entry_open = false;
         self.campaign_ui.confirm_overwrite = false;
         self.campaign_ui.hovered_btn = None;
         self.campaign_ui.hovered_node = None;
         self.return_to_title();
+    }
+
+    /// Initiates the `1.3 s` hyperspace / warp-dive transition into `(node_idx, site_idx)`
+    /// (PRD 069 Section 5.2): ramps FOV `70 -> 106 deg`, `fx_params.z` `0 -> 1`, and cyan-white
+    /// fullscreen `HudQuad` flash `0 -> 1.0`, executes `rebuild_map` at `alpha == 1.0`, then fades
+    /// out during orbital descent.
+    #[inline(never)]
+    pub fn begin_campaign_warp_drop(
+        &mut self,
+        node_idx: usize,
+        site_idx: usize,
+        sounds: &mut Vec<AudioCue>,
+    ) -> bool {
+        if !self.campaign.active
+            || self.campaign.warp.active
+            || !self.campaign.is_planet_drop_ready(node_idx)
+        {
+            return false;
+        }
+        let n = (self.campaign.galaxy.planet_count as usize).min(MAX_PLANETS);
+        if node_idx >= n {
+            return false;
+        }
+        let max_site = self.campaign.galaxy.planets[node_idx]
+            .site_count
+            .max(1)
+            .saturating_sub(1) as usize;
+        let clamped_site = site_idx.min(max_site);
+
+        self.campaign
+            .warp
+            .start(node_idx as u8, clamped_site as u8, true);
+        self.campaign_ui.map_open = false;
+        self.campaign_ui.selected_node = node_idx as u8;
+        self.campaign_ui.selected_site = clamped_site as u8;
+        self.campaign_ui.hub.autopilot_target = None;
+        self.campaign_ui.hub.boosting = true;
+        self.campaign_ui.notice = "ENGAGING HYPERSPACE WARP DIVE";
+        self.campaign_ui.notice_timer = 1.4;
+
+        AudioCue::push_ui_pitched(sounds, SoundEvent::ReentryWhoosh, 1.18);
+        AudioCue::push_ui_pitched(sounds, SoundEvent::ShipBoard, 1.05);
+        self.push_dual_haptic(HapticCue::VehicleBoard, HapticCue::AfterburnerPulse);
+        true
+    }
+
+    #[inline(never)]
+    fn step_campaign_warp(&mut self, dt: f32, sounds: &mut Vec<AudioCue>) -> bool {
+        if !self.campaign.warp.active {
+            return false;
+        }
+        let target_planet = self.campaign.warp.target_planet as usize;
+        let target_site = self.campaign.warp.target_site as usize;
+        let should_swap = self.campaign.warp.advance(dt);
+
+        // Gently pitch & accelerate starfighter toward target world during warp ramp-up
+        let n = (self.campaign.galaxy.planet_count as usize).min(MAX_PLANETS);
+        if !self.campaign.warp.swapped && target_planet < n {
+            let p = &self.campaign.galaxy.planets[target_planet];
+            let dir = (p.pos - self.campaign_ui.hub.ship_pos).normalize_or_zero();
+            if dir.length_squared() > 1e-4 {
+                self.campaign_ui.hub.ship_pos += dir * (480.0 * dt);
+                self.campaign_ui.hub.ship_speed = 680.0;
+                self.campaign_ui.hub.cam_eye =
+                    self.campaign_ui.hub.ship_pos - dir * 24.0 + Vec3::Y * 5.2;
+                self.campaign_ui.hub.cam_target = p.pos;
+            }
+        }
+
+        if should_swap && !self.campaign.warp.swapped {
+            debug_assert!((self.campaign.warp.alpha - 1.0).abs() < 1e-4);
+            self.campaign.warp.swapped = true;
+            if self.launch_campaign_battle(target_planet, target_site) {
+                AudioCue::push_ui_pitched(sounds, SoundEvent::CaptureComplete, 1.12);
+                self.push_rumble_haptic(HapticCue::AfterburnerPulse);
+            } else {
+                self.campaign.warp.reset();
+            }
+        }
+        true
+    }
+
+    /// Advances the post-swap (`0.45..1.30 s`) warp-dive hold & fade-out during `GamePhase::Playing`.
+    #[inline(never)]
+    pub(super) fn step_campaign_warp_fade(&mut self, dt: f32) {
+        if self.campaign.warp.active {
+            let _ = self.campaign.warp.advance(dt);
+        }
     }
 
     /// Launches a Galactic Campaign battle on `(node_idx, site_idx)`, applying all territory,
@@ -418,53 +552,72 @@ impl Simulation {
             player_flagship_crippled,
         };
         let report = resolve_battle_outcome(&mut self.campaign, outcome);
-        self.mirror_campaign_save_snapshot();
+        if self.campaign.end_state != CampaignEndState::Ongoing {
+            // Finished campaign cannot be resumed via CONTINUE
+            self.saved_campaign = None;
+        } else {
+            self.mirror_campaign_save_snapshot();
+        }
         Some(report)
     }
 
     /// Mid-battle Campaign Pause action: resolves as tactical retreat with salvage `CR`,
-    /// auto-saves, and returns directly to the 2D Tactical Sector Map.
+    /// transitions to `GamePhase::Defeat` if retreat triggers `CampaignEndState::Defeat`,
+    /// otherwise auto-saves and returns directly to the 3D Sector Flight Hub.
     #[inline(never)]
     pub fn retreat_campaign_battle_to_orbit(&mut self) {
         let _ = self.finish_campaign_battle(false, true);
+        self.hovered_menu_btn = None;
+        self.map_expanded = false;
+        if self.campaign.end_state == CampaignEndState::Defeat {
+            self.saved_campaign = None;
+            self.game_phase = GamePhase::Defeat;
+            return;
+        }
         self.campaign_ui.entry_open = false;
-        self.campaign_ui.map_open = true;
+        self.campaign_ui.map_open = false;
         self.campaign_ui.selected_node = self.campaign.player_node;
         self.campaign_ui.selected_site = 0;
         self.campaign_ui.hovered_btn = None;
         self.campaign_ui.hovered_node = None;
+        self.campaign_ui
+            .hub
+            .spawn_at_planet(&self.campaign, self.campaign.player_node);
         self.campaign_ui.notice = "TACTICAL RETREAT // SALVAGE RECOVERED";
         self.campaign_ui.notice_timer = 2.6;
-        self.hovered_menu_btn = None;
         self.game_phase = GamePhase::Campaign;
     }
 
-    /// Returns from post-battle Debrief directly to the 2D Tactical Sector Map (or Campaign Entry
-    /// when starting a fresh run after Campaign Victory / Defeat).
+    /// Returns from post-battle Debrief directly to the 3D Sector Flight Hub outside the planet
+    /// you just fought over (or Campaign Entry when starting a fresh run after Victory / Defeat).
     #[inline(never)]
     pub(super) fn return_to_campaign_orbit_from_debrief(&mut self) {
         self.hovered_menu_btn = None;
         if self.campaign.end_state != CampaignEndState::Ongoing {
-            // Campaign ended -> offer fresh galaxy on Campaign Entry with a rerolled seed
+            // Campaign ended -> clear saved run and offer fresh galaxy on Campaign Entry
             self.campaign.active = false;
+            self.saved_campaign = None;
             self.campaign_ui.draft_seed = next_campaign_seed(self.campaign.galaxy.seed);
             self.campaign_ui.entry_open = true;
-            self.campaign_ui.map_open = true;
+            self.campaign_ui.map_open = false;
             self.campaign_ui.confirm_overwrite = false;
             self.game_phase = GamePhase::Campaign;
             return;
         }
         self.campaign_ui.entry_open = false;
-        self.campaign_ui.map_open = true;
+        self.campaign_ui.map_open = false;
         self.campaign_ui.selected_node = self.pick_default_campaign_node();
         self.campaign_ui.selected_site =
             self.pick_default_site_for_node(self.campaign_ui.selected_node);
         self.campaign_ui.hovered_btn = None;
         self.campaign_ui.hovered_node = None;
+        self.campaign_ui
+            .hub
+            .spawn_at_planet(&self.campaign, self.campaign.player_node);
         self.campaign_ui.notice = if self.campaign.defense_node.is_some() {
             "DISTRESS RAID DETECTED ON FRONTIER"
         } else {
-            "ORBIT ESTABLISHED // SELECT NEXT TARGET"
+            "ORBIT ESTABLISHED // FREE-ROAM READY"
         };
         self.campaign_ui.notice_timer = 2.6;
         self.game_phase = GamePhase::Campaign;
@@ -521,8 +674,221 @@ impl Simulation {
 
         if self.campaign_ui.entry_open || !self.campaign.active {
             self.step_campaign_entry(input, esc_key, sounds);
-        } else {
+        } else if self.step_campaign_warp(dt, sounds) {
+            // Warp-dive transition actively in progress
+        } else if self.campaign_ui.map_open {
             self.step_campaign_sector_map(input, esc_key, sounds);
+        } else {
+            self.step_campaign_hub(dt, input, esc_key, sounds);
+        }
+    }
+
+    #[inline(never)]
+    fn step_campaign_hub(
+        &mut self,
+        dt: f32,
+        input: &InputState,
+        esc_key: bool,
+        sounds: &mut Vec<AudioCue>,
+    ) {
+        use menu_layout::{CampaignHubHit as Hit, CampaignHubLayout};
+
+        let gp = &input.gamepad;
+        let n = (self.campaign.galaxy.planet_count as usize).min(MAX_PLANETS);
+        if n == 0 {
+            self.campaign_ui.entry_open = true;
+            return;
+        }
+        if !self.campaign_ui.hub.initialized {
+            self.campaign_ui
+                .hub
+                .spawn_at_planet(&self.campaign, self.campaign.player_node);
+        }
+        let sel_idx = (self.campaign_ui.selected_node as usize).min(n - 1);
+        self.campaign_ui.selected_node = sel_idx as u8;
+        let site_count = self.campaign.galaxy.planets[sel_idx].site_count.max(1);
+        if self.campaign_ui.selected_site >= site_count {
+            self.campaign_ui.selected_site = 0;
+        }
+
+        // Toggle 2D Tactical Map & Repair/Upgrade Bay (`[M]` or Gamepad `[X]`)
+        if input.just_pressed(Key::M) || gp.pressed(GamepadButton::X) {
+            self.campaign_ui.map_open = true;
+            self.campaign_ui.hovered_btn = None;
+            self.campaign_ui.hovered_node = None;
+            self.ui_feedback(sounds);
+            return;
+        }
+
+        // `[ESC]` / Gamepad `[B]`: cancel autopilot if active, else Save & Return to Title
+        if esc_key || gp.pressed(GamepadButton::B) {
+            if self.campaign_ui.hub.autopilot_target.is_some() {
+                self.campaign_ui.hub.autopilot_target = None;
+                self.campaign_ui.notice = "AUTOPILOT DISENGAGED";
+                self.campaign_ui.notice_timer = 1.6;
+                self.ui_feedback(sounds);
+            } else {
+                self.save_campaign_and_return_to_title();
+            }
+            return;
+        }
+
+        let layout =
+            CampaignHubLayout::from_screen(input.window_width as f32, input.window_height as f32);
+        let mp_log = layout.to_logical(input.mouse_pos);
+
+        // Determine active focus planet (approached planet takes priority for immediate Drop!)
+        let focus_node = self
+            .campaign_ui
+            .hub
+            .approached_node
+            .unwrap_or(self.campaign_ui.selected_node);
+        let focus_idx = (focus_node as usize).min(n - 1);
+        let focus_p = &self.campaign.galaxy.planets[focus_idx];
+        let focus_dist =
+            (self.campaign_ui.hub.ship_pos.distance(focus_p.pos) - focus_p.radius_m).max(0.0);
+        let focus_drop_ready = self.campaign.is_planet_drop_ready(focus_idx);
+        let focus_near = focus_dist <= HUB_APPROACH_RANGE_M;
+        let ap_active = self.campaign_ui.hub.autopilot_target.is_some();
+        let show_drop_or_cruise = ap_active || focus_drop_ready || !focus_near;
+        let show_site_toggle =
+            !ap_active && focus_drop_ready && focus_near && focus_p.site_count >= 2;
+
+        let hov_ctrl = layout.hit_test(mp_log, show_drop_or_cruise, show_site_toggle, ap_active);
+        self.campaign_ui.hovered_btn = hov_ctrl.map(Hit::as_u8);
+
+        let mut ui_consumed_click = false;
+        if input.mouse_left_pressed
+            && let Some(hit) = hov_ctrl
+        {
+            ui_consumed_click = true;
+            match hit {
+                Hit::SaveTitle => {
+                    self.save_campaign_and_return_to_title();
+                    return;
+                }
+                Hit::MapBtn => {
+                    self.campaign_ui.map_open = true;
+                    self.campaign_ui.hovered_btn = None;
+                    self.ui_feedback(sounds);
+                    return;
+                }
+                Hit::CancelAutopilot => {
+                    self.campaign_ui.hub.autopilot_target = None;
+                    self.campaign_ui.notice = "AUTOPILOT DISENGAGED";
+                    self.campaign_ui.notice_timer = 1.6;
+                    self.ui_feedback(sounds);
+                }
+                Hit::SiteToggle => {
+                    self.campaign_ui.selected_node = focus_idx as u8;
+                    let sc = focus_p.site_count.max(1);
+                    self.campaign_ui.selected_site = (self.campaign_ui.selected_site + 1) % sc;
+                    self.ui_feedback(sounds);
+                }
+                Hit::DropBtn => {
+                    self.campaign_ui.selected_node = focus_idx as u8;
+                    let site = if self.campaign_ui.selected_site < focus_p.site_count.max(1) {
+                        self.campaign_ui.selected_site as usize
+                    } else {
+                        self.pick_default_site_for_node(focus_idx as u8) as usize
+                    };
+                    if focus_drop_ready && focus_near {
+                        let _ = self.begin_campaign_warp_drop(focus_idx, site, sounds);
+                        return;
+                    } else if !focus_near {
+                        if self
+                            .campaign_ui
+                            .hub
+                            .start_autopilot(&self.campaign, focus_idx as u8)
+                        {
+                            self.campaign_ui.notice = "AUTOPILOT CRUISE ENGAGED";
+                            self.campaign_ui.notice_timer = 2.0;
+                            self.push_rumble_haptic(HapticCue::AfterburnerPulse);
+                            self.ui_feedback(sounds);
+                        }
+                    } else {
+                        self.campaign_ui.notice = "FRIENDLY OR LOCKED WORLD";
+                        self.campaign_ui.notice_timer = 1.8;
+                    }
+                }
+            }
+        }
+
+        let outcome = self.campaign_ui.hub.step(
+            dt,
+            &self.campaign,
+            input,
+            self.campaign_ui.selected_node,
+            ui_consumed_click,
+            layout.vw,
+            layout.vh,
+            layout.scale,
+        );
+
+        // Hover planet pin feedback for desktop cursor
+        self.campaign_ui.hovered_node = if hov_ctrl.is_none() {
+            self.campaign_ui.hub.hit_test_pin(
+                &self.campaign,
+                mp_log,
+                layout.vw,
+                layout.vh,
+                input.using_touch,
+            )
+        } else {
+            None
+        };
+
+        // Keep selected_node synced to approached planet when player flies right into a new world's orbit
+        if let Some(app) = self.campaign_ui.hub.approached_node
+            && self.campaign_ui.hub.autopilot_target.is_none()
+            && self.campaign_ui.selected_node != app
+            && self.campaign_ui.hub.approach_dist_m < 320.0
+        {
+            self.campaign_ui.selected_node = app;
+            self.campaign_ui.selected_site = self.pick_default_site_for_node(app);
+        }
+
+        match outcome {
+            HubStepOutcome::None => {}
+            HubStepOutcome::StartedAutopilot(p_idx) => {
+                self.campaign_ui.selected_node = p_idx;
+                self.campaign_ui.selected_site = self.pick_default_site_for_node(p_idx);
+                self.campaign_ui.notice = "SLIPSTREAM AUTOPILOT ENGAGED";
+                self.campaign_ui.notice_timer = 2.4;
+                self.push_rumble_haptic(HapticCue::AfterburnerPulse);
+                AudioCue::push_ui_pitched(sounds, SoundEvent::ShipBoard, 1.15);
+            }
+            HubStepOutcome::SelectedPlanet(p_idx) => {
+                self.campaign_ui.selected_node = p_idx;
+                self.campaign_ui.selected_site = self.pick_default_site_for_node(p_idx);
+                self.campaign_ui.notice = if self.campaign.is_planet_drop_ready(p_idx as usize) {
+                    "ORBITAL DROP RING READY"
+                } else {
+                    "WORLD INSPECTED"
+                };
+                self.campaign_ui.notice_timer = 2.2;
+                self.ui_feedback(sounds);
+            }
+            HubStepOutcome::RequestDrop(p_idx) => {
+                self.campaign_ui.selected_node = p_idx;
+                let site = if self.campaign_ui.selected_site
+                    < self.campaign.galaxy.planets[p_idx as usize]
+                        .site_count
+                        .max(1)
+                {
+                    self.campaign_ui.selected_site as usize
+                } else {
+                    self.pick_default_site_for_node(p_idx) as usize
+                };
+                if !self.begin_campaign_warp_drop(p_idx as usize, site, sounds) {
+                    self.campaign_ui.notice = "WORLD NOT DROP-READY";
+                    self.campaign_ui.notice_timer = 1.8;
+                }
+            }
+            HubStepOutcome::CancelledAutopilot => {
+                self.campaign_ui.notice = "MANUAL FLIGHT ENGAGED";
+                self.campaign_ui.notice_timer = 1.6;
+            }
         }
     }
 
@@ -664,7 +1030,10 @@ impl Simulation {
         self.campaign_ui.hovered_btn = hov_ctrl.map(Hit::as_u8);
 
         if esc_key || gp.pressed(GamepadButton::B) {
-            self.save_campaign_and_return_to_title();
+            self.campaign_ui.map_open = false;
+            self.campaign_ui.hovered_btn = None;
+            self.campaign_ui.hovered_node = None;
+            self.ui_feedback(sounds);
             return;
         }
 
@@ -704,17 +1073,14 @@ impl Simulation {
             return;
         }
 
-        // Launch battle shortcut (`Enter` / `E` / Gamepad `A`)
+        // Launch battle shortcut (`Enter` / `E` / Gamepad `A`) via 1.3 s warp-dive transition
         if input.just_pressed(Key::Enter)
             || input.just_pressed(Key::E)
             || gp.pressed(GamepadButton::A)
         {
             let target_node = self.campaign_ui.selected_node as usize;
             let target_site = self.campaign_ui.selected_site as usize;
-            if self.launch_campaign_battle(target_node, target_site) {
-                AudioCue::push_ui_pitched(sounds, SoundEvent::CaptureComplete, 1.15);
-                self.push_rumble_haptic(HapticCue::AfterburnerPulse);
-            } else {
+            if !self.begin_campaign_warp_drop(target_node, target_site, sounds) {
                 self.campaign_ui.notice = "TARGET LOCKED // SELECT DROP-READY WORLD";
                 self.campaign_ui.notice_timer = 2.0;
             }
@@ -748,7 +1114,8 @@ impl Simulation {
                 self.save_campaign_and_return_to_title();
             }
             Hit::MapToggle => {
-                self.campaign_ui.map_open = true;
+                self.campaign_ui.map_open = !self.campaign_ui.map_open;
+                self.campaign_ui.hovered_btn = None;
                 self.ui_feedback(sounds);
             }
             Hit::Site(s) => {
@@ -760,10 +1127,7 @@ impl Simulation {
             Hit::DropIn => {
                 let target_node = self.campaign_ui.selected_node as usize;
                 let target_site = self.campaign_ui.selected_site as usize;
-                if self.launch_campaign_battle(target_node, target_site) {
-                    AudioCue::push_ui_pitched(sounds, SoundEvent::CaptureComplete, 1.15);
-                    self.push_rumble_haptic(HapticCue::AfterburnerPulse);
-                } else {
+                if !self.begin_campaign_warp_drop(target_node, target_site, sounds) {
                     self.campaign_ui.notice = "WORLD NOT DROP-READY";
                     self.campaign_ui.notice_timer = 2.0;
                 }
@@ -845,7 +1209,7 @@ impl Simulation {
 
     /// Builds a complete zero-heap-at-draw-time `CampaignHud` snapshot for HUD rendering.
     #[inline(never)]
-    pub(super) fn build_campaign_hud(&self) -> CampaignHud {
+    pub(super) fn build_campaign_hud(&self, view_proj: Option<&Mat4>) -> CampaignHud {
         let mut ch = CampaignHud {
             active: self.campaign.active,
             entry_open: self.campaign_ui.entry_open || !self.campaign.active,
@@ -862,6 +1226,12 @@ impl Simulation {
             hovered_node: self.campaign_ui.hovered_node,
             hovered_btn: self.campaign_ui.hovered_btn,
             notice: self.campaign_ui.notice,
+            hub_speed: self.campaign_ui.hub.ship_speed,
+            hub_boosting: self.campaign_ui.hub.boosting,
+            hub_in_slipstream: self.campaign_ui.hub.in_slipstream,
+            hub_approached_node: self.campaign_ui.hub.approached_node,
+            hub_autopilot_target: self.campaign_ui.hub.autopilot_target,
+            hub_autopilot_frac: self.campaign_ui.hub.autopilot_progress(),
             ..CampaignHud::default()
         };
 
@@ -905,6 +1275,15 @@ impl Simulation {
 
             let norm_pos = self.project_campaign_planet_positions();
             let enemy_hw = c.enemy_homeworld();
+            let hub = &self.campaign_ui.hub;
+            let cam_eye = hub.cam_eye;
+            let cam_fwd = (hub.cam_target - cam_eye).normalize_or_zero();
+            let mut cam_right = cam_fwd.cross(hub.cam_up);
+            if cam_right.length_squared() < 1e-6 {
+                cam_right = cam_fwd.cross(Vec3::Y);
+            }
+            cam_right = cam_right.normalize_or_zero();
+
             for (i, &mp) in norm_pos.iter().enumerate().take(n) {
                 let p = &c.galaxy.planets[i];
                 let owner = c.owners[i];
@@ -922,9 +1301,29 @@ impl Simulation {
                         momentum: !is_def && c.is_operational_momentum(i, si),
                     };
                 }
+                let anchor = p.pos + Vec3::Y * (p.radius_m * 0.28);
+                let distance_m = (hub.ship_pos.distance(p.pos) - p.radius_m).max(0.0);
+                let (screen_pos, offscreen_angle) = if let Some(vp) = view_proj {
+                    if let Some(sp) = world_to_screen(vp, anchor, 1.0, 1.0)
+                        && (0.02..=0.98).contains(&sp.x)
+                        && (0.04..=0.96).contains(&sp.y)
+                    {
+                        (Some(Vec2::new(sp.x, sp.y)), None)
+                    } else {
+                        let rel = anchor - cam_eye;
+                        let rx = rel.dot(cam_right);
+                        let rz = rel.dot(cam_fwd).min(-1e-4);
+                        (None, Some(rx.atan2(rz)))
+                    }
+                } else {
+                    (hub.pin_screen[i], hub.pin_offscreen_angle[i])
+                };
                 ch.planets[i] = CampaignPlanetHud {
                     id: p.id,
                     map_pos: mp,
+                    screen_pos,
+                    distance_m,
+                    offscreen_angle,
                     name_buf: p.name_buf,
                     name_len: p.name_len,
                     owner,
