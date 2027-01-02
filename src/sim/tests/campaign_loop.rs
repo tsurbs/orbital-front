@@ -767,8 +767,7 @@ fn campaign_city_mixed_battle_emits_skyline_applies_lighting_mood_and_ai_bonus_s
             continue;
         }
         let p = &sim.campaign.galaxy.planets[i];
-        for s in 0..(p.site_count as usize) {
-            let site = &p.sites[s];
+        for (s, site) in p.sites.iter().enumerate().take(p.site_count as usize) {
             if site.city_skyline && site.density == BuildingDensity::Mixed {
                 if chosen.is_none() || p.mood != LightingMood::Day {
                     chosen = Some((i, s, p.mood));
@@ -897,8 +896,8 @@ fn render_campaign_city_skyline_siege_png() {
             if p.mood != want_mood {
                 continue;
             }
-            for s in 0..(p.site_count as usize) {
-                if p.sites[s].city_skyline && p.sites[s].density == BuildingDensity::Mixed {
+            for (s, site) in p.sites.iter().enumerate().take(p.site_count as usize) {
+                if site.city_skyline && site.density == BuildingDensity::Mixed {
                     best_site = Some((i, s));
                     break;
                 }
