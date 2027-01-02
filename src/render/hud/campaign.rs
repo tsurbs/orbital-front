@@ -138,13 +138,15 @@ fn draw_campaign_hub_overlay(b: &mut HudBuilder<'_>, hud: &HudState, ch: &Campai
             );
         } else if is_focus || is_hovered {
             b.circle(px, py, -11.5, ELITE_GOLD, 0.76);
-        } else if p.drop_ready || is_sensor {
+        } else if p.drop_ready || p.patrol_ready || is_sensor {
             b.circle(
                 px,
                 py,
                 -8.8,
                 if is_sensor {
                     AMBER_ACCENT
+                } else if p.patrol_ready {
+                    ca(GREEN_ACCENT, 175)
                 } else {
                     ca(TEXT_WHITE, 165)
                 },
@@ -311,8 +313,9 @@ fn draw_campaign_hub_overlay(b: &mut HudBuilder<'_>, hud: &HudState, ch: &Campai
         let fp = &ch.planets[focus_idx];
         let is_def = ch.defense_node == Some(focus_idx as u8);
         let is_near = fp.distance_m <= HUB_APPROACH_RANGE_M;
+        let can_land = fp.drop_ready || fp.patrol_ready;
 
-        if fp.drop_ready && is_near && fp.site_count >= 2 {
+        if can_land && is_near && fp.site_count >= 2 {
             let si = (ch.selected_site as usize).min((fp.site_count as usize).saturating_sub(1));
             let st = layout.site_toggle_btn;
             let st_hov = hov == Some(Hit::SiteToggle.as_u8());
@@ -332,11 +335,21 @@ fn draw_campaign_hub_overlay(b: &mut HudBuilder<'_>, hud: &HudState, ch: &Campai
             );
         }
 
-        if fp.drop_ready && is_near {
+        if can_land && is_near {
             let (lbl, theme) = if is_def {
                 (
                     mode_str(hud, "DEFEND", "[A] DEFEND", "[E] DEFEND"),
                     BTN_AMBER,
+                )
+            } else if fp.patrol_ready {
+                (
+                    mode_str(
+                        hud,
+                        "LAND / PATROL",
+                        "[A] LAND / PATROL",
+                        "[E] LAND / PATROL",
+                    ),
+                    BTN_GREEN,
                 )
             } else {
                 (
@@ -1055,7 +1068,8 @@ fn draw_campaign_sector_map_overlay(b: &mut HudBuilder<'_>, hud: &HudState, ch: 
             );
         }
 
-        // Prominent DROP IN / DEFEND / LOCKED CTA
+        // Prominent DROP IN / DEFEND / LAND / PATROL / LOCKED CTA
+        let can_land = p.drop_ready || p.patrol_ready;
         let (cta_lbl, cta_theme) = if is_def {
             (
                 mode_str(
@@ -1071,8 +1085,16 @@ fn draw_campaign_sector_map_overlay(b: &mut HudBuilder<'_>, hud: &HudState, ch: 
                 mode_str(hud, "DROP IN", "[A] DROP IN", "[E / ENTER] DROP IN"),
                 BTN_GOLD,
             )
-        } else if p.owner == PlanetOwner::from_faction(ch.player_faction) {
-            ("FRIENDLY PORT", BTN_DISABLED)
+        } else if p.patrol_ready {
+            (
+                mode_str(
+                    hud,
+                    "LAND / PATROL",
+                    "[A] LAND / PATROL",
+                    "[E / ENTER] LAND / PATROL",
+                ),
+                BTN_GREEN,
+            )
         } else if p.is_enemy_homeworld {
             ("LOCKED // NEED ADJ OR 50%", BTN_DISABLED)
         } else {
@@ -1084,7 +1106,7 @@ fn draw_campaign_sector_map_overlay(b: &mut HudBuilder<'_>, hud: &HudState, ch: 
             cta_lbl,
             cta_theme,
             S13,
-            p.drop_ready && hov == Some(Hit::DropIn.as_u8()),
+            can_land && hov == Some(Hit::DropIn.as_u8()),
         );
     }
 

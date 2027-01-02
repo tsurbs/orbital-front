@@ -5,19 +5,30 @@ use crate::campaign::{
     BattleOutcome, CampaignDiff, CampaignEndState, CampaignHubState, CampaignState, FlagshipStatus,
     FleetOrders, HUB_APPROACH_RANGE_M, HubStepOutcome, MAX_LANES, MAX_PLANETS,
     MAX_SITES_PER_PLANET, PlanetPerk, PostBattleReport, SUB_BRIDGE, SUB_ENGINES, SUB_SHIELD_GEN,
-    SUB_TURRETS, SectorSize, apply_campaign_flagship_state, build_battle_setup, buy_elite_license,
-    buy_fleet_order, buy_hull_repair, buy_jet_license, buy_mk2_mastery, buy_subsystem_repair,
-    evaluate_end_state, initial_class_mastery_from_mk2, resolve_battle_outcome,
+    SUB_TURRETS, SectorSize, WarpKind, apply_campaign_flagship_state, build_battle_setup,
+    buy_elite_license, buy_fleet_order, buy_hull_repair, buy_jet_license, buy_mk2_mastery,
+    buy_subsystem_repair, evaluate_end_state, initial_class_mastery_from_mk2,
+    resolve_battle_outcome,
 };
-use crate::math::{Mat4, Vec2, Vec3, clamp, world_to_screen};
+use crate::math::{Mat4, Quat, QuatExt, Vec2, Vec3, clamp, world_to_screen};
 use crate::platform::HapticCue;
 use crate::platform::gamepad::GamepadButton;
 use crate::types::{
     AudioCue, CampaignHud, CampaignPlanetHud, CampaignSiteHud, Faction, GamePhase, InfantryClass,
     InputState, Key, SoundEvent, WeaponVariant, menu_layout,
 };
+use crate::world::{PilotKind, Starfighter};
 
 use super::Simulation;
+
+/// Starfighter altitude (`y >= 2,900 m`) where High Orbit Ready jump prompt activates (PRD 070).
+pub const HIGH_ORBIT_READY_ALT_M: f32 = 2_900.0;
+/// Hysteresis altitude below which `orbital_escape_charge` decays (`< 3,450 m`).
+pub const ORBITAL_ESCAPE_DECAY_ALT_M: f32 = 3_450.0;
+/// Escape altitude (`y >= 3,500 m`) where `orbital_escape_charge` fills automatically (`2.0 s`).
+pub const ORBITAL_ESCAPE_ALT_M: f32 = 3_500.0;
+/// Duration (`2.0 s`) spent above `ORBITAL_ESCAPE_ALT_M` to auto-trigger reverse Warp-Out.
+pub const ORBITAL_ESCAPE_CHARGE_SECS: f32 = 2.0;
 
 /// Transient UI, 3D hub flight & selection state for `GamePhase::Campaign` (hoisted across `rebuild_map`).
 #[derive(Debug, Clone)]
@@ -203,6 +214,8 @@ impl Simulation {
         self.campaign = CampaignState::new_campaign(seed, size, diff, faction);
         self.campaign.persist_enabled = persist;
         self.campaign.dirty = true;
+        self.campaign_patrol = false;
+        self.orbital_escape_charge = 0.0;
         self.mirror_campaign_save_snapshot();
 
         self.campaign_ui.entry_open = false;
@@ -250,6 +263,8 @@ impl Simulation {
             self.campaign.persist_enabled = persist;
             self.campaign.dirty = false;
         }
+        self.campaign_patrol = false;
+        self.orbital_escape_charge = 0.0;
         self.campaign_ui.entry_open = false;
         self.campaign_ui.map_open = false;
         self.campaign_ui.confirm_overwrite = false;
@@ -283,6 +298,8 @@ impl Simulation {
             }
             self.campaign.active = false;
         }
+        self.campaign_patrol = false;
+        self.orbital_escape_charge = 0.0;
         self.campaign_ui.entry_open = false;
         self.campaign_ui.confirm_overwrite = false;
         self.campaign_ui.hovered_btn = None;
@@ -291,9 +308,9 @@ impl Simulation {
     }
 
     /// Initiates the `1.3 s` hyperspace / warp-dive transition into `(node_idx, site_idx)`
-    /// (PRD 069 Section 5.2): ramps FOV `70 -> 106 deg`, `fx_params.z` `0 -> 1`, and cyan-white
-    /// fullscreen `HudQuad` flash `0 -> 1.0`, executes `rebuild_map` at `alpha == 1.0`, then fades
-    /// out during orbital descent.
+    /// (combat drop OR friendly `LAND / PATROL`, PRD 069 §5.2 & PRD 070):
+    /// ramps FOV `70 -> 106 deg`, `fx_params.z` `0 -> 1`, and cyan-white fullscreen `HudQuad`
+    /// flash `0 -> 1.0`, executes `rebuild_map` at `alpha == 1.0`, then fades out during descent.
     #[inline(never)]
     pub fn begin_campaign_warp_drop(
         &mut self,
@@ -303,7 +320,7 @@ impl Simulation {
     ) -> bool {
         if !self.campaign.active
             || self.campaign.warp.active
-            || !self.campaign.is_planet_drop_ready(node_idx)
+            || !self.campaign.is_planet_landable(node_idx)
         {
             return false;
         }
@@ -316,16 +333,21 @@ impl Simulation {
             .max(1)
             .saturating_sub(1) as usize;
         let clamped_site = site_idx.min(max_site);
+        let patrol = self.campaign.is_planet_patrol_ready(node_idx);
 
         self.campaign
             .warp
-            .start(node_idx as u8, clamped_site as u8, true);
+            .start_to_battle(node_idx as u8, clamped_site as u8, patrol);
         self.campaign_ui.map_open = false;
         self.campaign_ui.selected_node = node_idx as u8;
         self.campaign_ui.selected_site = clamped_site as u8;
         self.campaign_ui.hub.autopilot_target = None;
         self.campaign_ui.hub.boosting = true;
-        self.campaign_ui.notice = "ENGAGING HYPERSPACE WARP DIVE";
+        self.campaign_ui.notice = if patrol {
+            "ENGAGING ORBITAL LANDING APPROACH"
+        } else {
+            "ENGAGING HYPERSPACE WARP DIVE"
+        };
         self.campaign_ui.notice_timer = 1.4;
 
         AudioCue::push_ui_pitched(sounds, SoundEvent::ReentryWhoosh, 1.18);
@@ -334,43 +356,202 @@ impl Simulation {
         true
     }
 
+    /// Initiates the reverse `1.3 s` orbital breakout Warp-Out from high orbit (`GamePhase::Playing`)
+    /// directly back into the 3D Sector Flight Hub outside `from_node` (PRD 070).
     #[inline(never)]
-    fn step_campaign_warp(&mut self, dt: f32, sounds: &mut Vec<AudioCue>) -> bool {
-        if !self.campaign.warp.active {
+    pub fn start_warp_to_hub(&mut self, sounds: &mut Vec<AudioCue>) -> bool {
+        if !self.campaign.active
+            || self.campaign.warp.active
+            || self.game_phase != GamePhase::Playing
+        {
             return false;
         }
-        let target_planet = self.campaign.warp.target_planet as usize;
-        let target_site = self.campaign.warp.target_site as usize;
+        let from_node = self
+            .campaign
+            .active_battle
+            .map(|(p, _)| p)
+            .unwrap_or(self.campaign.player_node);
+        let patrol = self.campaign_patrol;
+        self.campaign.warp.start_to_hub(from_node, patrol);
+        self.orbital_escape_charge = 0.0;
+        self.map_expanded = false;
+
+        AudioCue::push_ui_pitched(sounds, SoundEvent::ReentryWhoosh, 1.24);
+        AudioCue::push_ui_pitched(sounds, SoundEvent::ShipBoard, 1.08);
+        self.push_dual_haptic(HapticCue::VehicleBoard, HapticCue::AfterburnerPulse);
+        true
+    }
+
+    /// Returns `true` when the player is piloting a live starfighter in High Orbit (`y >= 2,900 m`)
+    /// during an active Galactic Campaign session and can trigger an immediate jump to the 3D Hub.
+    #[inline]
+    pub(super) fn can_orbital_breakout_jump(&self) -> bool {
+        if self.game_phase != GamePhase::Playing
+            || !self.campaign.active
+            || self.campaign.warp.active
+            || !self.world.player().alive
+        {
+            return false;
+        }
+        let Some(ship_id) = self.world.player().in_ship_id else {
+            return false;
+        };
+        self.world
+            .fighter_by_id(ship_id)
+            .is_some_and(|s| s.alive && s.position.y >= HIGH_ORBIT_READY_ALT_M)
+    }
+
+    /// Steps high-orbit starfighter breakout (`y >= 2,900 m` instant jump, `y >= 3,500 m` 2.0 s
+    /// auto-charge, smooth decay below `3,450 m`) during `GamePhase::Playing` (PRD 070).
+    #[inline(never)]
+    pub(super) fn step_orbital_breakout(
+        &mut self,
+        dt: f32,
+        input: &InputState,
+        sounds: &mut Vec<AudioCue>,
+    ) {
+        if self.game_phase != GamePhase::Playing
+            || !self.campaign.active
+            || self.campaign.warp.active
+            || !self.world.player().alive
+        {
+            self.orbital_escape_charge = 0.0;
+            return;
+        }
+        let Some(ship_id) = self.world.player().in_ship_id else {
+            self.orbital_escape_charge = 0.0;
+            return;
+        };
+        let Some(alt) = self
+            .world
+            .fighter_by_id(ship_id)
+            .filter(|s| s.alive)
+            .map(|s| s.position.y)
+        else {
+            self.orbital_escape_charge = 0.0;
+            return;
+        };
+
+        if alt < HIGH_ORBIT_READY_ALT_M {
+            self.orbital_escape_charge = (self.orbital_escape_charge - dt * 1.2).max(0.0);
+            return;
+        }
+
+        // Instant manual sector jump in High Orbit (`>= 2,900 m`) via [ENTER] or Gamepad [VIEW]
+        if input.just_pressed(Key::Enter) || input.gamepad.pressed(GamepadButton::View) {
+            let _ = self.start_warp_to_hub(sounds);
+            return;
+        }
+
+        // Escape Velocity Auto-Charge (`>= 3,500 m`, 2.0 s fill; decays below 3,450 m)
+        if alt >= ORBITAL_ESCAPE_ALT_M {
+            self.orbital_escape_charge =
+                (self.orbital_escape_charge + dt / ORBITAL_ESCAPE_CHARGE_SECS).min(1.0);
+            if self.orbital_escape_charge >= 0.9995 {
+                let _ = self.start_warp_to_hub(sounds);
+            }
+        } else if alt < ORBITAL_ESCAPE_DECAY_ALT_M {
+            self.orbital_escape_charge = (self.orbital_escape_charge - dt * 1.2).max(0.0);
+        }
+    }
+
+    /// Advances an in-flight `WarpKind::ToHub` ramp (`0.00..0.45 s`) during `GamePhase::Playing`
+    /// and executes the atomic swap at `alpha == 1.0`. Returns `true` on the tick it leaves `Playing`.
+    #[inline(never)]
+    pub(super) fn step_playing_warp_out(&mut self, dt: f32, sounds: &mut Vec<AudioCue>) -> bool {
+        if !self.campaign.warp.active || self.campaign.warp.swapped {
+            return false;
+        }
+        let WarpKind::ToHub { from_node, patrol } = self.campaign.warp.kind else {
+            return false;
+        };
+
         let should_swap = self.campaign.warp.advance(dt);
 
-        // Gently pitch & accelerate starfighter toward target world during warp ramp-up
-        let n = (self.campaign.galaxy.planet_count as usize).min(MAX_PLANETS);
-        if !self.campaign.warp.swapped && target_planet < n {
-            let p = &self.campaign.galaxy.planets[target_planet];
-            let dir = (p.pos - self.campaign_ui.hub.ship_pos).normalize_or_zero();
-            if dir.length_squared() > 1e-4 {
-                self.campaign_ui.hub.ship_pos += dir * (480.0 * dt);
-                self.campaign_ui.hub.ship_speed = 680.0;
-                self.campaign_ui.hub.cam_eye =
-                    self.campaign_ui.hub.ship_pos - dir * 24.0 + Vec3::Y * 5.2;
-                self.campaign_ui.hub.cam_target = p.pos;
-            }
+        // Gently punch forward velocity while FOV & warp streaks ramp to 100%
+        if let Some(ship_id) = self.world.player().in_ship_id
+            && let Some(ship) = self.world.fighter_by_id_mut(ship_id)
+        {
+            ship.boosting = true;
+            ship.throttle = 1.0;
+            ship.speed = ship.speed.max(360.0);
+            let fwd = ship.rotation.forward();
+            ship.velocity = fwd * ship.speed;
         }
 
         if should_swap && !self.campaign.warp.swapped {
             debug_assert!((self.campaign.warp.alpha - 1.0).abs() < 1e-4);
             self.campaign.warp.swapped = true;
-            if self.launch_campaign_battle(target_planet, target_site) {
-                AudioCue::push_ui_pitched(sounds, SoundEvent::CaptureComplete, 1.12);
-                self.push_rumble_haptic(HapticCue::AfterburnerPulse);
+            self.orbital_escape_charge = 0.0;
+            if patrol {
+                self.enter_hub_after_patrol(from_node, "ORBITAL BREAKOUT // SECTOR HUB READY");
             } else {
-                self.campaign.warp.reset();
+                self.retreat_campaign_battle_to_orbit();
+                if self.game_phase == GamePhase::Campaign {
+                    self.campaign_ui
+                        .hub
+                        .spawn_breakout_from_planet(&self.campaign, from_node);
+                    self.campaign_ui.notice = "ORBITAL BREAKOUT // SALVAGE RECOVERED";
+                    self.campaign_ui.notice_timer = 2.6;
+                }
             }
+            AudioCue::push_ui_pitched(sounds, SoundEvent::CaptureComplete, 1.12);
+            self.push_rumble_haptic(HapticCue::AfterburnerPulse);
+            return true;
         }
-        true
+        false
     }
 
-    /// Advances the post-swap (`0.45..1.30 s`) warp-dive hold & fade-out during `GamePhase::Playing`.
+    #[inline(never)]
+    fn step_campaign_warp(&mut self, dt: f32, sounds: &mut Vec<AudioCue>) -> bool {
+        if !self.campaign.warp.active {
+            return false;
+        }
+        match self.campaign.warp.kind {
+            WarpKind::ToBattle {
+                node_idx,
+                site_idx,
+                patrol,
+            } => {
+                let target_planet = node_idx as usize;
+                let target_site = site_idx as usize;
+                let should_swap = self.campaign.warp.advance(dt);
+
+                // Gently pitch & accelerate starfighter toward target world during warp ramp-up
+                let n = (self.campaign.galaxy.planet_count as usize).min(MAX_PLANETS);
+                if !self.campaign.warp.swapped && target_planet < n {
+                    let p = &self.campaign.galaxy.planets[target_planet];
+                    let dir = (p.pos - self.campaign_ui.hub.ship_pos).normalize_or_zero();
+                    if dir.length_squared() > 1e-4 {
+                        self.campaign_ui.hub.ship_pos += dir * (480.0 * dt);
+                        self.campaign_ui.hub.ship_speed = 680.0;
+                        self.campaign_ui.hub.cam_eye =
+                            self.campaign_ui.hub.ship_pos - dir * 24.0 + Vec3::Y * 5.2;
+                        self.campaign_ui.hub.cam_target = p.pos;
+                    }
+                }
+
+                if should_swap && !self.campaign.warp.swapped {
+                    debug_assert!((self.campaign.warp.alpha - 1.0).abs() < 1e-4);
+                    self.campaign.warp.swapped = true;
+                    if self.launch_campaign_battle_mode(target_planet, target_site, patrol) {
+                        AudioCue::push_ui_pitched(sounds, SoundEvent::CaptureComplete, 1.12);
+                        self.push_rumble_haptic(HapticCue::AfterburnerPulse);
+                    } else {
+                        self.campaign.warp.reset();
+                    }
+                }
+                true
+            }
+            WarpKind::ToHub { .. } => {
+                let _ = self.campaign.warp.advance(dt);
+                self.campaign_ui.hub.step_breakout_glide(dt, &self.campaign);
+                true
+            }
+        }
+    }
+
+    /// Advances the post-swap (`0.45..1.30 s`) warp hold & fade-out during `Playing`/`Defeat`.
     #[inline(never)]
     pub(super) fn step_campaign_warp_fade(&mut self, dt: f32) {
         if self.campaign.warp.active {
@@ -378,12 +559,32 @@ impl Simulation {
         }
     }
 
-    /// Launches a Galactic Campaign battle on `(node_idx, site_idx)`, applying all territory,
-    /// perk, ticket, unlock, MK II mastery, weapon variant, AI escalation, and flagship scar
-    /// modifiers (including the exact `cruiser_ops` spawn-patch contract).
+    /// Launches a Galactic Campaign battle (or Friendly World Patrol if `node_idx` is a friendly
+    /// non-raid world) on `(node_idx, site_idx)`.
     #[inline(never)]
     pub fn launch_campaign_battle(&mut self, node_idx: usize, site_idx: usize) -> bool {
-        if !self.campaign.active || !self.campaign.is_planet_drop_ready(node_idx) {
+        let patrol = self.campaign.is_planet_patrol_ready(node_idx);
+        self.launch_campaign_battle_mode(node_idx, site_idx, patrol)
+    }
+
+    /// Launches a Galactic Campaign mission on `(node_idx, site_idx)` in either active combat
+    /// (`patrol == false`) or Friendly World Patrol (`patrol == true`, PRD 070).
+    #[inline(never)]
+    pub fn launch_campaign_battle_mode(
+        &mut self,
+        node_idx: usize,
+        site_idx: usize,
+        patrol: bool,
+    ) -> bool {
+        if !self.campaign.active {
+            return false;
+        }
+        let eligible = if patrol {
+            self.campaign.is_planet_patrol_ready(node_idx)
+        } else {
+            self.campaign.is_planet_drop_ready(node_idx)
+        };
+        if !eligible {
             return false;
         }
         let n = (self.campaign.galaxy.planet_count as usize).min(MAX_PLANETS);
@@ -402,9 +603,36 @@ impl Simulation {
         self.campaign.active_battle = Some((setup.planet_idx, setup.site_idx));
         self.campaign.last_report = None;
         self.rebuild_map(setup.battle_seed, setup.map_overrides, GamePhase::Playing);
+        self.campaign_patrol = patrol;
+        self.orbital_escape_charge = 0.0;
 
-        // 1. Tickets (Munitions, Momentum, Defense, Reinforcements, Barrage, Difficulty)
-        if self.campaign.player_faction == Faction::Dominion {
+        let pf = self.campaign.player_faction;
+        let ef = pf.enemy();
+
+        // 1. Permanent unlocks, MK II mastery floors, and persisted weapon variants
+        self.unlocked_jet = setup.unlocked_jet;
+        self.unlocked_infiltrator = setup.unlocked_elite;
+        self.class_mastery = initial_class_mastery_from_mk2(setup.mk2_mask);
+        self.selected_weapon_variant = setup.weapon_variants;
+        let active_slot = self.selected_class.slot_index();
+        self.world.player_mut().weapon_variant = self.selected_weapon_variant[active_slot];
+
+        // 2. Friendly flagship scars (`cruiser_ops` spawn-patch contract)
+        let p_fi = crate::world::flagship_index(pf);
+        let e_fi = crate::world::flagship_index(ef);
+        if let Some(ship) = self.world.capital_ships.get_mut(p_fi) {
+            apply_campaign_flagship_state(ship, setup.player_flagship);
+        }
+
+        if patrol {
+            self.configure_friendly_patrol_world(pf, ef, e_fi, setup.player_starting_tickets);
+            self.hovered_menu_btn = None;
+            self.apply_resume_fire_guard(0.15);
+            return true;
+        }
+
+        // 3. Active Combat Tickets (Munitions, Momentum, Defense, Reinforcements, Barrage, Difficulty)
+        if pf == Faction::Dominion {
             self.dominion_tickets = setup.player_starting_tickets;
             self.vanguard_tickets = setup.enemy_starting_tickets;
         } else {
@@ -415,10 +643,8 @@ impl Simulation {
             .player_starting_tickets
             .max(setup.enemy_starting_tickets);
 
-        // 2. Sensor Relay starting CP bias (+1 CP flipped to player faction)
+        // 4. Sensor Relay starting CP bias (+1 CP flipped to player faction)
         if setup.cp_bias > 0 && self.world.command_posts.len() > 2 {
-            let pf = self.campaign.player_faction;
-            let ef = pf.enemy();
             let cap_val = if pf == Faction::Vanguard { 1.0 } else { -1.0 };
             let mut remaining = setup.cp_bias as usize;
             // First flip Neutral CPs
@@ -452,16 +678,7 @@ impl Simulation {
             }
         }
 
-        // 3. Permanent unlocks, MK II mastery floors, and persisted weapon variants
-        self.unlocked_jet = setup.unlocked_jet;
-        self.unlocked_infiltrator = setup.unlocked_elite;
-        self.class_mastery = initial_class_mastery_from_mk2(setup.mk2_mask);
-        self.selected_weapon_variant = setup.weapon_variants;
-        let active_slot = self.selected_class.slot_index();
-        self.world.player_mut().weapon_variant = self.selected_weapon_variant[active_slot];
-
-        // 4. Progress-normalized AI bonus-class slots & PrimaryB weapon mix escalation
-        let ef = self.campaign.player_faction.enemy();
+        // 5. Progress-normalized AI bonus-class slots & PrimaryB weapon mix escalation
         self.ai
             .set_campaign_enemy_bonus_slots(ef, setup.ai_bonus_slots);
         if setup.ai_bonus_slots > 0 {
@@ -499,12 +716,7 @@ impl Simulation {
             }
         }
 
-        // 5. Exact `cruiser_ops` spawn-patch contract on BOTH capital ships
-        let p_fi = crate::world::flagship_index(self.campaign.player_faction);
-        let e_fi = crate::world::flagship_index(self.campaign.player_faction.enemy());
-        if let Some(ship) = self.world.capital_ships.get_mut(p_fi) {
-            apply_campaign_flagship_state(ship, setup.player_flagship);
-        }
+        // 6. Enemy flagship scars (`cruiser_ops` spawn-patch contract)
         if let Some(ship) = self.world.capital_ships.get_mut(e_fi) {
             apply_campaign_flagship_state(ship, setup.enemy_flagship);
         }
@@ -512,6 +724,148 @@ impl Simulation {
         self.hovered_menu_btn = None;
         self.apply_resume_fire_guard(0.15);
         true
+    }
+
+    /// Configures a friendly world in `LAND / PATROL` mode (PRD 070):
+    /// all CPs friendly, zero enemy tickets, zero active enemy troopers/tanks/fighters/cruiser,
+    /// friendly garrison troopers + friendly flagship in orbit, and `>= 2` parked boardable
+    /// friendly starfighters guaranteed!
+    #[inline(never)]
+    fn configure_friendly_patrol_world(
+        &mut self,
+        pf: Faction,
+        ef: Faction,
+        enemy_cruiser_idx: usize,
+        friendly_tickets: i32,
+    ) {
+        let cap_val = if pf == Faction::Vanguard { 1.0 } else { -1.0 };
+        for cp in &mut self.world.command_posts {
+            cp.owner = pf;
+            cp.capture_progress = cap_val;
+            cp.contested = false;
+        }
+        if pf == Faction::Dominion {
+            self.dominion_tickets = friendly_tickets;
+            self.vanguard_tickets = 0;
+        } else {
+            self.vanguard_tickets = friendly_tickets;
+            self.dominion_tickets = 0;
+        }
+        self.starting_tickets = friendly_tickets.max(1);
+
+        // Keep player (index 0) + friendly garrison troopers; remove all enemy troopers & marines
+        self.world
+            .troopers
+            .retain(|t| t.is_player || t.faction == pf);
+
+        // Remove enemy AI hover tanks; convert any parked tanks at CPs to friendly garrison armor
+        self.world
+            .hover_tanks
+            .retain(|k| k.faction == pf || k.pilot == PilotKind::Parked);
+        for k in &mut self.world.hover_tanks {
+            k.faction = pf;
+            k.chassis_faction = pf;
+            k.alive = true;
+            k.health = k.max_health;
+            k.shield = k.max_shield;
+        }
+
+        // Remove enemy AI starfighters & enemy cruiser's hangar ship; convert all ground/indoor parked ships to friendly
+        self.world.starfighters.retain(|s| {
+            if s.home_cruiser == Some(enemy_cruiser_idx) {
+                return false;
+            }
+            !(s.pilot == PilotKind::Ai && s.faction == ef)
+        });
+        for s in &mut self.world.starfighters {
+            if s.pilot == PilotKind::Parked {
+                s.alive = true;
+                s.faction = pf;
+                s.chassis_faction = pf;
+                crate::sim::vehicle_specs::refresh_parked_ship_stats(s);
+            }
+        }
+
+        // Guarantee at least 2 parked, alive, boardable friendly starfighters on the planet!
+        let mut parked_friendly = self
+            .world
+            .starfighters
+            .iter()
+            .filter(|s| s.alive && s.pilot == PilotKind::Parked && s.faction == pf)
+            .count();
+        let anchor = self.world.player().position;
+        while parked_friendly < 2 {
+            let offset_x = if parked_friendly == 0 { 16.0 } else { -16.0 };
+            let px = anchor.x + offset_x;
+            let pz = anchor.z + 18.0;
+            let py = self.world.ground_support_y(px, pz) + 2.4;
+            let id = self.world.next_entity_id;
+            self.world.next_entity_id += 1;
+            let fclass = crate::sim::vehicle_specs::pad_fighter_class(pf, parked_friendly);
+            let ship = Starfighter::new_parked_classed(
+                id,
+                pf,
+                fclass,
+                Vec3::new(px, py, pz),
+                Quat::from_rotation_y(self.world.player().yaw),
+                None,
+                None,
+            );
+            self.world.starfighters.push(ship);
+            parked_friendly += 1;
+        }
+
+        // Disable & park the enemy Capital Cruiser high out of airspace (`y = 20,000 m`) so
+        // `flagship_index(pf)` stays valid while zero enemy hulls/turrets/broadsides exist!
+        if let Some(eship) = self.world.capital_ships.get_mut(enemy_cruiser_idx) {
+            eship.position = Vec3::new(0.0, 20_000.0, 0.0);
+            eship.hull = 0.0;
+            eship.shield = 0.0;
+            eship.destroyed_notified = true;
+            eship.prev_sub_alive_mask = 0;
+            for sub in &mut eship.subsystems {
+                sub.health = 0.0;
+                sub.destroyed = true;
+            }
+        }
+    }
+
+    /// Cleanly returns to the 3D Sector Flight Hub from a Friendly World Patrol with zero penalty
+    /// (preserves `turn`, `credits`, territory, and flagships untouched, PRD 070).
+    #[inline(never)]
+    fn enter_hub_after_patrol(&mut self, from_node: u8, notice: &'static str) {
+        self.campaign.active_battle = None;
+        self.campaign_patrol = false;
+        self.orbital_escape_charge = 0.0;
+        self.hovered_menu_btn = None;
+        self.map_expanded = false;
+        self.campaign.player_node = from_node;
+        self.campaign_ui.entry_open = false;
+        self.campaign_ui.map_open = false;
+        self.campaign_ui.selected_node = self.pick_default_campaign_node();
+        self.campaign_ui.selected_site =
+            self.pick_default_site_for_node(self.campaign_ui.selected_node);
+        self.campaign_ui.hovered_btn = None;
+        self.campaign_ui.hovered_node = None;
+        self.campaign_ui
+            .hub
+            .spawn_breakout_from_planet(&self.campaign, from_node);
+        self.campaign_ui.notice = notice;
+        self.campaign_ui.notice_timer = 2.6;
+        self.game_phase = GamePhase::Campaign;
+    }
+
+    /// Pause-menu action during Friendly World Patrol (`RETURN TO ORBIT`):
+    /// zero penalty, returns straight back to the 3D Sector Flight Hub outside the planet.
+    #[inline(never)]
+    pub fn return_from_campaign_patrol_to_orbit(&mut self) {
+        let from_node = self
+            .campaign
+            .active_battle
+            .map(|(p, _)| p)
+            .unwrap_or(self.campaign.player_node);
+        self.campaign.warp.reset();
+        self.enter_hub_after_patrol(from_node, "RETURNED TO ORBIT // SECTOR HUB READY");
     }
 
     #[inline(never)]
@@ -586,6 +940,8 @@ impl Simulation {
     /// otherwise auto-saves and returns directly to the 3D Sector Flight Hub.
     #[inline(never)]
     pub fn retreat_campaign_battle_to_orbit(&mut self) {
+        self.campaign_patrol = false;
+        self.orbital_escape_charge = 0.0;
         let _ = self.finish_campaign_battle(false, true);
         self.hovered_menu_btn = None;
         self.map_expanded = false;
@@ -767,12 +1123,12 @@ impl Simulation {
         let focus_p = &self.campaign.galaxy.planets[focus_idx];
         let focus_dist =
             (self.campaign_ui.hub.ship_pos.distance(focus_p.pos) - focus_p.radius_m).max(0.0);
-        let focus_drop_ready = self.campaign.is_planet_drop_ready(focus_idx);
+        let focus_landable = self.campaign.is_planet_landable(focus_idx);
         let focus_near = focus_dist <= HUB_APPROACH_RANGE_M;
         let ap_active = self.campaign_ui.hub.autopilot_target.is_some();
-        let show_drop_or_cruise = ap_active || focus_drop_ready || !focus_near;
+        let show_drop_or_cruise = ap_active || focus_landable || !focus_near;
         let show_site_toggle =
-            !ap_active && focus_drop_ready && focus_near && focus_p.site_count >= 2;
+            !ap_active && focus_landable && focus_near && focus_p.site_count >= 2;
 
         let hov_ctrl = layout.hit_test(mp_log, show_drop_or_cruise, show_site_toggle, ap_active);
         self.campaign_ui.hovered_btn = hov_ctrl.map(Hit::as_u8);
@@ -812,7 +1168,7 @@ impl Simulation {
                     } else {
                         self.pick_default_site_for_node(focus_idx as u8) as usize
                     };
-                    if focus_drop_ready && focus_near {
+                    if focus_landable && focus_near {
                         let _ = self.begin_campaign_warp_drop(focus_idx, site, sounds);
                         return;
                     } else if !focus_near {
@@ -827,7 +1183,7 @@ impl Simulation {
                             self.ui_feedback(sounds);
                         }
                     } else {
-                        self.campaign_ui.notice = "FRIENDLY OR LOCKED WORLD";
+                        self.campaign_ui.notice = "WORLD LOCKED // ADVANCE FRONT";
                         self.campaign_ui.notice_timer = 1.8;
                     }
                 }
@@ -883,6 +1239,8 @@ impl Simulation {
                 self.campaign_ui.selected_site = self.pick_default_site_for_node(p_idx);
                 self.campaign_ui.notice = if self.campaign.is_planet_drop_ready(p_idx as usize) {
                     "ORBITAL DROP RING READY"
+                } else if self.campaign.is_planet_patrol_ready(p_idx as usize) {
+                    "FRIENDLY PORT // LANDING READY"
                 } else {
                     "WORLD INSPECTED"
                 };
@@ -1355,6 +1713,7 @@ impl Simulation {
                     sites,
                     dispatch: p.dispatch_label(owner, is_def, c.player_faction),
                     drop_ready: c.is_planet_drop_ready(i),
+                    patrol_ready: c.is_planet_patrol_ready(i),
                     fortified: (c.fortified_mask & (1u32 << i)) != 0,
                     is_enemy_homeworld: i as u8 == enemy_hw,
                 };

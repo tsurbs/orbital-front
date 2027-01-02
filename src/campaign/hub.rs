@@ -315,6 +315,118 @@ impl CampaignHubState {
         self.update_nearest_approach(campaign);
     }
 
+    /// Spawns the player's starfighter just outside `from_node` facing outward away from the planet
+    /// with brisk forward cruise velocity (`~220 m/s`) after an orbital breakout warp-out (PRD 070).
+    #[inline(never)]
+    pub fn spawn_breakout_from_planet(&mut self, campaign: &CampaignState, from_node: u8) {
+        let n = (campaign.galaxy.planet_count as usize).min(MAX_PLANETS);
+        if n == 0 {
+            return;
+        }
+        let idx = (from_node as usize).min(n - 1);
+        let p = &campaign.galaxy.planets[idx];
+
+        // Pick an outward direction aiming toward the next active raid or nearest drop-ready world
+        let mut focus_pos = Vec3::ZERO;
+        let mut found_focus = false;
+        if let Some(dn) = campaign.defense_node
+            && (dn as usize) < n
+            && dn as usize != idx
+        {
+            focus_pos = campaign.galaxy.planets[dn as usize].pos;
+            found_focus = true;
+        } else {
+            let mut best_d2 = f32::INFINITY;
+            for i in 0..n {
+                if i == idx {
+                    continue;
+                }
+                let q = &campaign.galaxy.planets[i];
+                let bias = if campaign.is_planet_drop_ready(i) {
+                    0.45
+                } else {
+                    1.0
+                };
+                let d2 = q.pos.distance_squared(p.pos) * bias;
+                if d2 < best_d2 {
+                    best_d2 = d2;
+                    focus_pos = q.pos;
+                    found_focus = true;
+                }
+            }
+        }
+
+        let mut out_dir = if found_focus {
+            (focus_pos - p.pos).normalize_or_zero()
+        } else {
+            (-p.pos).normalize_or_zero()
+        };
+        if out_dir.length_squared() < 1e-4 {
+            out_dir = Vec3::NEG_Z;
+        }
+        // Slight upward inclination so the starfield & neighboring worlds open cleanly ahead
+        let out_dir = (out_dir + Vec3::Y * 0.14).normalize();
+        let stand_off = p.radius_m + 145.0;
+        let mut spawn_pos = p.pos + out_dir * stand_off;
+        if spawn_pos.length() > SECTOR_MAX_RADIUS_M - 80.0 {
+            spawn_pos = spawn_pos.normalize() * (SECTOR_MAX_RADIUS_M - 80.0);
+        }
+
+        // Strictly face outward away from `from_node` so breakout bursts directly into the galaxy!
+        let radial_out = (spawn_pos - p.pos).normalize_or_zero();
+        let aim_dir = if radial_out.length_squared() > 1e-4 {
+            radial_out
+        } else {
+            out_dir
+        };
+        let (yaw, pitch) = dir_to_yaw_pitch(aim_dir);
+
+        self.initialized = true;
+        self.ship_pos = spawn_pos;
+        self.ship_yaw = yaw;
+        self.ship_pitch = clamp(pitch, -0.45, 0.45);
+        self.ship_bank = 0.0;
+        self.ship_speed = 220.0;
+        self.throttle = 0.72;
+        self.boosting = false;
+        self.in_slipstream = self.check_slipstream(campaign);
+        self.slipstream_blend = if self.in_slipstream { 0.5 } else { 0.0 };
+        self.cam_orbit_yaw = 0.0;
+        self.cam_orbit_pitch = 0.0;
+        self.autopilot_target = None;
+        self.autopilot_elapsed = 0.0;
+        self.pointer_down = false;
+        self.pointer_drag_dist_px = 0.0;
+        self.pointer_down_pin = None;
+
+        let rot = Quat::from_euler_yxz(self.ship_yaw, self.ship_pitch, 0.0);
+        self.ship_vel = rot.forward() * self.ship_speed;
+        self.snap_chase_camera(1.0);
+        self.update_nearest_approach(campaign);
+    }
+
+    /// Smoothly advances the starfighter forward along its outward breakout trajectory while the
+    /// `0.45..1.30 s` reverse warp-out flash fades out inside the 3D Sector Hub (PRD 070).
+    #[inline(never)]
+    pub fn step_breakout_glide(&mut self, dt: f32, campaign: &CampaignState) {
+        let rot = Quat::from_euler_yxz(self.ship_yaw, self.ship_pitch, 0.0);
+        self.ship_vel = rot.forward() * self.ship_speed;
+        self.ship_pos += self.ship_vel * dt;
+        let r = self.ship_pos.length();
+        if r > SECTOR_MAX_RADIUS_M - 40.0 {
+            self.ship_pos = (self.ship_pos / r) * (SECTOR_MAX_RADIUS_M - 40.0);
+        }
+        self.in_slipstream = self.check_slipstream(campaign);
+        self.slipstream_blend = damp(
+            self.slipstream_blend,
+            if self.in_slipstream { 1.0 } else { 0.0 },
+            4.5,
+            dt,
+        );
+        self.snap_chase_camera(dt);
+        self.update_nearest_approach(campaign);
+    }
+
     /// Starts a `3.0–5.0 s` cinematic autopilot cruise banking cleanly into `target_idx`'s orbital Drop Ring.
     #[inline(never)]
     pub fn start_autopilot(&mut self, campaign: &CampaignState, target_idx: u8) -> bool {
@@ -805,21 +917,21 @@ impl CampaignHubState {
         self.update_nearest_approach(campaign);
         self.project_planet_pins(campaign, aspect);
 
-        // 5. Drop / Inspect hotkey (`[E]` / `[Enter]` / Gamepad `[A]`)
+        // 5. Drop / Land / Cruise hotkey (`[E]` / `[Enter]` / Gamepad `[A]`)
         if outcome == HubStepOutcome::None
             && (input.just_pressed(Key::E)
                 || input.just_pressed(Key::Enter)
                 || gp.pressed(GamepadButton::A))
         {
             if let Some(app_idx) = self.approached_node
-                && campaign.is_planet_drop_ready(app_idx as usize)
+                && campaign.is_planet_landable(app_idx as usize)
             {
                 outcome = HubStepOutcome::RequestDrop(app_idx);
             } else if (selected_node as usize) < n {
                 let p = &campaign.galaxy.planets[selected_node as usize];
                 let surf_dist = (self.ship_pos.distance(p.pos) - p.radius_m).max(0.0);
                 if surf_dist <= HUB_APPROACH_RANGE_M
-                    && campaign.is_planet_drop_ready(selected_node as usize)
+                    && campaign.is_planet_landable(selected_node as usize)
                 {
                     outcome = HubStepOutcome::RequestDrop(selected_node);
                 } else if surf_dist > HUB_APPROACH_RANGE_M {
@@ -1265,8 +1377,8 @@ impl CampaignHubState {
                     );
                 }
 
-                // Glowing Open Hexagonal Orbital Drop Ring when approaching within ~600 m
-                if is_app && surf_dist <= HUB_APPROACH_RANGE_M && campaign.is_planet_drop_ready(i) {
+                // Glowing Open Hexagonal Orbital Drop / Landing Ring when approaching within ~600 m
+                if is_app && surf_dist <= HUB_APPROACH_RANGE_M && campaign.is_planet_landable(i) {
                     let to_ship = (self.ship_pos - p.pos).normalize_or_zero();
                     let ring_dir = if to_ship.length_squared() > 1e-4 {
                         to_ship
@@ -1278,6 +1390,8 @@ impl CampaignHubState {
                     let pulse = 0.82 + 0.18 * (time * 4.2).sin();
                     let ring_rgb = if campaign.defense_node == Some(i as u8) {
                         [1.0, 0.68, 0.14]
+                    } else if campaign.is_planet_patrol_ready(i) {
+                        [0.24, 0.96, 0.68]
                     } else {
                         [0.20, 0.90, 1.0]
                     };

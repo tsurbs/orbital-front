@@ -1850,9 +1850,16 @@ impl AiController {
                             fire_target = Some((predicted, Some(LockTarget::Starfighter(oid))));
                         }
                     } else {
-                        let orb_mid = (world.capital_ships[0].position
-                            + world.capital_ships[1].position)
-                            * 0.5;
+                        let orb_mid = if world.capital_ships[0].hull > 0.0
+                            && world.capital_ships[1].hull > 0.0
+                        {
+                            (world.capital_ships[0].position + world.capital_ships[1].position)
+                                * 0.5
+                        } else if world.capital_ships[0].hull > 0.0 {
+                            world.capital_ships[0].position
+                        } else {
+                            world.capital_ships[1].position
+                        };
                         target_point = Vec3::new(
                             orb_mid.x + orbit_a.cos() * 440.0,
                             orb_mid.y + (orbit_a * 1.7).sin() * 140.0,

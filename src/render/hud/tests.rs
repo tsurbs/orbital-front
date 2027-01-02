@@ -2460,3 +2460,173 @@ fn campaign_touch_only_hud_has_zero_keyboard_prefixes_and_fits_title_and_warp_ho
     assert!((last.rect[2] - 1280.0).abs() < 1.0 && (last.rect[3] - 720.0).abs() < 1.0);
     assert!(last.color[3] > 0.99);
 }
+
+#[test]
+fn prd070_orbital_breakout_and_patrol_hud_is_prd064_touch_clean_and_mode_accurate() {
+    use crate::campaign::{CampaignDiff, SectorSize};
+    use crate::sim::Simulation;
+    use crate::types::TelemetrySnapshot;
+
+    const FORBIDDEN_TOUCH: &[&str] = &[
+        "[ENTER]", "[VIEW]", "[E]", "[R]", "[M]", "[ESC", "[A]", "[B]", "[X]", "[Y]", "WASD",
+    ];
+
+    let mut sim = Simulation::new(42);
+    sim.start_new_campaign(
+        0x7070_CAFE,
+        SectorSize::Medium,
+        CampaignDiff::Standard,
+        Faction::Vanguard,
+    );
+    let hw = sim.campaign.player_homeworld() as usize;
+    let tel = TelemetrySnapshot::default();
+
+    // 1. Friendly world LAND / PATROL CTA on 3D Hub & 2D Map in Touch-Only mode
+    sim.using_touch = true;
+    sim.using_gamepad = false;
+    sim.has_hardware_keyboard = false;
+    sim.campaign_ui.entry_open = false;
+    sim.campaign_ui.selected_node = hw as u8;
+    let p_hw = sim.campaign.galaxy.planets[hw];
+    sim.campaign_ui.hub.ship_pos = p_hw.pos + Vec3::new(p_hw.radius_m + 140.0, 10.0, 0.0);
+    sim.campaign_ui.hub.approached_node = Some(hw as u8);
+
+    sim.campaign_ui.map_open = false;
+    let hub_patrol_txt = decode_hud_text(&build_at(
+        &sim.build_snapshot(&tel, 2400.0 / 1080.0).hud,
+        2400.0,
+        1080.0,
+        1.2,
+    ));
+    assert!(
+        hub_patrol_txt.contains("LAND / PATROL"),
+        "Hub must show LAND / PATROL on friendly world:\n{hub_patrol_txt}"
+    );
+    for tok in FORBIDDEN_TOUCH {
+        assert!(
+            !hub_patrol_txt.contains(tok),
+            "Touch Hub patrol leaked `{tok}`:\n{hub_patrol_txt}"
+        );
+    }
+
+    sim.campaign_ui.map_open = true;
+    let map_patrol_txt = decode_hud_text(&build_at(
+        &sim.build_snapshot(&tel, 2400.0 / 1080.0).hud,
+        2400.0,
+        1080.0,
+        1.2,
+    ));
+    assert!(
+        map_patrol_txt.contains("LAND / PATROL"),
+        "2D Map must show LAND / PATROL on friendly world:\n{map_patrol_txt}"
+    );
+    for tok in FORBIDDEN_TOUCH {
+        assert!(
+            !map_patrol_txt.contains(tok),
+            "Touch Map patrol leaked `{tok}`:\n{map_patrol_txt}"
+        );
+    }
+
+    // 2. Friendly Patrol HUD banner, Pause RETURN TO ORBIT, High-Orbit Ready & Escape Velocity gauge
+    assert!(sim.launch_campaign_battle(hw, 0));
+    assert!(sim.campaign_patrol);
+
+    // Put player in starfighter at High Orbit Ready (`3,000 m`)
+    let pf = sim.world.player().faction;
+    let ship_id = sim
+        .world
+        .starfighters
+        .iter()
+        .find(|s| s.alive && s.faction == pf)
+        .expect("friendly ship")
+        .id;
+    sim.world.player_mut().in_ship_id = Some(ship_id);
+    if let Some(s) = sim.world.fighter_by_id_mut(ship_id) {
+        s.position = Vec3::new(0.0, 3_000.0, 0.0);
+    }
+
+    // Touch-only High Orbit Ready + Patrol Banner + ESC 3.5K marker
+    let touch_orbit = decode_hud_text(&build_at(
+        &sim.build_snapshot(&tel, 2400.0 / 1080.0).hud,
+        2400.0,
+        1080.0,
+        1.5,
+    ));
+    assert!(touch_orbit.contains("FRIENDLY PATROL // BOARD SHIP & CLIMB > 3500M FOR GALAXY"));
+    assert!(touch_orbit.contains("HIGH ORBIT // CLIMB PAST 3500M TO JUMP TO SECTOR"));
+    assert!(touch_orbit.contains("ESC 3.5K"));
+    for tok in FORBIDDEN_TOUCH {
+        assert!(
+            !touch_orbit.contains(tok),
+            "Touch High-Orbit Patrol HUD leaked `{tok}`:\n{touch_orbit}"
+        );
+    }
+
+    // Touch-only Escape Velocity Charging gauge (`y = 3,600 m`, `charge = 0.65`)
+    if let Some(s) = sim.world.fighter_by_id_mut(ship_id) {
+        s.position = Vec3::new(0.0, 3_600.0, 0.0);
+    }
+    sim.orbital_escape_charge = 0.65;
+    let touch_chg = decode_hud_text(&build_at(
+        &sim.build_snapshot(&tel, 2400.0 / 1080.0).hud,
+        2400.0,
+        1080.0,
+        1.5,
+    ));
+    assert!(touch_chg.contains("ESCAPING ORBIT // JUMPING TO SECTOR HUB"));
+    for tok in FORBIDDEN_TOUCH {
+        assert!(
+            !touch_chg.contains(tok),
+            "Touch Escaping Orbit HUD leaked `{tok}`:\n{touch_chg}"
+        );
+    }
+
+    // Touch-only Friendly Patrol Pause (`RETURN TO ORBIT` & `SAVE & TITLE`)
+    sim.game_phase = GamePhase::Paused;
+    let touch_pause = decode_hud_text(&build_at(
+        &sim.build_snapshot(&tel, 2400.0 / 1080.0).hud,
+        2400.0,
+        1080.0,
+        1.5,
+    ));
+    assert!(touch_pause.contains("RETURN TO ORBIT") && touch_pause.contains("SAVE & TITLE"));
+    for tok in FORBIDDEN_TOUCH {
+        assert!(
+            !touch_pause.contains(tok),
+            "Touch Patrol Pause leaked `{tok}`:\n{touch_pause}"
+        );
+    }
+
+    // 3. KBM & Gamepad High-Orbit Ready + Active Battle Breaking Off Engagement labels
+    sim.game_phase = GamePhase::Playing;
+    sim.campaign_patrol = false;
+    sim.orbital_escape_charge = 0.0;
+    sim.using_touch = false;
+    sim.has_hardware_keyboard = true;
+    sim.using_gamepad = false;
+    let kbm_orbit = decode_hud_text(&build_at(
+        &sim.build_snapshot(&tel, 16.0 / 9.0).hud,
+        1280.0,
+        720.0,
+        1.5,
+    ));
+    assert!(kbm_orbit.contains("HIGH ORBIT // CLIMB > 3500M OR [ENTER] JUMP TO SECTOR"));
+
+    sim.using_gamepad = true;
+    let gp_orbit = decode_hud_text(&build_at(
+        &sim.build_snapshot(&tel, 16.0 / 9.0).hud,
+        1280.0,
+        720.0,
+        1.5,
+    ));
+    assert!(gp_orbit.contains("HIGH ORBIT // CLIMB > 3500M OR [VIEW] JUMP TO SECTOR"));
+
+    sim.orbital_escape_charge = 0.50;
+    let battle_chg = decode_hud_text(&build_at(
+        &sim.build_snapshot(&tel, 16.0 / 9.0).hud,
+        1280.0,
+        720.0,
+        1.5,
+    ));
+    assert!(battle_chg.contains("ESCAPING ORBIT // BREAKING OFF ENGAGEMENT"));
+}

@@ -97,6 +97,22 @@ pub(super) fn draw_compass_tape(
 
 #[inline(never)]
 pub(super) fn draw_top_conquest_bar(b: &mut HudBuilder<'_>, hud: &HudState, accent: u32) {
+    let cx = b.vw * 0.5;
+    if hud.campaign_patrol {
+        let bw = 492.0;
+        let bx = cx - bw * 0.5;
+        b.box_ui(bx, 38.0, bw, 32.0, GLASS_BG, GREEN_ACCENT, BOX_PANEL);
+        b.rect(bx + 10.0, 39.0, bw - 20.0, 2.0, GREEN_ACCENT, 1.0);
+        b.txt(
+            cx,
+            49.0,
+            CYAN_ACCENT,
+            "FRIENDLY PATROL // BOARD SHIP & CLIMB > 3500M FOR GALAXY",
+            S11 | ALIGN_CENTER,
+        );
+        return;
+    }
+
     const OPS: [Op; 2] = [
         op_panel(-268.0, 36.0, 536.0, 40.0, GLASS_BG, 0, 0, BOX_PANEL),
         op_panel(-216.0, 79.0, 432.0, 20.0, GLASS_DARK, 0, 82, BOX_CHIP),
@@ -152,10 +168,8 @@ pub(super) fn draw_top_conquest_bar(b: &mut HudBuilder<'_>, hud: &HudState, acce
         },
     ];
 
-    let cx = b.vw * 0.5;
-    b.run_ops(cx, 0.0, accent, &OPS);
-
     let max_t = hud.max_tickets.max(1) as f32;
+    b.run_ops(cx, 0.0, accent, &OPS);
 
     for (idx, c) in CFG.iter().enumerate() {
         let is_left = idx == 0;
@@ -328,6 +342,45 @@ pub(super) fn draw_altitude_ribbon(b: &mut HudBuilder<'_>, hud: &HudState, accen
         0.0,
         false,
     );
+
+    // Campaign Starfighter Escape-Orbit (`ESC 3.5K`) gauge marker (PRD 070)
+    if full && hud.campaign_hud.as_ref().is_some_and(|c| c.active) {
+        let esc_y = y_bot - altitude_to_ribbon_t(3_500.0) * ribbon_h;
+        let esc_col = if hud.orbital_escape_charge > 0.01 {
+            if hud.campaign_patrol {
+                b.pulse_col(CYAN_ACCENT, true)
+            } else {
+                b.pulse_col(AMBER_ACCENT, true)
+            }
+        } else if hud.orbital_escape_ready {
+            CYAN_ACCENT
+        } else {
+            ca(CYAN_ACCENT, 210)
+        };
+        b.line(
+            rail_x - 3.5,
+            esc_y,
+            rail_x + rail_w + 3.5,
+            esc_y,
+            1.75,
+            esc_col,
+        );
+        b.box_ui(
+            px - 8.0,
+            y_top - 35.0,
+            panel_w + 8.0,
+            16.0,
+            GLASS_DARK,
+            esc_col,
+            BOX_CHIP,
+        );
+        b.tc1(
+            px + (panel_w - 8.0) * 0.5,
+            y_top - 31.0,
+            esc_col,
+            "ESC 3.5K",
+        );
+    }
 
     let ptr_y = y_bot - altitude_to_ribbon_t(hud.altitude) * ribbon_h;
     let reg_col = ALT_BANDS[regime_idx(hud.regime)].2;
@@ -1543,7 +1596,68 @@ pub(super) fn draw_active_capture_and_alerts(b: &mut HudBuilder<'_>, hud: &HudSt
         (ELITE_GOLD, 0x3828_04DC, 0xFFF2_B8FA),
     ];
     let cx = b.vw * 0.5;
-    let mut alert_y = 108.0;
+    let mut alert_y = if hud.campaign_patrol { 78.0 } else { 108.0 };
+
+    // High-Orbit Breakout Prompt & Escape Velocity Auto-Charge Gauge (PRD 070)
+    if hud.orbital_escape_charge > 0.005 {
+        let chg = saturate(hud.orbital_escape_charge);
+        let (col, bg, lbl) = if hud.campaign_patrol {
+            (
+                CYAN_ACCENT,
+                0x0720_36E4,
+                "ESCAPING ORBIT // JUMPING TO SECTOR HUB",
+            )
+        } else {
+            (
+                AMBER_ACCENT,
+                0x341C_06E4,
+                "ESCAPING ORBIT // BREAKING OFF ENGAGEMENT",
+            )
+        };
+        let border = b.pulse_col(col, true);
+        let pw = 392.0;
+        let px = cx - pw * 0.5;
+        b.box_ui(px, alert_y, pw, 36.0, bg, border, BOX_PANEL);
+        b.txt(px + 12.0, alert_y + 7.0, col, lbl, S10);
+        b.num1(
+            px + pw - 12.0,
+            alert_y + 7.0,
+            TEXT_WHITE,
+            S11 | ALIGN_RIGHT,
+            "~00%",
+            chg * 100.0,
+        );
+        b.bar(px + 12.0, alert_y + 22.0, pw - 24.0, 6.5, chg, col, 8 << 1);
+        alert_y += 42.0;
+    } else if hud.orbital_escape_ready {
+        let col = if hud.campaign_patrol {
+            GREEN_ACCENT
+        } else {
+            CYAN_ACCENT
+        };
+        let prompt = mode_str(
+            hud,
+            "HIGH ORBIT // CLIMB PAST 3500M TO JUMP TO SECTOR",
+            "HIGH ORBIT // CLIMB > 3500M OR [VIEW] JUMP TO SECTOR",
+            "HIGH ORBIT // CLIMB > 3500M OR [ENTER] JUMP TO SECTOR",
+        );
+        b.set_str(prompt);
+        let pw = b.text_box(
+            cx,
+            alert_y,
+            22.0,
+            34.0,
+            0x071E_30DC,
+            b.pulse_col(col, false),
+            TEXT_WHITE,
+            tb_meta(BOX_CHIP, ALIGN_CENTER, 10),
+        );
+        let px = cx - pw * 0.5;
+        for dx in [3.0, pw - 6.0] {
+            b.rect(px + dx, alert_y + 4.5, 3.0, 13.0, col, 1.0);
+        }
+        alert_y += 28.0;
+    }
 
     if let Some(cap) = &hud.active_capture {
         draw_active_capture_widget(b, cap, hud.player_faction, cx, alert_y);

@@ -19,7 +19,10 @@ mod scene_emit;
 #[cfg(test)]
 mod tests;
 
-pub use campaign_ops::CampaignUiState;
+pub use campaign_ops::{
+    CampaignUiState, HIGH_ORBIT_READY_ALT_M, ORBITAL_ESCAPE_ALT_M, ORBITAL_ESCAPE_CHARGE_SECS,
+    ORBITAL_ESCAPE_DECAY_ALT_M,
+};
 
 use crate::ai::AiController;
 use crate::campaign::CampaignState;
@@ -157,6 +160,8 @@ pub struct Simulation {
     pub campaign: CampaignState,
     pub saved_campaign: Option<CampaignState>,
     pub campaign_ui: CampaignUiState,
+    pub campaign_patrol: bool,
+    pub orbital_escape_charge: f32,
     // Mappable controls, live remapping overlay, and persistence state (PRD 055)
     pub controls: ControlBindings,
     pub controls_open: bool,
@@ -251,6 +256,8 @@ impl Simulation {
             campaign: CampaignState::default(),
             saved_campaign: None,
             campaign_ui: CampaignUiState::default(),
+            campaign_patrol: false,
+            orbital_escape_charge: 0.0,
             controls: ControlBindings::defaults(),
             controls_open: false,
             controls_tab: 0,
@@ -703,7 +710,8 @@ impl Simulation {
         self.push_rumble_override_haptic(HapticCue::PlayerEliminated);
         self.ground_lock.clear();
         self.aim_assist_state.reset();
-        if !online_match {
+        self.orbital_escape_charge = 0.0;
+        if !online_match && !self.campaign_patrol {
             self.deduct_player_ticket();
         }
         self.game_phase = GamePhase::Respawn;
@@ -774,7 +782,7 @@ impl Simulation {
         if self.game_phase == GamePhase::Playing && self.map_expanded && esc_key {
             self.map_expanded = false;
         } else if self.game_phase == GamePhase::Paused
-            || (self.game_phase == GamePhase::Playing && pause_key)
+            || (self.game_phase == GamePhase::Playing && pause_key && !self.campaign.warp.active)
         {
             return self.step_pause_menu(dt, input, pause_key);
         }
@@ -791,14 +799,19 @@ impl Simulation {
             return (sounds, self.build_engine_audio_state());
         }
 
-        // Complete post-swap hyperspace warp-dive fade-out during orbital descent (PRD 069 §5.2)
-        if self.campaign.warp.active && self.campaign.warp.swapped {
-            self.step_campaign_warp_fade(dt);
+        // Advance active bidirectional hyperspace warp transitions (PRD 069 §5.2 & PRD 070)
+        let mut sounds: Vec<AudioCue> = Vec::with_capacity(8);
+        if self.campaign.warp.active {
+            if self.campaign.warp.swapped {
+                self.step_campaign_warp_fade(dt);
+            } else if self.step_playing_warp_out(dt, &mut sounds) {
+                self.smooth_mouse_delta = Vec2::ZERO;
+                self.kb_look_ramp = 0.0;
+                return (sounds, self.build_engine_audio_state());
+            }
         }
 
         let prev_score = self.player_score;
-
-        let mut sounds: Vec<AudioCue> = Vec::with_capacity(8);
         self.step_multiplayer_network(dt, &mut sounds);
 
         let kb_cam_toggle =
@@ -917,7 +930,10 @@ impl Simulation {
                 self.step_respawn_menu(dt, input, &mut sounds);
             }
             GamePhase::Playing => {
-                if self.controls.action_pressed(GameAction::MapToggle, input) {
+                let suppress_view_map =
+                    self.can_orbital_breakout_jump() && gp.pressed(GamepadButton::View);
+                if !suppress_view_map && self.controls.action_pressed(GameAction::MapToggle, input)
+                {
                     self.map_expanded = !self.map_expanded;
                 }
                 if self.mp.is_online_match() && input.just_pressed(Key::B) {
@@ -978,6 +994,9 @@ impl Simulation {
                     self.mp
                         .emit_local_fire_events(&self.world.projectiles[prev_proj_len..]);
                 }
+
+                // High-Orbit Starfighter Breakout to 3D Sector Flight Hub (PRD 070)
+                self.step_orbital_breakout(dt, input, &mut sounds);
 
                 // Trigger transient "ORBIT ACHIEVED" banner when crossing upward into Low Orbit (>=3000m)
                 let cur_regime = AltitudeRegime::from_altitude(self.world.player().position.y);
@@ -1041,6 +1060,7 @@ impl Simulation {
                 self.unlocked_jet || self.unlocked_infiltrator,
             );
             if !online_match
+                && !self.campaign_patrol
                 && (self.game_phase == GamePhase::Playing || self.game_phase == GamePhase::Respawn)
             {
                 self.vanguard_tickets = (self.vanguard_tickets - ai_outcome.vanguard_spawns).max(0);
@@ -1057,14 +1077,16 @@ impl Simulation {
                 ml_right,
                 &mut sounds,
             );
-            step_cruiser_exterior_turrets(
-                dt,
-                &mut self.world,
-                &mut self.turret_rng,
-                ml_pos,
-                ml_right,
-                &mut sounds,
-            );
+            if !self.campaign_patrol {
+                step_cruiser_exterior_turrets(
+                    dt,
+                    &mut self.world,
+                    &mut self.turret_rng,
+                    ml_pos,
+                    ml_right,
+                    &mut sounds,
+                );
+            }
         }
 
         // Sync procedural animation timers & facing for AI troopers, AI starfighters, and hover tanks
@@ -1072,7 +1094,11 @@ impl Simulation {
 
         // Spawn periodic burning fireballs on destroyed Capital Cruiser subsystems
         const BURN_COL: [f32; 4] = [1.0, 0.45, 0.12, 1.0];
+        let pf_patrol = self.world.player().faction;
         for ship in &mut self.world.capital_ships {
+            if self.campaign_patrol && ship.faction != pf_patrol {
+                continue;
+            }
             for si in 0..ship.subsystems.len() {
                 if ship.subsystems[si].destroyed && ship.subsystems[si].smoke_timer <= 0.0 {
                     ship.subsystems[si].smoke_timer = 1.15;
@@ -1118,15 +1144,19 @@ impl Simulation {
                 death_info: &mut self.death_info,
             };
             step_projectiles_and_explosions(dt, &mut self.world, &mut match_state);
-            let c_alert = step_capital_ship_dynamics(
-                dt,
-                self.time,
-                apply_match_shock && !online_match,
-                &mut self.world,
-                &mut self.turret_rng,
-                &mut match_state,
-            );
-            if apply_match_shock && !online_match {
+            let c_alert = if self.campaign_patrol {
+                None
+            } else {
+                step_capital_ship_dynamics(
+                    dt,
+                    self.time,
+                    apply_match_shock && !online_match,
+                    &mut self.world,
+                    &mut self.turret_rng,
+                    &mut match_state,
+                )
+            };
+            if apply_match_shock && !online_match && !self.campaign_patrol {
                 step_conquest(
                     dt,
                     &mut self.world,
@@ -1156,8 +1186,10 @@ impl Simulation {
             self.enter_respawn_after_death(online_match);
         }
 
-        // Check Victory / Defeat transitions relative to player's chosen faction
-        if matches!(self.game_phase, GamePhase::Playing | GamePhase::Respawn) {
+        // Check Victory / Defeat transitions relative to player's chosen faction (frozen in Friendly Patrol)
+        if !self.campaign_patrol
+            && matches!(self.game_phase, GamePhase::Playing | GamePhase::Respawn)
+        {
             let (my_tickets, enemy_tickets) = if self.world.player().faction == Faction::Dominion {
                 (self.dominion_tickets, self.vanguard_tickets)
             } else {
@@ -1275,8 +1307,13 @@ impl Simulation {
                 } else if let Some(bay_idx) = home_indoor_bay
                     && let Some(bay) = self.world.arch.hangar_bays.get(bay_idx).copied().flatten()
                 {
+                    let owner = if self.campaign_patrol {
+                        self.world.player().faction
+                    } else {
+                        bay.faction
+                    };
                     Some((
-                        bay.faction,
+                        owner,
                         bay.ship_spawn,
                         Quat::looking_to(bay.launch_dir, Vec3::Y),
                         true,
@@ -1546,6 +1583,7 @@ impl Simulation {
         self.cam_rig = CameraRig::default();
         self.damage_sources.clear();
         self.orbit_achieved_timer = 0.0;
+        self.orbital_escape_charge = 0.0;
         self.prev_altitude_regime = AltitudeRegime::from_altitude(spawn.y);
         self.death_info.clear();
         self.game_phase = GamePhase::Playing;
@@ -1595,11 +1633,17 @@ impl Simulation {
             && let Some(ship) = self.world.fighter_by_id(ship_id)
         {
             let (weather_wind, rain_level) = self.world.weather.audio_levels(ship.position.y);
+            let warp_out = self.campaign.warp.active && self.campaign.warp.is_to_hub();
             return EngineAudioState {
                 in_ship: true,
-                throttle: ship.throttle,
-                speed: ship.speed,
-                boosting: ship.boosting,
+                throttle: if warp_out { 1.0 } else { ship.throttle },
+                speed: if warp_out {
+                    ship.speed
+                        .max(420.0 + self.campaign.warp.speed_factor() * 340.0)
+                } else {
+                    ship.speed
+                },
+                boosting: warp_out || ship.boosting,
                 altitude: ship.position.y,
                 reentry_intensity: ship.reentry_intensity,
                 weather_wind: weather_wind * 0.65,

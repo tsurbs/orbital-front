@@ -982,3 +982,455 @@ fn render_campaign_city_skyline_siege_png() {
         sim.world.city_skyline.len()
     );
 }
+
+fn board_first_friendly_starfighter_at_alt(sim: &mut Simulation, alt_y: f32) -> u32 {
+    use crate::math::{Quat, QuatExt};
+    use crate::world::PilotKind;
+
+    let pf = sim.world.player().faction;
+    let ship_idx = sim
+        .world
+        .starfighters
+        .iter()
+        .position(|s| s.alive && s.pilot == PilotKind::Parked && s.faction == pf)
+        .expect("must have alive parked friendly starfighter");
+    let ship_id = sim.world.starfighters[ship_idx].id;
+    {
+        let ship = &mut sim.world.starfighters[ship_idx];
+        ship.pilot = PilotKind::Player;
+        ship.position = Vec3::new(0.0, alt_y, 0.0);
+        ship.pitch = 0.0;
+        ship.yaw = 0.0;
+        ship.roll = 0.0;
+        ship.rotation = Quat::IDENTITY;
+        ship.speed = 120.0;
+        ship.throttle = 0.5;
+        ship.velocity = ship.rotation.forward() * ship.speed;
+    }
+    let player = sim.world.player_mut();
+    player.alive = true;
+    player.in_ship_id = Some(ship_id);
+    player.in_tank_id = None;
+    player.on_cruiser_hangar = None;
+    player.position = Vec3::new(0.0, alt_y, 0.0);
+    ship_id
+}
+
+#[test]
+fn orbital_breakout_altitude_bands_auto_charge_and_manual_jump_triggers() {
+    use crate::campaign::WarpKind;
+    use crate::math::{Quat, QuatExt};
+    use crate::types::TelemetrySnapshot;
+
+    let mut sim = Simulation::new(42);
+    sim.start_new_campaign(
+        0x7001_BEEF,
+        SectorSize::Medium,
+        CampaignDiff::Standard,
+        Faction::Vanguard,
+    );
+    let target = (0..sim.campaign.galaxy.planet_count as usize)
+        .find(|&i| sim.campaign.is_planet_drop_ready(i))
+        .expect("drop-ready planet");
+    assert!(sim.launch_campaign_battle(target, 0));
+    let ship_id = board_first_friendly_starfighter_at_alt(&mut sim, 2_700.0);
+    let dt = 1.0 / 60.0;
+    let mut input = InputState {
+        window_width: 1280,
+        window_height: 720,
+        ..InputState::default()
+    };
+
+    // 1. Flying at y = 2,700 m (cruiser dogfight band) must NOT charge orbital_escape_charge
+    for _ in 0..90 {
+        if let Some(s) = sim.world.fighter_by_id_mut(ship_id) {
+            s.position = Vec3::new(0.0, 2_700.0, 0.0);
+            s.velocity = Vec3::ZERO;
+        }
+        let _ = sim.step(dt, &input);
+        input.begin_frame();
+    }
+    assert_eq!(
+        sim.orbital_escape_charge, 0.0,
+        "y = 2,700 m cruiser band must never charge orbital escape"
+    );
+    assert!(!sim.campaign.warp.active);
+
+    // 2. Pressing Enter at y = 500 m must NOT trigger warp
+    if let Some(s) = sim.world.fighter_by_id_mut(ship_id) {
+        s.position = Vec3::new(0.0, 500.0, 0.0);
+    }
+    input.set_key(Key::Enter, true);
+    let _ = sim.step(dt, &input);
+    input.begin_frame();
+    input.set_key(Key::Enter, false);
+    assert!(
+        !sim.campaign.warp.active,
+        "Enter at y = 500 m must NOT trigger orbital warp-out"
+    );
+
+    // 3. Pressing Enter at y = 3,000 m immediately engages WarpKind::ToHub!
+    if let Some(s) = sim.world.fighter_by_id_mut(ship_id) {
+        s.position = Vec3::new(0.0, 3_000.0, 0.0);
+    }
+    input.set_key(Key::Enter, true);
+    let _ = sim.step(dt, &input);
+    input.begin_frame();
+    input.set_key(Key::Enter, false);
+    assert!(
+        sim.campaign.warp.active,
+        "Enter at y = 3,000 m must trigger immediate WarpKind::ToHub"
+    );
+    assert_eq!(
+        sim.campaign.warp.kind,
+        WarpKind::ToHub {
+            from_node: target as u8,
+            patrol: false,
+        }
+    );
+
+    // Also verify GamepadButton::View triggers immediate WarpKind::ToHub without opening map
+    use crate::platform::gamepad::GamepadSnapshot;
+    sim.campaign.warp.reset();
+    sim.map_expanded = false;
+    if let Some(s) = sim.world.fighter_by_id_mut(ship_id) {
+        s.position = Vec3::new(0.0, 3_000.0, 0.0);
+    }
+    input.apply_gamepad_snapshot(&GamepadSnapshot {
+        connected: true,
+        view: true,
+        ..GamepadSnapshot::default()
+    });
+    let _ = sim.step(dt, &input);
+    input.begin_frame();
+    input.apply_gamepad_snapshot(&GamepadSnapshot {
+        connected: true,
+        ..GamepadSnapshot::default()
+    });
+    assert!(
+        sim.campaign.warp.active && sim.campaign.warp.is_to_hub(),
+        "Gamepad [VIEW] at y = 3,000 m must trigger WarpKind::ToHub"
+    );
+    assert!(
+        !sim.map_expanded,
+        "Gamepad [VIEW] in high orbit must jump instead of opening tactical map"
+    );
+
+    // 4. Climbing to y = 3,600 m for 2.0 s auto-triggers WarpKind::ToHub, reaches alpha == 1.0,
+    //    and transitions cleanly to 3D Sector Hub outside from_node facing outward!
+    sim.campaign.warp.reset();
+    sim.orbital_escape_charge = 0.0;
+    let credits_before = sim.campaign.credits;
+    let tel = TelemetrySnapshot::default();
+    for tick in 0..120 {
+        if let Some(s) = sim.world.fighter_by_id_mut(ship_id) {
+            s.position = Vec3::new(0.0, 3_600.0, 0.0);
+            s.velocity = Vec3::ZERO;
+        }
+        let _ = sim.step(dt, &input);
+        input.begin_frame();
+        if tick == 60 {
+            assert!(
+                sim.orbital_escape_charge > 0.45 && sim.orbital_escape_charge < 0.60,
+                "after ~1.0 s at 3,600 m charge should be ~50%, got {}",
+                sim.orbital_escape_charge
+            );
+        }
+    }
+    assert!(
+        sim.campaign.warp.active && sim.campaign.warp.is_to_hub(),
+        "2.0 s at y = 3,600 m must auto-trigger WarpKind::ToHub"
+    );
+
+    let mut saw_ramp_fov = false;
+    let mut saw_opaque_swap = false;
+    let mut saw_hub_fade = false;
+    for tick in 0..95 {
+        let prev_phase = sim.game_phase;
+        let _ = sim.step(dt, &input);
+        input.begin_frame();
+        let snap = sim.build_snapshot(&tel, 16.0 / 9.0);
+        let elapsed = (tick + 1) as f32 * dt;
+        if elapsed > 0.25 && elapsed < 0.42 {
+            assert_eq!(sim.game_phase, GamePhase::Playing);
+            assert!(snap.camera_fov_deg > 78.0 && snap.speed_factor > 0.45);
+            saw_ramp_fov = true;
+        }
+        if prev_phase == GamePhase::Playing && sim.game_phase == GamePhase::Campaign {
+            assert!(
+                (sim.campaign.warp.alpha - 1.0).abs() < 1e-4,
+                "ToHub swap must happen at alpha == 1.0, got {}",
+                sim.campaign.warp.alpha
+            );
+            assert!(!sim.campaign_ui.map_open);
+            // Verify ship spawned just outside `target` facing strictly outward at brisk cruise!
+            let p = &sim.campaign.galaxy.planets[target];
+            let radial = sim.campaign_ui.hub.ship_pos - p.pos;
+            let dist = radial.length();
+            assert!(
+                dist > p.radius_m + 50.0 && dist < p.radius_m + 350.0,
+                "hub breakout ship must spawn just outside from_node, dist={dist:.1}, r={:.1}",
+                p.radius_m
+            );
+            let fwd = Quat::from_euler_yxz(
+                sim.campaign_ui.hub.ship_yaw,
+                sim.campaign_ui.hub.ship_pitch,
+                0.0,
+            )
+            .forward();
+            let outward_dot = fwd.dot(radial.normalize_or_zero());
+            assert!(
+                outward_dot > 0.85,
+                "hub breakout ship must face outward away from planet, dot={outward_dot:.3}"
+            );
+            assert!(
+                sim.campaign_ui.hub.ship_speed >= 200.0,
+                "hub breakout ship must have brisk cruise velocity, got {}",
+                sim.campaign_ui.hub.ship_speed
+            );
+            saw_opaque_swap = true;
+        }
+        if elapsed > 0.85 && elapsed < 1.15 && sim.game_phase == GamePhase::Campaign {
+            assert!(sim.campaign.warp.alpha > 0.05 && sim.campaign.warp.alpha < 0.95);
+            saw_hub_fade = true;
+        }
+    }
+    assert!(saw_ramp_fov && saw_opaque_swap && saw_hub_fade);
+    assert_eq!(sim.game_phase, GamePhase::Campaign);
+    assert!(!sim.campaign_ui.map_open);
+    assert!(!sim.campaign.warp.active && sim.campaign.warp.alpha == 0.0);
+    assert!(
+        sim.campaign.credits >= credits_before + 100,
+        "mid-battle orbital breakout must award salvage CR"
+    );
+    assert!(sim.campaign.dirty);
+}
+
+#[test]
+fn mid_battle_orbital_breakout_on_veteran_homeworld_enters_defeat() {
+    use crate::campaign::CampaignEndState;
+
+    let mut sim = Simulation::new(42);
+    sim.start_new_campaign(
+        0x7002_CAFE,
+        SectorSize::Small,
+        CampaignDiff::Veteran,
+        Faction::Vanguard,
+    );
+    let hw = sim.campaign.player_homeworld();
+    sim.campaign.defense_node = Some(hw);
+    assert!(sim.launch_campaign_battle(hw as usize, 0));
+    let _ = board_first_friendly_starfighter_at_alt(&mut sim, 3_000.0);
+
+    let mut input = InputState {
+        window_width: 1280,
+        window_height: 720,
+        ..InputState::default()
+    };
+    input.set_key(Key::Enter, true);
+    let _ = sim.step(1.0 / 60.0, &input);
+    input.begin_frame();
+    input.set_key(Key::Enter, false);
+    assert!(sim.campaign.warp.active && sim.campaign.warp.is_to_hub());
+
+    for _ in 0..95 {
+        let _ = sim.step(1.0 / 60.0, &input);
+        input.begin_frame();
+    }
+    assert_eq!(sim.campaign.end_state, CampaignEndState::Defeat);
+    assert_eq!(
+        sim.game_phase,
+        GamePhase::Defeat,
+        "orbital breakout abandoning Veteran Homeworld defense must enter GamePhase::Defeat"
+    );
+    assert!(!sim.campaign.warp.active);
+    assert!(!sim.has_saved_campaign());
+}
+
+#[test]
+fn friendly_world_land_patrol_spawns_boardable_ships_zero_enemies_and_zero_penalty_breakout() {
+    use crate::world::PilotKind;
+
+    let mut sim = Simulation::new(42);
+    sim.start_new_campaign(
+        0x7003_FACE,
+        SectorSize::Medium,
+        CampaignDiff::Standard,
+        Faction::Vanguard,
+    );
+    let hw = sim.campaign.player_homeworld() as usize;
+    assert!(sim.campaign.is_planet_patrol_ready(hw));
+    assert!(!sim.campaign.is_planet_drop_ready(hw));
+    assert!(sim.campaign.is_planet_landable(hw));
+
+    let turn_before = sim.campaign.turn;
+    let credits_before = sim.campaign.credits;
+    let mut sounds = Vec::new();
+    assert!(sim.begin_campaign_warp_drop(hw, 0, &mut sounds));
+    let mut input = InputState {
+        window_width: 1280,
+        window_height: 720,
+        ..InputState::default()
+    };
+    for _ in 0..95 {
+        let _ = sim.step(1.0 / 60.0, &input);
+        input.begin_frame();
+    }
+    assert_eq!(sim.game_phase, GamePhase::Playing);
+    assert!(sim.campaign_patrol);
+
+    // Verify >= 2 parked boardable friendly starfighters, 0 active enemies, 0 enemy tickets
+    let pf = sim.campaign.player_faction;
+    let ef = pf.enemy();
+    let parked_friendly = sim
+        .world
+        .starfighters
+        .iter()
+        .filter(|s| s.alive && s.pilot == PilotKind::Parked && s.faction == pf)
+        .count();
+    assert!(
+        parked_friendly >= 2,
+        "friendly patrol must guarantee >= 2 parked boardable friendly starfighters, got {parked_friendly}"
+    );
+    let active_enemy_troopers = sim
+        .world
+        .troopers
+        .iter()
+        .filter(|t| t.alive && t.faction == ef)
+        .count();
+    let active_enemy_ships = sim
+        .world
+        .starfighters
+        .iter()
+        .filter(|s| s.alive && s.faction == ef)
+        .count();
+    let active_enemy_tanks = sim
+        .world
+        .hover_tanks
+        .iter()
+        .filter(|k| k.alive && k.faction == ef)
+        .count();
+    assert_eq!(active_enemy_troopers, 0, "0 active enemy troopers");
+    assert_eq!(active_enemy_ships, 0, "0 active enemy starfighters");
+    assert_eq!(active_enemy_tanks, 0, "0 active enemy hover tanks");
+    assert_eq!(
+        sim.dominion_tickets, 0,
+        "0 enemy tickets in friendly patrol"
+    );
+
+    // Step 120 ticks on the ground -> zero premature Victory/Defeat & zero ticket drain!
+    let my_tickets_start = sim.vanguard_tickets;
+    for _ in 0..120 {
+        let _ = sim.step(1.0 / 60.0, &input);
+        input.begin_frame();
+    }
+    assert_eq!(sim.game_phase, GamePhase::Playing);
+    assert_eq!(sim.vanguard_tickets, my_tickets_start);
+
+    // Board a parked friendly starfighter and climb past 3,500 m -> returns to 3D Hub with 0 penalty!
+    let ship_id = board_first_friendly_starfighter_at_alt(&mut sim, 3_600.0);
+    for _ in 0..125 {
+        if let Some(s) = sim.world.fighter_by_id_mut(ship_id) {
+            s.position = Vec3::new(0.0, 3_600.0, 0.0);
+            s.velocity = Vec3::ZERO;
+        }
+        let _ = sim.step(1.0 / 60.0, &input);
+        input.begin_frame();
+    }
+    assert!(sim.campaign.warp.active && sim.campaign.warp.is_to_hub());
+    for _ in 0..95 {
+        let _ = sim.step(1.0 / 60.0, &input);
+        input.begin_frame();
+    }
+    assert_eq!(sim.game_phase, GamePhase::Campaign);
+    assert!(!sim.campaign_ui.map_open);
+    assert!(!sim.campaign_patrol);
+    assert_eq!(
+        sim.campaign.turn, turn_before,
+        "friendly patrol orbital breakout must NOT advance campaign turn"
+    );
+    assert_eq!(
+        sim.campaign.credits, credits_before,
+        "friendly patrol orbital breakout must have 0 credit penalty/payout"
+    );
+    assert_eq!(sim.campaign.player_node, hw as u8);
+
+    // Pause -> RETURN TO ORBIT also exits Friendly Patrol with 0 penalty!
+    assert!(sim.launch_campaign_battle(hw, 0));
+    assert!(sim.campaign_patrol);
+    sim.game_phase = GamePhase::Paused;
+    let pl = menu_layout::PauseMenuLayout::from_screen(1280.0, 720.0);
+    input.mouse_pos = pl.button_center_px(menu_layout::PauseButton::Restart);
+    input.set_mouse_left(true);
+    let _ = sim.step(1.0 / 60.0, &input);
+    input.begin_frame();
+    input.set_mouse_left(false);
+    assert_eq!(sim.game_phase, GamePhase::Campaign);
+    assert!(!sim.campaign_patrol);
+    assert_eq!(sim.campaign.turn, turn_before);
+    assert_eq!(sim.campaign.credits, credits_before);
+}
+
+#[cfg(target_os = "macos")]
+#[ignore = "headless Metal PNG capture for PRD 070 high-orbit breakout gauge visual QA"]
+#[test]
+fn render_prd070_orbital_breakout_qa_png() {
+    use crate::math::{Quat, QuatExt};
+    use crate::procgen;
+    use crate::render::Renderer;
+    use crate::types::TelemetrySnapshot;
+    use std::path::PathBuf;
+
+    let out_dir = PathBuf::from(
+        std::env::var("ORBITAL_CAMPAIGN_QA_DIR").unwrap_or_else(|_| "/tmp/campaign_qa".to_string()),
+    );
+    std::fs::create_dir_all(&out_dir).expect("create QA dir");
+
+    let mut sim = Simulation::new(42);
+    sim.start_new_campaign(
+        0xCAFE_7070,
+        SectorSize::Medium,
+        CampaignDiff::Standard,
+        Faction::Vanguard,
+    );
+    let target = (0..sim.campaign.galaxy.planet_count as usize)
+        .find(|&i| sim.campaign.is_planet_drop_ready(i))
+        .expect("drop-ready planet");
+    assert!(sim.launch_campaign_battle(target, 0));
+
+    let ship_id = board_first_friendly_starfighter_at_alt(&mut sim, 3_600.0);
+    if let Some(ship) = sim.world.fighter_by_id_mut(ship_id) {
+        // Pitch nose gently up into deep space with curved planet horizon visible below!
+        ship.position = Vec3::new(-180.0, 3_600.0, 240.0);
+        ship.yaw = -0.35;
+        ship.pitch = 0.28;
+        ship.roll = -0.14;
+        ship.visual_bank = -0.18;
+        ship.rotation = Quat::from_euler_yxz(ship.yaw, ship.pitch, ship.roll);
+        ship.speed = 315.0;
+        ship.throttle = 1.0;
+        ship.boosting = true;
+        ship.velocity = Vec3::new(0.0, 145.0, -280.0);
+    }
+    sim.world.player_mut().position = Vec3::new(-180.0, 3_600.0, 240.0);
+    sim.orbital_escape_charge = 0.68;
+    sim.cursor_locked = true;
+    sim.time = 6.2;
+
+    let meshes = procgen::build_all_meshes(&sim.world.map);
+    let mut renderer = Renderer::new(1280, 720, true).expect("headless Metal renderer");
+    renderer.upload_meshes(&meshes);
+
+    let tel = TelemetrySnapshot::default();
+    let snap = sim.build_snapshot(&tel, 1280.0 / 720.0);
+    let out_path = out_dir.join("orbital_breakout_high_orbit.png");
+    renderer
+        .render_to_png(&snap, &out_path)
+        .expect("render PRD 070 high-orbit breakout PNG");
+    eprintln!(
+        "Rendered PRD 070 High-Orbit Breakout PNG -> {} (alt={:.0}m, charge={:.0}%)",
+        out_path.display(),
+        snap.hud.altitude,
+        snap.hud.orbital_escape_charge * 100.0
+    );
+}

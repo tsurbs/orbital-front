@@ -251,7 +251,7 @@ pub(super) fn draw_pause_overlay(b: &mut HudBuilder<'_>, hud: &HudState) {
     b.run_ops(cx, py, 0, &OPS);
     b.txt(cx, py + 20.0, TEXT_WHITE, "PAUSED", S45 | ALIGN_CENTER);
 
-    const BTN_SPEC: [([&str; 3], BtnTheme); 8] = [
+    const BTN_SPEC: [([&str; 3], BtnTheme); 9] = [
         (
             ["[ESC / P] RESUME", "[MENU / A / B] RESUME", "RESUME"],
             BTN_PRIMARY,
@@ -282,9 +282,18 @@ pub(super) fn draw_pause_overlay(b: &mut HudBuilder<'_>, hud: &HudState) {
             ["[M] SAVE & TITLE", "[Y] SAVE & TITLE", "SAVE & TITLE"],
             BTN_BACK,
         ),
+        (
+            [
+                "[R] RETURN TO ORBIT",
+                "[X] RETURN TO ORBIT",
+                "RETURN TO ORBIT",
+            ],
+            BTN_GREEN,
+        ),
     ];
     let hov = hud.hovered_menu_btn;
     let in_campaign = hud.campaign_hud.as_ref().is_some_and(|c| c.active);
+    let in_patrol = hud.campaign_patrol;
     let mode_idx = if hud.is_touch_only() {
         2usize
     } else if hud.using_gamepad {
@@ -303,7 +312,13 @@ pub(super) fn draw_pause_overlay(b: &mut HudBuilder<'_>, hud: &HudState) {
         0usize,
         1,
         if hud.haptics_enabled { 2 } else { 3 },
-        if in_campaign { 6 } else { 4 },
+        if in_patrol {
+            8
+        } else if in_campaign {
+            6
+        } else {
+            4
+        },
         if in_campaign { 7 } else { 5 },
     ];
     for i in 0..5 {
