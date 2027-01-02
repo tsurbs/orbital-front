@@ -19,6 +19,7 @@ mod scene_emit;
 mod tests;
 
 use crate::ai::AiController;
+use crate::campaign::CampaignState;
 use crate::controls::{ControlBindings, GameAction, KeyOrMouse};
 use crate::math::{PI, Quat, QuatExt, Rng, Vec2, Vec3, Vec3Swizzles, clamp, lerp};
 use crate::platform::gamepad::GamepadButton;
@@ -150,6 +151,7 @@ pub struct Simulation {
     turret_rng: Rng,
     pub death_info: DeathAttribution,
     pub mp: multiplayer::MultiplayerSession,
+    pub campaign: CampaignState,
     // Mappable controls, live remapping overlay, and persistence state (PRD 055)
     pub controls: ControlBindings,
     pub controls_open: bool,
@@ -241,6 +243,7 @@ impl Simulation {
             turret_rng: Rng::from_seed(seed ^ 0x5455_5252_4554_5331),
             death_info: DeathAttribution::default(),
             mp: multiplayer::MultiplayerSession::default(),
+            campaign: CampaignState::default(),
             controls: ControlBindings::defaults(),
             controls_open: false,
             controls_tab: 0,
@@ -618,8 +621,10 @@ impl Simulation {
         let controls_persist = self.controls_persist_enabled;
         let controls_dirty = self.controls_dirty;
         let mp = core::mem::take(&mut self.mp);
+        let campaign = core::mem::take(&mut self.campaign);
         *self = Self::new_with_overrides(seed, overrides);
         self.mp = mp;
+        self.campaign = campaign;
         self.map_generation_rev = rev;
         self.show_telemetry = show_tel;
         self.sens_step = sens_step;

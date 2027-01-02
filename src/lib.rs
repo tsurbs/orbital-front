@@ -7,6 +7,7 @@ pub mod ai;
 #[cfg(target_os = "android")]
 pub mod android;
 pub mod audio;
+pub mod campaign;
 pub mod controls;
 pub mod math;
 pub mod net;

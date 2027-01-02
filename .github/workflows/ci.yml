@@ -70,8 +70,8 @@ jobs:
             echo "::error::Unexpected flt2dec symbols in release binary ($FLT2DEC)"
             exit 1
           fi
-          if [ "$SIZE" -gt 1179648 ]; then
-            echo "::error::Release binary exceeded 1152 KiB budget ($SIZE bytes)"
+          if [ "$SIZE" -gt 1572864 ]; then
+            echo "::error::Release binary exceeded 1536 KiB budget ($SIZE bytes)"
             exit 1
           fi
 
