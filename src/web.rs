@@ -627,6 +627,19 @@ pub extern "C" fn of_touch_mode(active: u32) {
     let mut guard = lock_engine();
     if let Some(eng) = guard.as_deref_mut() {
         eng.input.set_touch_mode(active != 0);
+        eng.sim.using_touch = eng.input.using_touch;
+    }
+}
+
+/// Sets physical hardware keyboard presence/activity (`1` = hardware keyboard present/active,
+/// `0` = mobile touch-only device with no physical keyboard; PRD 064).
+#[unsafe(no_mangle)]
+pub extern "C" fn of_set_hardware_keyboard(connected: u32) {
+    let mut guard = lock_engine();
+    if let Some(eng) = guard.as_deref_mut() {
+        eng.input.set_hardware_keyboard(connected != 0);
+        eng.sim.has_hardware_keyboard = eng.input.has_hardware_keyboard;
+        eng.sim.using_touch = eng.input.using_touch;
     }
 }
 

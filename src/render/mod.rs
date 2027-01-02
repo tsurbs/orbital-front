@@ -8,13 +8,13 @@ pub mod hud;
 mod lookdev;
 #[cfg(target_os = "macos")]
 mod metal;
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(target_os = "macos")]
 pub mod png;
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(target_os = "macos")]
 pub mod shaders;
 pub mod textures;
 
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(any(target_arch = "wasm32", target_os = "android")))]
 use std::path::Path;
 
 use crate::types::{MeshData, MeshId, SceneSnapshot};
@@ -115,7 +115,7 @@ impl Renderer {
         }
     }
 
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(not(any(target_arch = "wasm32", target_os = "android")))]
     pub fn render_to_png(
         &mut self,
         snapshot: &SceneSnapshot,

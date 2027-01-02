@@ -704,6 +704,8 @@ pub unsafe extern "C" fn Java_com_theourban_orbitalfront_NativeBridge_nativeInit
         });
 
     let mut sim = Simulation::new_with_overrides(seed as u32 as u64, MapOverrides::default());
+    sim.using_touch = true;
+    sim.has_hardware_keyboard = false;
     if let Some(ref path) = cfg_path
         && let Ok(text) = std::fs::read_to_string(path)
     {
@@ -733,6 +735,7 @@ pub unsafe extern "C" fn Java_com_theourban_orbitalfront_NativeBridge_nativeInit
             window_width: w,
             window_height: h,
             using_touch: true,
+            has_hardware_keyboard: false,
             ..InputState::default()
         },
         config_path: cfg_path,
@@ -1149,6 +1152,20 @@ pub extern "C" fn Java_com_theourban_orbitalfront_NativeBridge_nativeGamepad(
         view: bit(13),
     };
     eng.input.apply_gamepad_snapshot(&snap);
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn Java_com_theourban_orbitalfront_NativeBridge_nativeSetHardwareKeyboard(
+    _env: *mut JNIEnv,
+    _class: jclass,
+    connected: jboolean,
+) {
+    let mut guard = lock_engine();
+    if let Some(eng) = guard.as_deref_mut() {
+        eng.input.set_hardware_keyboard(connected != 0);
+        eng.sim.has_hardware_keyboard = eng.input.has_hardware_keyboard;
+        eng.sim.using_touch = eng.input.using_touch;
+    }
 }
 
 #[unsafe(no_mangle)]

@@ -2,6 +2,7 @@ package com.theourban.orbitalfront
 
 import android.app.Activity
 import android.content.Context
+import android.content.res.Configuration
 import android.graphics.Color
 import android.opengl.GLSurfaceView
 import android.os.Build
@@ -10,6 +11,8 @@ import android.text.Editable
 import android.text.InputType
 import android.text.TextWatcher
 import android.view.Gravity
+import android.view.InputDevice
+import android.view.KeyCharacterMap
 import android.view.KeyEvent
 import android.view.MotionEvent
 import android.view.View
@@ -102,6 +105,7 @@ class MainActivity : Activity(), GLSurfaceView.Renderer {
             NativeBridge.nativeInit(DEFAULT_SEED, initW, initH, filesDir.absolutePath)
             engineInitialized = true
         }
+        NativeBridge.nativeSetHardwareKeyboard(hasPhysicalHardwareKeyboard(resources.configuration))
 
         glView = GLSurfaceView(this).apply {
             setEGLContextClientVersion(3)
@@ -203,6 +207,13 @@ class MainActivity : Activity(), GLSurfaceView.Renderer {
                 }
             },
         )
+    }
+
+    override fun onConfigurationChanged(newConfig: Configuration) {
+        super.onConfigurationChanged(newConfig)
+        if (engineInitialized) {
+            NativeBridge.nativeSetHardwareKeyboard(hasPhysicalHardwareKeyboard(newConfig))
+        }
     }
 
     override fun onWindowFocusChanged(hasFocus: Boolean) {
@@ -338,6 +349,9 @@ class MainActivity : Activity(), GLSurfaceView.Renderer {
         val mapped = mapAndroidKeyCode(keyCode)
         if (mapped >= 0) {
             if (action == KeyEvent.ACTION_DOWN && event.repeatCount == 0) {
+                if (isGenuineHardwareKeyboardEvent(event)) {
+                    NativeBridge.nativeSetHardwareKeyboard(true)
+                }
                 NativeBridge.nativeKey(mapped, true)
                 return true
             } else if (action == KeyEvent.ACTION_UP) {
@@ -346,6 +360,49 @@ class MainActivity : Activity(), GLSurfaceView.Renderer {
             }
         }
         return super.dispatchKeyEvent(event)
+    }
+
+    private fun hasPhysicalHardwareKeyboard(config: Configuration): Boolean {
+        for (id in InputDevice.getDeviceIds()) {
+            val dev = InputDevice.getDevice(id) ?: continue
+            if (dev.isVirtual) continue
+            val src = dev.sources
+            val isKeyboard = (src and InputDevice.SOURCE_KEYBOARD) == InputDevice.SOURCE_KEYBOARD
+            val isGamepad = (src and InputDevice.SOURCE_GAMEPAD) == InputDevice.SOURCE_GAMEPAD ||
+                (src and InputDevice.SOURCE_JOYSTICK) == InputDevice.SOURCE_JOYSTICK
+            if (!isKeyboard || isGamepad || dev.keyboardType != InputDevice.KEYBOARD_TYPE_ALPHABETIC) {
+                continue
+            }
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                if (dev.isExternal) return true
+            } else {
+                val lower = dev.name.lowercase()
+                val isInternal = lower.contains("qwerty") ||
+                    lower.contains("virtual") ||
+                    lower.contains("gpio") ||
+                    lower.contains("qpnp")
+                if (!isInternal) return true
+            }
+        }
+        val isEmulator = Build.FINGERPRINT.contains("generic", ignoreCase = true) ||
+            Build.FINGERPRINT.contains("emulator", ignoreCase = true) ||
+            Build.HARDWARE.contains("ranchu", ignoreCase = true) ||
+            Build.HARDWARE.contains("goldfish", ignoreCase = true)
+        return !isEmulator &&
+            config.keyboard == Configuration.KEYBOARD_QWERTY &&
+            config.hardKeyboardHidden == Configuration.HARDKEYBOARDHIDDEN_NO
+    }
+
+    private fun isGenuineHardwareKeyboardEvent(event: KeyEvent): Boolean {
+        if ((event.flags and KeyEvent.FLAG_SOFT_KEYBOARD) != 0) return false
+        if (event.deviceId == KeyCharacterMap.VIRTUAL_KEYBOARD) return false
+        val dev = event.device ?: return false
+        if (dev.isVirtual) return false
+        val src = dev.sources
+        val isKeyboard = (src and InputDevice.SOURCE_KEYBOARD) == InputDevice.SOURCE_KEYBOARD
+        val isGamepad = (src and InputDevice.SOURCE_GAMEPAD) == InputDevice.SOURCE_GAMEPAD ||
+            (src and InputDevice.SOURCE_JOYSTICK) == InputDevice.SOURCE_JOYSTICK
+        return isKeyboard && !isGamepad
     }
 
     private fun pulseKey(keyIdx: Int) {

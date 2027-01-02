@@ -1,4 +1,5 @@
 pub mod aim_assist;
+#[cfg(not(any(target_arch = "wasm32", target_os = "android")))]
 pub mod capture;
 pub mod combat;
 pub mod cruiser_ops;
@@ -21,9 +22,11 @@ use crate::math::{
 use crate::platform::gamepad::{GamepadButton, ads_sensitivity_scale};
 use crate::platform::{HapticCue, PendingHaptics};
 use crate::terrain_math::{MAX_CORRIDORS, MAX_CPS, MapOverrides, MapSpec};
+#[cfg(not(any(target_arch = "wasm32", target_os = "android")))]
+use crate::types::CaptureShot;
 use crate::types::{
     ActiveCaptureHud, AlertSeverity, AltitudeRegime, AudioCue, AwardTier, BlastDoorHud,
-    CapitalShipHud, CaptureShot, CombatAlert, CommandPostHud, DamageIndicator, DeathAttribution,
+    CapitalShipHud, CombatAlert, CommandPostHud, DamageIndicator, DeathAttribution,
     EngineAudioState, Faction, FloorplanRect, GamePhase, IffMarker, InfantryClass, InputState, Key,
     KillFeedEntry, MeshId, MinimapBox, ORBITAL_SPAWN_ID, OffscreenMarker, OffscreenMarkerKind,
     PointLight, RadarBlip, RadarBlipKind, RenderInstance, RespawnMapDot, SceneSnapshot, ScorePopup,
@@ -170,6 +173,7 @@ pub struct Simulation {
     pub gamepad_connected: bool,
     pub using_gamepad: bool,
     pub using_touch: bool,
+    pub has_hardware_keyboard: bool,
     pub aim_assist_state: AimAssistState,
     gamepad_sprint_latched: bool,
     pub look_sensitivity: f32,
@@ -260,6 +264,7 @@ impl Simulation {
             gamepad_connected: false,
             using_gamepad: false,
             using_touch: false,
+            has_hardware_keyboard: !cfg!(target_os = "android"),
             aim_assist_state: AimAssistState::default(),
             gamepad_sprint_latched: false,
             look_sensitivity: 1.0,
@@ -344,13 +349,24 @@ impl Simulation {
         self.controls_persist_enabled = true;
     }
 
+    #[inline]
+    pub const fn show_keyboard_ui(&self) -> bool {
+        !self.using_touch || self.has_hardware_keyboard
+    }
+
     #[inline(never)]
     fn open_controls_overlay(&mut self) {
         self.controls_open = true;
         self.controls_listening = None;
         self.controls_hovered = None;
         self.controls_selected_row = 0;
-        self.controls_tab = if self.using_gamepad { 0 } else { 1 };
+        self.controls_tab = if self.using_gamepad {
+            0
+        } else if self.show_keyboard_ui() {
+            1
+        } else {
+            2
+        };
         self.controls_notice = "";
         self.controls_notice_timer = 0.0;
         self.hovered_menu_btn = None;
@@ -361,9 +377,16 @@ impl Simulation {
     #[inline(never)]
     fn step_controls_overlay(&mut self, dt: f32, input: &InputState, sounds: &mut Vec<AudioCue>) {
         self.controls_notice_timer = (self.controls_notice_timer - dt).max(0.0);
-        let layout = menu_layout::ControlsLayout::from_screen(
+        let show_kbm = self.show_keyboard_ui();
+        if !show_kbm && self.controls_tab == 1 {
+            self.controls_tab = 2;
+            self.controls_listening = None;
+            self.controls_selected_row = 0;
+        }
+        let layout = menu_layout::ControlsLayout::from_screen_for(
             input.window_width as f32,
             input.window_height as f32,
+            show_kbm,
         );
         let hovered = layout.hit_test(layout.to_logical(input.mouse_pos), self.controls_tab);
         self.controls_hovered = hovered.map(menu_layout::ControlsHit::as_u8);
@@ -425,20 +448,33 @@ impl Simulation {
             return;
         }
 
-        // Tab selection ([1]/[2]/[3], LB/RB, or mouse click)
+        // Tab selection ([1]/[2]/[3], LB/RB, or mouse/touch click)
         let mut next_tab = self.controls_tab;
         if input.just_pressed(Key::Num1) {
             next_tab = 0;
         } else if input.just_pressed(Key::Num2) {
-            next_tab = 1;
+            next_tab = if show_kbm { 1 } else { 2 };
         } else if input.just_pressed(Key::Num3) {
             next_tab = 2;
         } else if gp.pressed(GamepadButton::Lb) {
-            next_tab = (self.controls_tab + 2) % 3;
+            next_tab = if show_kbm {
+                (self.controls_tab + 2) % 3
+            } else if self.controls_tab == 0 {
+                2
+            } else {
+                0
+            };
         } else if gp.pressed(GamepadButton::Rb) {
-            next_tab = (self.controls_tab + 1) % 3;
+            next_tab = if show_kbm {
+                (self.controls_tab + 1) % 3
+            } else if self.controls_tab == 0 {
+                2
+            } else {
+                0
+            };
         } else if input.mouse_left_pressed
             && let Some(menu_layout::ControlsHit::Tab(t)) = hovered
+            && (show_kbm || t != 1)
         {
             next_tab = t;
         }
@@ -893,6 +929,7 @@ impl Simulation {
         let gp_conn = self.gamepad_connected;
         let using_gp = self.using_gamepad;
         let using_touch = self.using_touch;
+        let has_hw_kb = self.has_hardware_keyboard;
         let mut controls = self.controls;
         controls.set_look_sensitivity(look_sens);
         controls.invert_y = invert_pitch;
@@ -910,6 +947,7 @@ impl Simulation {
         self.gamepad_connected = gp_conn;
         self.using_gamepad = using_gp;
         self.using_touch = using_touch;
+        self.has_hardware_keyboard = has_hw_kb;
         self.controls = controls;
         self.controls_persist_enabled = controls_persist;
         self.controls_dirty = controls_dirty;
@@ -1196,6 +1234,7 @@ impl Simulation {
         self.gamepad_connected = input.gamepad_connected;
         self.using_gamepad = input.using_gamepad;
         self.using_touch = input.using_touch;
+        self.has_hardware_keyboard = input.has_hardware_keyboard;
         let gp = &input.gamepad;
 
         if input.just_pressed(Key::F3) {
@@ -5075,6 +5114,8 @@ impl Simulation {
         hud.cursor_locked = self.cursor_locked;
         hud.gamepad_connected = self.gamepad_connected;
         hud.using_gamepad = self.using_gamepad;
+        hud.using_touch = self.using_touch;
+        hud.has_hardware_keyboard = self.has_hardware_keyboard;
         hud.score_popups = self.score_popups.clone();
         hud.map_seed = self.world.map.seed;
         hud.sector_code = self.world.map.sector_code;
@@ -6089,6 +6130,7 @@ impl Simulation {
         }
     }
 
+    #[cfg(not(any(target_arch = "wasm32", target_os = "android")))]
     pub fn build_capture_tour(&mut self, aspect: f32) -> Vec<CaptureShot> {
         capture::build_capture_tour(self, aspect)
     }
@@ -22931,5 +22973,127 @@ mod tests {
         assert!(cues_deploy.is_empty());
         assert!(!eng_deploy.muted);
         assert!(sim.world.player().fire_cooldown >= 0.14);
+    }
+
+    #[test]
+    fn touch_only_controls_defaults_to_tuning_skips_kbm_and_hardware_kb_restores_all_tabs() {
+        use crate::types::menu_layout::{ControlsLayout, TitleButton, TitleLayout};
+
+        let (w, h) = (2400u32, 1080u32);
+        let tl = TitleLayout::from_screen(w as f32, h as f32);
+        let c2 = ControlsLayout::from_screen_for(w as f32, h as f32, false);
+        let c3 = ControlsLayout::from_screen_for(w as f32, h as f32, true);
+
+        let mut sim = Simulation::new(42);
+        let mut input = InputState {
+            window_width: w,
+            window_height: h,
+            using_touch: true,
+            has_hardware_keyboard: false,
+            ..InputState::default()
+        };
+        sim.step(1.0 / 60.0, &input);
+        let snap0 = sim.build_snapshot(&TelemetrySnapshot::default(), w as f32 / h as f32);
+        assert!(snap0.hud.is_touch_only());
+        assert!(!snap0.hud.show_keyboard_ui());
+
+        // 1. Tapping CONTROLS on Title in touch-only mode opens directly on TUNING (tab 2)
+        input.mouse_pos = tl.button_center_px(TitleButton::Controls);
+        input.set_mouse_left(true);
+        sim.step(1.0 / 60.0, &input);
+        input.begin_frame();
+        input.set_mouse_left(false);
+        sim.step(1.0 / 60.0, &input);
+        input.begin_frame();
+        assert!(sim.controls_open);
+        assert_eq!(
+            sim.controls_tab, 2,
+            "touch-only Controls must open directly on TUNING tab (2)"
+        );
+
+        // 2. Tapping CONTROLLER tab in 2-tab layout switches cleanly to tab 0, and back to tab 2
+        input.mouse_pos = c2.tabs[0].center() * c2.scale;
+        input.set_mouse_left(true);
+        sim.step(1.0 / 60.0, &input);
+        input.begin_frame();
+        input.set_mouse_left(false);
+        assert_eq!(sim.controls_tab, 0);
+
+        // Pressing virtual Key::Num2 skips hidden KBM tab (1) and lands on TUNING (2)
+        input.set_key(Key::Num2, true);
+        sim.step(1.0 / 60.0, &input);
+        input.begin_frame();
+        input.set_key(Key::Num2, false);
+        assert_eq!(sim.controls_tab, 2);
+
+        // 3. Connecting a physical hardware keyboard immediately restores KBM tab (1) & keyboard UI
+        input.set_hardware_keyboard(true);
+        sim.step(1.0 / 60.0, &input);
+        input.begin_frame();
+        let snap_kb = sim.build_snapshot(&TelemetrySnapshot::default(), w as f32 / h as f32);
+        assert!(!snap_kb.hud.is_touch_only());
+        assert!(snap_kb.hud.show_keyboard_ui());
+
+        input.mouse_pos = c3.tabs[1].center() * c3.scale;
+        input.set_mouse_left(true);
+        sim.step(1.0 / 60.0, &input);
+        input.begin_frame();
+        input.set_mouse_left(false);
+        assert_eq!(
+            sim.controls_tab, 1,
+            "hardware keyboard connected must allow selecting KEYBOARD & MOUSE tab (1)"
+        );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    #[ignore]
+    fn prd064_capture_macos_desktop_screens() {
+        let out_dir = std::env::var("PRD064_CAPTURE_DIR")
+            .expect("set PRD064_CAPTURE_DIR to output directory");
+        std::fs::create_dir_all(&out_dir).expect("create capture dir");
+        let (w, h) = (1280u32, 720u32);
+        let aspect = (w as f32) / (h as f32);
+
+        let mut sim = Simulation::new(2026);
+        let mut renderer = crate::render::Renderer::new(w, h, true).expect("Metal renderer");
+        let meshes = crate::procgen::build_all_meshes(&sim.world.map);
+        renderer.upload_meshes(&meshes);
+
+        // 1. Desktop macOS Title screen (KBM mode: all keyboard hints visible)
+        let mut input = InputState {
+            window_width: w,
+            window_height: h,
+            using_touch: false,
+            has_hardware_keyboard: true,
+            ..InputState::default()
+        };
+        sim.step(1.0 / 60.0, &input);
+        input.begin_frame();
+        let snap_title = sim.build_snapshot(&TelemetrySnapshot::default(), aspect);
+        renderer.update_grass(
+            &sim.world,
+            snap_title.camera_eye,
+            snap_title.camera_altitude,
+        );
+        renderer
+            .render_to_png(
+                &snap_title,
+                &std::path::Path::new(&out_dir).join("macos_desktop_title.png"),
+            )
+            .expect("render macos_desktop_title.png");
+
+        // 2. Desktop macOS Controls overlay (3 tabs: Controller | Keyboard & Mouse | Tuning)
+        input.set_key(Key::K, true);
+        sim.step(1.0 / 60.0, &input);
+        input.begin_frame();
+        assert!(sim.controls_open && sim.controls_tab == 1);
+        let snap_ctrl = sim.build_snapshot(&TelemetrySnapshot::default(), aspect);
+        renderer
+            .render_to_png(
+                &snap_ctrl,
+                &std::path::Path::new(&out_dir).join("macos_desktop_controls.png"),
+            )
+            .expect("render macos_desktop_controls.png");
     }
 }

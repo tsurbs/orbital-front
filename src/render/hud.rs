@@ -942,6 +942,75 @@ fn gp_str<'a>(hud: &HudState, gp: &'a str, kb: &'a str) -> &'a str {
     if hud.using_gamepad { gp } else { kb }
 }
 
+/// 3-way input-mode prompt selector: clean mobile touch vs controller glyphs vs desktop KBM (PRD 064).
+#[inline(never)]
+fn mode_str<'a>(hud: &HudState, touch: &'a str, gp: &'a str, kbm: &'a str) -> &'a str {
+    if hud.is_touch_only() {
+        touch
+    } else if hud.using_gamepad {
+        gp
+    } else {
+        kbm
+    }
+}
+
+/// Copies a combat alert string into `buf`, stripping desktop keyboard shortcut brackets
+/// (`[E]`, `[5]`, `[6]`, `[F3]`, `[ESC]`, `[R]`, `[C]`, `[V]`) when in mobile touch-only mode.
+#[inline(never)]
+fn push_touch_clean_alert(buf: &mut StrBuf, text: &str) {
+    buf.len = 0;
+    if text == "HANGAR APPROACH - [E] LAND" {
+        buf.push_bytes(b"HANGAR APPROACH - TAP LAND");
+        return;
+    }
+    let bytes = text.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'['
+            && let Some(rel_end) = bytes[i + 1..].iter().position(|&c| c == b']')
+        {
+            let tag = &bytes[i + 1..i + 1 + rel_end];
+            let is_key_hint = matches!(
+                tag,
+                b"E" | b"Q"
+                    | b"R"
+                    | b"C"
+                    | b"V"
+                    | b"X"
+                    | b"M"
+                    | b"F"
+                    | b"K"
+                    | b"P"
+                    | b"H"
+                    | b"F3"
+                    | b"ESC"
+                    | b"1"
+                    | b"2"
+                    | b"3"
+                    | b"4"
+                    | b"5"
+                    | b"6"
+            );
+            if is_key_hint {
+                // Trim a single preceding space if this bracketed key hint sits at the end
+                if i + 2 + rel_end >= bytes.len() && buf.len > 0 && buf.data[buf.len - 1] == b' ' {
+                    buf.len -= 1;
+                }
+                i += rel_end + 2;
+                if i < bytes.len()
+                    && bytes[i] == b' '
+                    && (buf.len == 0 || buf.data[buf.len - 1] == b' ')
+                {
+                    i += 1;
+                }
+                continue;
+            }
+        }
+        buf.push(bytes[i]);
+        i += 1;
+    }
+}
+
 /// Populates `out` with all instanced 2D HUD quads for the current frame.
 pub fn build_hud_quads(
     hud: &HudState,
@@ -991,7 +1060,7 @@ pub fn build_hud_quads(
             draw_radar_and_pad_cue(&mut b, hud, time, accent);
             draw_status_cluster(&mut b, hud, accent);
             draw_kill_feed(&mut b, hud);
-            if !hud.show_telemetry && !hud.cursor_locked {
+            if !hud.show_telemetry && !hud.cursor_locked && !hud.is_touch_only() {
                 b.set_str(gp_str(
                     hud,
                     "XBOX PAD  [MENU] PAUSE",
@@ -1686,7 +1755,7 @@ fn draw_center_avionics(b: &mut HudBuilder<'_>, hud: &HudState, accent: u32) {
                 b.diamond(tx, ty, 11.0, AMBER_ACCENT, 0.78, false);
                 b.arc_at(tx, ty, 20.5, primary_col, 0.85, 0.0, 1.0);
                 if clear_of_reticle {
-                    b.set_str(gp_str(hud, "LOCKED [RB]", "LOCKED [Q]"));
+                    b.set_str(mode_str(hud, "LOCKED", "LOCKED [RB]", "LOCKED [Q]"));
                     b.pill(tx, ty + half + 9.0, RED_ACCENT, -1.0);
                 }
             } else {
@@ -1737,7 +1806,7 @@ fn draw_center_avionics(b: &mut HudBuilder<'_>, hud: &HudState, accent: u32) {
                 cx,
                 chip_y + 3.5,
                 RED_ACCENT,
-                gp_str(hud, "LOCKED [RB]", "LOCKED [Q]"),
+                mode_str(hud, "LOCKED", "LOCKED [RB]", "LOCKED [Q]"),
             );
         } else {
             b.tc1(cx, chip_y + 2.5, AMBER_ACCENT, "ACQUIRING");
@@ -1764,7 +1833,13 @@ fn draw_center_avionics(b: &mut HudBuilder<'_>, hud: &HudState, accent: u32) {
     if let Some(prompt) = &hud.interact_prompt
         && !prompt.is_empty()
     {
-        if hud.using_gamepad
+        if hud.is_touch_only()
+            && let Some(rest) = prompt.strip_prefix("[E] ")
+        {
+            b.buf.len = 0;
+            b.buf.push_bytes(b"TAP ");
+            b.buf.push_bytes(rest.as_bytes());
+        } else if hud.using_gamepad
             && let Some(rest) = prompt.strip_prefix("[E] ")
         {
             b.buf.len = 0;
@@ -2602,7 +2677,11 @@ fn draw_active_capture_and_alerts(b: &mut HudBuilder<'_>, hud: &HudState) -> f32
         };
         let (bc, bg, txt_col) = ALERT_CFG[idx];
         let border = b.pulse_col(bc, false);
-        b.set_str(alert.text);
+        if hud.is_touch_only() {
+            push_touch_clean_alert(&mut b.buf, alert.text);
+        } else {
+            b.set_str(alert.text);
+        }
         let pw = b.text_box(
             cx,
             alert_y,
@@ -3180,8 +3259,9 @@ fn draw_radar_and_pad_cue(b: &mut HudBuilder<'_>, hud: &HudState, time: f32, acc
         TEXT_MUTED,
         tb_meta(BOX_RECT, ALIGN_RIGHT, 8),
     );
-    b.set_str(gp_str(
+    b.set_str(mode_str(
         hud,
+        if hud.map_expanded { "HIDE" } else { "MAP" },
         if hud.map_expanded {
             "[VIEW] HIDE"
         } else {
@@ -3233,7 +3313,12 @@ fn draw_radar_and_pad_cue(b: &mut HudBuilder<'_>, hud: &HudState, time: f32, acc
             pad_y + 16.5,
             TEXT_WHITE,
             S10,
-            gp_str(hud, "~00M  [X] LAUNCH", "~00M  [E] LAUNCH"),
+            mode_str(
+                hud,
+                "~00M  TAP LAUNCH",
+                "~00M  [X] LAUNCH",
+                "~00M  [E] LAUNCH",
+            ),
             dist,
         );
     }
@@ -3571,17 +3656,20 @@ fn draw_status_cluster(b: &mut HudBuilder<'_>, hud: &HudState, accent: u32) {
             px + 15.0,
             ord_y + 3.5,
             ord_col,
-            if hud.using_gamepad {
+            mode_str(
+                hud,
+                if ready { "CANNON RDY" } else { "CANNON" },
                 if ready {
                     "[RT] CANNON RDY"
                 } else {
                     "[RT] CANNON"
-                }
-            } else if ready {
-                "[F/LMB] CANNON RDY"
-            } else {
-                "[F/LMB] CANNON"
-            },
+                },
+                if ready {
+                    "[F/LMB] CANNON RDY"
+                } else {
+                    "[F/LMB] CANNON"
+                },
+            ),
         );
         if ready {
             b.txt(
@@ -3621,13 +3709,12 @@ fn draw_status_cluster(b: &mut HudBuilder<'_>, hud: &HudState, accent: u32) {
             ord_y + 3.5,
             ord_col,
             S10,
-            if hud.using_gamepad {
-                "[RB] ~s"
-            } else if hud.in_ship {
-                "[Q/RMB] ~s"
-            } else {
-                "[Q] ~s"
-            },
+            mode_str(
+                hud,
+                "~s",
+                "[RB] ~s",
+                if hud.in_ship { "[Q/RMB] ~s" } else { "[Q] ~s" },
+            ),
             &[],
             if hud.secondary_name.is_empty() {
                 "ORDNANCE"
@@ -3655,7 +3742,28 @@ fn draw_status_cluster(b: &mut HudBuilder<'_>, hud: &HudState, accent: u32) {
     }
 
     let foot_y = py + 125.0;
-    if !hud.in_ship && !hud.in_tank && hud.can_switch_class {
+    if hud.is_touch_only() {
+        b.t1(
+            px + 12.0,
+            foot_y,
+            TEXT_MUTED,
+            if hud.in_ship {
+                "STARFIGHTER"
+            } else if hud.in_tank {
+                "HOVER TANK"
+            } else {
+                hud.player_class.name()
+            },
+        );
+        b.num1(
+            px + 275.0,
+            foot_y,
+            accent,
+            S10 | ALIGN_RIGHT,
+            "K ~00",
+            hud.player_kills as f32,
+        );
+    } else if !hud.in_ship && !hud.in_tank && hud.can_switch_class {
         for i in 0..6 {
             let cls = crate::sim::shields::class_for_slot(hud.player_faction, i);
             let unlocked = class_unlocked(hud, cls);
@@ -3761,6 +3869,11 @@ fn draw_telemetry_card(b: &mut HudBuilder<'_>, hud: &HudState) {
         t.player_pos.z,
     ];
     for (i, &(pat, c, off)) in ROWS.iter().enumerate() {
+        let row_pat = if i == 0 && hud.is_touch_only() {
+            "TELEMETRY"
+        } else {
+            pat
+        };
         b.fmt_txt(
             24.0,
             23.5 + (i as f32) * 16.5,
@@ -3770,7 +3883,7 @@ fn draw_telemetry_card(b: &mut HudBuilder<'_>, hud: &HudState) {
                 c
             },
             if i == 0 { S12 } else { S11 },
-            pat,
+            row_pat,
             vals.get(off..).unwrap_or(&[]),
             t.regime.label(),
         );
@@ -3811,8 +3924,9 @@ fn draw_title_overlay(b: &mut HudBuilder<'_>, hud: &HudState) {
         cx,
         b.vh - 46.0,
         TEXT_MUTED,
-        gp_str(
+        mode_str(
             hud,
+            "LEFT STICK MOVE  DRAG AIM  USE ON-SCREEN COMBAT BUTTONS",
             "[A] DEPLOY  [DPAD] MODE/MAP  [X] SEED  [Y] BIOME  [RB] WEATHER  [LB] SIDE",
             "WASD MOVE/FLY  IJKL/MOUSE AIM  F/LMB FIRE  X LOCK  Q/RMB MSL  Z/ALT ADS  C ROLL  E BOARD  [/] SENS  T INV",
         ),
@@ -3832,11 +3946,11 @@ fn draw_title_overlay(b: &mut HudBuilder<'_>, hud: &HudState) {
         );
     }
 
-    // Top-right clickable [P] ONLINE multiplayer action button (symmetric with top-left SIDE button)
+    // Top-right clickable ONLINE multiplayer action button (symmetric with top-left SIDE button)
     draw_menu_button(
         b,
         layout.online_btn,
-        "[P] ONLINE",
+        mode_str(hud, "ONLINE", "[P] ONLINE", "[P] ONLINE"),
         0x0C30_26E6,
         0x144E_3DF4,
         GREEN_ACCENT,
@@ -3920,14 +4034,14 @@ fn draw_title_overlay(b: &mut HudBuilder<'_>, hud: &HudState) {
         16.0,
         63.0,
         TEXT_MUTED,
-        gp_str(hud, "[LB] SWITCH SIDE", "[F] SWITCH SIDE"),
+        mode_str(hud, "TAP TO SWITCH", "[LB] SWITCH SIDE", "[F] SWITCH SIDE"),
     );
 
-    // Top-left clickable [K] CONTROLS button (strictly below SIDE button & Sector Summary Banner)
+    // Top-left clickable CONTROLS button (strictly below SIDE button & Sector Summary Banner)
     draw_menu_button(
         b,
         layout.controls_btn,
-        gp_str(hud, "[VIEW] CONTROLS", "[K] CONTROLS"),
+        mode_str(hud, "CONTROLS", "[VIEW] CONTROLS", "[K] CONTROLS"),
         0x0A20_38E6,
         0x153D_66F4,
         CYAN_ACCENT,
@@ -3955,6 +4069,7 @@ fn draw_title_overlay(b: &mut HudBuilder<'_>, hud: &HudState) {
         seed: hud.map_seed,
         is_indoor: hud.is_indoor_base,
         locked: false,
+        touch: hud.is_touch_only(),
         gamepad: hud.using_gamepad,
         mp_keys: false,
     };
@@ -3970,8 +4085,9 @@ fn draw_title_overlay(b: &mut HudBuilder<'_>, hud: &HudState) {
     draw_menu_button(
         b,
         layout.deploy_btn,
-        gp_str(
+        mode_str(
             hud,
+            "TAP TO DEPLOY",
             "[A] DEPLOY TO BATTLE",
             "[ENTER / CLICK] DEPLOY TO BATTLE",
         ),
@@ -4056,34 +4172,40 @@ fn draw_pause_overlay(b: &mut HudBuilder<'_>, hud: &HudState) {
     b.run_ops(cx, py, 0, &OPS);
     b.txt(cx, py + 20.0, TEXT_WHITE, "PAUSED", S45 | ALIGN_CENTER);
 
-    const BTN_SPEC: [([&str; 2], [u32; 4]); 6] = [
+    const BTN_SPEC: [([&str; 3], [u32; 4]); 6] = [
         (
-            ["[ESC / P] RESUME", "[MENU / A / B] RESUME"],
+            ["[ESC / P] RESUME", "[MENU / A / B] RESUME", "RESUME"],
             [0x143D_6BE6, 0x1D58_96F2, CYAN_ACCENT, TEXT_WHITE],
         ),
         (
-            ["[K] CONTROLS", "[VIEW] CONTROLS"],
+            ["[K] CONTROLS", "[VIEW] CONTROLS", "CONTROLS"],
             [0x0A24_3EE6, 0x1541_6CF2, CYAN_ACCENT, CYAN_ACCENT],
         ),
         (
-            ["[H] HAPTICS: ON", "[LB] HAPTICS: ON"],
+            ["[H] HAPTICS: ON", "[LB] HAPTICS: ON", "HAPTICS: ON"],
             [0x0C30_26E0, 0x144A_3AF0, GREEN_ACCENT, GREEN_ACCENT],
         ),
         (
-            ["[H] HAPTICS: OFF", "[LB] HAPTICS: OFF"],
+            ["[H] HAPTICS: OFF", "[LB] HAPTICS: OFF", "HAPTICS: OFF"],
             [0x1018_26E0, 0x1A26_3CF0, GLASS_BORDER, TEXT_MUTED],
         ),
         (
-            ["[R] RESTART MATCH", "[X] RESTART MATCH"],
+            ["[R] RESTART MATCH", "[X] RESTART MATCH", "RESTART MATCH"],
             [0x2B21_0DE0, 0x4433_12F0, AMBER_ACCENT, AMBER_ACCENT],
         ),
         (
-            ["[M] MAIN MENU", "[Y] MAIN MENU"],
+            ["[M] MAIN MENU", "[Y] MAIN MENU", "MAIN MENU"],
             [0x0C1C_30E0, 0x1735_57F0, GLASS_BORDER, VANGUARD_LABEL],
         ),
     ];
     let hov = hud.hovered_menu_btn;
-    let gp = usize::from(hud.using_gamepad);
+    let mode_idx = if hud.is_touch_only() {
+        2usize
+    } else if hud.using_gamepad {
+        1usize
+    } else {
+        0usize
+    };
     let rects = [
         layout.resume_btn,
         layout.controls_btn,
@@ -4097,7 +4219,7 @@ fn draw_pause_overlay(b: &mut HudBuilder<'_>, hud: &HudState) {
         draw_menu_button(
             b,
             rects[i],
-            lbls[gp],
+            lbls[mode_idx],
             c[0],
             c[1],
             c[2],
@@ -4107,29 +4229,37 @@ fn draw_pause_overlay(b: &mut HudBuilder<'_>, hud: &HudState) {
         );
     }
 
-    b.txt(
-        cx,
-        py + 340.0,
-        TEXT_MUTED,
-        gp_str(
-            hud,
-            "LS MOVE  RS AIM  RT FIRE  LT ADS  RB SEC  A JUMP  X BOARD  [VIEW] REMAP",
-            "WASD MOVE/FLY  F/LMB FIRE  Z/ALT ADS  Q/RMB MSL  E BOARD  [K] REMAP",
-        ),
-        S10 | ALIGN_CENTER,
-    );
+    if !hud.is_touch_only() {
+        b.txt(
+            cx,
+            py + 340.0,
+            TEXT_MUTED,
+            gp_str(
+                hud,
+                "LS MOVE  RS AIM  RT FIRE  LT ADS  RB SEC  A JUMP  X BOARD  [VIEW] REMAP",
+                "WASD MOVE/FLY  F/LMB FIRE  Z/ALT ADS  Q/RMB MSL  E BOARD  [K] REMAP",
+            ),
+            S10 | ALIGN_CENTER,
+        );
+    }
 }
 
-/// Interactive GPU Controls Remapping & Input Tuning Modal (PRD 055).
-/// Works identically across native macOS Metal and browser WebGL2 builds.
+/// Interactive GPU Controls Remapping & Input Tuning Modal (PRD 055 & PRD 064).
+/// Works identically across native macOS Metal, WebGL2, and native Android GLES3 builds.
 #[inline(never)]
 fn draw_controls_overlay(b: &mut HudBuilder<'_>, hud: &HudState) {
     use menu_layout::ControlsHit;
 
-    let layout = menu_layout::ControlsLayout::from_logical(b.vw, b.vh, b.s);
+    let show_kbm = hud.show_keyboard_ui();
+    let touch_only = hud.is_touch_only();
+    let layout = menu_layout::ControlsLayout::from_logical_for(b.vw, b.vh, b.s, show_kbm);
     let m = layout.modal;
     let hov = hud.controls_hovered;
-    let tab = hud.controls_tab.min(2);
+    let tab = if !show_kbm && hud.controls_tab == 1 {
+        2
+    } else {
+        hud.controls_tab.min(2)
+    };
     let gp = hud.using_gamepad;
 
     // Dim backdrop + crisp holographic modal panel
@@ -4184,6 +4314,18 @@ fn draw_controls_overlay(b: &mut HudBuilder<'_>, hud: &HudState) {
             GREEN_ACCENT,
             tb_meta(BOX_CHIP, ALIGN_RIGHT, 9),
         );
+    } else if !show_kbm {
+        b.set_str("TOUCH CONTROLS");
+        b.text_box(
+            m.x + m.w - 22.0,
+            m.y + 17.0,
+            24.0,
+            18.0,
+            0x0A1D_33E6,
+            ca(CYAN_ACCENT, 180),
+            CYAN_ACCENT,
+            tb_meta(BOX_CHIP, ALIGN_RIGHT, 9),
+        );
     } else {
         b.set_str("KEYBOARD & MOUSE");
         b.text_box(
@@ -4198,9 +4340,18 @@ fn draw_controls_overlay(b: &mut HudBuilder<'_>, hud: &HudState) {
         );
     }
 
-    // 3 Header Tabs: [1] CONTROLLER | [2] KEYBOARD & MOUSE | [3] TUNING
-    const TAB_LABELS: [&str; 3] = ["[1] CONTROLLER", "[2] KEYBOARD & MOUSE", "[3] TUNING"];
-    for (i, &label) in TAB_LABELS.iter().enumerate() {
+    // Header Tabs: 3 tabs when keyboard UI is active, or 2 clean touch tabs (CONTROLLER | TUNING)
+    const TAB_LABELS_FULL: [&str; 3] = ["[1] CONTROLLER", "[2] KEYBOARD & MOUSE", "[3] TUNING"];
+    const TAB_LABELS_TOUCH: [&str; 3] = ["CONTROLLER", "KEYBOARD & MOUSE", "TUNING"];
+    let labels = if touch_only {
+        &TAB_LABELS_TOUCH
+    } else {
+        &TAB_LABELS_FULL
+    };
+    for (i, &label) in labels.iter().enumerate() {
+        if i == 1 && !show_kbm {
+            continue;
+        }
         let r = layout.tabs[i];
         let active = tab == i as u8;
         let is_hov = hov == Some(ControlsHit::Tab(i as u8).as_u8());
@@ -4261,7 +4412,11 @@ fn draw_controls_overlay(b: &mut HudBuilder<'_>, hud: &HudState) {
             card0.x + 18.0,
             card0.y + 34.0,
             TEXT_MUTED,
-            "MOUSE, TRACKPAD & RIGHT STICK AIM SPEED",
+            if !show_kbm {
+                "TOUCH DRAG & RIGHT STICK AIM SPEED"
+            } else {
+                "MOUSE, TRACKPAD & RIGHT STICK AIM SPEED"
+            },
         );
         let sens_frac = clamp(
             (hud.controls.look_sensitivity - SENS_MIN) / (SENS_MAX - SENS_MIN),
@@ -4465,14 +4620,22 @@ fn draw_controls_overlay(b: &mut HudBuilder<'_>, hud: &HudState) {
             card3.x + 18.0,
             card3.y + 13.0,
             TEXT_WHITE,
-            "AIM ASSIST (CTRL/TOUCH)",
+            if !show_kbm {
+                "AIM ASSIST"
+            } else {
+                "AIM ASSIST (CTRL/TOUCH)"
+            },
             S13,
         );
         b.t1(
             card3.x + 18.0,
             card3.y + 33.0,
             TEXT_MUTED,
-            "CONTROLLER & TOUCH ONLY // MOUSE & KB ALWAYS PURE",
+            if !show_kbm {
+                "TOUCH & CONTROLLER TARGET ASSIST"
+            } else {
+                "CONTROLLER & TOUCH ONLY // MOUSE & KB ALWAYS PURE"
+            },
         );
         let aa_frac = (aa as u8 as f32) / 3.0;
         let aa_col = match aa {
@@ -4532,22 +4695,24 @@ fn draw_controls_overlay(b: &mut HudBuilder<'_>, hud: &HudState) {
             hov == Some(ControlsHit::AimAssistCycle.as_u8()),
         );
 
-        b.box_ui(
-            card3.x,
-            m.y + 432.0,
-            card3.w,
-            38.0,
-            0x050E_1CE0,
-            ca(GLASS_BORDER, 110),
-            BOX_CHIP,
-        );
-        b.txt(
-            m.x + m.w * 0.5,
-            m.y + 446.0,
-            TEXT_MUTED,
-            "[UP/DOWN] SELECT   [LEFT/RIGHT] ADJUST   [R] RESET   [ESC] BACK",
-            S10 | ALIGN_CENTER,
-        );
+        if !touch_only {
+            b.box_ui(
+                card3.x,
+                m.y + 432.0,
+                card3.w,
+                38.0,
+                0x050E_1CE0,
+                ca(GLASS_BORDER, 110),
+                BOX_CHIP,
+            );
+            b.txt(
+                m.x + m.w * 0.5,
+                m.y + 446.0,
+                TEXT_MUTED,
+                "[UP/DOWN] SELECT   [LEFT/RIGHT] ADJUST   [R] RESET   [ESC] BACK",
+                S10 | ALIGN_CENTER,
+            );
+        }
     } else {
         // Tab 0 (Controller) or Tab 1 (Keyboard & Mouse): 10 Remappable Action Rows
         for (i, action) in GameAction::ALL.iter().copied().enumerate() {
@@ -4677,11 +4842,12 @@ fn draw_controls_overlay(b: &mut HudBuilder<'_>, hud: &HudState) {
     draw_menu_button(
         b,
         layout.reset_btn,
-        if gp {
-            "[Y] RESET DEFAULTS"
-        } else {
-            "[R] RESET DEFAULTS"
-        },
+        mode_str(
+            hud,
+            "RESET DEFAULTS",
+            "[Y] RESET DEFAULTS",
+            "[R] RESET DEFAULTS",
+        ),
         0x2B21_0DE0,
         0x4433_12F0,
         AMBER_ACCENT,
@@ -4692,7 +4858,7 @@ fn draw_controls_overlay(b: &mut HudBuilder<'_>, hud: &HudState) {
     draw_menu_button(
         b,
         layout.back_btn,
-        if gp { "[B] BACK" } else { "[ESC] BACK" },
+        mode_str(hud, "BACK", "[B] BACK", "[ESC] BACK"),
         0x143D_6BE6,
         0x1D58_96F2,
         CYAN_ACCENT,
@@ -4701,7 +4867,15 @@ fn draw_controls_overlay(b: &mut HudBuilder<'_>, hud: &HudState) {
         hov == Some(ControlsHit::Back.as_u8()),
     );
 
-    let hint = if hud.controls_listening.is_some() {
+    let hint = if touch_only {
+        if hud.controls_listening.is_some() {
+            "PRESS CONTROLLER BUTTON TO BIND"
+        } else if tab == 2 {
+            "TAP - / + TO ADJUST // AUTO-SAVED"
+        } else {
+            "TAP ACTION TO REBIND // AUTO-SWAPS"
+        }
+    } else if hud.controls_listening.is_some() {
         "PRESS INPUT TO BIND // [ESC] CANCEL"
     } else if tab == 2 {
         "[LEFT/RIGHT] ADJUST // AUTO-SAVED"
@@ -5007,7 +5181,7 @@ fn draw_online_pause_overlay(b: &mut HudBuilder<'_>, hud: &HudState) {
     draw_menu_button(
         b,
         layout.resume_btn,
-        "[ESC / P] RESUME",
+        mode_str(hud, "RESUME", "[ESC / P] RESUME", "[ESC / P] RESUME"),
         0x143D_6BE6,
         0x1D58_96F2,
         CYAN_ACCENT,
@@ -5020,7 +5194,13 @@ fn draw_online_pause_overlay(b: &mut HudBuilder<'_>, hud: &HudState) {
     draw_menu_button(
         b,
         layout.switch_side_btn,
-        if target_is_dom {
+        if hud.is_touch_only() {
+            if target_is_dom {
+                "SWITCH TO DOMINION"
+            } else {
+                "SWITCH TO VANGUARD"
+            }
+        } else if target_is_dom {
             "[F] SWITCH TO DOMINION"
         } else {
             "[F] SWITCH TO VANGUARD"
@@ -5052,7 +5232,7 @@ fn draw_online_pause_overlay(b: &mut HudBuilder<'_>, hud: &HudState) {
     draw_menu_button(
         b,
         layout.controls_btn,
-        gp_str(hud, "[VIEW] CONTROLS", "[K] CONTROLS"),
+        mode_str(hud, "CONTROLS", "[VIEW] CONTROLS", "[K] CONTROLS"),
         0x0A24_3EE6,
         0x1541_6CF2,
         CYAN_ACCENT,
@@ -5064,7 +5244,13 @@ fn draw_online_pause_overlay(b: &mut HudBuilder<'_>, hud: &HudState) {
     draw_menu_button(
         b,
         layout.haptics_btn,
-        if hud.haptics_enabled {
+        if hud.is_touch_only() {
+            if hud.haptics_enabled {
+                "HAPTICS: ON"
+            } else {
+                "HAPTICS: OFF"
+            }
+        } else if hud.haptics_enabled {
             "[H] HAPTICS: ON"
         } else {
             "[H] HAPTICS: OFF"
@@ -5095,7 +5281,7 @@ fn draw_online_pause_overlay(b: &mut HudBuilder<'_>, hud: &HudState) {
     draw_menu_button(
         b,
         layout.leave_btn,
-        "[L] LEAVE MATCH",
+        mode_str(hud, "LEAVE MATCH", "[L] LEAVE MATCH", "[L] LEAVE MATCH"),
         0x3610_14E6,
         0x5218_1DF2,
         RED_ACCENT,
@@ -5165,13 +5351,15 @@ fn draw_online_pause_overlay(b: &mut HudBuilder<'_>, hud: &HudState) {
 
     draw_mp_roster_panel(b, layout.roster_panel, hud, 9);
 
-    b.txt(
-        card.x + card.w * 0.5,
-        card.y + card.h - 24.0,
-        TEXT_MUTED,
-        "[ESC/P] RESUME   [F] SWITCH SIDE   [K] CONTROLS   [H] HAPTICS   [L] LEAVE",
-        S10 | ALIGN_CENTER,
-    );
+    if !hud.is_touch_only() {
+        b.txt(
+            card.x + card.w * 0.5,
+            card.y + card.h - 24.0,
+            TEXT_MUTED,
+            "[ESC/P] RESUME   [F] SWITCH SIDE   [K] CONTROLS   [H] HAPTICS   [L] LEAVE",
+            S10 | ALIGN_CENTER,
+        );
+    }
 }
 
 /// Interactive Google Cloud Run Online Multiplayer Lobby (`GamePhase::Lobby`, PRD 048).
@@ -5236,10 +5424,19 @@ fn draw_lobby_overlay(b: &mut HudBuilder<'_>, hud: &HudState) {
     );
 
     // Identity + Faction preference + Host Map Summary strip
-    let side_lbl = match l.faction_pref {
-        0 => "[F] SIDE: VANGUARD",
-        1 => "[F] SIDE: DOMINION",
-        _ => "[F] SIDE: AUTO",
+    let touch_only = hud.is_touch_only();
+    let side_lbl = if touch_only {
+        match l.faction_pref {
+            0 => "SIDE: VANGUARD",
+            1 => "SIDE: DOMINION",
+            _ => "SIDE: AUTO",
+        }
+    } else {
+        match l.faction_pref {
+            0 => "[F] SIDE: VANGUARD",
+            1 => "[F] SIDE: DOMINION",
+            _ => "[F] SIDE: AUTO",
+        }
     };
     let (s_fill, s_hov, s_bd, s_txt) = match l.faction_pref {
         0 => (0x0B24_42E6, 0x143D_6BF2, VANGUARD_BLUE, VANGUARD_LABEL),
@@ -5273,7 +5470,11 @@ fn draw_lobby_overlay(b: &mut HudBuilder<'_>, hud: &HudState) {
     draw_menu_button(
         b,
         layout.quick_play_btn,
-        "[1] QUICK PLAY",
+        if touch_only {
+            "QUICK PLAY"
+        } else {
+            "[1] QUICK PLAY"
+        },
         0x0C34_56E8,
         0x1652_84F5,
         CYAN_ACCENT,
@@ -5284,7 +5485,11 @@ fn draw_lobby_overlay(b: &mut HudBuilder<'_>, hud: &HudState) {
     draw_menu_button(
         b,
         layout.host_room_btn,
-        "[2] HOST ROOM",
+        if touch_only {
+            "HOST ROOM"
+        } else {
+            "[2] HOST ROOM"
+        },
         0x2D22_0CE8,
         0x4835_12F5,
         AMBER_ACCENT,
@@ -5301,7 +5506,13 @@ fn draw_lobby_overlay(b: &mut HudBuilder<'_>, hud: &HudState) {
         } else {
             TEXT_MUTED
         },
-        if l.code_focused {
+        if touch_only {
+            if l.code_focused {
+                "TYPE ROOM CODE"
+            } else {
+                "JOIN BY ROOM CODE"
+            }
+        } else if l.code_focused {
             "[3] TYPE ROOM CODE + [ENTER]"
         } else {
             "[3] JOIN BY ROOM CODE"
@@ -5359,13 +5570,21 @@ fn draw_lobby_overlay(b: &mut HudBuilder<'_>, hud: &HudState) {
         layout.code_input_rect.x,
         layout.code_input_rect.y + 64.0,
         TEXT_MUTED,
-        "CLICK ANY ROOM ROW TO JOIN LIVE",
+        if touch_only {
+            "TAP ANY ROOM ROW TO JOIN LIVE"
+        } else {
+            "CLICK ANY ROOM ROW TO JOIN LIVE"
+        },
     );
 
     draw_menu_button(
         b,
         layout.back_btn,
-        "[ESC] BACK TO SOLO",
+        if touch_only {
+            "BACK TO SOLO"
+        } else {
+            "[ESC] BACK TO SOLO"
+        },
         0x101A_2BE4,
         0x1B2D_4AF2,
         GLASS_BORDER,
@@ -5394,7 +5613,7 @@ fn draw_lobby_overlay(b: &mut HudBuilder<'_>, hud: &HudState) {
     draw_menu_button(
         b,
         layout.refresh_btn,
-        "[R] REFRESH",
+        if touch_only { "REFRESH" } else { "[R] REFRESH" },
         0x0B24_3AE6,
         0x1540_62F2,
         CYAN_ACCENT,
@@ -5429,7 +5648,11 @@ fn draw_lobby_overlay(b: &mut HudBuilder<'_>, hud: &HudState) {
             bp.x + bp.w * 0.5,
             bp.y + bp.h * 0.5 - 6.0,
             TEXT_MUTED,
-            "NO ACTIVE ROOMS -- PRESS [1] QUICK PLAY OR [2] HOST ROOM",
+            if touch_only {
+                "NO ACTIVE ROOMS -- TAP QUICK PLAY OR HOST ROOM"
+            } else {
+                "NO ACTIVE ROOMS -- PRESS [1] QUICK PLAY OR [2] HOST ROOM"
+            },
             S11 | ALIGN_CENTER,
         );
     } else {
@@ -5505,13 +5728,15 @@ fn draw_lobby_overlay(b: &mut HudBuilder<'_>, hud: &HudState) {
         b.buf.push_bytes(b"READY");
     }
     b.flush(m.x + 20.0, m.y + m.h - 26.0, st_col, S11);
-    b.txt(
-        m.x + m.w - 20.0,
-        m.y + m.h - 26.0,
-        TEXT_MUTED,
-        "[1] QUICK  [2] HOST  [3] CODE  [R] REFRESH  [F] SIDE  [ESC] BACK",
-        S10 | ALIGN_RIGHT,
-    );
+    if !touch_only {
+        b.txt(
+            m.x + m.w - 20.0,
+            m.y + m.h - 26.0,
+            TEXT_MUTED,
+            "[1] QUICK  [2] HOST  [3] CODE  [R] REFRESH  [F] SIDE  [ESC] BACK",
+            S10 | ALIGN_RIGHT,
+        );
+    }
 }
 
 /// Shared north-up full-field Tactical Map renderer used by both `draw_respawn_overlay` and
@@ -5748,11 +5973,15 @@ fn draw_expanded_map(b: &mut HudBuilder<'_>, hud: &HudState, accent: u32) {
     b.buf.len = 0;
     b.buf.push_bytes(b"TACTICAL MAP // ");
     b.buf.push_bytes(map_name.as_bytes());
-    b.buf.push_bytes(if hud.using_gamepad {
-        b" // [VIEW] CLOSE"
-    } else {
-        b" // [M/TAB] CLOSE"
-    });
+    b.buf.push_bytes(
+        mode_str(
+            hud,
+            " // TAP MAP TO CLOSE",
+            " // [VIEW] CLOSE",
+            " // [M/TAB] CLOSE",
+        )
+        .as_bytes(),
+    );
     b.flush(mx + mw * 0.5, my + 10.5, CYAN_ACCENT, S10 | ALIGN_CENTER);
 
     let mc = respawn_layout::UiRect::new(mx + 12.0, my + 26.0, mw - 24.0, mh - 50.0);
@@ -5762,7 +5991,13 @@ fn draw_expanded_map(b: &mut HudBuilder<'_>, hud: &HudState, accent: u32) {
         mx + mw * 0.5,
         my + mh - 16.0,
         TEXT_MUTED,
-        if hud.using_gamepad {
+        if hud.is_touch_only() {
+            if hud.is_indoor_base {
+                "BLUE:ALLY  RED:FOE  DOOR:R/A/C"
+            } else {
+                "BLUE:ALLY  RED:FOE  ^:PAD/SHIP"
+            }
+        } else if hud.using_gamepad {
             if hud.is_indoor_base {
                 "BLUE:ALLY  RED:FOE  DOOR:R/A/C  [VIEW] COLLAPSE"
             } else {
@@ -5945,7 +6180,13 @@ fn draw_respawn_overlay(b: &mut HudBuilder<'_>, hud: &HudState) {
         draw_menu_button(
             b,
             layout.switch_side_btn,
-            if target_is_dom {
+            if hud.is_touch_only() {
+                if target_is_dom {
+                    "SWITCH TO DOMINION"
+                } else {
+                    "SWITCH TO VANGUARD"
+                }
+            } else if target_is_dom {
                 "[F] SWITCH TO DOMINION"
             } else {
                 "[F] SWITCH TO VANGUARD"
@@ -6102,7 +6343,13 @@ fn draw_respawn_overlay(b: &mut HudBuilder<'_>, hud: &HudState) {
         mp.x + mp.w * 0.5,
         mp.y + mp.h - 17.5,
         TEXT_MUTED,
-        if hud.using_gamepad {
+        if hud.is_touch_only() {
+            if hud.player_faction == Faction::Dominion {
+                "RED:SPAWN  BLUE:FOE  TAP ZONE TO SELECT"
+            } else {
+                "BLUE:SPAWN  RED:FOE  TAP ZONE TO SELECT"
+            }
+        } else if hud.using_gamepad {
             if hud.player_faction == Faction::Dominion {
                 "RED:SPAWN  BLUE:FOE  [DPAD/LS] ZONE  [LB/RB] CLASS"
             } else {
@@ -6179,11 +6426,12 @@ fn draw_respawn_overlay(b: &mut HudBuilder<'_>, hud: &HudState) {
             zi.y + 48.0,
             VANGUARD_LABEL,
             S10,
-            if hud.using_gamepad {
-                "CP ~s // [DPAD] SELECT ZONE"
-            } else {
-                "CP ~s // CLICK MAP NODE OR A-I"
-            },
+            mode_str(
+                hud,
+                "CP ~s // TAP MAP NODE TO SELECT",
+                "CP ~s // [DPAD] SELECT ZONE",
+                "CP ~s // CLICK MAP NODE OR A-I",
+            ),
             &[],
             cp_letter,
         );
@@ -6193,11 +6441,12 @@ fn draw_respawn_overlay(b: &mut HudBuilder<'_>, hud: &HudState) {
         zi.x + 2.0,
         zi.y + zi.h + 7.0,
         TEXT_MUTED,
-        if hud.using_gamepad {
-            "INFANTRY CLASS [LB/RB]"
-        } else {
-            "INFANTRY CLASS [1-6]"
-        },
+        mode_str(
+            hud,
+            "INFANTRY CLASS",
+            "INFANTRY CLASS [LB/RB]",
+            "INFANTRY CLASS [1-6]",
+        ),
     );
     b.num1(
         zi.x + zi.w - 2.0,
@@ -6244,15 +6493,19 @@ fn draw_respawn_overlay(b: &mut HudBuilder<'_>, hud: &HudState) {
         }
         let role = crate::sim::shields::class_role_label(cls);
         let display_name = crate::sim::shields::class_display_name(hud.player_faction, cls);
-        b.fmt_txt(
-            card.x + 8.0,
-            card.y + 7.0,
-            tc,
-            S10,
-            "[~00] ~s",
-            &[(i + 1) as f32],
-            display_name,
-        );
+        if hud.is_touch_only() {
+            b.t1(card.x + 8.0, card.y + 7.0, tc, display_name);
+        } else {
+            b.fmt_txt(
+                card.x + 8.0,
+                card.y + 7.0,
+                tc,
+                S10,
+                "[~00] ~s",
+                &[(i + 1) as f32],
+                display_name,
+            );
+        }
         b.t1(
             card.x + 8.0,
             card.y + 19.0,
@@ -6344,7 +6597,7 @@ fn draw_respawn_overlay(b: &mut HudBuilder<'_>, hud: &HudState) {
         ws.x + 2.0,
         ws.y + 2.0,
         TEXT_MUTED,
-        gp_str(hud, "PRIMARY [Y]", "PRIMARY [R]"),
+        mode_str(hud, "PRIMARY WEAPON", "PRIMARY [Y]", "PRIMARY [R]"),
     );
     b.txt(
         ws.x + ws.w - 2.0,
@@ -6420,11 +6673,7 @@ fn draw_respawn_overlay(b: &mut HudBuilder<'_>, hud: &HudState) {
             db.x + db.w * 0.5,
             db.y + 20.5,
             TEXT_WHITE,
-            if hud.using_gamepad {
-                "[A] DEPLOY"
-            } else {
-                "[ENTER / CLICK] DEPLOY"
-            },
+            mode_str(hud, "DEPLOY", "[A] DEPLOY", "[ENTER / CLICK] DEPLOY"),
             S13 | ALIGN_CENTER,
         );
     }
@@ -6441,6 +6690,7 @@ struct MapConfigView<'a> {
     seed: u64,
     is_indoor: bool,
     locked: bool,
+    touch: bool,
     gamepad: bool,
     mp_keys: bool,
 }
@@ -6524,9 +6774,15 @@ fn draw_map_config_grid(
     } else {
         MAP_TILE_OPEN
     };
-    let terrain_key = if view.gamepad {
+    let terrain_key = if view.touch {
+        if view.is_indoor { "LAYOUT" } else { "TERRAIN" }
+    } else if view.gamepad {
         if view.is_indoor {
-            "[DPAD D] LAYOUT"
+            if view.mp_keys {
+                "[DPAD U] LAYOUT"
+            } else {
+                "[DPAD D] LAYOUT"
+            }
         } else {
             "[DPAD U] TERRAIN"
         }
@@ -6542,7 +6798,9 @@ fn draw_map_config_grid(
     let fields: [(menu_layout::MapConfigField, &str, &str, u8); 5] = [
         (
             menu_layout::MapConfigField::Mode,
-            if view.gamepad {
+            if view.touch {
+                "MODE"
+            } else if view.gamepad {
                 "[DPAD R] MODE"
             } else {
                 "[D] MODE"
@@ -6552,7 +6810,9 @@ fn draw_map_config_grid(
         ),
         (
             menu_layout::MapConfigField::Size,
-            if view.gamepad {
+            if view.touch {
+                "SIZE"
+            } else if view.gamepad {
                 "[DPAD L] SIZE"
             } else {
                 "[S] SIZE"
@@ -6568,7 +6828,9 @@ fn draw_map_config_grid(
         ),
         (
             menu_layout::MapConfigField::Biome,
-            if view.gamepad {
+            if view.touch {
+                "BIOME"
+            } else if view.gamepad {
                 "[Y] BIOME"
             } else {
                 "[B] BIOME"
@@ -6578,7 +6840,9 @@ fn draw_map_config_grid(
         ),
         (
             menu_layout::MapConfigField::Weather,
-            if view.gamepad {
+            if view.touch {
+                "WEATHER"
+            } else if view.gamepad {
                 "[RB] WEATHER"
             } else {
                 "[W] WEATHER"
@@ -6605,7 +6869,13 @@ fn draw_map_config_grid(
     // Seed tile (formatted with zero heap allocation)
     let sr = grid.rect(menu_layout::MapConfigField::Seed);
     let s_hov = hovered_field == Some(menu_layout::MapConfigField::Seed);
-    let seed_key = if view.gamepad { "[X] SEED" } else { "[N] SEED" };
+    let seed_key = if view.touch {
+        "SEED"
+    } else if view.gamepad {
+        "[X] SEED"
+    } else {
+        "[N] SEED"
+    };
     draw_map_config_tile(b, sr, seed_key, "", base_state, s_hov);
     let compact = sr.w < 168.0;
     let pad_x = if compact { 8.0 } else { 12.0 };
@@ -6810,6 +7080,7 @@ fn draw_online_intermission_overlay(b: &mut HudBuilder<'_>, hud: &HudState) {
         seed: cfg.seed as u64,
         is_indoor,
         locked: cfg.map_locked,
+        touch: hud.is_touch_only(),
         gamepad: hud.using_gamepad,
         mp_keys: true,
     };
@@ -6820,12 +7091,18 @@ fn draw_online_intermission_overlay(b: &mut HudBuilder<'_>, hud: &HudState) {
         menu_layout::IntermissionButton::hovered_map_field(hov),
     );
 
-    // [F] SWITCH SIDE button (always available!)
+    // SWITCH SIDE button (always available!)
     let target_is_dom = hud.player_faction != Faction::Dominion;
     draw_menu_button(
         b,
         layout.switch_side_btn,
-        if target_is_dom {
+        if hud.is_touch_only() {
+            if target_is_dom {
+                "SWITCH SIDE: VANGUARD -> DOMINION"
+            } else {
+                "SWITCH SIDE: DOMINION -> VANGUARD"
+            }
+        } else if target_is_dom {
             "[F] SWITCH SIDE: VANGUARD -> DOMINION"
         } else {
             "[F] SWITCH SIDE: DOMINION -> VANGUARD"
@@ -6854,11 +7131,17 @@ fn draw_online_intermission_overlay(b: &mut HudBuilder<'_>, hud: &HudState) {
         hov == Some(menu_layout::IntermissionButton::SwitchSide as u8),
     );
 
-    // [ENTER] READY UP & [L] LEAVE MATCH
+    // READY UP & LEAVE MATCH
     draw_menu_button(
         b,
         layout.ready_btn,
-        if cfg.local_ready {
+        if hud.is_touch_only() {
+            if cfg.local_ready {
+                "READY // WAITING"
+            } else {
+                "READY UP"
+            }
+        } else if cfg.local_ready {
             "[ENTER] READY // WAITING"
         } else {
             "[ENTER] READY UP"
@@ -6889,7 +7172,7 @@ fn draw_online_intermission_overlay(b: &mut HudBuilder<'_>, hud: &HudState) {
     draw_menu_button(
         b,
         layout.leave_btn,
-        "[L] LEAVE MATCH",
+        mode_str(hud, "LEAVE MATCH", "[L] LEAVE MATCH", "[L] LEAVE MATCH"),
         0x3610_14E6,
         0x5218_1DF2,
         RED_ACCENT,
@@ -6927,13 +7210,15 @@ fn draw_online_intermission_overlay(b: &mut HudBuilder<'_>, hud: &HudState) {
         );
     }
 
-    b.txt(
-        m.x + m.w * 0.5,
-        m.y + m.h - 28.0,
-        TEXT_MUTED,
-        "[D] MODE  [S] SIZE  [M] MAP  [B] BIOME  [W] WEATHER  [N] SEED  [F] SIDE  [ENTER] READY  [L] LEAVE",
-        S10 | ALIGN_CENTER,
-    );
+    if !hud.is_touch_only() {
+        b.txt(
+            m.x + m.w * 0.5,
+            m.y + m.h - 28.0,
+            TEXT_MUTED,
+            "[D] MODE  [S] SIZE  [M] MAP  [B] BIOME  [W] WEATHER  [N] SEED  [F] SIDE  [ENTER] READY  [L] LEAVE",
+            S10 | ALIGN_CENTER,
+        );
+    }
 }
 
 fn draw_endgame_overlay(b: &mut HudBuilder<'_>, hud: &HudState) {
@@ -6999,7 +7284,7 @@ fn draw_endgame_overlay(b: &mut HudBuilder<'_>, hud: &HudState) {
     draw_menu_button(
         b,
         layout.rematch_btn,
-        gp_str(hud, "[A] REMATCH", "[ENTER / R] REMATCH"),
+        mode_str(hud, "REMATCH", "[A] REMATCH", "[ENTER / R] REMATCH"),
         0x143D_6BE6,
         0x1E5A_96F4,
         AMBER_ACCENT,
@@ -7010,7 +7295,7 @@ fn draw_endgame_overlay(b: &mut HudBuilder<'_>, hud: &HudState) {
     draw_menu_button(
         b,
         layout.main_menu_btn,
-        gp_str(hud, "[B / Y] MAIN MENU", "[M / ESC] MAIN MENU"),
+        mode_str(hud, "MAIN MENU", "[B / Y] MAIN MENU", "[M / ESC] MAIN MENU"),
         0x0C1C_30E4,
         0x1735_57F4,
         CYAN_ACCENT,
@@ -9684,6 +9969,395 @@ mod tests {
                         tile_glyph_counts[field.index()]
                     );
                 }
+            }
+        }
+    }
+
+    /// Decodes every rendered `HUD_MODE_GLYPH` quad back into ASCII text lines ordered top-to-bottom,
+    /// left-to-right so tests can verify exact rendered strings with zero false positives.
+    fn decode_hud_text(quads: &[HudQuad]) -> String {
+        use crate::render::font::{ATLAS_COLS, ATLAS_HEIGHT, ATLAS_WIDTH, CELL_SIZE};
+        let mut glyphs: Vec<(i32, i32, f32, char)> = Vec::new();
+        for q in quads {
+            if q.params[0] == HUD_MODE_GLYPH {
+                let col = (q.uv_rect[0] * (ATLAS_WIDTH as f32) / (CELL_SIZE as f32)).floor() as u32;
+                let row =
+                    (q.uv_rect[1] * (ATLAS_HEIGHT as f32) / (CELL_SIZE as f32)).floor() as u32;
+                let code = 32 + row * ATLAS_COLS + col;
+                if (32..=95).contains(&code) {
+                    let ch = char::from(code as u8);
+                    let y_bin = (q.rect[1] / 6.0).round() as i32;
+                    let x_px = q.rect[0].round() as i32;
+                    glyphs.push((y_bin, x_px, q.rect[2], ch));
+                }
+            }
+        }
+        glyphs.sort_by_key(|&(y, x, _, _)| (y, x));
+        let mut out = String::with_capacity(glyphs.len() + 64);
+        let mut last_y = i32::MIN;
+        let mut last_end = 0.0f32;
+        let mut last_w = 5.0f32;
+        for (y, x, w, ch) in glyphs {
+            if last_y != i32::MIN {
+                if y != last_y {
+                    out.push('\n');
+                } else if (x as f32) - last_end > last_w * 0.65 {
+                    out.push(' ');
+                }
+            }
+            out.push(ch);
+            last_y = y;
+            last_end = (x as f32) + w;
+            last_w = w.max(2.0);
+        }
+        out
+    }
+
+    #[test]
+    fn hud_input_mode_helpers_match_touch_keyboard_gamepad_matrix() {
+        // 1. Mobile Touch only (Android / Mobile Web without physical keyboard)
+        let touch_only = HudState {
+            using_touch: true,
+            using_gamepad: false,
+            has_hardware_keyboard: false,
+            ..HudState::default()
+        };
+        assert!(touch_only.is_touch_only());
+        assert!(!touch_only.show_keyboard_ui());
+
+        // 2. Mobile Touch + physical hardware keyboard attached (still tapping)
+        let touch_plus_kb = HudState {
+            using_touch: true,
+            using_gamepad: false,
+            has_hardware_keyboard: true,
+            ..HudState::default()
+        };
+        assert!(touch_plus_kb.is_touch_only());
+        assert!(touch_plus_kb.show_keyboard_ui());
+
+        // 3. Hardware keyboard active (using_touch flipped false on keypress)
+        let hw_kb_active = HudState {
+            using_touch: false,
+            using_gamepad: false,
+            has_hardware_keyboard: true,
+            ..HudState::default()
+        };
+        assert!(!hw_kb_active.is_touch_only());
+        assert!(hw_kb_active.show_keyboard_ui());
+
+        // 4. Gamepad active
+        let gp = HudState {
+            using_touch: false,
+            using_gamepad: true,
+            has_hardware_keyboard: false,
+            ..HudState::default()
+        };
+        assert!(!gp.is_touch_only());
+        assert!(gp.show_keyboard_ui());
+
+        // 5. Desktop KBM default
+        let desktop = HudState::default();
+        assert!(!desktop.is_touch_only());
+        assert!(desktop.show_keyboard_ui());
+    }
+
+    #[test]
+    fn touch_only_hud_has_zero_keyboard_clutter_across_all_screens_and_hardware_kb_restores_it() {
+        use crate::types::{LobbyHudState, MpRoomConfig, MpRosterRow};
+
+        const FORBIDDEN_TOUCH_TOKENS: &[&str] = &[
+            "[D]",
+            "[S]",
+            "[M]",
+            "[B]",
+            "[W]",
+            "[N]",
+            "[F]",
+            "[P]",
+            "[K]",
+            "[Q]",
+            "[E]",
+            "[X]",
+            "[R]",
+            "[H]",
+            "[L]",
+            "[ESC",
+            "[F3]",
+            "[ENTER",
+            "[1]",
+            "[2]",
+            "[3]",
+            "[4]",
+            "[5]",
+            "[6]",
+            "WASD",
+            "KEYBOARD & MOUSE",
+        ];
+
+        let mut base_touch = HudState {
+            using_touch: true,
+            using_gamepad: false,
+            has_hardware_keyboard: false,
+            ..HudState::default()
+        };
+        base_touch.mp_room_code = *b"XK4200";
+        base_touch.mp_player_count = 4;
+        base_touch.mp_ping_ms = 42;
+        base_touch.mp_roster.push(MpRosterRow {
+            callsign: *b"PILOT1\0\0\0\0\0\0\0\0\0\0",
+            faction: 0,
+            kills: 5,
+            deaths: 2,
+            ping_ms: 42,
+            is_local: true,
+        });
+
+        let mut cases: Vec<(&str, HudState)> = Vec::new();
+
+        // 1. Title Outdoor & Indoor
+        cases.push((
+            "Title Outdoor",
+            HudState {
+                game_phase: GamePhase::Title,
+                ..base_touch.clone()
+            },
+        ));
+        cases.push((
+            "Title Indoor",
+            HudState {
+                game_phase: GamePhase::Title,
+                is_indoor_base: true,
+                density_label: "INDOOR",
+                layout_label: "RING",
+                ..base_touch.clone()
+            },
+        ));
+
+        // 2. Gameplay Infantry (can_switch_class + interact + lock + combat alerts + telemetry + unlocked cursor)
+        let mut gp_inf = rich_playing_hud();
+        gp_inf.using_touch = true;
+        gp_inf.using_gamepad = false;
+        gp_inf.has_hardware_keyboard = false;
+        gp_inf.in_ship = false;
+        gp_inf.in_tank = false;
+        gp_inf.can_switch_class = true;
+        gp_inf.cursor_locked = false;
+        gp_inf.has_manual_lock = true;
+        gp_inf.missile_lock = 1.0;
+        gp_inf.nearest_pad_dist = Some(48.0);
+        gp_inf.interact_prompt = Some("[E] BOARD STRIKER".to_string());
+        gp_inf.secondary_name = "THERMAL FRAG";
+        gp_inf.combat_alerts = vec![
+            CombatAlert {
+                text: "HANGAR APPROACH - [E] LAND",
+                severity: AlertSeverity::Info,
+                pulse: 0.7,
+            },
+            CombatAlert {
+                text: "JET COMMANDO UNLOCKED [5]",
+                severity: AlertSeverity::Award,
+                pulse: 0.8,
+            },
+        ];
+        cases.push(("Gameplay Infantry", gp_inf.clone()));
+
+        // 3. Gameplay Hover Tank
+        let mut gp_tank = gp_inf.clone();
+        gp_tank.in_tank = true;
+        gp_tank.can_switch_class = false;
+        gp_tank.interact_prompt = Some("[E] CYCLE BLAST DOOR".to_string());
+        cases.push(("Gameplay Hover Tank", gp_tank));
+
+        // 4. Gameplay Starfighter + Expanded Tactical Map
+        let mut gp_ship = rich_playing_hud();
+        gp_ship.using_touch = true;
+        gp_ship.using_gamepad = false;
+        gp_ship.has_hardware_keyboard = false;
+        gp_ship.has_manual_lock = true;
+        gp_ship.missile_lock = 1.0;
+        gp_ship.map_expanded = true;
+        cases.push(("Gameplay Starfighter + Map", gp_ship));
+
+        // 5. Pause (Solo & Online)
+        cases.push((
+            "Pause Solo",
+            HudState {
+                game_phase: GamePhase::Paused,
+                ..base_touch.clone()
+            },
+        ));
+        cases.push((
+            "Pause Online",
+            HudState {
+                game_phase: GamePhase::Paused,
+                mp_online: true,
+                ..base_touch.clone()
+            },
+        ));
+
+        // 6. Controls (Tab 0 Controller, Tab 2 Tuning, and forced-redirected Tab 1)
+        for &(name, tab) in &[
+            ("Controls Controller Tab", 0u8),
+            ("Controls Redirected Tab1", 1u8),
+            ("Controls Tuning Tab", 2u8),
+        ] {
+            cases.push((
+                name,
+                HudState {
+                    game_phase: GamePhase::Title,
+                    controls_open: true,
+                    controls_tab: tab,
+                    ..base_touch.clone()
+                },
+            ));
+        }
+
+        // 7. Online Lobby
+        cases.push((
+            "Online Lobby",
+            HudState {
+                game_phase: GamePhase::Lobby,
+                lobby: LobbyHudState {
+                    server_online: true,
+                    code_focused: true,
+                    ..LobbyHudState::default()
+                },
+                ..base_touch.clone()
+            },
+        ));
+
+        // 8. Redeployment (Online)
+        cases.push((
+            "Redeployment Online",
+            HudState {
+                game_phase: GamePhase::Respawn,
+                mp_online: true,
+                orbital_spawn_available: true,
+                ..base_touch.clone()
+            },
+        ));
+
+        // 9. Online Intermission (Outdoor & Indoor) & Solo Victory
+        cases.push((
+            "Online Intermission",
+            HudState {
+                game_phase: GamePhase::Victory,
+                mp_online: true,
+                mp_room_config: MpRoomConfig {
+                    intermission_secs: 25,
+                    total_players: 4,
+                    ..MpRoomConfig::default()
+                },
+                ..base_touch.clone()
+            },
+        ));
+        cases.push((
+            "Solo Victory",
+            HudState {
+                game_phase: GamePhase::Victory,
+                ..base_touch.clone()
+            },
+        ));
+
+        let mut quads = Vec::new();
+        for (name, hud) in &cases {
+            build_hud_quads(hud, Vec3::ZERO, 2400.0, 1080.0, 1.5, &mut quads);
+            let text = decode_hud_text(&quads);
+            assert!(
+                !text.is_empty(),
+                "touch screen {name} must render readable HUD text"
+            );
+            for forbidden in FORBIDDEN_TOUCH_TOKENS {
+                assert!(
+                    !text.contains(forbidden),
+                    "touch-only screen `{name}` leaked forbidden keyboard token `{forbidden}`!\nRendered text:\n{text}"
+                );
+            }
+        }
+
+        // Verify positive clean touch copy on Title & Controls
+        build_hud_quads(&cases[0].1, Vec3::ZERO, 2400.0, 1080.0, 1.5, &mut quads);
+        let title_touch_text = decode_hud_text(&quads);
+        assert!(title_touch_text.contains("TAP TO DEPLOY"));
+        assert!(title_touch_text.contains("TAP TO SWITCH"));
+        assert!(title_touch_text.contains("LEFT STICK MOVE"));
+
+        build_hud_quads(&cases[8].1, Vec3::ZERO, 2400.0, 1080.0, 1.5, &mut quads);
+        let ctrl_touch_text = decode_hud_text(&quads);
+        assert!(ctrl_touch_text.contains("CONTROLLER"));
+        assert!(ctrl_touch_text.contains("TUNING"));
+        assert!(ctrl_touch_text.contains("TOUCH CONTROLS"));
+        assert!(!ctrl_touch_text.contains("KEYBOARD & MOUSE"));
+
+        // Verify connecting a hardware keyboard restores keyboard prompts & all 3 Controls tabs!
+        let hw_title = HudState {
+            game_phase: GamePhase::Title,
+            using_touch: false,
+            using_gamepad: false,
+            has_hardware_keyboard: true,
+            ..HudState::default()
+        };
+        build_hud_quads(&hw_title, Vec3::ZERO, 1280.0, 720.0, 1.5, &mut quads);
+        let title_kb_text = decode_hud_text(&quads);
+        assert!(title_kb_text.contains("[D] MODE"));
+        assert!(title_kb_text.contains("[ENTER / CLICK] DEPLOY TO BATTLE"));
+        assert!(title_kb_text.contains("WASD MOVE/FLY"));
+
+        let hw_ctrl = HudState {
+            game_phase: GamePhase::Title,
+            controls_open: true,
+            controls_tab: 1,
+            using_touch: false,
+            using_gamepad: false,
+            has_hardware_keyboard: true,
+            ..HudState::default()
+        };
+        build_hud_quads(&hw_ctrl, Vec3::ZERO, 1280.0, 720.0, 1.5, &mut quads);
+        let ctrl_kb_text = decode_hud_text(&quads);
+        assert!(ctrl_kb_text.contains("[1] CONTROLLER"));
+        assert!(ctrl_kb_text.contains("[2] KEYBOARD & MOUSE"));
+        assert!(ctrl_kb_text.contains("[3] TUNING"));
+    }
+
+    #[test]
+    fn controls_layout_2tab_and_3tab_hit_testing_and_non_overlap() {
+        let rects_overlap = |a: menu_layout::UiRect, b: menu_layout::UiRect| {
+            a.x < b.x + b.w && a.x + a.w > b.x && a.y < b.y + b.h && a.y + a.h > b.y
+        };
+        for &(w, h) in &[(1280.0f32, 720.0f32), (2400.0, 1080.0), (800.0, 600.0)] {
+            // 2-tab (touch, no hardware keyboard)
+            let c2 = menu_layout::ControlsLayout::from_screen_for(w, h, false);
+            assert!(!c2.show_kbm_tab);
+            assert!(!rects_overlap(c2.tabs[0], c2.tabs[2]));
+            assert!(!rects_overlap(c2.tabs[0], c2.tuning_cards[0]));
+            assert!(!rects_overlap(c2.tabs[2], c2.tuning_cards[0]));
+            assert_eq!(c2.tabs[1].w, 0.0);
+            assert_eq!(
+                c2.hit_test(c2.tabs[0].center(), 2),
+                Some(menu_layout::ControlsHit::Tab(0))
+            );
+            assert_eq!(
+                c2.hit_test(c2.tabs[2].center(), 0),
+                Some(menu_layout::ControlsHit::Tab(2))
+            );
+            // Midpoint gap between Controller and Tuning tabs never hits hidden Tab(1)
+            let gap_mid = Vec2::new(
+                (c2.tabs[0].x + c2.tabs[0].w + c2.tabs[2].x) * 0.5,
+                c2.tabs[0].center().y,
+            );
+            assert_eq!(c2.hit_test(gap_mid, 2), None);
+
+            // 3-tab (desktop / hardware keyboard connected)
+            let c3 = menu_layout::ControlsLayout::from_screen_for(w, h, true);
+            assert!(c3.show_kbm_tab);
+            for i in 0..3 {
+                for j in (i + 1)..3 {
+                    assert!(!rects_overlap(c3.tabs[i], c3.tabs[j]));
+                }
+                assert_eq!(
+                    c3.hit_test(c3.tabs[i].center(), 2),
+                    Some(menu_layout::ControlsHit::Tab(i as u8))
+                );
             }
         }
     }

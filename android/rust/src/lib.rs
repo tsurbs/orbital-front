@@ -19,6 +19,7 @@ pub use orbital_front::android::{
     Java_com_theourban_orbitalfront_NativeBridge_nativeNetWsOpen,
     Java_com_theourban_orbitalfront_NativeBridge_nativeOnPause,
     Java_com_theourban_orbitalfront_NativeBridge_nativeOnResume,
+    Java_com_theourban_orbitalfront_NativeBridge_nativeSetHardwareKeyboard,
     Java_com_theourban_orbitalfront_NativeBridge_nativeSetPerfMode,
     Java_com_theourban_orbitalfront_NativeBridge_nativeSurfaceChanged,
     Java_com_theourban_orbitalfront_NativeBridge_nativeSurfaceCreated,
