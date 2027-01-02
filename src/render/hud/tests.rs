@@ -315,6 +315,7 @@ fn rich_playing_hud() -> HudState {
 fn hud_generates_quads_for_all_game_phases() {
     for phase in [
         GamePhase::Title,
+        GamePhase::Campaign,
         GamePhase::Playing,
         GamePhase::Paused,
         GamePhase::Respawn,
@@ -2038,6 +2039,7 @@ fn touch_only_hud_has_zero_keyboard_clutter_across_all_screens_and_hardware_kb_r
         "[W]",
         "[N]",
         "[F]",
+        "[G]",
         "[P]",
         "[K]",
         "[Q]",
@@ -2297,4 +2299,140 @@ fn controls_layout_2tab_and_3tab_hit_testing_and_non_overlap() {
             );
         }
     }
+}
+
+#[test]
+fn campaign_touch_only_hud_has_zero_keyboard_prefixes_and_fits_title_and_warp_hook() {
+    use crate::campaign::{
+        CampaignDiff, CampaignEndState, FlagshipStatus, PostBattleReport, SUB_BRIDGE,
+        SUB_SHIELD_GEN, SectorSize,
+    };
+    use crate::sim::Simulation;
+    use crate::types::TelemetrySnapshot;
+
+    const FORBIDDEN: &[&str] = &[
+        "[M]", "[G]", "[E]", "[ESC", "[ENTER", "[R]", "[K]", "[H]", "[C]", "[S]", "[D]", "[F]",
+        "[N]", "WASD",
+    ];
+
+    // 1. Title CAMPAIGN & CONTINUE button glyph bounds across 800x600, 1280x720, 2400x1080
+    for &(w, h) in &[(800.0f32, 600.0f32), (1280.0, 720.0), (2400.0, 1080.0)] {
+        let tl = menu_layout::TitleLayout::from_screen(w, h);
+        for has_save in [false, true] {
+            let hud = HudState {
+                game_phase: GamePhase::Title,
+                campaign_has_save: has_save,
+                gamepad_connected: true,
+                ..HudState::default()
+            };
+            let quads = build_at(&hud, w, h, 1.0);
+            assert!(
+                count_glyphs_in(&quads, tl.campaign_btn, tl.scale, 1.0) >= 8,
+                "title campaign_btn missing glyphs at {w}x{h}"
+            );
+        }
+    }
+
+    // 2. Build live Simulation campaign HUD snapshots for every Campaign screen in touch-only mode
+    let mut sim = Simulation::new(42);
+    sim.using_touch = true;
+    sim.using_gamepad = false;
+    sim.has_hardware_keyboard = false;
+    sim.start_new_campaign(
+        0xCAFE_1234,
+        SectorSize::Medium,
+        CampaignDiff::Standard,
+        Faction::Vanguard,
+    );
+    sim.campaign.player_flagship = FlagshipStatus {
+        hull_frac: 0.65,
+        offline_sub_mask: SUB_SHIELD_GEN | SUB_BRIDGE,
+    };
+    sim.campaign.defense_node = Some(sim.campaign.player_homeworld());
+    let tel = TelemetrySnapshot::default();
+
+    let mut touch_cases: Vec<(&str, HudState)> = Vec::new();
+    // Campaign Entry (with save & overwrite confirm)
+    sim.campaign_ui.entry_open = true;
+    sim.campaign_ui.confirm_overwrite = true;
+    touch_cases.push((
+        "Campaign Entry Confirm",
+        sim.build_snapshot(&tel, 16.0 / 9.0).hud,
+    ));
+    // Campaign 2D Sector Map across all 3 bay tabs + collapsed map toggle
+    sim.campaign_ui.entry_open = false;
+    sim.campaign_ui.confirm_overwrite = false;
+    for tab in 0..3u8 {
+        sim.campaign_ui.bay_tab = tab;
+        touch_cases.push((
+            "Campaign Map Bay Tab",
+            sim.build_snapshot(&tel, 16.0 / 9.0).hud,
+        ));
+    }
+    sim.campaign_ui.map_open = false;
+    touch_cases.push((
+        "Campaign Map Collapsed",
+        sim.build_snapshot(&tel, 16.0 / 9.0).hud,
+    ));
+    sim.campaign_ui.map_open = true;
+
+    // Campaign Pause
+    sim.game_phase = GamePhase::Paused;
+    touch_cases.push(("Campaign Pause", sim.build_snapshot(&tel, 16.0 / 9.0).hud));
+
+    // Campaign Debrief (Ongoing + Ended Victory)
+    sim.campaign.last_report = Some(PostBattleReport {
+        planet_idx: 0,
+        site_idx: 0,
+        player_won: true,
+        retreated: false,
+        was_defense: false,
+        supply_cr: 180,
+        bounty_cr: 120,
+        capture_bonus_cr: 100,
+        cripple_bonus_cr: 0,
+        defense_bonus_cr: 0,
+        salvage_cr: 0,
+        total_cr: 400,
+        planet_captured: true,
+        site_captured: true,
+        shipyard_repaired_hull: 0.25,
+        shipyard_repaired_sub: true,
+        lost_undefended_node: None,
+        new_defense_node: None,
+        end_state: CampaignEndState::Ongoing,
+    });
+    sim.game_phase = GamePhase::Victory;
+    touch_cases.push((
+        "Campaign Debrief Ongoing",
+        sim.build_snapshot(&tel, 16.0 / 9.0).hud,
+    ));
+    sim.campaign.end_state = CampaignEndState::Victory;
+    touch_cases.push((
+        "Campaign Debrief Ended",
+        sim.build_snapshot(&tel, 16.0 / 9.0).hud,
+    ));
+
+    for (name, hud) in &touch_cases {
+        let text = decode_hud_text(&build_at(hud, 2400.0, 1080.0, 1.5));
+        assert!(!text.is_empty(), "{name} must render glyphs");
+        for tok in FORBIDDEN {
+            assert!(
+                !text.contains(tok),
+                "PRD 064 violation in `{name}`: leaked `{tok}`:\n{text}"
+            );
+        }
+    }
+
+    // 3. Fullscreen warp flash HudQuad hook renders at full viewport when warp_alpha > 0
+    let warp_hud = HudState {
+        game_phase: GamePhase::Campaign,
+        warp_alpha: 1.0,
+        ..HudState::default()
+    };
+    let warp_quads = build_at(&warp_hud, 1280.0, 720.0, 0.5);
+    let last = warp_quads.last().expect("warp quad must be emitted last");
+    assert_eq!(last.params[0], HUD_MODE_RECT);
+    assert!((last.rect[2] - 1280.0).abs() < 1.0 && (last.rect[3] - 720.0).abs() < 1.0);
+    assert!(last.color[3] > 0.99);
 }

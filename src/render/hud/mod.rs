@@ -5,6 +5,7 @@
 //! coordinate space scaled uniformly by `s = clamp(height / 720, 0.75, 2.5)` with zero per-frame
 //! heap allocations.
 
+mod campaign;
 mod menus;
 mod radar;
 mod tactical;
@@ -42,7 +43,11 @@ pub fn build_hud_quads(
     let s = b.s;
 
     let scope_alpha = marksman_scope_alpha(hud);
-    if !matches!(hud.game_phase, GamePhase::Title | GamePhase::Lobby) && scope_alpha <= 0.001 {
+    if !matches!(
+        hud.game_phase,
+        GamePhase::Title | GamePhase::Lobby | GamePhase::Campaign
+    ) && scope_alpha <= 0.001
+    {
         tactical::draw_top_conquest_bar(&mut b, hud, accent);
     }
     match hud.game_phase {
@@ -54,6 +59,7 @@ pub fn build_hud_quads(
             }
         }
         GamePhase::Lobby => menus::draw_lobby_overlay(&mut b, hud),
+        GamePhase::Campaign => campaign::draw_campaign_overlay(&mut b, hud),
         GamePhase::Playing => {
             tactical::draw_world_markers(&mut b, hud, camera_eye);
             tactical::draw_mp_nametags(&mut b, hud);
@@ -109,6 +115,12 @@ pub fn build_hud_quads(
 
     if hud.show_telemetry {
         tactical::draw_telemetry_card(&mut b, hud);
+    }
+
+    // Fullscreen hyperspace warp-dive flash hook (PRD 069 Section 5.2)
+    if hud.warp_alpha > 0.001 {
+        let a = (hud.warp_alpha.clamp(0.0, 1.0) * 255.0).round() as u8;
+        b.rect(0.0, 0.0, b.vw, b.vh, 0xD9F4_FF00 | (a as u32), 0.0);
     }
 
     // Uniformly scale all non-glyph 720p logical quads into device pixel coordinates in one pass.

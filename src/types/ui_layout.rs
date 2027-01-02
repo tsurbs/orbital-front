@@ -491,6 +491,7 @@ pub mod menu_layout {
         Online,
         Controls,
         SwitchSide,
+        Campaign,
         MapField(MapConfigField),
         Deploy,
     }
@@ -503,6 +504,7 @@ pub mod menu_layout {
                 Self::Controls => 1,
                 Self::SwitchSide => 2,
                 Self::Deploy => 3,
+                Self::Campaign => 4,
                 Self::MapField(field) => 10 + (field as u8),
             }
         }
@@ -513,13 +515,14 @@ pub mod menu_layout {
         }
     }
 
-    /// Pure-math logical layout and pixel-accurate hit-testing for `GamePhase::Title` (PRD 063).
+    /// Pure-math logical layout and pixel-accurate hit-testing for `GamePhase::Title` (PRD 063 & 069).
     #[derive(Debug, Clone, Copy)]
     pub struct TitleLayout {
         pub scale: f32,
         pub side_btn: UiRect,
         pub controls_btn: UiRect,
         pub online_btn: UiRect,
+        pub campaign_btn: UiRect,
         pub map_grid: MapConfigGrid,
         pub deploy_btn: UiRect,
     }
@@ -535,6 +538,7 @@ pub mod menu_layout {
                 side_btn: UiRect::new(16.0, 14.0, 208.0, 44.0),
                 controls_btn: UiRect::new(16.0, 94.0, 208.0, 36.0),
                 online_btn: UiRect::new(vw - 224.0, 14.0, 208.0, 44.0),
+                campaign_btn: UiRect::new(vw - 224.0, 94.0, 208.0, 36.0),
                 map_grid: MapConfigGrid::strip_1x6(
                     (vw - total_w) * 0.5,
                     vh - 166.0,
@@ -552,6 +556,7 @@ pub mod menu_layout {
                 TitleButton::Online => self.online_btn,
                 TitleButton::Controls => self.controls_btn,
                 TitleButton::SwitchSide => self.side_btn,
+                TitleButton::Campaign => self.campaign_btn,
                 TitleButton::MapField(field) => self.map_grid.rect(field),
                 TitleButton::Deploy => self.deploy_btn,
             }
@@ -567,16 +572,18 @@ pub mod menu_layout {
             if let Some(field) = self.map_grid.hit_test(mp_logical) {
                 return Some(TitleButton::MapField(field));
             }
-            const BTNS: [TitleButton; 4] = [
+            const BTNS: [TitleButton; 5] = [
                 TitleButton::Online,
                 TitleButton::Controls,
                 TitleButton::SwitchSide,
+                TitleButton::Campaign,
                 TitleButton::Deploy,
             ];
             let rects = [
                 self.online_btn,
                 self.controls_btn,
                 self.side_btn,
+                self.campaign_btn,
                 self.deploy_btn,
             ];
             hit_test_slice(mp_logical, &rects, &BTNS)
@@ -1004,6 +1011,352 @@ pub mod menu_layout {
         }
     }
 
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub enum CampaignEntryButton {
+        Continue = 0,
+        Size = 1,
+        Difficulty = 2,
+        Faction = 3,
+        Seed = 4,
+        Launch = 5,
+        Back = 6,
+    }
+
+    /// Pure-math layout and hit-testing for the Campaign Entry modal (PRD 069).
+    #[derive(Debug, Clone, Copy)]
+    pub struct CampaignEntryLayout {
+        pub scale: f32,
+        pub modal: UiRect,
+        pub save_card: UiRect,
+        pub continue_btn: UiRect,
+        pub config_tiles: [UiRect; 4],
+        pub summary_bar: UiRect,
+        pub confirm_bar: UiRect,
+        pub launch_btn: UiRect,
+        pub back_btn: UiRect,
+    }
+
+    impl CampaignEntryLayout {
+        #[inline(never)]
+        pub fn from_logical(vw: f32, vh: f32, scale: f32) -> Self {
+            let (mw, mh) = (680.0, 528.0);
+            let mx = (vw - mw) * 0.5;
+            let my = ((vh - mh) * 0.5).max(24.0);
+            let ix = mx + 24.0;
+            let iw = mw - 48.0;
+            let col_w = (iw - 12.0) * 0.5;
+            Self {
+                scale,
+                modal: UiRect::new(mx, my, mw, mh),
+                save_card: UiRect::new(ix, my + 70.0, iw, 86.0),
+                continue_btn: UiRect::new(ix + iw - 208.0, my + 90.0, 194.0, 46.0),
+                config_tiles: [
+                    UiRect::new(ix, my + 188.0, col_w, 62.0),
+                    UiRect::new(ix + col_w + 12.0, my + 188.0, col_w, 62.0),
+                    UiRect::new(ix, my + 262.0, col_w, 62.0),
+                    UiRect::new(ix + col_w + 12.0, my + 262.0, col_w, 62.0),
+                ],
+                summary_bar: UiRect::new(ix, my + 340.0, iw, 42.0),
+                confirm_bar: UiRect::new(ix, my + 394.0, iw, 44.0),
+                launch_btn: UiRect::new(ix, my + 454.0, 412.0, 48.0),
+                back_btn: UiRect::new(ix + 428.0, my + 454.0, iw - 428.0, 48.0),
+            }
+        }
+
+        #[inline(never)]
+        pub fn hit_test(&self, mp_logical: Vec2, has_save: bool) -> Option<CampaignEntryButton> {
+            if has_save && self.continue_btn.contains(mp_logical) {
+                return Some(CampaignEntryButton::Continue);
+            }
+            const BTNS: [CampaignEntryButton; 6] = [
+                CampaignEntryButton::Size,
+                CampaignEntryButton::Difficulty,
+                CampaignEntryButton::Faction,
+                CampaignEntryButton::Seed,
+                CampaignEntryButton::Launch,
+                CampaignEntryButton::Back,
+            ];
+            let rects = [
+                self.config_tiles[0],
+                self.config_tiles[1],
+                self.config_tiles[2],
+                self.config_tiles[3],
+                self.launch_btn,
+                self.back_btn,
+            ];
+            hit_test_slice(mp_logical, &rects, &BTNS)
+        }
+    }
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub enum CampaignMapHit {
+        SaveTitle,
+        MapToggle,
+        Site(u8),
+        DropIn,
+        BayTab(u8),
+        RepairHull,
+        RepairSub(u8),
+        BuyJet,
+        BuyElite,
+        BuyMk2(u8),
+        BuyOrder(u8),
+    }
+
+    impl CampaignMapHit {
+        #[inline]
+        pub const fn as_u8(self) -> u8 {
+            match self {
+                Self::SaveTitle => 0,
+                Self::MapToggle => 1,
+                Self::DropIn => 2,
+                Self::RepairHull => 3,
+                Self::BuyJet => 4,
+                Self::BuyElite => 5,
+                Self::Site(i) => 10 + i,
+                Self::BayTab(i) => 20 + i,
+                Self::RepairSub(i) => 30 + i,
+                Self::BuyMk2(i) => 40 + i,
+                Self::BuyOrder(i) => 50 + i,
+            }
+        }
+    }
+
+    /// Pure-math layout and hit-testing for the 2D Tactical Sector Map & Repair/Unlocks/Orders Bay (PRD 069).
+    #[derive(Debug, Clone, Copy)]
+    pub struct CampaignMapLayout {
+        pub scale: f32,
+        pub header: UiRect,
+        pub save_title_btn: UiRect,
+        pub map_panel: UiRect,
+        pub map_canvas: UiRect,
+        pub inspect_panel: UiRect,
+        pub site_cards: [UiRect; 2],
+        pub scar_panel: UiRect,
+        pub drop_btn: UiRect,
+        pub bay_panel: UiRect,
+        pub bay_tabs: [UiRect; 3],
+        pub hull_card: UiRect,
+        pub repair_hull_btn: UiRect,
+        pub sub_btns: [UiRect; 4],
+        pub jet_btn: UiRect,
+        pub elite_btn: UiRect,
+        pub mk2_btns: [UiRect; 6],
+        pub order_btns: [UiRect; 3],
+        pub map_toggle_btn: UiRect,
+    }
+
+    impl CampaignMapLayout {
+        #[inline(never)]
+        pub fn from_logical(vw: f32, vh: f32, scale: f32) -> Self {
+            let mw = (vw - 24.0).clamp(920.0, 1140.0);
+            let mh = 688.0;
+            let mx = (vw - mw) * 0.5;
+            let my = ((vh - mh) * 0.5).max(16.0);
+
+            let header = UiRect::new(mx, my, mw, 48.0);
+            let save_title_btn = UiRect::new(mx + mw - 166.0, my + 8.0, 154.0, 32.0);
+
+            let mid_y = my + 56.0;
+            let mid_h = 408.0;
+            let right_w = 356.0;
+            let gap = 10.0;
+            let left_w = mw - right_w - gap;
+
+            let map_panel = UiRect::new(mx, mid_y, left_w, mid_h);
+            let map_canvas = UiRect::new(mx + 12.0, mid_y + 28.0, left_w - 24.0, mid_h - 40.0);
+
+            let inspect_panel = UiRect::new(mx + left_w + gap, mid_y, right_w, mid_h);
+            let rx = inspect_panel.x + 12.0;
+            let rw = right_w - 24.0;
+            let site_cards = [
+                UiRect::new(rx, mid_y + 150.0, rw, 58.0),
+                UiRect::new(rx, mid_y + 216.0, rw, 58.0),
+            ];
+            let scar_panel = UiRect::new(rx, mid_y + 284.0, rw, 56.0);
+            let drop_btn = UiRect::new(rx, mid_y + 348.0, rw, 48.0);
+
+            let bay_y = mid_y + mid_h + 10.0;
+            let bay_h = 214.0;
+            let bay_panel = UiRect::new(mx, bay_y, mw, bay_h);
+            let tab_w = 186.0;
+            let tab_gap = 8.0;
+            let bay_tabs = core::array::from_fn(|i| {
+                UiRect::new(
+                    mx + 12.0 + (i as f32) * (tab_w + tab_gap),
+                    bay_y + 10.0,
+                    tab_w,
+                    34.0,
+                )
+            });
+
+            let cx = mx + 12.0;
+            let cy = bay_y + 52.0;
+            let cw = mw - 24.0;
+            let ch = 150.0;
+
+            let hull_card = UiRect::new(cx, cy, 290.0, ch);
+            let repair_hull_btn = UiRect::new(cx + 12.0, cy + 94.0, 266.0, 44.0);
+            let sub_x = cx + 302.0;
+            let sub_w = (cw - 302.0 - 10.0) * 0.5;
+            let sub_btns = [
+                UiRect::new(sub_x, cy, sub_w, 70.0),
+                UiRect::new(sub_x + sub_w + 10.0, cy, sub_w, 70.0),
+                UiRect::new(sub_x, cy + 80.0, sub_w, 70.0),
+                UiRect::new(sub_x + sub_w + 10.0, cy + 80.0, sub_w, 70.0),
+            ];
+
+            let half_w = (cw - 12.0) * 0.5;
+            let jet_btn = UiRect::new(cx, cy + 4.0, half_w, 58.0);
+            let elite_btn = UiRect::new(cx + half_w + 12.0, cy + 4.0, half_w, 58.0);
+            let mk2_gap = 8.0;
+            let mk2_w = (cw - mk2_gap * 5.0) / 6.0;
+            let mk2_btns = core::array::from_fn(|i| {
+                UiRect::new(cx + (i as f32) * (mk2_w + mk2_gap), cy + 78.0, mk2_w, 64.0)
+            });
+
+            let ord_gap = 12.0;
+            let ord_w = (cw - ord_gap * 2.0) / 3.0;
+            let order_btns = core::array::from_fn(|i| {
+                UiRect::new(cx + (i as f32) * (ord_w + ord_gap), cy + 12.0, ord_w, 126.0)
+            });
+
+            let map_toggle_btn = UiRect::new(16.0, vh - 58.0, 180.0, 42.0);
+
+            Self {
+                scale,
+                header,
+                save_title_btn,
+                map_panel,
+                map_canvas,
+                inspect_panel,
+                site_cards,
+                scar_panel,
+                drop_btn,
+                bay_panel,
+                bay_tabs,
+                hull_card,
+                repair_hull_btn,
+                sub_btns,
+                jet_btn,
+                elite_btn,
+                mk2_btns,
+                order_btns,
+                map_toggle_btn,
+            }
+        }
+
+        #[inline]
+        pub fn map_point(&self, norm: Vec2) -> Vec2 {
+            Vec2::new(
+                self.map_canvas.x + norm.x * self.map_canvas.w,
+                self.map_canvas.y + norm.y * self.map_canvas.h,
+            )
+        }
+
+        #[inline]
+        pub fn planet_center_px(&self, norm: Vec2) -> Vec2 {
+            self.map_point(norm) * self.scale
+        }
+
+        #[inline(never)]
+        pub fn hit_test_planet(&self, mp_logical: Vec2, norm_positions: &[Vec2]) -> Option<u8> {
+            const HIT_R_SQ: f32 = 24.0 * 24.0;
+            let mut best: Option<(u8, f32)> = None;
+            for (i, &norm) in norm_positions.iter().enumerate() {
+                let d2 = (self.map_point(norm) - mp_logical).length_squared();
+                if d2 <= HIT_R_SQ && best.is_none_or(|(_, bd)| d2 < bd) {
+                    best = Some((i as u8, d2));
+                }
+            }
+            best.map(|(i, _)| i)
+        }
+
+        #[inline(never)]
+        pub fn hit_test_controls(
+            &self,
+            mp_logical: Vec2,
+            map_open: bool,
+            site_count: u8,
+            bay_tab: u8,
+        ) -> Option<CampaignMapHit> {
+            if !map_open {
+                return self
+                    .map_toggle_btn
+                    .contains(mp_logical)
+                    .then_some(CampaignMapHit::MapToggle);
+            }
+            if self.save_title_btn.contains(mp_logical) {
+                return Some(CampaignMapHit::SaveTitle);
+            }
+            if self.drop_btn.contains(mp_logical) {
+                return Some(CampaignMapHit::DropIn);
+            }
+            for s in 0..(site_count as usize).min(2) {
+                if self.site_cards[s].contains(mp_logical) {
+                    return Some(CampaignMapHit::Site(s as u8));
+                }
+            }
+            if let Some(t) = hit_test_index(mp_logical, &self.bay_tabs) {
+                return Some(CampaignMapHit::BayTab(t as u8));
+            }
+            match bay_tab {
+                0 => {
+                    if self.repair_hull_btn.contains(mp_logical) {
+                        return Some(CampaignMapHit::RepairHull);
+                    }
+                    hit_test_index(mp_logical, &self.sub_btns)
+                        .map(|i| CampaignMapHit::RepairSub(i as u8))
+                }
+                1 => {
+                    if self.jet_btn.contains(mp_logical) {
+                        return Some(CampaignMapHit::BuyJet);
+                    }
+                    if self.elite_btn.contains(mp_logical) {
+                        return Some(CampaignMapHit::BuyElite);
+                    }
+                    hit_test_index(mp_logical, &self.mk2_btns)
+                        .map(|i| CampaignMapHit::BuyMk2(i as u8))
+                }
+                _ => hit_test_index(mp_logical, &self.order_btns)
+                    .map(|i| CampaignMapHit::BuyOrder(i as u8)),
+            }
+        }
+    }
+
+    /// Pure-math layout for the Campaign Post-Battle Debrief & Campaign Victory/Defeat modal (PRD 069).
+    #[derive(Debug, Clone, Copy)]
+    pub struct CampaignDebriefLayout {
+        pub scale: f32,
+        pub card: UiRect,
+        pub primary_btn: UiRect,
+        pub secondary_btn: UiRect,
+    }
+
+    impl CampaignDebriefLayout {
+        #[inline(never)]
+        pub fn from_logical(vw: f32, vh: f32, scale: f32) -> Self {
+            let (mw, mh) = (680.0, 384.0);
+            let mx = (vw - mw) * 0.5;
+            let my = ((vh - mh) * 0.5).max(108.0);
+            Self {
+                scale,
+                card: UiRect::new(mx, my, mw, mh),
+                primary_btn: UiRect::new(mx + 32.0, my + 318.0, 332.0, 46.0),
+                secondary_btn: UiRect::new(mx + 380.0, my + 318.0, 268.0, 46.0),
+            }
+        }
+
+        #[inline(never)]
+        pub fn hit_test(&self, mp_logical: Vec2) -> Option<EndgameButton> {
+            hit_test_slice(
+                mp_logical,
+                &[self.primary_btn, self.secondary_btn],
+                &[EndgameButton::Rematch, EndgameButton::MainMenu],
+            )
+        }
+    }
+
     impl_screen_layout!(
         PauseMenuLayout,
         EndgameLayout,
@@ -1012,5 +1365,8 @@ pub mod menu_layout {
         LobbyLayout,
         OnlinePauseLayout,
         IntermissionLayout,
+        CampaignEntryLayout,
+        CampaignMapLayout,
+        CampaignDebriefLayout,
     );
 }

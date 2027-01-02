@@ -11,12 +11,15 @@ pub mod vehicle_specs;
 pub mod weapons;
 
 mod camera;
+mod campaign_ops;
 mod hud_sync;
 mod menus;
 mod player;
 mod scene_emit;
 #[cfg(test)]
 mod tests;
+
+pub use campaign_ops::CampaignUiState;
 
 use crate::ai::AiController;
 use crate::campaign::CampaignState;
@@ -152,6 +155,8 @@ pub struct Simulation {
     pub death_info: DeathAttribution,
     pub mp: multiplayer::MultiplayerSession,
     pub campaign: CampaignState,
+    pub saved_campaign: Option<CampaignState>,
+    pub campaign_ui: CampaignUiState,
     // Mappable controls, live remapping overlay, and persistence state (PRD 055)
     pub controls: ControlBindings,
     pub controls_open: bool,
@@ -244,6 +249,8 @@ impl Simulation {
             death_info: DeathAttribution::default(),
             mp: multiplayer::MultiplayerSession::default(),
             campaign: CampaignState::default(),
+            saved_campaign: None,
+            campaign_ui: CampaignUiState::default(),
             controls: ControlBindings::defaults(),
             controls_open: false,
             controls_tab: 0,
@@ -491,7 +498,11 @@ impl Simulation {
                 self.selected_spawn_cp = self.closest_friendly_cp_to_center();
                 self.ensure_valid_spawn_cp();
             }
-            GamePhase::Victory | GamePhase::Defeat | GamePhase::Title | GamePhase::Lobby => {}
+            GamePhase::Victory
+            | GamePhase::Defeat
+            | GamePhase::Title
+            | GamePhase::Lobby
+            | GamePhase::Campaign => {}
         }
     }
 
@@ -622,9 +633,13 @@ impl Simulation {
         let controls_dirty = self.controls_dirty;
         let mp = core::mem::take(&mut self.mp);
         let campaign = core::mem::take(&mut self.campaign);
+        let saved_campaign = core::mem::take(&mut self.saved_campaign);
+        let campaign_ui = core::mem::take(&mut self.campaign_ui);
         *self = Self::new_with_overrides(seed, overrides);
         self.mp = mp;
         self.campaign = campaign;
+        self.saved_campaign = saved_campaign;
+        self.campaign_ui = campaign_ui;
         self.map_generation_rev = rev;
         self.show_telemetry = show_tel;
         self.sens_step = sens_step;
@@ -766,6 +781,16 @@ impl Simulation {
 
         let dt = clamp(dt, 0.0001, 0.05);
         self.time += dt;
+
+        // Galactic Campaign phase: skip battle combat/AI/radar/capture updates cleanly!
+        if self.game_phase == GamePhase::Campaign {
+            let mut sounds: Vec<AudioCue> = Vec::with_capacity(4);
+            self.step_campaign_menu(dt, input, esc_key, &mut sounds);
+            self.smooth_mouse_delta = Vec2::ZERO;
+            self.kb_look_ramp = 0.0;
+            return (sounds, self.build_engine_audio_state());
+        }
+
         let prev_score = self.player_score;
 
         let mut sounds: Vec<AudioCue> = Vec::with_capacity(8);
@@ -876,6 +901,7 @@ impl Simulation {
                     return res;
                 }
             }
+            GamePhase::Campaign => {}
             GamePhase::Paused => {}
             GamePhase::Victory | GamePhase::Defeat => {
                 if let Some(res) = self.step_endgame_menu(input, esc_key, &mut sounds) {
@@ -1135,6 +1161,9 @@ impl Simulation {
             if enemy_tickets <= 0 {
                 self.game_phase = GamePhase::Victory;
                 self.map_expanded = false;
+                if self.campaign.active && self.campaign.active_battle.is_some() {
+                    let _ = self.finish_campaign_battle(true, false);
+                }
                 if !self.match_end_sound_played {
                     self.match_end_sound_played = true;
                     AudioCue::push_ui(&mut sounds, SoundEvent::Victory);
@@ -1142,6 +1171,9 @@ impl Simulation {
             } else if my_tickets <= 0 {
                 self.game_phase = GamePhase::Defeat;
                 self.map_expanded = false;
+                if self.campaign.active && self.campaign.active_battle.is_some() {
+                    let _ = self.finish_campaign_battle(false, false);
+                }
                 if !self.match_end_sound_played {
                     self.match_end_sound_played = true;
                     AudioCue::push_ui(&mut sounds, SoundEvent::Defeat);
@@ -1523,7 +1555,7 @@ impl Simulation {
     fn build_engine_audio_state(&self) -> EngineAudioState {
         let muted = matches!(
             self.game_phase,
-            GamePhase::Title | GamePhase::Lobby | GamePhase::Paused
+            GamePhase::Title | GamePhase::Lobby | GamePhase::Campaign | GamePhase::Paused
         );
         if let Some(ship_id) = self.world.player().in_ship_id
             && let Some(ship) = self.world.fighter_by_id(ship_id)

@@ -1,5 +1,10 @@
+use crate::campaign::{
+    CampaignDiff, CampaignEndState, FlagshipStatus, FleetOrders, LightingMood, MAX_LANES,
+    MAX_PLANETS, MAX_SITES_PER_PLANET, PlanetOwner, PlanetPerk, PlanetTier, PostBattleReport,
+    SectorSize, SectorTopology, SiteRole,
+};
 use crate::math::{Vec2, Vec3};
-use crate::terrain_math::{MAX_CORRIDORS, MAX_CPS};
+use crate::terrain_math::{BiomeId, MAX_CORRIDORS, MAX_CPS, MapSize};
 use crate::types::{
     AltitudeRegime, AwardTier, Faction, GamePhase, InfantryClass, SubsystemKind, WeaponVariant,
 };
@@ -712,6 +717,195 @@ pub struct HudState {
     pub controls_listening: Option<u8>,
     pub controls_hovered: Option<u8>,
     pub controls_notice: &'static str,
+    // Galactic Campaign HUD snapshot & warp flash alpha (PRD 069)
+    pub campaign_has_save: bool,
+    pub warp_alpha: f32,
+    pub campaign_hud: Option<Box<CampaignHud>>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CampaignSiteHud {
+    pub name_buf: [u8; 28],
+    pub name_len: u8,
+    pub role: SiteRole,
+    pub map_size: MapSize,
+    pub captured: bool,
+    pub momentum: bool,
+}
+
+impl Default for CampaignSiteHud {
+    fn default() -> Self {
+        Self {
+            name_buf: [0; 28],
+            name_len: 0,
+            role: SiteRole::CityMixed,
+            map_size: MapSize::Medium,
+            captured: false,
+            momentum: false,
+        }
+    }
+}
+
+impl CampaignSiteHud {
+    #[inline]
+    pub fn name(&self) -> &str {
+        let len = (self.name_len as usize).min(self.name_buf.len());
+        core::str::from_utf8(&self.name_buf[..len]).unwrap_or("OUTPOST")
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct CampaignPlanetHud {
+    pub id: u8,
+    pub map_pos: Vec2,
+    pub name_buf: [u8; 24],
+    pub name_len: u8,
+    pub owner: PlanetOwner,
+    pub tier: PlanetTier,
+    pub biome: BiomeId,
+    pub mood: LightingMood,
+    pub perk: Option<PlanetPerk>,
+    pub site_count: u8,
+    pub sites: [CampaignSiteHud; MAX_SITES_PER_PLANET],
+    pub dispatch: &'static str,
+    pub drop_ready: bool,
+    pub fortified: bool,
+    pub is_enemy_homeworld: bool,
+}
+
+impl Default for CampaignPlanetHud {
+    fn default() -> Self {
+        Self {
+            id: 0,
+            map_pos: Vec2::new(0.5, 0.5),
+            name_buf: [0; 24],
+            name_len: 0,
+            owner: PlanetOwner::Neutral,
+            tier: PlanetTier::Frontier,
+            biome: BiomeId::RedCanyon,
+            mood: LightingMood::Day,
+            perk: None,
+            site_count: 1,
+            sites: [CampaignSiteHud::default(); MAX_SITES_PER_PLANET],
+            dispatch: "UNCLAIMED FRONTIER",
+            drop_ready: false,
+            fortified: false,
+            is_enemy_homeworld: false,
+        }
+    }
+}
+
+impl CampaignPlanetHud {
+    #[inline]
+    pub fn name(&self) -> &str {
+        let len = (self.name_len as usize).min(self.name_buf.len());
+        core::str::from_utf8(&self.name_buf[..len]).unwrap_or("SECTOR")
+    }
+}
+
+/// Zero-allocation-at-draw-time snapshot of Galactic Campaign Entry, 2D Sector Map,
+/// Repair/Unlocks/Orders Bay, Pause, and Debrief state (PRD 069).
+#[derive(Debug, Clone)]
+pub struct CampaignHud {
+    pub active: bool,
+    pub entry_open: bool,
+    pub map_open: bool,
+    pub confirm_overwrite: bool,
+    pub has_save: bool,
+    pub save_faction: Faction,
+    pub save_size: SectorSize,
+    pub save_diff: CampaignDiff,
+    pub save_turn: u32,
+    pub save_credits: u32,
+    pub save_worlds_held: u8,
+    pub save_worlds_total: u8,
+    pub draft_size: SectorSize,
+    pub draft_diff: CampaignDiff,
+    pub draft_faction: Faction,
+    pub draft_seed: u64,
+    pub galaxy_seed: u64,
+    pub topology: SectorTopology,
+    pub size_class: SectorSize,
+    pub diff: CampaignDiff,
+    pub player_faction: Faction,
+    pub turn: u32,
+    pub credits: u32,
+    pub player_worlds: u8,
+    pub planet_count: u8,
+    pub lane_count: u8,
+    pub player_node: u8,
+    pub enemy_node: u8,
+    pub defense_node: Option<u8>,
+    pub ai_target_node: Option<u8>,
+    pub has_sensor_relay: bool,
+    pub selected_node: u8,
+    pub selected_site: u8,
+    pub bay_tab: u8,
+    pub hovered_node: Option<u8>,
+    pub hovered_btn: Option<u8>,
+    pub player_flagship: FlagshipStatus,
+    pub enemy_flagship: FlagshipStatus,
+    pub unlock_mask: u8,
+    pub mk2_mask: u8,
+    pub pending_orders: FleetOrders,
+    pub end_state: CampaignEndState,
+    pub last_report: Option<PostBattleReport>,
+    pub planets: [CampaignPlanetHud; MAX_PLANETS],
+    pub lanes: [(u8, u8); MAX_LANES],
+    pub notice: &'static str,
+}
+
+impl Default for CampaignHud {
+    fn default() -> Self {
+        Self {
+            active: false,
+            entry_open: true,
+            map_open: true,
+            confirm_overwrite: false,
+            has_save: false,
+            save_faction: Faction::Vanguard,
+            save_size: SectorSize::Medium,
+            save_diff: CampaignDiff::Standard,
+            save_turn: 0,
+            save_credits: 250,
+            save_worlds_held: 0,
+            save_worlds_total: 0,
+            draft_size: SectorSize::Medium,
+            draft_diff: CampaignDiff::Standard,
+            draft_faction: Faction::Vanguard,
+            draft_seed: 0x000A_42F1,
+            galaxy_seed: 0,
+            topology: SectorTopology::TwinArmSpiral,
+            size_class: SectorSize::Medium,
+            diff: CampaignDiff::Standard,
+            player_faction: Faction::Vanguard,
+            turn: 0,
+            credits: 250,
+            player_worlds: 0,
+            planet_count: 0,
+            lane_count: 0,
+            player_node: 0,
+            enemy_node: 0,
+            defense_node: None,
+            ai_target_node: None,
+            has_sensor_relay: false,
+            selected_node: 0,
+            selected_site: 0,
+            bay_tab: 0,
+            hovered_node: None,
+            hovered_btn: None,
+            player_flagship: FlagshipStatus::full(),
+            enemy_flagship: FlagshipStatus::full(),
+            unlock_mask: 0,
+            mk2_mask: 0,
+            pending_orders: FleetOrders::NONE,
+            end_state: CampaignEndState::Ongoing,
+            last_report: None,
+            planets: [CampaignPlanetHud::default(); MAX_PLANETS],
+            lanes: [(0, 0); MAX_LANES],
+            notice: "",
+        }
+    }
 }
 
 impl Default for HudState {
@@ -865,6 +1059,9 @@ impl Default for HudState {
             controls_listening: None,
             controls_hovered: None,
             controls_notice: "",
+            campaign_has_save: false,
+            warp_alpha: 0.0,
+            campaign_hud: None,
         }
     }
 }

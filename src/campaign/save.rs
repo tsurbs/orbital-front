@@ -122,6 +122,14 @@ pub fn serialize_campaign_into(state: &CampaignState, out: &mut [u8]) -> usize {
     );
     push_kv_hex64(out, &mut pos, b"OWNED_MASK", owned_mask);
     push_kv_hex64(out, &mut pos, b"SITE_MASK", site_mask);
+    if state.fortified_mask != 0 {
+        push_kv_hex64(
+            out,
+            &mut pos,
+            b"FORTIFIED_MASK",
+            state.fortified_mask as u64,
+        );
+    }
     push_kv_u32(
         out,
         &mut pos,
@@ -216,6 +224,7 @@ pub fn parse_campaign(text: &str) -> Option<CampaignState> {
     let mut ai_target_node: Option<u32> = None;
     let mut owned_mask: Option<u64> = None;
     let mut site_mask: Option<u64> = None;
+    let mut fortified_mask: u32 = 0;
     let mut p_hull_pct: Option<u32> = None;
     let mut p_sub_mask: Option<u32> = None;
     let mut e_hull_pct: Option<u32> = None;
@@ -314,6 +323,13 @@ pub fn parse_campaign(text: &str) -> Option<CampaignState> {
             }
             "SITE_MASK" => {
                 site_mask = Some(parse_hex_u64(val)?);
+            }
+            "FORTIFIED_MASK" => {
+                let v = parse_hex_u64(val)?;
+                if v > u32::MAX as u64 {
+                    return None;
+                }
+                fortified_mask = v as u32;
             }
             "P_HULL_PCT" => {
                 let v = parse_u32_ascii(val)?;
@@ -434,7 +450,7 @@ pub fn parse_campaign(text: &str) -> Option<CampaignState> {
         ai_target_node: ai_target,
         owners,
         site_masks,
-        fortified_mask: 0,
+        fortified_mask: fortified_mask & ((1u32 << n.min(MAX_PLANETS)) - 1),
         player_flagship: FlagshipStatus {
             hull_frac: (p_hull_pct.unwrap_or(100) as f32) * 0.01,
             offline_sub_mask: (p_sub_mask.unwrap_or(0) as u8) & SUB_ALL_MASK,

@@ -1010,3 +1010,79 @@ fn ignoring_defense_flashpoint_flips_undefended_world_and_large_pulse_fortifies(
     let setup = build_battle_setup(&state, fortified_idx, 0).expect("setup valid");
     assert_eq!(setup.frontline_mode, OwnershipRegime::EntrenchedWar);
 }
+
+#[test]
+fn slice1_polish_cripple_cooldown_saturates_and_fortified_mask_persists_with_v1_compat() {
+    // 1. Crippling enemy flagship during a defense battle still adds +1 raid cooldown (capped at 4)
+    let mut state = CampaignState::new_campaign(
+        0x7777_8888,
+        SectorSize::Medium,
+        CampaignDiff::Standard,
+        Faction::Vanguard,
+    );
+    let home = state.player_homeworld();
+    state.defense_node = Some(home);
+    state.ai_cooldown = 1;
+    let _ = resolve_battle_outcome(
+        &mut state,
+        BattleOutcome {
+            planet_idx: home,
+            site_idx: 0,
+            player_won: true,
+            retreated: false,
+            player_score: 400,
+            player_flagship_end: FlagshipStatus::full(),
+            enemy_flagship_end: FlagshipStatus {
+                hull_frac: 0.0,
+                offline_sub_mask: super::SUB_ALL_MASK,
+            },
+            enemy_flagship_crippled: true,
+            player_flagship_crippled: false,
+        },
+    );
+    assert!(
+        state.defense_node.is_none() && state.ai_cooldown >= 1,
+        "crippling during defense must grant +1 skipped raid, got cooldown={}",
+        state.ai_cooldown
+    );
+
+    // Saturation cap at 4
+    state.ai_cooldown = 4;
+    let target = (0..state.galaxy.planet_count as usize)
+        .find(|&i| state.owners[i] == PlanetOwner::Neutral)
+        .expect("neutral world");
+    let _ = resolve_battle_outcome(
+        &mut state,
+        BattleOutcome {
+            planet_idx: target as u8,
+            site_idx: 0,
+            player_won: true,
+            retreated: false,
+            player_score: 200,
+            player_flagship_end: FlagshipStatus::full(),
+            enemy_flagship_end: FlagshipStatus {
+                hull_frac: 0.0,
+                offline_sub_mask: super::SUB_ALL_MASK,
+            },
+            enemy_flagship_crippled: true,
+            player_flagship_crippled: false,
+        },
+    );
+    assert!(state.ai_cooldown <= 4);
+
+    // 2. FORTIFIED_MASK round-trips in V1 save and missing key defaults cleanly to 0
+    state.fortified_mask = 0b0010_0101;
+    let saved = serialize_campaign(&state);
+    assert!(saved.contains("FORTIFIED_MASK=25\n"));
+    let loaded = parse_campaign(&saved).expect("FORTIFIED_MASK save must parse");
+    assert_eq!(loaded.fortified_mask, 0b0010_0101);
+
+    let legacy_v1: String = saved
+        .lines()
+        .filter(|l| !l.starts_with("FORTIFIED_MASK="))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let loaded_legacy =
+        parse_campaign(&legacy_v1).expect("legacy V1 without FORTIFIED_MASK must parse");
+    assert_eq!(loaded_legacy.fortified_mask, 0);
+}

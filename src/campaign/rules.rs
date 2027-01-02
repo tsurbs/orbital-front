@@ -556,7 +556,7 @@ pub fn resolve_battle_outcome(
     field_patch_flagship(&mut state.player_flagship);
     if enemy_crippled {
         field_patch_flagship(&mut state.enemy_flagship);
-        state.ai_cooldown = state.ai_cooldown.max(1);
+        state.ai_cooldown = state.ai_cooldown.saturating_add(1).min(4);
     }
 
     // 3. Battle victory vs. defeat/retreat territory & CR payout

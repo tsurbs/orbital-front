@@ -567,6 +567,7 @@ struct AndroidEngine {
     renderer: Gles3Renderer,
     input: InputState,
     config_path: Option<PathBuf>,
+    campaign_path: Option<PathBuf>,
     width: u32,
     height: u32,
     accumulator: f32,
@@ -695,22 +696,32 @@ pub unsafe extern "C" fn Java_com_theourban_orbitalfront_NativeBridge_nativeInit
 ) {
     let w = width.max(1) as u32;
     let h = height.max(1) as u32;
-    let cfg_path = unsafe { jni_read_string(env, config_dir) }
-        .filter(|s| !s.trim().is_empty())
-        .map(|dir| {
-            let mut p = PathBuf::from(dir);
-            p.push("controls.cfg");
-            p
-        });
+    let cfg_dir = unsafe { jni_read_string(env, config_dir) }.filter(|s| !s.trim().is_empty());
+    let cfg_path = cfg_dir.as_ref().map(|dir| {
+        let mut p = PathBuf::from(dir);
+        p.push("controls.cfg");
+        p
+    });
+    let camp_path = cfg_dir.map(|dir| {
+        let mut p = PathBuf::from(dir);
+        p.push("campaign.cfg");
+        p
+    });
 
     let mut sim = Simulation::new_with_overrides(seed as u32 as u64, MapOverrides::default());
     sim.using_touch = true;
     sim.has_hardware_keyboard = false;
+    sim.campaign.persist_enabled = true;
     if let Some(ref path) = cfg_path
         && let Ok(text) = std::fs::read_to_string(path)
     {
         sim.set_controls(parse_bindings(&text));
         let _ = sim.take_controls_dirty();
+    }
+    if let Some(ref path) = camp_path
+        && let Some(loaded) = crate::campaign::load_campaign_from_path(path)
+    {
+        sim.load_saved_campaign(loaded);
     }
 
     let mut meshes = Vec::with_capacity(TOTAL_MESH_COUNT);
@@ -739,6 +750,7 @@ pub unsafe extern "C" fn Java_com_theourban_orbitalfront_NativeBridge_nativeInit
             ..InputState::default()
         },
         config_path: cfg_path,
+        campaign_path: camp_path,
         width: w,
         height: h,
         accumulator: 0.0,
@@ -853,6 +865,14 @@ pub extern "C" fn Java_com_theourban_orbitalfront_NativeBridge_nativeFrame(
     {
         save_controls_file(path, &eng.sim.controls);
     }
+    // Persist campaign.cfg when Galactic Campaign state changed (0 JNI ABI changes!)
+    if eng.sim.campaign.persist_enabled
+        && eng.sim.campaign.take_dirty()
+        && let Some(ref path) = eng.campaign_path
+        && let Some(state) = eng.sim.campaign_for_save()
+    {
+        let _ = crate::campaign::save_campaign_to_path(state, path);
+    }
 
     // Live hot-swap Terrain (0) & PlanetSphere (23) when map generation revision advances
     if eng.sim.map_generation_rev != eng.uploaded_map_rev {
@@ -874,11 +894,14 @@ pub extern "C" fn Java_com_theourban_orbitalfront_NativeBridge_nativeFrame(
     let snap_telemetry = eng.telemetry.snapshot();
     let snapshot = eng.sim.build_snapshot(&snap_telemetry, aspect);
 
-    eng.grass_field.update(
-        &eng.sim.world,
-        snapshot.camera_eye,
-        snapshot.camera_altitude,
-    );
+    let in_campaign = snapshot.hud.game_phase == GamePhase::Campaign;
+    if !in_campaign {
+        eng.grass_field.update(
+            &eng.sim.world,
+            snapshot.camera_eye,
+            snapshot.camera_altitude,
+        );
+    }
 
     let (mut uniforms, basis, _) = build_frame_uniforms(&snapshot, eng.width, eng.height, true);
     pack_point_lights(&snapshot.lights, &basis, &mut uniforms, &mut eng.lights);
@@ -886,14 +909,19 @@ pub extern "C" fn Java_com_theourban_orbitalfront_NativeBridge_nativeFrame(
     let mut total_instances =
         eng.packer
             .prepare_instance_batches(&snapshot, &basis, basis.shadow_fade > 0.01);
-    total_instances += eng
-        .packer
-        .collect_grass(&eng.grass_field, &snapshot, &basis);
-    eng.packer.pack_grass_contiguous(
-        &eng.grass_field,
-        &mut eng.grass_instances,
-        &mut eng.grass_batches,
-    );
+    if !in_campaign {
+        total_instances += eng
+            .packer
+            .collect_grass(&eng.grass_field, &snapshot, &basis);
+        eng.packer.pack_grass_contiguous(
+            &eng.grass_field,
+            &mut eng.grass_instances,
+            &mut eng.grass_batches,
+        );
+    } else {
+        eng.grass_instances.clear();
+        eng.grass_batches.clear();
+    }
     eng.packer.pack_hud(&snapshot, eng.width, eng.height);
 
     let frame_data = Gles3FrameData {

@@ -56,6 +56,7 @@ pub(super) fn draw_title_overlay(b: &mut HudBuilder<'_>, hud: &HudState) {
     ];
     const BTN_ONLINE: BtnTheme = BtnTheme(0x0C30_26E6, 0x144E_3DF4, GREEN_ACCENT, GREEN_ACCENT);
     const BTN_TITLE_CTRL: BtnTheme = BtnTheme(0x0A20_38E6, 0x153D_66F4, CYAN_ACCENT, CYAN_ACCENT);
+    const BTN_TITLE_CAMP: BtnTheme = BtnTheme(0x2A1E_08E6, 0x4532_10F4, AMBER_ACCENT, ELITE_GOLD);
     const BTN_SIDE_DOM: BtnTheme = BtnTheme(0x360C_0EE6, 0x5218_1CF4, DOMINION_RED, DOMINION_LABEL);
     const BTN_SIDE_VAN: BtnTheme =
         BtnTheme(0x0B24_42E6, 0x1642_72F4, VANGUARD_BLUE, VANGUARD_LABEL);
@@ -78,14 +79,14 @@ pub(super) fn draw_title_overlay(b: &mut HudBuilder<'_>, hud: &HudState) {
     );
     if hud.gamepad_connected {
         b.chip_str(
-            b.vw - 16.0,
-            96.0,
+            cx,
+            103.0,
             18.0,
             16.0,
             GLASS_DARK,
             GREEN_ACCENT,
             GREEN_ACCENT,
-            tb_meta(BOX_CHIP, ALIGN_RIGHT, 8),
+            tb_meta(BOX_CHIP, ALIGN_CENTER, 8),
             "XBOX PAD",
         );
     }
@@ -105,6 +106,18 @@ pub(super) fn draw_title_overlay(b: &mut HudBuilder<'_>, hud: &HudState) {
         TEXT_MUTED,
         "GOOGLE CLOUD // MULTIPLAYER",
         S10 | ALIGN_RIGHT,
+    );
+    draw_menu_button(
+        b,
+        layout.campaign_btn,
+        if hud.campaign_has_save {
+            mode_str(hud, "CONTINUE", "[MENU] CONTINUE", "[G] CONTINUE")
+        } else {
+            mode_str(hud, "CAMPAIGN", "[MENU] CAMPAIGN", "[G] CAMPAIGN")
+        },
+        BTN_TITLE_CAMP,
+        S12,
+        hov == Some(menu_layout::TitleButton::Campaign.as_u8()),
     );
 
     // Live Sector Identity & Seeded Map Preview Banner
@@ -238,7 +251,7 @@ pub(super) fn draw_pause_overlay(b: &mut HudBuilder<'_>, hud: &HudState) {
     b.run_ops(cx, py, 0, &OPS);
     b.txt(cx, py + 20.0, TEXT_WHITE, "PAUSED", S45 | ALIGN_CENTER);
 
-    const BTN_SPEC: [([&str; 3], BtnTheme); 6] = [
+    const BTN_SPEC: [([&str; 3], BtnTheme); 8] = [
         (
             ["[ESC / P] RESUME", "[MENU / A / B] RESUME", "RESUME"],
             BTN_PRIMARY,
@@ -257,8 +270,21 @@ pub(super) fn draw_pause_overlay(b: &mut HudBuilder<'_>, hud: &HudState) {
             BTN_AMBER,
         ),
         (["[M] MAIN MENU", "[Y] MAIN MENU", "MAIN MENU"], BTN_BACK),
+        (
+            [
+                "[R] RETREAT TO ORBIT",
+                "[X] RETREAT TO ORBIT",
+                "RETREAT TO ORBIT",
+            ],
+            BTN_AMBER,
+        ),
+        (
+            ["[M] SAVE & TITLE", "[Y] SAVE & TITLE", "SAVE & TITLE"],
+            BTN_BACK,
+        ),
     ];
     let hov = hud.hovered_menu_btn;
+    let in_campaign = hud.campaign_hud.as_ref().is_some_and(|c| c.active);
     let mode_idx = if hud.is_touch_only() {
         2usize
     } else if hud.using_gamepad {
@@ -273,7 +299,13 @@ pub(super) fn draw_pause_overlay(b: &mut HudBuilder<'_>, hud: &HudState) {
         layout.restart_btn,
         layout.main_menu_btn,
     ];
-    let spec_idx = [0usize, 1, if hud.haptics_enabled { 2 } else { 3 }, 4, 5];
+    let spec_idx = [
+        0usize,
+        1,
+        if hud.haptics_enabled { 2 } else { 3 },
+        if in_campaign { 6 } else { 4 },
+        if in_campaign { 7 } else { 5 },
+    ];
     for i in 0..5 {
         let (lbls, theme) = BTN_SPEC[spec_idx[i]];
         draw_menu_button(
@@ -2105,6 +2137,10 @@ fn draw_online_intermission_overlay(b: &mut HudBuilder<'_>, hud: &HudState) {
 pub(super) fn draw_endgame_overlay(b: &mut HudBuilder<'_>, hud: &HudState) {
     if hud.mp_online {
         draw_online_intermission_overlay(b, hud);
+        return;
+    }
+    if hud.campaign_hud.as_ref().is_some_and(|c| c.active) {
+        super::campaign::draw_campaign_debrief_overlay(b, hud);
         return;
     }
     let layout = menu_layout::EndgameLayout::from_logical(b.vw, b.vh, b.s);

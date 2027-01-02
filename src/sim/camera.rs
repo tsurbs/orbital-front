@@ -146,7 +146,10 @@ impl Simulation {
         self.cam_rig.landing_dip = damp(self.cam_rig.landing_dip, 0.0, 11.0, dt);
         self.cam_rig.recoil_pitch = damp(self.cam_rig.recoil_pitch, 0.0, 12.0, dt);
 
-        if matches!(self.game_phase, GamePhase::Title | GamePhase::Lobby) {
+        if matches!(
+            self.game_phase,
+            GamePhase::Title | GamePhase::Lobby | GamePhase::Campaign
+        ) {
             self.cam_rig.initialized = false;
             return;
         }
@@ -265,7 +268,10 @@ impl Simulation {
 
     #[inline(never)]
     pub(super) fn compute_instant_camera(&self) -> CameraOverride {
-        if matches!(self.game_phase, GamePhase::Title | GamePhase::Lobby) {
+        if matches!(
+            self.game_phase,
+            GamePhase::Title | GamePhase::Lobby | GamePhase::Campaign
+        ) {
             let hero = self.world.map.hero_focus_xz;
             if self.world.arch.is_indoor_base {
                 // Orbit smoothly inside the generated layout's largest non-hangar hero chamber
@@ -494,8 +500,10 @@ impl Simulation {
 
     pub(super) fn compute_active_camera(&self) -> CameraOverride {
         let mut inst = self.compute_instant_camera();
-        if matches!(self.game_phase, GamePhase::Title | GamePhase::Lobby)
-            || !self.cam_rig.initialized
+        if matches!(
+            self.game_phase,
+            GamePhase::Title | GamePhase::Lobby | GamePhase::Campaign
+        ) || !self.cam_rig.initialized
         {
             return inst;
         }

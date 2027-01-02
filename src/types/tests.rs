@@ -539,6 +539,7 @@ fn title_layout_shared_map_config_grid_is_non_overlapping_and_touch_friendly() {
             tl.side_btn,
             tl.controls_btn,
             tl.online_btn,
+            tl.campaign_btn,
             tl.map_grid.rect(MapConfigField::Mode),
             tl.map_grid.rect(MapConfigField::Size),
             tl.map_grid.rect(MapConfigField::Terrain),
@@ -547,12 +548,15 @@ fn title_layout_shared_map_config_grid_is_non_overlapping_and_touch_friendly() {
             tl.map_grid.rect(MapConfigField::Seed),
             tl.deploy_btn,
         ];
+        assert_eq!(tl.campaign_btn, UiRect::new(vw - 224.0, 94.0, 208.0, 36.0));
         assert_contained_in(&all_rects, UiRect::new(0.0, 0.0, vw, vh), "title layout");
         assert_no_overlaps(&all_rects, "title layout");
 
         assert!(tl.side_btn.h >= 44.0 && tl.online_btn.h >= 44.0 && tl.deploy_btn.h >= 44.0);
         assert!(tl.side_btn.y + tl.side_btn.h < tl.controls_btn.y && tl.controls_btn.y >= 90.0);
+        assert!(tl.online_btn.y + tl.online_btn.h < tl.campaign_btn.y && tl.campaign_btn.y == 94.0);
         let perf_pill = UiRect::new(vw - 110.0, vh - 60.0, 110.0, 60.0);
+        let web_util_bar = UiRect::new(vw - 220.0, vh - 46.0, 220.0, 46.0);
         let center_vista = UiRect::new(0.0, 140.0, vw, vh - 178.0 - 140.0);
 
         for field in MapConfigField::ALL {
@@ -569,7 +573,8 @@ fn title_layout_shared_map_config_grid_is_non_overlapping_and_touch_friendly() {
                 Some(field)
             );
         }
-        assert!(!tl.deploy_btn.overlaps(perf_pill));
+        assert!(!tl.deploy_btn.overlaps(perf_pill) && !tl.campaign_btn.overlaps(perf_pill));
+        assert!(!tl.campaign_btn.overlaps(web_util_bar));
         for r in all_rects {
             assert!(!r.overlaps(center_vista));
         }
@@ -578,6 +583,7 @@ fn title_layout_shared_map_config_grid_is_non_overlapping_and_touch_friendly() {
             TitleButton::Online,
             TitleButton::Controls,
             TitleButton::SwitchSide,
+            TitleButton::Campaign,
             TitleButton::Deploy,
         ] {
             assert_eq!(
@@ -596,5 +602,123 @@ fn title_layout_shared_map_config_grid_is_non_overlapping_and_touch_friendly() {
             tl.button_center_px(TitleButton::Controls)
         ));
         assert_eq!(tl.hit_test(Vec2::new(vw * 0.5, vh * 0.5)), None);
+    }
+}
+
+#[test]
+fn campaign_entry_map_and_debrief_layouts_are_non_overlapping_across_resolutions() {
+    use menu_layout::{
+        CampaignDebriefLayout, CampaignEntryButton, CampaignEntryLayout, CampaignMapHit,
+        CampaignMapLayout, EndgameButton,
+    };
+    for &(w, h) in &[(800.0f32, 600.0f32), (1280.0, 720.0), (2400.0, 1080.0)] {
+        let el = CampaignEntryLayout::from_screen(w, h);
+        let (vw, vh) = (w / el.scale, h / el.scale);
+        let bounds = UiRect::new(0.0, 0.0, vw, vh);
+        assert_contained_in(&[el.modal], bounds, "campaign entry modal");
+        assert_no_overlaps(
+            &[
+                el.save_card,
+                el.config_tiles[0],
+                el.config_tiles[1],
+                el.config_tiles[2],
+                el.config_tiles[3],
+                el.summary_bar,
+                el.confirm_bar,
+                el.launch_btn,
+                el.back_btn,
+            ],
+            "campaign entry rects",
+        );
+        assert_eq!(
+            el.hit_test(el.continue_btn.center(), true),
+            Some(CampaignEntryButton::Continue)
+        );
+        assert_eq!(el.hit_test(el.continue_btn.center(), false), None);
+        assert_eq!(
+            el.hit_test(el.launch_btn.center(), true),
+            Some(CampaignEntryButton::Launch)
+        );
+        assert_eq!(
+            el.hit_test(el.back_btn.center(), true),
+            Some(CampaignEntryButton::Back)
+        );
+
+        let ml = CampaignMapLayout::from_screen(w, h);
+        assert_contained_in(
+            &[ml.header, ml.map_panel, ml.inspect_panel, ml.bay_panel],
+            bounds,
+            "campaign map panes",
+        );
+        assert_no_overlaps(
+            &[ml.header, ml.map_panel, ml.inspect_panel, ml.bay_panel],
+            "campaign map major panes",
+        );
+        assert_no_overlaps(
+            &[
+                ml.site_cards[0],
+                ml.site_cards[1],
+                ml.scar_panel,
+                ml.drop_btn,
+            ],
+            "campaign inspect controls",
+        );
+        assert_no_overlaps(&ml.bay_tabs, "campaign bay tabs");
+        assert_no_overlaps(
+            &[
+                ml.hull_card,
+                ml.sub_btns[0],
+                ml.sub_btns[1],
+                ml.sub_btns[2],
+                ml.sub_btns[3],
+            ],
+            "campaign repair tab",
+        );
+        assert_no_overlaps(
+            &[
+                ml.jet_btn,
+                ml.elite_btn,
+                ml.mk2_btns[0],
+                ml.mk2_btns[1],
+                ml.mk2_btns[2],
+                ml.mk2_btns[3],
+                ml.mk2_btns[4],
+                ml.mk2_btns[5],
+            ],
+            "campaign unlocks tab",
+        );
+        assert_no_overlaps(&ml.order_btns, "campaign orders tab");
+        assert_eq!(
+            ml.hit_test_controls(ml.save_title_btn.center(), true, 2, 0),
+            Some(CampaignMapHit::SaveTitle)
+        );
+        assert_eq!(
+            ml.hit_test_controls(ml.drop_btn.center(), true, 2, 0),
+            Some(CampaignMapHit::DropIn)
+        );
+        assert_eq!(
+            ml.hit_test_controls(ml.repair_hull_btn.center(), true, 2, 0),
+            Some(CampaignMapHit::RepairHull)
+        );
+        assert_eq!(
+            ml.hit_test_controls(ml.jet_btn.center(), true, 2, 1),
+            Some(CampaignMapHit::BuyJet)
+        );
+        assert_eq!(
+            ml.hit_test_controls(ml.order_btns[2].center(), true, 2, 2),
+            Some(CampaignMapHit::BuyOrder(2))
+        );
+
+        let dl = CampaignDebriefLayout::from_screen(w, h);
+        assert_contained_in(&[dl.card], bounds, "campaign debrief card");
+        assert!(!dl.primary_btn.overlaps(dl.secondary_btn));
+        assert_eq!(
+            dl.hit_test(dl.primary_btn.center()),
+            Some(EndgameButton::Rematch)
+        );
+        assert_eq!(
+            dl.hit_test(dl.secondary_btn.center()),
+            Some(EndgameButton::MainMenu)
+        );
     }
 }
