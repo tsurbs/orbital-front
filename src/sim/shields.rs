@@ -4,8 +4,9 @@
 //! Zero new Metal shaders/pipelines: uses existing `MeshId::{Cube, Cylinder, ExplosionSphere}`
 //! in the `opaque` and `additive` render passes.
 
-use crate::math::{Mat4, Quat, Vec2, Vec3, clamp, lerp};
+use crate::math::{Quat, Vec2, Vec3, clamp, lerp};
 use crate::sim::combat::MatchState;
+use crate::sim::scene_emit::push_inst;
 use crate::sim::weapons::FLAG_CHARGED;
 use crate::types::{Faction, InfantryClass, MeshId, RenderInstance, SoundEvent};
 use crate::world::{Explosion, Projectile, ProjectileKind, Trooper, World, push_explosion};
@@ -460,17 +461,16 @@ pub fn emit_riot_shield_instance(
             lerp(0.16, 0.14, flash * 0.25),
             1.0,
         ];
-        opaque.push(RenderInstance::new(
+        push_inst(
+            opaque,
             MeshId::Cube,
-            Mat4::from_scale_rotation_translation(
-                Vec3::new(plate_w, plate_h, depth),
-                shield_rot,
-                shield_pos,
-            ),
-            plate_col,
-            [0.65, 0.38, 0.0, 2.0],
+            &shield_pos,
+            &shield_rot,
+            &[plate_w, plate_h, depth],
+            &plate_col,
+            &[0.65, 0.38, 0.0, 2.0],
             true,
-        ));
+        );
         let edge_col = [
             lerp(1.0, 1.0, flash),
             lerp(0.18, 0.68, flash),
@@ -480,32 +480,30 @@ pub fn emit_riot_shield_instance(
         let edge_mat = [0.0, 0.2, 2.2 + 3.2 * flash, 3.0];
         for sx in [-1.0f32, 1.0] {
             let ep = shield_pos + right * (sx * (plate_w * 0.5 + 0.015)) + fwd * 0.018;
-            additive.push(RenderInstance::new(
+            push_inst(
+                additive,
                 MeshId::Cube,
-                Mat4::from_scale_rotation_translation(
-                    Vec3::new(0.045, plate_h * 0.96, 0.04),
-                    shield_rot,
-                    ep,
-                ),
-                edge_col,
-                edge_mat,
+                &ep,
+                &shield_rot,
+                &[0.045, plate_h * 0.96, 0.04],
+                &edge_col,
+                &edge_mat,
                 false,
-            ));
+            );
             // Upper & lower armored spike nubs
             for sy in [-0.36f32, 0.36] {
                 let sp =
                     shield_pos + right * (sx * plate_w * 0.44) + up * (sy * plate_h) + fwd * 0.06;
-                opaque.push(RenderInstance::new(
+                push_inst(
+                    opaque,
                     MeshId::Cube,
-                    Mat4::from_scale_rotation_translation(
-                        Vec3::new(0.05, 0.06, 0.10),
-                        shield_rot,
-                        sp,
-                    ),
-                    [0.24, 0.22, 0.24, 1.0],
-                    [0.72, 0.30, 0.0, 2.0],
+                    &sp,
+                    &shield_rot,
+                    &[0.05, 0.06, 0.10],
+                    &[0.24, 0.22, 0.24, 1.0],
+                    &[0.72, 0.30, 0.0, 2.0],
                     false,
-                ));
+                );
             }
         }
     } else {
@@ -514,30 +512,28 @@ pub fn emit_riot_shield_instance(
         let frame_mat = [0.58, 0.34, 0.0, 2.0];
         for sx in [-1.0f32, 1.0] {
             let fp = shield_pos + right * (sx * (plate_w * 0.48));
-            opaque.push(RenderInstance::new(
+            push_inst(
+                opaque,
                 MeshId::Cube,
-                Mat4::from_scale_rotation_translation(
-                    Vec3::new(0.065, plate_h * 1.02, depth * 1.25),
-                    shield_rot,
-                    fp,
-                ),
-                frame_col,
-                frame_mat,
+                &fp,
+                &shield_rot,
+                &[0.065, plate_h * 1.02, depth * 1.25],
+                &frame_col,
+                &frame_mat,
                 true,
-            ));
+            );
         }
         let bar_p = shield_pos + up * (plate_h * 0.48);
-        opaque.push(RenderInstance::new(
+        push_inst(
+            opaque,
             MeshId::Cube,
-            Mat4::from_scale_rotation_translation(
-                Vec3::new(plate_w, 0.075, depth * 1.3),
-                shield_rot,
-                bar_p,
-            ),
-            frame_col,
-            frame_mat,
+            &bar_p,
+            &shield_rot,
+            &[plate_w, 0.075, depth * 1.3],
+            &frame_col,
+            &frame_mat,
             true,
-        ));
+        );
         let plate_alpha = lerp(0.32, 0.56, hp_frac) + flash * 0.34;
         let plate_col = [
             lerp(0.20, 0.92, flash),
@@ -546,17 +542,16 @@ pub fn emit_riot_shield_instance(
             plate_alpha.min(0.95),
         ];
         let plate_mat = [0.0, 0.15, 1.8 + 3.8 * flash, 3.0];
-        additive.push(RenderInstance::new(
+        push_inst(
+            additive,
             MeshId::Cube,
-            Mat4::from_scale_rotation_translation(
-                Vec3::new(plate_w * 0.90, plate_h * 0.90, 0.032),
-                shield_rot,
-                shield_pos,
-            ),
-            plate_col,
-            plate_mat,
+            &shield_pos,
+            &shield_rot,
+            &[plate_w * 0.90, plate_h * 0.90, 0.032],
+            &plate_col,
+            &plate_mat,
             false,
-        ));
+        );
     }
 }
 
@@ -604,48 +599,47 @@ pub fn emit_dome_shield_instances(
 
         // Floor emitter ring pedestal + glowing emitter node
         let ped_pos = dome.position + Vec3::new(0.0, 0.08, 0.0);
-        opaque.push(RenderInstance::new(
+        push_inst(
+            opaque,
             MeshId::Cylinder,
-            Mat4::from_scale_rotation_translation(
-                Vec3::new(1.05, 0.16, 1.05),
-                Quat::IDENTITY,
-                ped_pos,
-            ),
-            [0.24, 0.28, 0.34, 1.0],
-            [0.62, 0.35, 0.0, 2.0],
+            &ped_pos,
+            &Quat::IDENTITY,
+            &[1.05, 0.16, 1.05],
+            &[0.24, 0.28, 0.34, 1.0],
+            &[0.62, 0.35, 0.0, 2.0],
             true,
-        ));
+        );
         let core_pos = dome.position + Vec3::new(0.0, 0.24, 0.0);
-        additive.push(RenderInstance::new(
+        let core_col = [
+            bubble_col[0],
+            bubble_col[1],
+            bubble_col[2],
+            0.85 * expiry_fade,
+        ];
+        let core_mat = [0.0, 1.0, (2.6 + 1.4 * pulse) * expiry_fade, 3.0];
+        push_inst(
+            additive,
             MeshId::ExplosionSphere,
-            Mat4::from_scale_rotation_translation(
-                Vec3::new(0.42, 0.28, 0.42),
-                Quat::IDENTITY,
-                core_pos,
-            ),
-            [
-                bubble_col[0],
-                bubble_col[1],
-                bubble_col[2],
-                0.85 * expiry_fade,
-            ],
-            [0.0, 1.0, (2.6 + 1.4 * pulse) * expiry_fade, 3.0],
+            &core_pos,
+            &Quat::IDENTITY,
+            &[0.42, 0.28, 0.42],
+            &core_col,
+            &core_mat,
             false,
-        ));
+        );
 
         // Translucent pulsing outer dome bubble (`MeshId::ShieldDome` geodesic UV sphere)
         let r = dome.radius * (1.0 + 0.012 * pulse + 0.016 * flash);
-        additive.push(RenderInstance::new(
+        push_inst(
+            additive,
             MeshId::ShieldDome,
-            Mat4::from_scale_rotation_translation(
-                Vec3::new(r, r * 0.90, r),
-                Quat::IDENTITY,
-                dome.position,
-            ),
-            bubble_col,
-            bubble_mat,
+            &dome.position,
+            &Quat::IDENTITY,
+            &[r, r * 0.90, r],
+            &bubble_col,
+            &bubble_mat,
             false,
-        ));
+        );
     }
 }
 
