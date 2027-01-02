@@ -325,7 +325,37 @@ met=max(met,0.68);cc=0.44*(1.0-seam);ao=1.0-seam*0.38-slot*0.24;vec2 fn2=(d1.rg*
 vec2 cg=abs(fract(wp.xz*0.25)-0.5);float rib=smoothstep(0.36,0.44,max(cg.x,cg.y));alb=saturate3(alb*mix(0.76,1.12,rib));rgh=mix(0.68,0.34,rib);met=mix(0.28,0.62,rib);
 ao=mix(0.78,1.0,rib);
 }else {
-float gr=texture(u_detail_tex,box_uv(wp,N)*0.55).a;alb=saturate3(alb*(0.90+0.16*gr));rgh=clamp(rgh+(gr-0.5)*0.14,0.20,0.85);}}float sh=eval_shadow(N,Ls);
+float gr=texture(u_detail_tex,box_uv(wp,N)*0.55).a;alb=saturate3(alb*(0.90+0.16*gr));rgh=clamp(rgh+(gr-0.5)*0.14,0.20,0.85);}
+}else if(did==17){
+em=0.0;
+if(N.y>0.5){
+vec2 rc=abs(fract(wp.xz*0.14)-0.5);float rseam=smoothstep(0.45,0.495,max(rc.x,rc.y));
+float rd=texture(u_detail_tex,wp.xz*0.18).a;
+alb=saturate3(alb*0.34*(0.86+0.24*rd)*(1.0-rseam*0.35));met=0.58;rgh=clamp(0.48+rseam*0.24+(rd-0.5)*0.14,0.28,0.88);ao=0.84-rseam*0.28;
+}else {
+float daa=1.0-smoothstep(450.0,1400.0,dist);
+vec2 hn=normalize(N.xz+vec2(1e-5,0.0));vec2 wt=vec2(-hn.y,hn.x);
+float hz=dot(wp.xz,wt);float fy=wp.y*(1.0/4.5);float fx=hz*(1.0/3.2);
+float vy=fract(fy);float vx=fract(fx);
+float wy=smoothstep(0.23,0.31,vy)*(1.0-smoothstep(0.75,0.83,vy));
+float wx=smoothstep(0.11,0.17,vx)*(1.0-smoothstep(0.83,0.89,vx));
+float mcol=smoothstep(0.43,0.47,abs(fract(fx*0.25)-0.5));
+float win_a=wy*wx*(1.0-mcol);
+float flr=floor(fy);float bay=floor(fx);float fid=floor(dot(wp.xz,hn)*0.05);
+float wr=hash31(vec3(bay,flr,fid));float fr=hash21(vec2(flr,fid+13.7));
+float sr=hash31(vec3(floor(fx*0.5),flr,fid+7.1));
+float lit=smoothstep(0.46,0.62,mix(wr,sr,0.42))*step(0.12,fr);
+float br=0.58+0.68*hash21(vec2(bay*1.7+flr*3.1,fid));
+vec3 wcol=mix(vec3(1.0,0.74,0.34),vec3(0.32,0.86,1.0),step(0.76,wr))*(0.85+0.30*saturate(1.0-abs(vy-0.53)*2.5));
+float dt=texture(u_detail_tex,vec2(hz,wp.y)*0.12).a;
+vec3 a_st=saturate3(alb*(0.86+0.18*dt)*(1.0-mcol*0.22));
+vec3 a_gl=alb*0.18+vec3(0.015,0.028,0.048);
+alb=mix(a_st,a_gl,win_a);met=mix(max(met,0.48),0.18,win_a);rgh=mix(clamp(rgh+(dt-0.5)*0.14,0.24,0.76),0.09,win_a);
+cc=mix(0.18,0.85,win_a);ao=mix(0.88-mcol*0.18,0.62,win_a);
+float wbst=max(v_material.z,0.85);
+x_em+=wcol*(win_a*lit*br*wbst*(0.55+0.45*daa));
+}
+}float sh=eval_shadow(N,Ls);
 vec3 Lo=eval_pbr_lighting(wp,N,V,Ls,sc,ca,alb,met,rgh,ao,cc,sh,did!=3,em,x_em);if(did!=3){Lo=apply_aerial_fog(Lo,wp,ce,ca,dist,Ls,sc);}if(did==1&&ca>1500.0){
 float ov=smoothstep(1500.0,3000.0,ca);float nv=clamp(dot(pN,V),0.0,1.0);float rim=pow(max(1.0-nv,0.0),5.2)*(1.0-smoothstep(0.04,0.46,nv));
 Lo+=mix(vec3(0.05,0.48,1.95),u.b_hor.rgb*2.6,0.30)*rim*ov*1.8;}fragColor=vec4(Lo,1.0);}
@@ -598,10 +628,22 @@ mod tests {
         assert!(fs_opaque.contains("sample_shadow_pcf"));
         assert!(fs_opaque.contains("dot(N,Ls)<=0.001"));
         assert!(fs_opaque.contains("if(light_n>0)"));
-        for did in [0, 1, 2, 3, 4, 6, 8, 9, 10, 11, 12, 13, 14, 15] {
+        for did in [0, 1, 2, 3, 4, 6, 8, 9, 10, 11, 12, 13, 14, 15, 17] {
             let needle = format!("did=={did}");
             assert!(fs_opaque.contains(&needle), "FS_OPAQUE missing {needle}");
         }
+        // Verify did==17 samples world-space wp and leaves did==4 (Capital Cruiser) untouched
+        let d17_start = fs_opaque.find("else if(did==17)").expect("did==17");
+        let d17_slice = &fs_opaque[d17_start..];
+        assert!(d17_slice.contains("wp.y*(1.0/4.5)"));
+        assert!(d17_slice.contains("vec3(1.0,0.74,0.34)"));
+        assert!(d17_slice.contains("vec3(0.32,0.86,1.0)"));
+        assert!(d17_slice.contains("N.y>0.5"));
+        let d4_start = fs_opaque.find("else if(did==4)").expect("did==4");
+        let d6_start = fs_opaque.find("else if(did==6)").expect("did==6");
+        let d4_slice = &fs_opaque[d4_start..d6_start];
+        assert!(d4_slice.contains("lp*0.036"));
+        assert!(!d4_slice.contains("wp.y*(1.0/4.5)"));
 
         // Grass fragment shader isolates IGN dither discard and shares PBR helpers
         let fs_grass = stage_str(ShaderStage::FsGrass);

@@ -938,7 +938,10 @@ pub fn build_battle_setup(
         } else {
             None
         },
+        ownership_regime: Some(frontline_mode),
         player_faction: Some(state.player_faction),
+        city_skyline: site.city_skyline,
+        lighting_mood: Some(planet.mood),
     };
 
     // Derive deterministic battle seed salted with turn so replays/defenses stay fresh

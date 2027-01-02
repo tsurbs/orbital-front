@@ -325,6 +325,35 @@ if(in.material.z>0.01){float pls=0.78+0.22*sin(t*2.4+wp.x*0.7+wp.z*0.5);x_em+=nc
 }
 em=0.0;met=0.0;rgh=clamp(0.74-hv*0.16,0.46,0.90);ao=mix(0.68,1.0,saturate(hv*1.25));
 N=normalize(mix(N,float3(0.0,1.0,0.0),0.65));
+}else if(did==17){
+em=0.0;
+if(N.y>0.5){
+float2 rc=abs(fract(wp.xz*0.14)-0.5);float rseam=smoothstep(0.45,0.495,max(rc.x,rc.y));
+float rd=dtex.sample(tsmp,wp.xz*0.18).a;
+alb=saturate(alb*0.34*(0.86+0.24*rd)*(1.0-rseam*0.35));met=0.58;rgh=clamp(0.48+rseam*0.24+(rd-0.5)*0.14,0.28,0.88);ao=0.84-rseam*0.28;
+}else{
+float daa=1.0-smoothstep(450.0,1400.0,dist);
+float2 hn=normalize(N.xz+float2(1e-5,0.0));float2 wt=float2(-hn.y,hn.x);
+float hz=dot(wp.xz,wt);float fy=wp.y*(1.0/4.5),fx=hz*(1.0/3.2);
+float vy=fract(fy),vx=fract(fx);
+float wy=smoothstep(0.23,0.31,vy)*(1.0-smoothstep(0.75,0.83,vy));
+float wx=smoothstep(0.11,0.17,vx)*(1.0-smoothstep(0.83,0.89,vx));
+float mcol=smoothstep(0.43,0.47,abs(fract(fx*0.25)-0.5));
+float win_a=wy*wx*(1.0-mcol);
+float flr=floor(fy),bay=floor(fx),fid=floor(dot(wp.xz,hn)*0.05);
+float wr=hash31(float3(bay,flr,fid)),fr=hash21(float2(flr,fid+13.7));
+float sr=hash31(float3(floor(fx*0.5),flr,fid+7.1));
+float lit=smoothstep(0.46,0.62,mix(wr,sr,0.42))*step(0.12,fr);
+float br=0.58+0.68*hash21(float2(bay*1.7+flr*3.1,fid));
+float3 wcol=mix(float3(1.0,0.74,0.34),float3(0.32,0.86,1.0),step(0.76,wr))*(0.85+0.30*saturate(1.0-abs(vy-0.53)*2.5));
+float dt=dtex.sample(tsmp,float2(hz,wp.y)*0.12).a;
+float3 a_st=saturate(alb*(0.86+0.18*dt)*(1.0-mcol*0.22));
+float3 a_gl=alb*0.18+float3(0.015,0.028,0.048);
+alb=mix(a_st,a_gl,win_a);met=mix(max(met,0.48),0.18,win_a);rgh=mix(clamp(rgh+(dt-0.5)*0.14,0.24,0.76),0.09,win_a);
+cc=mix(0.18,0.85,win_a);ao=mix(0.88-mcol*0.18,0.62,win_a);
+float wbst=max(in.material.z,0.85);
+x_em+=wcol*(win_a*lit*br*wbst*(0.55+0.45*daa));
+}
 }
 float sh=sample_shadow_pcf(shadow_tex,in.shadow_pos,in.position.xy,N,Ls,u.sun_dir.w);
 int wk=int(round(u.w_params.x));float wi=u.w_params.y,wl=u.w_params.z,wet=u.w_params.w;
@@ -436,3 +465,34 @@ else if(m==2||m==3){float rad=min(s.x,s.y)*.5;float2 v=(u-.5)*2;float d=m==2?len
 else{a=1-smoothstep(s.y-e,s.y+e,length(float2(u.x-clamp(u.x,0.f,s.x),u.y)));}
 in.co.a*=a;if(in.co.a<5e-3)discard_fragment();return in.co;}
 "#;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn metal_shader_has_world_space_skyscraper_did17_and_preserves_did4_and_did15() {
+        assert!(SHADER_SOURCE.contains("else if(did==17)"));
+        assert!(SHADER_SOURCE.contains("else if(did==4)"));
+        assert!(SHADER_SOURCE.contains("else if(did==2||did==15)"));
+
+        let d17_start = SHADER_SOURCE
+            .find("else if(did==17)")
+            .expect("did==17 present");
+        let d17_slice =
+            &SHADER_SOURCE[d17_start..d17_start + 1500.min(SHADER_SOURCE.len() - d17_start)];
+        assert!(d17_slice.contains("wp.y*(1.0/4.5)"));
+        assert!(d17_slice.contains("wp.xz"));
+        assert!(!d17_slice.contains("discard_fragment"));
+        assert!(d17_slice.contains("float3(1.0,0.74,0.34)"));
+        assert!(d17_slice.contains("float3(0.32,0.86,1.0)"));
+        assert!(d17_slice.contains("N.y>0.5"));
+
+        // Verify Capital Cruiser did==4 remains untouched and local-space (`lp`)
+        let d4_start = SHADER_SOURCE.find("else if(did==4)").expect("did==4");
+        let d6_start = SHADER_SOURCE.find("else if(did==6)").expect("did==6");
+        let d4_slice = &SHADER_SOURCE[d4_start..d6_start];
+        assert!(d4_slice.contains("lp*0.036"));
+        assert!(!d4_slice.contains("wp.y*(1.0/4.5)"));
+    }
+}

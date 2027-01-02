@@ -1,3 +1,4 @@
+use crate::campaign::galaxy::LightingMood;
 use crate::math::{PI, Rng, TAU, Vec2, Vec3, clamp, lerp, smoothstep};
 use crate::types::Faction;
 
@@ -725,7 +726,10 @@ pub struct MapOverrides {
     pub map_size: Option<MapSize>,
     pub cp_count: Option<usize>,
     pub indoor_layout: Option<IndoorLayoutKind>,
+    pub ownership_regime: Option<OwnershipRegime>,
     pub player_faction: Option<Faction>,
+    pub city_skyline: bool,
+    pub lighting_mood: Option<LightingMood>,
 }
 
 /// Compact data-driven visual palette & atmospheric recipe for one planetary biome.
@@ -1019,6 +1023,8 @@ pub struct MapSpec {
     pub sun_dir: Vec3,
     pub sun_color: [f32; 3],
     pub player_faction: Faction,
+    pub city_skyline: bool,
+    pub lighting_mood: Option<LightingMood>,
 }
 
 #[inline]
@@ -1101,8 +1107,9 @@ impl MapSpec {
         let indoor_layout = overrides
             .indoor_layout
             .unwrap_or(IndoorLayoutKind::ALL[rng_meta.range_usize(0, IndoorLayoutKind::ALL.len())]);
-        let ownership_regime =
-            OwnershipRegime::ALL[rng_meta.range_usize(0, OwnershipRegime::ALL.len())];
+        let ownership_regime = overrides
+            .ownership_regime
+            .unwrap_or(OwnershipRegime::ALL[rng_meta.range_usize(0, OwnershipRegime::ALL.len())]);
         let cp_names = &CP_NAMES[biome as usize];
 
         // Vary faction battle axis across N/S, E/W, NW/SE, NE/SW (+ organic jitter) outdoors;
@@ -1134,10 +1141,51 @@ impl MapSpec {
 
         let bdef = biome.def();
         let sun_az = axis_yaw + rng_meta.range_f32(0.55, 1.35);
-        let sun_el = rng_meta.range_f32(bdef.sun_elev_range[0], bdef.sun_elev_range[1]);
+        let base_sun_el = rng_meta.range_f32(bdef.sun_elev_range[0], bdef.sun_elev_range[1]);
+        let (sun_el, sun_color) = match overrides.lighting_mood {
+            None => (base_sun_el, bdef.sun_color),
+            Some(LightingMood::Day) => {
+                let el = clamp(base_sun_el.max(0.64), 0.64, 0.88);
+                let sc = [
+                    clamp(lerp(bdef.sun_color[0], 1.0, 0.30), 0.85, 1.0),
+                    clamp(lerp(bdef.sun_color[1], 0.96, 0.35), 0.80, 1.0),
+                    clamp(lerp(bdef.sun_color[2], 0.88, 0.35), 0.72, 1.0),
+                ];
+                (el, sc)
+            }
+            Some(LightingMood::Dusk) => {
+                let t = clamp(
+                    (base_sun_el - bdef.sun_elev_range[0])
+                        / (bdef.sun_elev_range[1] - bdef.sun_elev_range[0]).max(1e-3),
+                    0.0,
+                    1.0,
+                );
+                let el = lerp(0.22, 0.34, t);
+                let sc = [
+                    clamp(lerp(bdef.sun_color[0], 1.0, 0.65), 0.88, 1.0),
+                    clamp(lerp(bdef.sun_color[1], 0.62, 0.65), 0.48, 0.78),
+                    clamp(lerp(bdef.sun_color[2], 0.38, 0.68), 0.28, 0.56),
+                ];
+                (el, sc)
+            }
+            Some(LightingMood::Night) => {
+                let t = clamp(
+                    (base_sun_el - bdef.sun_elev_range[0])
+                        / (bdef.sun_elev_range[1] - bdef.sun_elev_range[0]).max(1e-3),
+                    0.0,
+                    1.0,
+                );
+                let el = lerp(0.36, 0.48, t);
+                let sc = [
+                    clamp(lerp(bdef.sun_color[0] * 0.56, 0.56, 0.65), 0.50, 0.66),
+                    clamp(lerp(bdef.sun_color[1] * 0.66, 0.68, 0.65), 0.60, 0.78),
+                    clamp(lerp(bdef.sun_color[2] * 0.86, 0.90, 0.65), 0.78, 0.96),
+                ];
+                (el, sc)
+            }
+        };
         let (se_s, se_c) = sun_el.sin_cos();
         let sun_dir = Vec3::new(sun_az.cos() * se_c, se_s, sun_az.sin() * se_c).normalize();
-        let sun_color = bdef.sun_color;
 
         let (liquid_kind, liquid_level) = if is_indoor {
             (LiquidKind::None, None)
@@ -1907,6 +1955,8 @@ impl MapSpec {
             sun_dir,
             sun_color,
             player_faction,
+            city_skyline: overrides.city_skyline,
+            lighting_mood: overrides.lighting_mood,
         }
     }
 
@@ -1976,10 +2026,47 @@ impl MapSpec {
     }
 
     /// Returns the 4 compact `float4` shader uniforms synchronizing sky, fog, terrain, and planet.
+    /// When `self.lighting_mood` is `Some(_)`, applies mood sky/ambient scaling while preserving
+    /// all `.w` control channels and enforcing a crisp readable ambient floor on `Night` worlds.
     #[inline]
     pub fn biome_uniforms(&self) -> [[f32; 4]; 4] {
         let b = self.biome.def();
-        [b.sky_zenith, b.sky_horizon, b.ground_pole, b.planet_ocean]
+        let mut zen = b.sky_zenith;
+        let mut hor = b.sky_horizon;
+        let mut pol = b.ground_pole;
+        let ocn = b.planet_ocean;
+        if let Some(mood) = self.lighting_mood {
+            match mood {
+                LightingMood::Day => {
+                    zen[0] = (zen[0] * 1.05).max(0.012);
+                    zen[1] = (zen[1] * 1.12).max(0.048);
+                    zen[2] = (zen[2] * 1.10).max(0.24);
+                    hor[0] = (hor[0] * 1.05).max(0.18);
+                    hor[1] = (hor[1] * 1.12).max(0.26);
+                    hor[2] = (hor[2] * 1.12).max(0.38);
+                }
+                LightingMood::Dusk => {
+                    zen[0] = clamp(zen[0] * 0.95 + 0.014, 0.014, 0.12);
+                    zen[1] = clamp(zen[1] * 0.48, 0.012, 0.10);
+                    zen[2] = clamp(zen[2] * 0.56, 0.060, 0.28);
+                    hor[0] = clamp(hor[0] * 1.24 + 0.14, 0.28, 0.68);
+                    hor[1] = clamp(hor[1] * 0.68 + 0.04, 0.14, 0.34);
+                    hor[2] = clamp(hor[2] * 0.44 + 0.02, 0.07, 0.26);
+                }
+                LightingMood::Night => {
+                    zen[0] = clamp(zen[0] * 0.28, 0.012, 0.032);
+                    zen[1] = clamp(zen[1] * 0.30, 0.026, 0.056);
+                    zen[2] = clamp(zen[2] * 0.26, 0.076, 0.135);
+                    hor[0] = clamp(hor[0] * 0.24, 0.058, 0.110);
+                    hor[1] = clamp(hor[1] * 0.30, 0.095, 0.155);
+                    hor[2] = clamp(hor[2] * 0.34, 0.190, 0.260);
+                    pol[0] = clamp(pol[0] * 0.70, 0.22, 0.70);
+                    pol[1] = clamp(pol[1] * 0.74, 0.24, 0.74);
+                    pol[2] = clamp(pol[2] * 0.84, 0.28, 0.84);
+                }
+            }
+        }
+        [zen, hor, pol, ocn]
     }
 
     /// Distance from world `(x, z)` to the nearest carved corridor centerline.
@@ -2149,17 +2236,36 @@ impl MapSpec {
         let slope = 1.0 - clamp(n.y, 0.0, 1.0);
 
         let mut concrete = 0.0f32;
-        for cp in self.cps() {
-            let d = ((x - cp.x).powi(2) + (z - cp.z).powi(2)).sqrt();
-            concrete = concrete.max(1.0 - smoothstep(cp.flat_radius * 0.65, cp.flat_radius, d));
+        if self.city_skyline && !self.is_indoor() {
+            for cp in self.cps() {
+                let d = ((x - cp.x).powi(2) + (z - cp.z).powi(2)).sqrt();
+                concrete =
+                    concrete.max(1.0 - smoothstep(cp.flat_radius * 0.95, cp.flat_radius + 6.0, d));
+            }
+            let p = Vec2::new(x, z);
+            for c in self.corridors() {
+                let (_, d) = seg_closest_t_dist(p, c.a, c.b);
+                concrete =
+                    concrete.max(1.0 - smoothstep(c.half_width * 0.75, c.half_width + 3.0, d));
+            }
+        } else {
+            for cp in self.cps() {
+                let d = ((x - cp.x).powi(2) + (z - cp.z).powi(2)).sqrt();
+                concrete = concrete.max(1.0 - smoothstep(cp.flat_radius * 0.65, cp.flat_radius, d));
+            }
         }
         for pad in &self.landing_pads {
             let d = ((x - pad.x).powi(2) + (z - pad.z).powi(2)).sqrt();
             concrete = concrete.max(1.0 - smoothstep(pad.radius * 0.85, pad.radius + 4.0, d));
         }
 
-        let rock = smoothstep(0.12, 0.36, slope);
-        let highland = smoothstep(62.0, 132.0, h) * (1.0 - rock * 0.5);
+        let city_damp = if self.city_skyline && !self.is_indoor() {
+            1.0 - concrete
+        } else {
+            1.0
+        };
+        let rock = smoothstep(0.12, 0.36, slope) * city_damp;
+        let highland = smoothstep(62.0, 132.0, h) * (1.0 - rock * 0.5) * city_damp;
         let dust = (1.0 - rock) * (1.0 - highland) * (1.0 - concrete);
 
         let sum = (dust + rock + highland + concrete).max(1e-5);
@@ -2829,6 +2935,164 @@ mod tests {
                 assert!((map.orbital.vanguard_pos.y - CRUISER_ALTITUDE_Y).abs() < 200.0);
                 assert!((map.orbital.dominion_pos.y - CRUISER_ALTITUDE_Y).abs() < 200.0);
             }
+        }
+    }
+
+    #[test]
+    fn lighting_mood_adjusts_sun_and_sky_with_readable_night_floor_and_leaves_default_unchanged() {
+        for biome in BiomeId::ALL {
+            let base = MapSpec::generate(
+                4242 + biome as u64,
+                MapOverrides {
+                    biome: Some(biome),
+                    ..MapOverrides::default()
+                },
+            );
+            assert!(base.lighting_mood.is_none());
+            assert!(!base.city_skyline);
+            let bdef = biome.def();
+            assert_eq!(base.sun_color, bdef.sun_color);
+            assert_eq!(
+                base.biome_uniforms(),
+                [
+                    bdef.sky_zenith,
+                    bdef.sky_horizon,
+                    bdef.ground_pole,
+                    bdef.planet_ocean
+                ]
+            );
+
+            let day = MapSpec::generate(
+                4242 + biome as u64,
+                MapOverrides {
+                    biome: Some(biome),
+                    lighting_mood: Some(LightingMood::Day),
+                    ..MapOverrides::default()
+                },
+            );
+            let dusk = MapSpec::generate(
+                4242 + biome as u64,
+                MapOverrides {
+                    biome: Some(biome),
+                    lighting_mood: Some(LightingMood::Dusk),
+                    ..MapOverrides::default()
+                },
+            );
+            let night = MapSpec::generate(
+                4242 + biome as u64,
+                MapOverrides {
+                    biome: Some(biome),
+                    lighting_mood: Some(LightingMood::Night),
+                    ..MapOverrides::default()
+                },
+            );
+
+            // Day has strictly higher sun elevation than Dusk and Night
+            assert!(
+                day.sun_dir.y > dusk.sun_dir.y + 0.15,
+                "{biome:?}: day sun_dir.y={} vs dusk={}",
+                day.sun_dir.y,
+                dusk.sun_dir.y
+            );
+            assert!(
+                day.sun_dir.y > night.sun_dir.y + 0.10,
+                "{biome:?}: day sun_dir.y={} vs night={}",
+                day.sun_dir.y,
+                night.sun_dir.y
+            );
+
+            // All `.w` control channels (fog, strata mode, roughness delta, land threshold) stay identical
+            for m in [&day, &dusk, &night] {
+                let u = m.biome_uniforms();
+                assert_eq!(u[0][3], bdef.sky_zenith[3]);
+                assert_eq!(u[1][3], bdef.sky_horizon[3]);
+                assert_eq!(u[2][3], bdef.ground_pole[3]);
+                assert_eq!(u[3][3], bdef.planet_ocean[3]);
+            }
+
+            // Sky ambient luminance scales down cleanly Day -> Night while maintaining a readable floor
+            let sky_amb = |m: &MapSpec| -> f32 {
+                let u = m.biome_uniforms();
+                let r = u[0][0] * 0.64 + u[1][0] * 0.42;
+                let g = u[0][1] * 0.64 + u[1][1] * 0.42;
+                let b = u[0][2] * 0.64 + u[1][2] * 0.42;
+                0.2126 * r + 0.7152 * g + 0.0722 * b
+            };
+            let amb_day = sky_amb(&day);
+            let amb_night = sky_amb(&night);
+            assert!(
+                amb_day > amb_night * 1.6,
+                "{biome:?}: expected Day ambient {amb_day:.3} > Night {amb_night:.3}"
+            );
+            assert!(
+                amb_night >= 0.05,
+                "{biome:?}: Night ambient {amb_night:.3} dropped below readable combat floor"
+            );
+            assert!(
+                night.sun_color[2] >= 0.78 && night.sun_color[0] >= 0.50,
+                "{biome:?}: Night moonlight {:?} too dark",
+                night.sun_color
+            );
+        }
+    }
+
+    #[test]
+    fn city_skyline_expands_paved_concrete_across_cp_plazas_and_corridors_only_when_enabled() {
+        let base = MapSpec::generate(
+            777,
+            MapOverrides {
+                biome: Some(BiomeId::VerdantHigh),
+                archetype: Some(MapArchetype::CanyonCitadel),
+                building_density: Some(BuildingDensity::Mixed),
+                map_size: Some(MapSize::Medium),
+                ..MapOverrides::default()
+            },
+        );
+        let city = MapSpec::generate(
+            777,
+            MapOverrides {
+                biome: Some(BiomeId::VerdantHigh),
+                archetype: Some(MapArchetype::CanyonCitadel),
+                building_density: Some(BuildingDensity::Mixed),
+                map_size: Some(MapSize::Medium),
+                city_skyline: true,
+                ..MapOverrides::default()
+            },
+        );
+
+        // CP plaza apron at `0.90 * flat_radius` is 100% paved concrete (`w[3] == 1.0`) in city mode
+        for cp in city.cps() {
+            let r = cp.flat_radius * 0.90;
+            let w_city = city.terrain_biome_weights(cp.x + r, cp.z);
+            let w_base = base.terrain_biome_weights(cp.x + r, cp.z);
+            assert!(
+                w_city[3] >= 0.99,
+                "CP {} plaza rim concrete weight {} < 0.99",
+                cp.id,
+                w_city[3]
+            );
+            assert!(
+                w_city[3] > w_base[3] + 0.5,
+                "CP {} city concrete {} should strongly exceed default skirmish {}",
+                cp.id,
+                w_city[3],
+                w_base[3]
+            );
+        }
+
+        // Corridor boulevard midpoints within `0.70 * half_width` are paved concrete (`w[3] == 1.0`)
+        assert!(city.corridor_count > 0);
+        for c in city.corridors() {
+            let mid = c.a.lerp(c.b, 0.5);
+            let dir = (c.b - c.a).normalize_or_zero();
+            let side = Vec2::new(-dir.y, dir.x) * (c.half_width * 0.70);
+            let pt = mid + side;
+            let w_city = city.terrain_biome_weights(pt.x, pt.y);
+            assert!(
+                w_city[3] >= 0.99,
+                "corridor boulevard concrete weight {} < 0.99",
+                w_city[3]
+            );
         }
     }
 }

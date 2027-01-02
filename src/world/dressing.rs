@@ -9,13 +9,20 @@ use crate::physics::Obb;
 use crate::terrain_math::{BiomeId, MapSize, MapSpec};
 use crate::types::{Faction, MeshId, PointLight, RenderInstance};
 use crate::world::foliage::{NaturalObstacle, VisualCullMeta, collect_home_tank_shoulders};
-use crate::world::geom::{nav_edges_blocked, push_vis_cull, shade_rgb, terrain_laplacian};
+use crate::world::geom::{
+    arch_palette, nav_edges_blocked, push_vis_cull, shade_rgb, terrain_laplacian,
+};
 use crate::world::{ArchitectureWorld, CommandPostState, StructureProp, is_world_placement_clear};
 
 const SALT_DRESSING_RNG: u64 = 0x4452_4553_5349_4E47;
+const SALT_CITY_DRESSING_RNG: u64 = 0x4349_5459_5552_424E;
 
 /// Hard budget for pre-baked dressing opaque visuals (ground & indoor).
 pub const MAX_DRESSING_VISUALS: usize = 960;
+/// Hard budget for point lights on `city_skyline == true` maps (safely inside `MAX_POINT_LIGHTS = 32`).
+pub const MAX_CITY_LIGHTS: usize = 24;
+/// Reserve 8 city point-light slots for urban CP canopy gates & boulevard lamp rhythms.
+const CITY_BASE_LIGHT_CAP: usize = 16;
 
 /// Logical artifact archetype for deterministic metrics, clearance audits, and physics rules.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -693,12 +700,14 @@ fn place_comms_or_lamp(
                 160.0,
             );
             let lpos = base + ry.mul_vec3(Vec3::new(0.0, 6.25, -1.52));
-            out.lights.push(PointLight::new(
-                lpos,
-                26.0,
-                lamp_light_color(faction, map.biome),
-                2.2,
-            ));
+            if !map.city_skyline || out.lights.len() < CITY_BASE_LIGHT_CAP {
+                out.lights.push(PointLight::new(
+                    lpos,
+                    26.0,
+                    lamp_light_color(faction, map.biome),
+                    2.2,
+                ));
+            }
             out.push_artifact(kind, base, 0.75, false);
         }
         _ => {}
@@ -808,12 +817,14 @@ fn place_wreck_and_scorch(
         580.0,
         960.0,
     );
-    out.lights.push(PointLight::new(
-        Vec3::new(x, y + 2.1, z),
-        22.0,
-        [1.0, 0.44, 0.14],
-        1.7,
-    ));
+    if !map.city_skyline || out.lights.len() < CITY_BASE_LIGHT_CAP {
+        out.lights.push(PointLight::new(
+            Vec3::new(x, y + 2.1, z),
+            22.0,
+            [1.0, 0.44, 0.14],
+            1.7,
+        ));
+    }
 
     // 2–3 non-colliding charred armor debris fragments scattered around the scorch rim (dry & clear!)
     let ry = Quat::from_rotation_y(yaw);
@@ -1477,7 +1488,355 @@ fn generate_outdoor_dressing(
         }
     }
 
+    // -------------------------------------------------------------------------
+    // 6. Ground-Level Urban Cues (`city_skyline == true` Mixed maps only)
+    //    Stepped CP rim street facades/pilasters + emissive Cube neon signage bars,
+    //    paved boulevard JerseyBarrier medians & LampPost rhythms (lights <= 24).
+    // -------------------------------------------------------------------------
+    if map.city_skyline && !map.is_indoor() {
+        place_city_urban_cues(
+            &mut out,
+            map,
+            cps,
+            arch,
+            structures,
+            &home_shoulders,
+            natural_obstacles,
+        );
+    }
+
     out
+}
+
+/// Emits ground-level urban cues on `city_skyline == true` maps:
+/// 1. Stepped street facades / vertical pilasters + emissive `Cube` neon signage bars
+///    (`[0.0, 0.9, 2.5, 3.0]`) + `LampPost` pairs around city CP rims (`r = 28..42 m`).
+/// 2. `JerseyBarrier` boulevard edge medians and rhythmic `LampPost`s along paved corridors.
+///
+/// Strictly respects `MAX_DRESSING_VISUALS = 960`, `MAX_CITY_LIGHTS = 24`, and full clearance.
+#[allow(clippy::too_many_arguments)]
+#[inline(never)]
+fn place_city_urban_cues(
+    out: &mut DressingWorld,
+    map: &MapSpec,
+    cps: &[CommandPostState],
+    arch: &ArchitectureWorld,
+    structures: &[StructureProp],
+    home_shoulders: &[Vec2],
+    natural_obstacles: &[NaturalObstacle],
+) {
+    let mut rng = Rng::from_seed(map.seed ^ SALT_CITY_DRESSING_RNG);
+    let mat_wall = [0.32, 0.56, 0.0, 2.0];
+    let mat_trim = [0.56, 0.38, 0.0, 2.0];
+    let mat_neon = [0.0, 0.9, 2.5, 3.0];
+
+    let facades_per_cp = match map.map_size {
+        MapSize::Small => 2usize,
+        MapSize::Medium | MapSize::Large => 3usize,
+    };
+
+    // 6a. Stepped street facades / vertical pilasters + emissive neon canopy gates around CP rims
+    for cp in cps {
+        let faction = cp.spec.initial_faction;
+        let pal = arch_palette(map.biome, faction, false, false);
+        let mut placed_facades = 0usize;
+        let base_ang = rng.range_f32(0.0, TAU);
+
+        for attempt in 0..36usize {
+            if placed_facades >= facades_per_cp || out.visuals.len() + 8 > MAX_DRESSING_VISUALS {
+                break;
+            }
+            let ang = base_ang + (attempt as f32) * (TAU / 36.0) + rng.range_f32(-0.06, 0.06);
+            let dist = rng.range_f32(28.0, 42.0);
+            let cx = cp.position.x + ang.cos() * dist;
+            let cz = cp.position.z + ang.sin() * dist;
+
+            let Some((cy, _)) = outdoor_slot_clear(
+                map,
+                arch,
+                structures,
+                home_shoulders,
+                natural_obstacles,
+                out,
+                cx,
+                cz,
+                2.6,
+                3.0,
+                0.0,
+                0.78,
+                true,
+            ) else {
+                continue;
+            };
+
+            let face_yaw = (cp.position.x - cx).atan2(cp.position.z - cz);
+            let rot = Quat::from_rotation_y(face_yaw);
+            let right = rot.mul_vec3(Vec3::X);
+            let half_span = 2.4f32;
+
+            // Validate both left & right pilaster footprints individually so neither touches
+            // a building doorway, tank lane, liquid bed, or steep dropoff.
+            let lx = cx - right.x * half_span;
+            let lz = cz - right.z * half_span;
+            let rx = cx + right.x * half_span;
+            let rz = cz + right.z * half_span;
+            let ly = map.terrain_height(lx, lz);
+            let ry = map.terrain_height(rx, rz);
+            if map
+                .liquid_level
+                .is_some_and(|liq| ly < liq + 1.0 || ry < liq + 1.0)
+                || map.terrain_normal(lx, lz).y < 0.76
+                || map.terrain_normal(rx, rz).y < 0.76
+                || (ly - ry).abs() > 2.4
+                || !is_world_placement_clear(map, arch, structures, Vec3::new(lx, ly, lz), 1.0)
+                || !is_world_placement_clear(map, arch, structures, Vec3::new(rx, ry, rz), 1.0)
+            {
+                continue;
+            }
+
+            let base_y = cy.min(ly).min(ry) - 0.85;
+            let pilaster_h = rng.range_f32(6.6, 8.2);
+            let lintel_y = base_y + pilaster_h - 0.55;
+
+            // Left & right stepped architectural pilasters + solid colliders
+            for &(px, pz) in &[(lx, lz), (rx, rz)] {
+                let p_center = Vec3::new(px, base_y + pilaster_h * 0.5, pz);
+                out.push_vis(
+                    MeshId::Cube,
+                    p_center,
+                    rot,
+                    Vec3::new(1.15, pilaster_h, 1.35),
+                    pal.wall,
+                    mat_wall,
+                    480.0,
+                    760.0,
+                    220.0,
+                );
+                // Stepped architectural setback fin on outer pilaster crown
+                out.push_vis(
+                    MeshId::Cube,
+                    Vec3::new(px, lintel_y + 1.25, pz),
+                    rot,
+                    Vec3::new(0.78, 1.95, 1.75),
+                    pal.trim,
+                    mat_trim,
+                    440.0,
+                    680.0,
+                    0.0,
+                );
+                out.push_collider(
+                    ArtifactKind::SupplyCrate,
+                    p_center,
+                    Vec3::new(0.58, pilaster_h * 0.5, 0.68),
+                    rot,
+                    true,
+                );
+            }
+
+            // Overhead stepped street canopy lintel beam (`>= 5.2 m` clear overhead)
+            out.push_vis(
+                MeshId::Cube,
+                Vec3::new(cx, lintel_y, cz),
+                rot,
+                Vec3::new(half_span * 2.0 + 1.7, 0.92, 1.75),
+                pal.trim,
+                mat_trim,
+                520.0,
+                820.0,
+                220.0,
+            );
+
+            // Emissive Cube neon signage bar facing into the plaza (`material = [0.0, 0.9, 2.5, 3.0]`)
+            let fwd = rot.mul_vec3(Vec3::Z);
+            let neon_pos = Vec3::new(cx, lintel_y, cz) + fwd * 0.94;
+            out.push_vis(
+                MeshId::Cube,
+                neon_pos,
+                rot,
+                Vec3::new(half_span * 1.88, 0.44, 0.22),
+                pal.glow,
+                mat_neon,
+                540.0,
+                860.0,
+                0.0,
+            );
+
+            if out.lights.len() < MAX_CITY_LIGHTS {
+                out.lights.push(PointLight::new(
+                    neon_pos + fwd * 0.8 + Vec3::new(0.0, -0.5, 0.0),
+                    24.0,
+                    pal.light_rgb,
+                    2.0,
+                ));
+            }
+
+            out.push_artifact(ArtifactKind::SupplyCrate, Vec3::new(cx, cy, cz), 2.6, true);
+            placed_facades += 1;
+        }
+
+        // Compact stepped neon street pylon fallback on steep/narrow Small CP rims (`r = 24..42 m`)
+        if placed_facades == 0 && out.visuals.len() + 4 <= MAX_DRESSING_VISUALS {
+            for attempt in 0..36usize {
+                let ang = base_ang + (attempt as f32) * (TAU / 36.0);
+                let dist = 24.0 + ((attempt % 4) as f32) * 5.0;
+                let cx = cp.position.x + ang.cos() * dist;
+                let cz = cp.position.z + ang.sin() * dist;
+                let Some((cy, _)) = outdoor_slot_clear(
+                    map,
+                    arch,
+                    structures,
+                    home_shoulders,
+                    natural_obstacles,
+                    out,
+                    cx,
+                    cz,
+                    1.3,
+                    2.2,
+                    0.0,
+                    0.74,
+                    true,
+                ) else {
+                    continue;
+                };
+                let face_yaw = (cp.position.x - cx).atan2(cp.position.z - cz);
+                let rot = Quat::from_rotation_y(face_yaw);
+                let fwd = rot.mul_vec3(Vec3::Z);
+                let h = 6.2f32;
+                let base_y = cy - 0.65;
+                let center = Vec3::new(cx, base_y + h * 0.5, cz);
+                out.push_vis(
+                    MeshId::Cube,
+                    center,
+                    rot,
+                    Vec3::new(1.4, h, 1.4),
+                    pal.wall,
+                    mat_wall,
+                    480.0,
+                    760.0,
+                    200.0,
+                );
+                out.push_vis(
+                    MeshId::Cube,
+                    Vec3::new(cx, base_y + h + 0.45, cz),
+                    rot,
+                    Vec3::new(1.8, 0.9, 1.6),
+                    pal.trim,
+                    mat_trim,
+                    460.0,
+                    720.0,
+                    0.0,
+                );
+                let neon_pos = Vec3::new(cx, base_y + h - 0.4, cz) + fwd * 0.82;
+                out.push_vis(
+                    MeshId::Cube,
+                    neon_pos,
+                    rot,
+                    Vec3::new(2.2, 0.46, 0.22),
+                    pal.glow,
+                    mat_neon,
+                    540.0,
+                    860.0,
+                    0.0,
+                );
+                out.push_collider(
+                    ArtifactKind::SupplyCrate,
+                    center,
+                    Vec3::new(0.7, h * 0.5, 0.7),
+                    rot,
+                    true,
+                );
+                if out.lights.len() < MAX_CITY_LIGHTS {
+                    out.lights.push(PointLight::new(
+                        neon_pos + fwd * 0.6,
+                        22.0,
+                        pal.light_rgb,
+                        1.9,
+                    ));
+                }
+                out.push_artifact(ArtifactKind::SupplyCrate, Vec3::new(cx, cy, cz), 1.3, true);
+                break;
+            }
+        }
+    }
+
+    // 6b. Paved Boulevard Medians (`JerseyBarrier`) & Rhythmic `LampPost`s along Corridors
+    let max_blvd_props = match map.map_size {
+        MapSize::Small => 14usize,
+        MapSize::Medium => 20usize,
+        MapSize::Large => 26usize,
+    };
+    let mut blvd_props = 0usize;
+    for (ci, corr) in map.corridors().iter().take(6).enumerate() {
+        if blvd_props >= max_blvd_props || out.visuals.len() + 2 > MAX_DRESSING_VISUALS {
+            break;
+        }
+        let seg = corr.b - corr.a;
+        let len = seg.length();
+        if len < 75.0 {
+            continue;
+        }
+        let dir = seg / len;
+        let right = Vec2::new(-dir.y, dir.x);
+        let road_yaw = dir.x.atan2(dir.y);
+
+        for (si, &t) in [0.24f32, 0.42, 0.58, 0.76].iter().enumerate() {
+            if blvd_props >= max_blvd_props || out.visuals.len() + 2 > MAX_DRESSING_VISUALS {
+                break;
+            }
+            let side = if (ci + si) % 2 == 0 { 1.0f32 } else { -1.0 };
+            let curb = corr.half_width * 0.82;
+            let p = corr.a + seg * t + right * (side * curb);
+            let place_lamp = si % 2 == 1;
+            let fp = if place_lamp { 0.9 } else { 2.0 };
+            if let Some((y, _)) = outdoor_slot_clear(
+                map,
+                arch,
+                structures,
+                home_shoulders,
+                natural_obstacles,
+                out,
+                p.x,
+                p.y,
+                fp,
+                2.5,
+                0.0,
+                0.84,
+                true,
+            ) {
+                let faction = nearest_cp_faction(cps, p.x, p.y);
+                if place_lamp {
+                    let inward = -right * side;
+                    let lamp_yaw = (-inward.x).atan2(-inward.y);
+                    out.push_vis(
+                        MeshId::LampPost,
+                        Vec3::new(p.x, y - 0.06, p.y),
+                        Quat::from_rotation_y(lamp_yaw),
+                        Vec3::ONE,
+                        concrete_tint(map.biome, 0.94),
+                        [0.46, 0.42, 0.0, 2.0],
+                        380.0,
+                        540.0,
+                        160.0,
+                    );
+                    if out.lights.len() < MAX_CITY_LIGHTS {
+                        let ry = Quat::from_rotation_y(lamp_yaw);
+                        let lpos =
+                            Vec3::new(p.x, y, p.y) + ry.mul_vec3(Vec3::new(0.0, 6.25, -1.52));
+                        out.lights.push(PointLight::new(
+                            lpos,
+                            26.0,
+                            lamp_light_color(faction, map.biome),
+                            2.2,
+                        ));
+                    }
+                    out.push_artifact(ArtifactKind::LampPost, Vec3::new(p.x, y, p.y), 0.75, false);
+                } else {
+                    place_barricade(out, map, p.x, y, p.y, road_yaw, true, &mut rng);
+                }
+                blvd_props += 1;
+            }
+        }
+    }
 }
 
 /// Indoor Base dressing: places supply crates, fuel barrels, glowing `TechConsole` terminals,
