@@ -27,7 +27,7 @@ pub use rules::{
     build_battle_setup, buy_elite_license, buy_fleet_order, buy_hull_repair, buy_jet_license,
     buy_mk2_mastery, buy_subsystem_repair, compute_ai_tier, compute_passive_supply_cr,
     evaluate_end_state, field_patch_flagship, initial_class_mastery_from_mk2, is_planet_drop_ready,
-    pick_ai_raid_target, resolve_battle_outcome,
+    is_planet_patrol_ready, pick_ai_raid_target, resolve_battle_outcome,
 };
 pub use save::{
     CAMPAIGN_SAVE_BUF_SIZE, parse_campaign, serialize_campaign, serialize_campaign_into,
@@ -40,7 +40,30 @@ pub use save::{
 
 use crate::types::{Faction, WeaponVariant};
 
-/// Hyperspace / warp-dive transition state shared across Slices 2–3 (`1.3 s` duration).
+/// Direction and payload for a bidirectional `1.3 s` hyperspace warp transition (PRD 069 & PRD 070).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WarpKind {
+    /// 3D Sector Flight Hub -> Planet surface / orbital battle or friendly patrol.
+    ToBattle {
+        node_idx: u8,
+        site_idx: u8,
+        patrol: bool,
+    },
+    /// Planet high orbit -> 3D Sector Flight Hub outside `from_node`.
+    ToHub { from_node: u8, patrol: bool },
+}
+
+impl Default for WarpKind {
+    fn default() -> Self {
+        Self::ToBattle {
+            node_idx: 0,
+            site_idx: 0,
+            patrol: false,
+        }
+    }
+}
+
+/// Hyperspace / warp-dive & reverse orbital breakout state (`1.3 s` duration).
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
 pub struct WarpState {
     pub active: bool,
@@ -48,29 +71,44 @@ pub struct WarpState {
     pub duration: f32,
     pub alpha: f32,
     pub swapped: bool,
-    pub target_planet: u8,
-    pub target_site: u8,
-    pub entering_battle: bool,
+    pub kind: WarpKind,
 }
 
 impl WarpState {
     /// End of ramp-up phase (`0.00..0.45 s`: FOV `70 -> 106`, `fx_params.z 0 -> 1`, `alpha 0 -> 1`).
     pub const RAMP_END: f32 = 0.45;
-    /// End of opaque hold phase (`0.45..0.75 s`: `alpha == 1.0`, executes `rebuild_map` + GPU swap).
+    /// End of opaque hold phase (`0.45..0.75 s`: `alpha == 1.0`, executes scene/phase swap).
     pub const HOLD_END: f32 = 0.75;
-    /// Total warp-dive duration (`1.30 s`; `0.75..1.30 s` fades `alpha 1 -> 0` + orbital descent pulse).
+    /// Total warp duration (`1.30 s`; `0.75..1.30 s` fades `alpha 1 -> 0` + settles FOV & streaks).
     pub const DEFAULT_DURATION: f32 = 1.30;
 
     #[inline]
-    pub fn start(&mut self, planet: u8, site: u8, entering_battle: bool) {
+    pub fn start_to_battle(&mut self, node_idx: u8, site_idx: u8, patrol: bool) {
         self.active = true;
         self.elapsed = 0.0;
         self.duration = Self::DEFAULT_DURATION;
         self.alpha = 0.0;
         self.swapped = false;
-        self.target_planet = planet;
-        self.target_site = site;
-        self.entering_battle = entering_battle;
+        self.kind = WarpKind::ToBattle {
+            node_idx,
+            site_idx,
+            patrol,
+        };
+    }
+
+    #[inline]
+    pub fn start_to_hub(&mut self, from_node: u8, patrol: bool) {
+        self.active = true;
+        self.elapsed = 0.0;
+        self.duration = Self::DEFAULT_DURATION;
+        self.alpha = 0.0;
+        self.swapped = false;
+        self.kind = WarpKind::ToHub { from_node, patrol };
+    }
+
+    #[inline]
+    pub fn is_to_hub(&self) -> bool {
+        matches!(self.kind, WarpKind::ToHub { .. })
     }
 
     #[inline]
@@ -143,10 +181,10 @@ impl WarpState {
         }
     }
 
-    /// Orbital descent heat pulse (`fx_params.x`: `0.6 -> 0.0` during post-swap fade-out).
+    /// Orbital descent heat pulse (`fx_params.x`: `0.6 -> 0.0` during post-swap descent into battle).
     #[inline]
     pub fn reentry_intensity(&self) -> f32 {
-        if !self.active || self.elapsed < Self::RAMP_END {
+        if !self.active || self.is_to_hub() || self.elapsed < Self::RAMP_END {
             return 0.0;
         }
         let dur = self.duration.max(Self::DEFAULT_DURATION);
@@ -354,6 +392,17 @@ impl CampaignState {
     #[inline]
     pub fn is_planet_drop_ready(&self, node_idx: usize) -> bool {
         is_planet_drop_ready(self, node_idx)
+    }
+
+    #[inline]
+    pub fn is_planet_patrol_ready(&self, node_idx: usize) -> bool {
+        is_planet_patrol_ready(self, node_idx)
+    }
+
+    /// Returns `true` when `node_idx` can be entered from the Hub/Map (combat drop OR friendly patrol).
+    #[inline]
+    pub fn is_planet_landable(&self, node_idx: usize) -> bool {
+        self.is_planet_drop_ready(node_idx) || self.is_planet_patrol_ready(node_idx)
     }
 
     /// Returns `true` when attacking Site 2 of a 2-site planet whose Site 1 is already captured.

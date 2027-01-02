@@ -547,7 +547,11 @@ impl Simulation {
         em.additive.extend_from_slice(&lightning_bolts);
 
         // 7. Orbital Capital Cruisers, Destructible Subsystems, Shield Domes, Interiors, Turrets & Plumes
+        let patrol_pf = self.world.player().faction;
         for ship in &self.world.capital_ships {
+            if self.campaign_patrol && ship.faction != patrol_pf {
+                continue;
+            }
             em.op(
                 MeshId::CapitalCruiserHull,
                 &ship.position,

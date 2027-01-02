@@ -427,7 +427,11 @@ impl Simulation {
                 || clicked(menu_layout::PauseButton::Restart)
             {
                 if self.campaign.active {
-                    self.retreat_campaign_battle_to_orbit();
+                    if self.campaign_patrol {
+                        self.return_from_campaign_patrol_to_orbit();
+                    } else {
+                        self.retreat_campaign_battle_to_orbit();
+                    }
                 } else {
                     let was_click = input.mouse_left_pressed;
                     self.reset_match();

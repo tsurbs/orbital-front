@@ -805,6 +805,7 @@ impl Simulation {
         hud.telemetry_snapshot = *telemetry;
         hud.haptics_enabled = self.haptics_enabled;
         hud.campaign_has_save = self.has_saved_campaign();
+        hud.campaign_patrol = self.campaign.active && self.campaign_patrol;
         hud.warp_alpha = self.campaign.warp.alpha;
         if self.game_phase == GamePhase::Campaign || self.campaign.active {
             hud.campaign_hud = Some(Box::new(self.build_campaign_hud(Some(view_proj))));
@@ -1053,8 +1054,15 @@ impl Simulation {
         let majority = (self.world.command_posts.len() / 2 + 1).max(2);
         let van_maj = van_posts >= majority && van_posts > dom_posts;
         let dom_maj = dom_posts >= majority && dom_posts > van_posts;
-        hud.dominion_ticket_bleed = van_maj || (!dom_maj && dom_bridge_down && !van_bridge_down);
-        hud.vanguard_ticket_bleed = dom_maj || (!van_maj && van_bridge_down && !dom_bridge_down);
+        if self.campaign_patrol {
+            hud.dominion_ticket_bleed = false;
+            hud.vanguard_ticket_bleed = false;
+        } else {
+            hud.dominion_ticket_bleed =
+                van_maj || (!dom_maj && dom_bridge_down && !van_bridge_down);
+            hud.vanguard_ticket_bleed =
+                dom_maj || (!van_maj && van_bridge_down && !dom_bridge_down);
+        }
 
         // Capital Cruiser HUD & projected subsystem markers (switch to internal cores when boarded on foot)
         let boarded_ci = if self.world.player().in_ship_id.is_none() {
@@ -1283,6 +1291,17 @@ impl Simulation {
             }
         }
         hud.regime = AltitudeRegime::from_altitude(hud.altitude);
+        hud.orbital_escape_charge =
+            if self.campaign.active && hud.in_ship && !self.campaign.warp.active {
+                self.orbital_escape_charge
+            } else {
+                0.0
+            };
+        hud.orbital_escape_ready = self.game_phase == GamePhase::Playing
+            && self.campaign.active
+            && !self.campaign.warp.active
+            && hud.in_ship
+            && hud.altitude >= super::HIGH_ORBIT_READY_ALT_M;
 
         // In-world Friend-or-Foe overhead IFF markers (up to 12 closest units in forward cone)
         hud.iff_markers.clear();
@@ -1392,7 +1411,7 @@ impl Simulation {
                 }
             }
 
-            if hud.altitude > 1700.0 {
+            if hud.altitude > 1700.0 && !self.campaign_patrol {
                 for cruiser in &self.world.capital_ships {
                     if cruiser.faction != player.faction {
                         emit_off(
@@ -1660,6 +1679,9 @@ impl Simulation {
             }
         } else if orbital_mode {
             for ship in &self.world.capital_ships {
+                if self.campaign_patrol && ship.faction != player.faction {
+                    continue;
+                }
                 radar_ctx.push(
                     &mut hud.radar_blips,
                     ship.position,

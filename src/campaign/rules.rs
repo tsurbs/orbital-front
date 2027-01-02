@@ -334,6 +334,17 @@ pub fn is_planet_drop_ready(state: &CampaignState, node_idx: usize) -> bool {
     })
 }
 
+/// Friendly World Landing / Patrol eligibility (PRD 070):
+/// Returns `true` for any friendly owned world not currently under an active distress raid.
+#[inline]
+pub fn is_planet_patrol_ready(state: &CampaignState, node_idx: usize) -> bool {
+    let n = state.galaxy.planet_count as usize;
+    if node_idx >= n {
+        return false;
+    }
+    state.owners[node_idx] == state.player_owner() && state.defense_node != Some(node_idx as u8)
+}
+
 /// Progress-normalized AI escalation tier (`0..=3`) based on `p = player_planets / N`.
 #[inline]
 pub fn compute_ai_tier(

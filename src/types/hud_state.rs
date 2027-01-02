@@ -717,8 +717,11 @@ pub struct HudState {
     pub controls_listening: Option<u8>,
     pub controls_hovered: Option<u8>,
     pub controls_notice: &'static str,
-    // Galactic Campaign HUD snapshot & warp flash alpha (PRD 069)
+    // Galactic Campaign HUD snapshot, orbital breakout & friendly patrol state (PRD 069 & PRD 070)
     pub campaign_has_save: bool,
+    pub campaign_patrol: bool,
+    pub orbital_escape_charge: f32,
+    pub orbital_escape_ready: bool,
     pub warp_alpha: f32,
     pub campaign_hud: Option<Box<CampaignHud>>,
 }
@@ -772,6 +775,7 @@ pub struct CampaignPlanetHud {
     pub sites: [CampaignSiteHud; MAX_SITES_PER_PLANET],
     pub dispatch: &'static str,
     pub drop_ready: bool,
+    pub patrol_ready: bool,
     pub fortified: bool,
     pub is_enemy_homeworld: bool,
 }
@@ -795,6 +799,7 @@ impl Default for CampaignPlanetHud {
             sites: [CampaignSiteHud::default(); MAX_SITES_PER_PLANET],
             dispatch: "UNCLAIMED FRONTIER",
             drop_ready: false,
+            patrol_ready: false,
             fortified: false,
             is_enemy_homeworld: false,
         }
@@ -1079,6 +1084,9 @@ impl Default for HudState {
             controls_hovered: None,
             controls_notice: "",
             campaign_has_save: false,
+            campaign_patrol: false,
+            orbital_escape_charge: 0.0,
+            orbital_escape_ready: false,
             warp_alpha: 0.0,
             campaign_hud: None,
         }
