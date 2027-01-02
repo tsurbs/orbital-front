@@ -71,7 +71,7 @@ Pass an `{ env: { ... } }` import object to `WebAssembly.instantiateStreaming(fe
 | Export | Signature | Format & Size |
 |---|---|---|
 | `of_bake_textures` | `() -> void` | Idempotent. Bakes all three `512x512` `RGBA8` PBR textures + `128x48` `R8` font atlas. May be called before or after `of_init`. |
-| `of_release_textures` | `() -> void` | Optional: frees CPU-side texture copies (~3 MiB) after `gl.texImage2D` upload. |
+| `of_release_textures` | `() -> void` | Optional: frees CPU-side texture copies (~3 MiB) and the lazily assembled GLSL ES 3.00 shader staging buffer after WebGL2 upload/compilation. |
 | `of_tex_dim` | `() -> u32` | `512` (width & height of `noise`, `detail`, `ground`). |
 | `of_noise_tex_ptr` | `() -> u32` | `512 * 512 * 4` bytes `RGBA8` (`[fBm, Voronoi F1, grit, Voronoi edges]`). Upload as `gl.RGBA8` + `gl.generateMipmap(gl.TEXTURE_2D)`, wrap `REPEAT`, filter `LINEAR_MIPMAP_LINEAR`. |
 | `of_detail_tex_ptr` | `() -> u32` | `512 * 512 * 4` bytes `RGBA8` (`[normal.xy, cavity AO, strata/brush]`). |
@@ -79,6 +79,17 @@ Pass an `{ env: { ... } }` import object to `WebAssembly.instantiateStreaming(fe
 | `of_font_tex_ptr` | `() -> u32` | `128 * 48` bytes `R8` (`gl.R8`, `gl.RED`, `gl.UNSIGNED_BYTE`, `gl.pixelStorei(gl.UNPACK_ALIGNMENT, 1)`), wrap `CLAMP_TO_EDGE`, filter `NEAREST`. |
 | `of_font_tex_width` | `() -> u32` | `128` |
 | `of_font_tex_height` | `() -> u32` | `48` |
+
+### 2.5b Shared GLSL ES 3.00 Shaders (`16` Stages, Single Source with Android GLES3)
+| Export | Signature | Notes |
+|---|---|---|
+| `of_shader_count` | `() -> u32` | Returns `16` (5 vertex stages + 11 fragment stages for all 11 WebGL2 programs). |
+| `of_shader_src_ptr` | `(id: u32) -> u32` | Pointer to UTF-8 assembled GLSL ES 3.00 source for stage `id` (`0..16`). Lazily builds one contiguous staging buffer freed by `of_release_textures()`. |
+| `of_shader_src_len` | `(id: u32) -> u32` | UTF-8 byte length of stage `id` (`0` if out of range). Decode via `new TextDecoder().decode(new Uint8Array(memory.buffer, ptr, len))`. |
+
+**Stage IDs (`id` argument, matching `src/render/glsl_es3.rs::ShaderStage`):**
+- Vertex stages: `0 = vs_shadow`, `1 = vs_fullscreen`, `2 = vs_sky`, `3 = vs_scene`, `4 = vs_hud`
+- Fragment stages: `5 = fs_shadow`, `6 = fs_sky`, `7 = fs_opaque`, `8 = fs_grass`, `9 = fs_transparent`, `10 = fs_additive`, `11 = fs_bloom_extract`, `12 = fs_bloom_down`, `13 = fs_bloom_up`, `14 = fs_composite`, `15 = fs_hud`
 
 ### 2.6 Procedural 3D Meshes (`48` Meshes Total)
 Mesh IDs `0..44` correspond to `MeshId` (`0 = Terrain`, `23 = PlanetSphere`, ..., `43 = TechConsole`); IDs `44..48` are the 4 outdoor grass/ground-cover meshes (`GrassMeshKind` `0..4`).

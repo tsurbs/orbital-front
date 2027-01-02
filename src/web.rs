@@ -24,6 +24,7 @@ use crate::render::frame_pack::{
     DrawBatch, FramePacker, FrameUniforms, GpuInstance, MAX_POINT_LIGHTS, build_frame_uniforms,
     pack_point_lights,
 };
+use crate::render::glsl_es3::{SHADER_STAGE_COUNT, assemble_all_stages};
 use crate::render::grass::{GrassField, GrassInstance};
 use crate::render::textures::{TEX_DIM, bake_procedural_textures};
 use crate::sim::Simulation;
@@ -57,6 +58,11 @@ struct WebTextures {
     detail: Vec<u8>,
     ground: Vec<u8>,
     font: Vec<u8>,
+}
+
+struct WebShaders {
+    buf: Vec<u8>,
+    ranges: [(usize, usize); SHADER_STAGE_COUNT],
 }
 
 /// Stateful zero-allocation linear stereo resampler converting native `44100 Hz` synth PCM
@@ -197,11 +203,19 @@ struct WebEngine {
 }
 
 static TEXTURES: Mutex<Option<Box<WebTextures>>> = Mutex::new(None);
+static SHADERS: Mutex<Option<Box<WebShaders>>> = Mutex::new(None);
 static ENGINE: Mutex<Option<Box<WebEngine>>> = Mutex::new(None);
 
 #[inline]
 fn lock_textures() -> std::sync::MutexGuard<'static, Option<Box<WebTextures>>> {
     TEXTURES
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+#[inline]
+fn lock_shaders() -> std::sync::MutexGuard<'static, Option<Box<WebShaders>>> {
+    SHADERS
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
@@ -792,10 +806,55 @@ pub extern "C" fn of_bake_textures() {
     }));
 }
 
-/// Optional cleanup helper to free CPU-side baked texture copies once uploaded to WebGL2.
+/// Optional cleanup helper to free CPU-side baked texture copies and assembled GLSL ES 3.00
+/// shader staging buffers once uploaded/compiled by WebGL2.
 #[unsafe(no_mangle)]
 pub extern "C" fn of_release_textures() {
     *lock_textures() = None;
+    *lock_shaders() = None;
+}
+
+// ============================================================================
+// Shared GLSL ES 3.00 Shader Source Accessors (Single Source with Android GLES3)
+// ============================================================================
+
+fn ensure_shaders_built(slot: &mut Option<Box<WebShaders>>) -> &WebShaders {
+    slot.get_or_insert_with(|| {
+        let (buf, ranges) = assemble_all_stages();
+        Box::new(WebShaders { buf, ranges })
+    })
+}
+
+/// Returns total number of canonical GLSL ES 3.00 shader stages (`16`).
+#[unsafe(no_mangle)]
+pub extern "C" fn of_shader_count() -> u32 {
+    SHADER_STAGE_COUNT as u32
+}
+
+/// Returns UTF-8 pointer to assembled GLSL ES 3.00 shader stage `id` (`0..16`), lazily building
+/// the contiguous staging buffer (freed in [`of_release_textures`]).
+#[unsafe(no_mangle)]
+pub extern "C" fn of_shader_src_ptr(id: u32) -> *const u8 {
+    let idx = id as usize;
+    if idx >= SHADER_STAGE_COUNT {
+        return ptr::null();
+    }
+    let mut guard = lock_shaders();
+    let shaders = ensure_shaders_built(&mut guard);
+    let (off, _) = shaders.ranges[idx];
+    unsafe { shaders.buf.as_ptr().add(off) }
+}
+
+/// Returns UTF-8 byte length of assembled GLSL ES 3.00 shader stage `id` (`0..16`).
+#[unsafe(no_mangle)]
+pub extern "C" fn of_shader_src_len(id: u32) -> u32 {
+    let idx = id as usize;
+    if idx >= SHADER_STAGE_COUNT {
+        return 0;
+    }
+    let mut guard = lock_shaders();
+    let shaders = ensure_shaders_built(&mut guard);
+    shaders.ranges[idx].1 as u32
 }
 
 #[unsafe(no_mangle)]

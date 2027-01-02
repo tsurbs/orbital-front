@@ -2,6 +2,8 @@ pub mod font;
 pub mod frame_pack;
 #[cfg(any(target_os = "android", test))]
 pub mod gles3;
+#[cfg(any(target_os = "android", target_arch = "wasm32", test))]
+pub mod glsl_es3;
 pub mod grass;
 pub mod hud;
 #[cfg(all(test, target_os = "macos"))]
