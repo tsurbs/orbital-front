@@ -158,11 +158,11 @@ pub fn serialize_campaign_into(state: &CampaignState, out: &mut [u8]) -> usize {
         b"MK2_MASK",
         (state.mk2_mask & 0b0011_1111) as u32,
     );
-    for slot in 0..6usize {
+    for (slot, variant) in state.weapon_variants.iter().enumerate() {
         push_bytes(out, &mut pos, b"WEAP.");
         push_u32_ascii(out, &mut pos, slot as u32);
         push_bytes(out, &mut pos, b"=");
-        push_u32_ascii(out, &mut pos, state.weapon_variants[slot].index() as u32);
+        push_u32_ascii(out, &mut pos, variant.index() as u32);
         push_bytes(out, &mut pos, b"\n");
     }
     push_kv_u32(

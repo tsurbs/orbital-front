@@ -76,8 +76,8 @@ fn galaxy_invariants_across_100_seeds_and_all_sizes() {
                 for c in p.tint_jitter {
                     assert!((0.879..=1.121).contains(&c));
                 }
-                for j in (i + 1)..n {
-                    let gap = p.pos.distance(g.planets[j].pos);
+                for (j, other) in g.planets.iter().enumerate().take(n).skip(i + 1) {
+                    let gap = p.pos.distance(other.pos);
                     assert!(
                         gap >= MIN_PLANET_GAP_M - 0.01,
                         "size={size:?} seed={seed:#x} gap({i},{j})={gap} < {MIN_PLANET_GAP_M}"
@@ -124,8 +124,7 @@ fn galaxy_invariants_across_100_seeds_and_all_sizes() {
             let mut outdoor_sites = 0usize;
             let mut mixed_sites = 0usize;
 
-            for i in 0..n {
-                let p = &g.planets[i];
+            for p in g.planets.iter().take(n) {
                 match p.tier {
                     PlanetTier::Homeworld => {
                         home_count += 1;
@@ -256,8 +255,8 @@ fn galaxy_invariants_across_100_seeds_and_all_sizes() {
             for i in 0..n {
                 let name = g.planets[i].name();
                 assert!(is_pure_upper_ascii(name), "bad planet name: {name}");
-                for j in (i + 1)..n {
-                    assert_ne!(name, g.planets[j].name(), "duplicate planet name: {name}");
+                for other in g.planets.iter().take(n).skip(i + 1) {
+                    assert_ne!(name, other.name(), "duplicate planet name: {name}");
                 }
             }
             let mut all_sites: Vec<&str> = Vec::with_capacity(total_sites);
@@ -748,14 +747,14 @@ fn ai_tier_scaling_and_win_loss_conditions() {
     let dom_h_lg = s_win_75.enemy_homeworld() as usize;
     let needed = (n * 3).div_ceil(4);
     let mut count = 0usize;
-    for i in 0..n {
+    for (i, owner) in s_win_75.owners.iter_mut().enumerate().take(n) {
         if i == dom_h_lg {
-            s_win_75.owners[i] = PlanetOwner::Dominion;
+            *owner = PlanetOwner::Dominion;
         } else if count < needed {
-            s_win_75.owners[i] = PlanetOwner::Vanguard;
+            *owner = PlanetOwner::Vanguard;
             count += 1;
         } else {
-            s_win_75.owners[i] = PlanetOwner::Dominion;
+            *owner = PlanetOwner::Dominion;
         }
     }
     assert_eq!(evaluate_end_state(&s_win_75), CampaignEndState::Victory);
