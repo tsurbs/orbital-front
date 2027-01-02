@@ -381,8 +381,7 @@ impl CampaignHubState {
     fn update_nearest_approach(&mut self, campaign: &CampaignState) {
         let n = (campaign.galaxy.planet_count as usize).min(MAX_PLANETS);
         let mut best: Option<(u8, f32)> = None;
-        for i in 0..n {
-            let p = &campaign.galaxy.planets[i];
+        for (i, p) in campaign.galaxy.planets.iter().enumerate().take(n) {
             let surf_dist = (self.ship_pos.distance(p.pos) - p.radius_m).max(0.0);
             if surf_dist <= HUB_APPROACH_RANGE_M && best.is_none_or(|(_, bd)| surf_dist < bd) {
                 best = Some((i as u8, surf_dist));
@@ -491,8 +490,8 @@ impl CampaignHubState {
         let hit_r = if touch_mode { 44.0f32 } else { 32.0f32 };
         let hit_r_sq = hit_r * hit_r;
         let mut best: Option<(u8, f32)> = None;
-        for i in 0..n {
-            let Some(norm) = self.pin_screen[i] else {
+        for (i, pin) in self.pin_screen.iter().enumerate().take(n) {
+            let Some(norm) = *pin else {
                 continue;
             };
             let px = Vec2::new(norm.x * vw, norm.y * vh);
