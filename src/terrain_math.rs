@@ -2235,8 +2235,9 @@ impl MapSpec {
         let n = self.terrain_normal(x, z);
         let slope = 1.0 - clamp(n.y, 0.0, 1.0);
 
+        let is_city_mixed = self.city_skyline && self.building_density == BuildingDensity::Mixed;
         let mut concrete = 0.0f32;
-        if self.city_skyline && !self.is_indoor() {
+        if is_city_mixed {
             for cp in self.cps() {
                 let d = ((x - cp.x).powi(2) + (z - cp.z).powi(2)).sqrt();
                 concrete =
@@ -2259,11 +2260,7 @@ impl MapSpec {
             concrete = concrete.max(1.0 - smoothstep(pad.radius * 0.85, pad.radius + 4.0, d));
         }
 
-        let city_damp = if self.city_skyline && !self.is_indoor() {
-            1.0 - concrete
-        } else {
-            1.0
-        };
+        let city_damp = if is_city_mixed { 1.0 - concrete } else { 1.0 };
         let rock = smoothstep(0.12, 0.36, slope) * city_damp;
         let highland = smoothstep(62.0, 132.0, h) * (1.0 - rock * 0.5) * city_damp;
         let dust = (1.0 - rock) * (1.0 - highland) * (1.0 - concrete);

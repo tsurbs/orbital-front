@@ -26,6 +26,9 @@ pub struct AiStepOutcome {
 pub struct AiController {
     rng: Rng,
     ticks: u64,
+    /// Optional per-faction override for max bonus AI troopers (`Jet` / faction `Elite`)
+    /// during Galactic Campaign battles (`setup.ai_bonus_slots`).
+    campaign_enemy_bonus_cap: Option<(Faction, usize)>,
 }
 
 impl AiController {
@@ -33,7 +36,15 @@ impl AiController {
         Self {
             rng: Rng::from_seed(seed ^ 0xA1B2_C3D4_E5F6_0718),
             ticks: 0,
+            campaign_enemy_bonus_cap: None,
         }
+    }
+
+    pub fn set_campaign_enemy_bonus_slots(&mut self, enemy_faction: Faction, max_slots: usize) {
+        self.campaign_enemy_bonus_cap = Some((
+            enemy_faction,
+            max_slots.min(crate::world::factions::MAX_BONUS_AI_PER_SIDE),
+        ));
     }
 
     pub const fn ticks(&self) -> u64 {
@@ -153,7 +164,13 @@ impl AiController {
                             dominion_tickets
                         };
                         let faction_elite = crate::sim::shields::class_for_slot(faction, 5);
-                        let escalated = faction_tickets < 115 || bonus_unlocked;
+                        let (escalated, max_bonus) = match self.campaign_enemy_bonus_cap {
+                            Some((ef, cap)) if faction == ef => (cap > 0, cap),
+                            _ => (
+                                faction_tickets < 115 || bonus_unlocked,
+                                crate::world::factions::MAX_BONUS_AI_PER_SIDE,
+                            ),
+                        };
                         let mut jet_n = 0usize;
                         let mut elite_n = 0usize;
                         for (ti, other) in world.troopers.iter().enumerate().skip(1) {
@@ -169,7 +186,7 @@ impl AiController {
                         }
                         let cur_class = world.troopers[idx].class;
                         let next_class = if escalated
-                            && (jet_n + elite_n) < crate::world::factions::MAX_BONUS_AI_PER_SIDE
+                            && (jet_n + elite_n) < max_bonus
                             && !matches!(
                                 cur_class,
                                 InfantryClass::Jet

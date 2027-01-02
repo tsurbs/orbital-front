@@ -6,7 +6,7 @@
 
 use crate::math::{Quat, QuatExt, Rng, TAU, Vec2, Vec3};
 use crate::physics::Obb;
-use crate::terrain_math::{BiomeId, MapSize, MapSpec};
+use crate::terrain_math::{BiomeId, BuildingDensity, MapSize, MapSpec};
 use crate::types::{Faction, MeshId, PointLight, RenderInstance};
 use crate::world::foliage::{NaturalObstacle, VisualCullMeta, collect_home_tank_shoulders};
 use crate::world::geom::{
@@ -700,7 +700,8 @@ fn place_comms_or_lamp(
                 160.0,
             );
             let lpos = base + ry.mul_vec3(Vec3::new(0.0, 6.25, -1.52));
-            if !map.city_skyline || out.lights.len() < CITY_BASE_LIGHT_CAP {
+            let is_city_mixed = map.city_skyline && map.building_density == BuildingDensity::Mixed;
+            if !is_city_mixed || out.lights.len() < CITY_BASE_LIGHT_CAP {
                 out.lights.push(PointLight::new(
                     lpos,
                     26.0,
@@ -817,7 +818,8 @@ fn place_wreck_and_scorch(
         580.0,
         960.0,
     );
-    if !map.city_skyline || out.lights.len() < CITY_BASE_LIGHT_CAP {
+    let is_city_mixed = map.city_skyline && map.building_density == BuildingDensity::Mixed;
+    if !is_city_mixed || out.lights.len() < CITY_BASE_LIGHT_CAP {
         out.lights.push(PointLight::new(
             Vec3::new(x, y + 2.1, z),
             22.0,
@@ -1493,7 +1495,7 @@ fn generate_outdoor_dressing(
     //    Stepped CP rim street facades/pilasters + emissive Cube neon signage bars,
     //    paved boulevard JerseyBarrier medians & LampPost rhythms (lights <= 24).
     // -------------------------------------------------------------------------
-    if map.city_skyline && !map.is_indoor() {
+    if map.city_skyline && map.building_density == BuildingDensity::Mixed {
         place_city_urban_cues(
             &mut out,
             map,

@@ -294,6 +294,7 @@ impl Simulation {
             grass_pushers: self.collect_grass_pushers(cam.eye),
             opaque: Vec::with_capacity(
                 760 + self.world.arch.visuals.len()
+                    + self.world.city_skyline.len()
                     + self.world.natural_visuals.len().min(960)
                     + self.world.dressing.visuals.len().min(480),
             ),
@@ -462,8 +463,9 @@ impl Simulation {
             );
         }
 
-        // 5b. Procedural Architecture, Distance-Culled Foliage/Rocks/Dressing, Blast Doors & Lights
+        // 5b. Procedural Architecture, City Skyline, Distance-Culled Foliage/Rocks/Dressing, Blast Doors & Lights
         em.opaque.extend_from_slice(&self.world.arch.visuals);
+        self.world.emit_city_skyline(em.opaque);
         if eye.y <= 1400.0 {
             let elevated = eye.y > 90.0;
             emit_culled_opaque(

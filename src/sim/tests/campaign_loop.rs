@@ -725,3 +725,261 @@ fn render_slice2_campaign_qa_pngs() {
         .render_to_png(&map_snap, &out_dir.join("campaign_sector_map.png"))
         .expect("render campaign map PNG");
 }
+
+#[test]
+fn campaign_city_mixed_battle_emits_skyline_applies_lighting_mood_and_ai_bonus_slots() {
+    use crate::campaign::{LightingMood, PlanetTier};
+    use crate::terrain_math::BuildingDensity;
+    use crate::types::{InfantryClass, MeshId, TelemetrySnapshot};
+    use crate::world::city::{SKYLINE_MIN_TOWERS, SKYLINE_SHADER_DID};
+
+    let tel = TelemetrySnapshot::default();
+    let aspect = 16.0 / 9.0;
+
+    // 1. Default standalone skirmish emits 0 did == 17 skyline instances and no LightingMood override
+    let default_sim = Simulation::new(42);
+    let default_snap = default_sim.build_snapshot(&tel, aspect);
+    let default_did17 = default_snap
+        .opaque
+        .iter()
+        .filter(|i| i.mesh == MeshId::Cube && (i.material[3] - SKYLINE_SHADER_DID).abs() < 1e-3)
+        .count();
+    assert_eq!(
+        default_did17, 0,
+        "default standalone skirmish must emit 0 city skyline did==17 instances"
+    );
+    assert!(default_sim.world.map.lighting_mood.is_none());
+
+    // 2. Campaign CityMixed battle emits >= 18 did==17 skyscraper instances + applies LightingMood!
+    let mut sim = Simulation::new(42);
+    sim.start_new_campaign(
+        0xCAFE_4242,
+        SectorSize::Medium,
+        CampaignDiff::Standard,
+        Faction::Vanguard,
+    );
+    let n = sim.campaign.galaxy.planet_count as usize;
+
+    // Find a drop-ready planet with a CityMixed site (preferring Night/Dusk mood to also verify non-Day mood shift)
+    let mut chosen: Option<(usize, usize, LightingMood)> = None;
+    for i in 0..n {
+        if !sim.campaign.is_planet_drop_ready(i) {
+            continue;
+        }
+        let p = &sim.campaign.galaxy.planets[i];
+        for s in 0..(p.site_count as usize) {
+            let site = &p.sites[s];
+            if site.city_skyline && site.density == BuildingDensity::Mixed {
+                if chosen.is_none() || p.mood != LightingMood::Day {
+                    chosen = Some((i, s, p.mood));
+                }
+                if p.mood != LightingMood::Day {
+                    break;
+                }
+            }
+        }
+    }
+    let (node_idx, site_idx, expected_mood) =
+        chosen.expect("galaxy must contain drop-ready CityMixed site");
+    assert!(sim.launch_campaign_battle(node_idx, site_idx));
+    assert_eq!(sim.game_phase, GamePhase::Playing);
+    assert!(sim.world.map.city_skyline);
+    assert_eq!(sim.world.map.building_density, BuildingDensity::Mixed);
+    assert_eq!(sim.world.map.lighting_mood, Some(expected_mood));
+
+    let snap = sim.build_snapshot(&tel, aspect);
+    let city_did17 = snap
+        .opaque
+        .iter()
+        .filter(|i| i.mesh == MeshId::Cube && (i.material[3] - SKYLINE_SHADER_DID).abs() < 1e-3)
+        .count();
+    assert!(
+        city_did17 >= SKYLINE_MIN_TOWERS,
+        "campaign CityMixed snapshot must emit >= {SKYLINE_MIN_TOWERS} did==17 skyscraper instances, got {city_did17}"
+    );
+    assert!(
+        city_did17 >= SKYLINE_MIN_TOWERS * 2,
+        "each stepped skyline tower emits 2 did==17 tiers, got {city_did17}"
+    );
+
+    // Early tier-0 campaign battle should field 0 enemy bonus AI troopers (`setup.ai_bonus_slots == 0`)
+    let ef = sim.campaign.player_faction.enemy();
+    let tier0_bonus = sim
+        .world
+        .troopers
+        .iter()
+        .skip(1)
+        .filter(|t| {
+            t.faction == ef
+                && t.cruiser_home.is_none()
+                && matches!(
+                    t.class,
+                    InfantryClass::Jet | InfantryClass::Infiltrator | InfantryClass::Aegis
+                )
+        })
+        .count();
+    assert_eq!(
+        tier0_bonus, 0,
+        "tier-0 campaign battle must field 0 enemy bonus AI troopers"
+    );
+
+    // 3. Enemy Homeworld battle (`ai_tier == 3` -> `ai_bonus_slots == 3`) fields 3 enemy bonus AI troopers!
+    let enemy_hw = sim.campaign.enemy_homeworld() as usize;
+    // Mark an adjacent world friendly so enemy Homeworld is drop-ready
+    for i in 0..n {
+        if sim.campaign.galaxy.planets[enemy_hw].is_adjacent(i) {
+            sim.campaign.owners[i] = PlanetOwner::Vanguard;
+            break;
+        }
+    }
+    assert_eq!(
+        sim.campaign.galaxy.planets[enemy_hw].tier,
+        PlanetTier::Homeworld
+    );
+    assert!(sim.launch_campaign_battle(enemy_hw, 0));
+    let tier3_bonus = sim
+        .world
+        .troopers
+        .iter()
+        .skip(1)
+        .filter(|t| {
+            t.faction == ef
+                && t.cruiser_home.is_none()
+                && matches!(
+                    t.class,
+                    InfantryClass::Jet | InfantryClass::Infiltrator | InfantryClass::Aegis
+                )
+        })
+        .count();
+    assert_eq!(
+        tier3_bonus, 3,
+        "tier-3 enemy Homeworld campaign battle must field 3 enemy bonus AI troopers"
+    );
+}
+
+#[cfg(target_os = "macos")]
+#[ignore = "headless Metal PNG capture for PR #82 Campaign City Skyline Siege lookdev"]
+#[test]
+fn render_campaign_city_skyline_siege_png() {
+    use crate::campaign::LightingMood;
+    use crate::procgen;
+    use crate::render::Renderer;
+    use crate::sim::camera::CameraOverride;
+    use crate::terrain_math::BuildingDensity;
+    use crate::types::TelemetrySnapshot;
+    use std::path::PathBuf;
+
+    let out_dir = PathBuf::from(
+        std::env::var("ORBITAL_CAMPAIGN_QA_DIR").unwrap_or_else(|_| "/tmp/campaign_qa".to_string()),
+    );
+    std::fs::create_dir_all(&out_dir).expect("create QA dir");
+
+    let mut sim = Simulation::new(42);
+    sim.start_new_campaign(
+        0xCAFE_4242,
+        SectorSize::Medium,
+        CampaignDiff::Standard,
+        Faction::Vanguard,
+    );
+
+    // Pick a Night or Dusk CityMixed site from the generated galaxy (falling back to forcing Dusk/Night if needed)
+    let n = sim.campaign.galaxy.planet_count as usize;
+    let mut best_site: Option<(usize, usize)> = None;
+    for &want_mood in &[LightingMood::Night, LightingMood::Dusk, LightingMood::Day] {
+        if best_site.is_some() {
+            break;
+        }
+        for i in 0..n {
+            if !sim.campaign.is_planet_drop_ready(i) {
+                continue;
+            }
+            let p = &sim.campaign.galaxy.planets[i];
+            if p.mood != want_mood {
+                continue;
+            }
+            for s in 0..(p.site_count as usize) {
+                if p.sites[s].city_skyline && p.sites[s].density == BuildingDensity::Mixed {
+                    best_site = Some((i, s));
+                    break;
+                }
+            }
+            if best_site.is_some() {
+                break;
+            }
+        }
+    }
+    let (node_idx, site_idx) = best_site.expect("drop-ready CityMixed site");
+    // Ensure dramatic Dusk/Night lookdev if the rolled world happened to be Day
+    if sim.campaign.galaxy.planets[node_idx].mood == LightingMood::Day {
+        sim.campaign.galaxy.planets[node_idx].mood = LightingMood::Dusk;
+    }
+    assert!(sim.launch_campaign_battle(node_idx, site_idx));
+    sim.time = 4.5;
+
+    // Frame a dramatic hero shot looking past a glowing neon street gate across the paved city
+    // CP plaza toward the lit did==17 perimeter skyline towers AND the intact Capital Cruiser!
+    let cp_pos = sim.world.command_posts[0].position;
+    let center_pos = sim
+        .world
+        .command_posts
+        .get(sim.world.command_posts.len() / 2)
+        .map_or(Vec3::ZERO, |c| c.position);
+    let to_center =
+        Vec3::new(center_pos.x - cp_pos.x, 0.0, center_pos.z - cp_pos.z).normalize_or_zero();
+    let dir = if to_center.length_squared() > 0.1 {
+        to_center
+    } else {
+        Vec3::Z
+    };
+    // Pick the neon gate around CP 0 that sits closest to the camera-to-center line of sight
+    let neon_pos = sim
+        .world
+        .dressing
+        .visuals
+        .iter()
+        .filter(|v| (v.material[2] - 2.5).abs() < 1e-3 && (v.material[3] - 3.0).abs() < 1e-3)
+        .map(|v| v.model.w_axis.truncate())
+        .filter(|p| p.distance_squared(cp_pos) < 55.0 * 55.0)
+        .min_by(|a, b| {
+            let da = (*a - cp_pos).dot(dir);
+            let db = (*b - cp_pos).dot(dir);
+            da.total_cmp(&db)
+        });
+    let anchor = neon_pos.unwrap_or(cp_pos);
+    let cam_xy = anchor - dir * 34.0;
+    let ground_y = sim.world.map.terrain_height(cam_xy.x, cam_xy.z);
+    let eye = Vec3::new(cam_xy.x, ground_y + 18.0, cam_xy.z);
+    let target = Vec3::new(
+        cp_pos.x + dir.x * 260.0,
+        ground_y + 68.0,
+        cp_pos.z + dir.z * 260.0,
+    );
+    let cam_ovr = CameraOverride {
+        eye,
+        target,
+        up: Vec3::Y,
+        fov_deg: 68.0,
+        reentry_intensity: 0.0,
+        damage_flash: 0.0,
+        speed_factor: 0.0,
+    };
+
+    let meshes = procgen::build_all_meshes(&sim.world.map);
+    let mut renderer = Renderer::new(1280, 720, true).expect("headless Metal renderer");
+    renderer.upload_meshes(&meshes);
+
+    let tel = TelemetrySnapshot::default();
+    let snap = sim.build_snapshot_with_override(&tel, 1280.0 / 720.0, Some(&cam_ovr));
+    renderer.update_grass(&sim.world, snap.camera_eye, snap.camera_altitude);
+    let out_path = out_dir.join("city_skyline_siege.png");
+    renderer
+        .render_to_png(&snap, &out_path)
+        .expect("render City Skyline Siege PNG");
+    eprintln!(
+        "Rendered City Skyline Siege PNG -> {} (mood={:?}, biome={:?}, city_skyline_instances={})",
+        out_path.display(),
+        sim.world.map.lighting_mood,
+        sim.world.map.biome,
+        sim.world.city_skyline.len()
+    );
+}

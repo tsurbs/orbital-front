@@ -13,8 +13,8 @@ use crate::math::{Mat4, Vec2, Vec3, clamp, world_to_screen};
 use crate::platform::HapticCue;
 use crate::platform::gamepad::GamepadButton;
 use crate::types::{
-    AudioCue, CampaignHud, CampaignPlanetHud, CampaignSiteHud, Faction, GamePhase, InputState, Key,
-    SoundEvent, WeaponVariant, menu_layout,
+    AudioCue, CampaignHud, CampaignPlanetHud, CampaignSiteHud, Faction, GamePhase, InfantryClass,
+    InputState, Key, SoundEvent, WeaponVariant, menu_layout,
 };
 
 use super::Simulation;
@@ -460,9 +460,29 @@ impl Simulation {
         let active_slot = self.selected_class.slot_index();
         self.world.player_mut().weapon_variant = self.selected_weapon_variant[active_slot];
 
-        // 4. Progress-normalized AI PrimaryB weapon mix escalation
+        // 4. Progress-normalized AI bonus-class slots & PrimaryB weapon mix escalation
+        let ef = self.campaign.player_faction.enemy();
+        self.ai
+            .set_campaign_enemy_bonus_slots(ef, setup.ai_bonus_slots);
+        if setup.ai_bonus_slots > 0 {
+            let enemy_elite = crate::sim::shields::class_for_slot(ef, 5);
+            let mut promoted = 0usize;
+            for t in self.world.troopers.iter_mut().skip(1) {
+                if promoted >= setup.ai_bonus_slots {
+                    break;
+                }
+                if t.faction == ef && t.cruiser_home.is_none() {
+                    let bonus_cls = if promoted.is_multiple_of(2) {
+                        InfantryClass::Jet
+                    } else {
+                        enemy_elite
+                    };
+                    t.apply_class(bonus_cls);
+                    promoted += 1;
+                }
+            }
+        }
         if setup.ai_tier > 0 {
-            let ef = self.campaign.player_faction.enemy();
             let alt_pct = match setup.ai_tier {
                 1 => 25usize,
                 2 => 45,
