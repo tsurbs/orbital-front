@@ -417,16 +417,24 @@ impl Simulation {
                 || gp.pressed(GamepadButton::Y)
                 || clicked(menu_layout::PauseButton::MainMenu)
             {
-                self.return_to_title();
+                if self.campaign.active {
+                    self.save_campaign_and_return_to_title();
+                } else {
+                    self.return_to_title();
+                }
             } else if input.just_pressed(Key::R)
                 || gp.pressed(GamepadButton::X)
                 || clicked(menu_layout::PauseButton::Restart)
             {
-                let was_click = input.mouse_left_pressed;
-                self.reset_match();
-                if was_click {
-                    self.suppress_lmb_until_release = input.mouse_left_down;
-                    self.apply_resume_fire_guard(0.15);
+                if self.campaign.active {
+                    self.retreat_campaign_battle_to_orbit();
+                } else {
+                    let was_click = input.mouse_left_pressed;
+                    self.reset_match();
+                    if was_click {
+                        self.suppress_lmb_until_release = input.mouse_left_down;
+                        self.apply_resume_fire_guard(0.15);
+                    }
                 }
             } else if pause_key
                 || input.just_pressed(Key::Enter)
@@ -469,6 +477,13 @@ impl Simulation {
             self.hovered_menu_btn = None;
             self.mp.enter_lobby();
             return Some((Vec::new(), self.build_engine_audio_state()));
+        } else if input.just_pressed(Key::G)
+            || gp.pressed(GamepadButton::Menu)
+            || clicked(menu_layout::TitleButton::Campaign)
+        {
+            self.enter_campaign_from_title();
+            self.ui_feedback(sounds);
+            return Some((core::mem::take(sounds), self.build_engine_audio_state()));
         } else if input.just_pressed(Key::K)
             || gp.pressed(GamepadButton::View)
             || clicked(menu_layout::TitleButton::Controls)
@@ -736,6 +751,35 @@ impl Simulation {
                     );
                     self.ui_feedback(sounds);
                 }
+            }
+            return None;
+        }
+
+        if self.campaign.active {
+            let layout = menu_layout::CampaignDebriefLayout::from_screen(
+                input.window_width as f32,
+                input.window_height as f32,
+            );
+            let hovered = layout.hit_test(layout.to_logical(input.mouse_pos));
+            self.hovered_menu_btn = hovered.map(|b| b as u8);
+            if input.just_pressed(Key::M)
+                || esc_key
+                || gp.pressed(GamepadButton::B)
+                || gp.pressed(GamepadButton::Y)
+                || (input.mouse_left_pressed
+                    && hovered == Some(menu_layout::EndgameButton::MainMenu))
+            {
+                self.save_campaign_and_return_to_title();
+                return Some((Vec::new(), self.build_engine_audio_state()));
+            } else if input.just_pressed(Key::Enter)
+                || input.just_pressed(Key::R)
+                || gp.pressed(GamepadButton::A)
+                || (input.mouse_left_pressed
+                    && hovered == Some(menu_layout::EndgameButton::Rematch))
+            {
+                self.return_to_campaign_orbit_from_debrief();
+                self.ui_feedback(sounds);
+                return Some((core::mem::take(sounds), self.build_engine_audio_state()));
             }
             return None;
         }

@@ -107,11 +107,13 @@ fn run_capture_mode(
         filename.push_str(&shot.name);
         filename.push_str(".png");
         let out_path = capture_dir.join(filename);
-        renderer.update_grass(
-            &sim.world,
-            shot.snapshot.camera_eye,
-            shot.snapshot.camera_altitude,
-        );
+        if shot.snapshot.hud.game_phase != GamePhase::Campaign {
+            renderer.update_grass(
+                &sim.world,
+                shot.snapshot.camera_eye,
+                shot.snapshot.camera_altitude,
+            );
+        }
         let stats = renderer.render_to_png(&shot.snapshot, &out_path)?;
         telemetry.record_event(shot.snapshot.time, "system", "capture_saved", &shot.name);
         write_fd(1, "[capture] ");
@@ -154,7 +156,9 @@ fn run_bench_mode(
         let snapshot = sim.build_snapshot(&snap_telemetry, aspect);
         let sim_ms = sim_start.elapsed().as_secs_f32() * 1000.0;
 
-        renderer.update_grass(&sim.world, snapshot.camera_eye, snapshot.camera_altitude);
+        if snapshot.hud.game_phase != GamePhase::Campaign {
+            renderer.update_grass(&sim.world, snapshot.camera_eye, snapshot.camera_altitude);
+        }
         let render_stats = renderer.render_frame(&snapshot);
         let frame_ms = frame_start.elapsed().as_secs_f32() * 1000.0;
         telemetry.record_frame(
@@ -189,6 +193,7 @@ fn run_interactive_mode(
     let mut window = PlatformWindow::new("ORBITAL FRONT", config.width, config.height)?;
     renderer.attach_metal_layer(window.metal_layer());
     sim.enable_native_controls_persistence();
+    sim.enable_native_campaign_persistence();
     let mut haptics = HapticsEngine::new(!config.no_haptics, config.is_headless());
     let mut input = InputState {
         window_width: config.width,
@@ -218,6 +223,7 @@ fn run_interactive_mode(
             accumulator -= FIXED_DT;
         }
         let _ = haptics.flush(raw_dt);
+        sim.flush_native_campaign_if_dirty();
 
         // Live < 5 ms GPU hot-swap of Terrain & PlanetSphere on Title reroll (N/B/M) or Rematch (R)
         if sim.map_generation_rev != uploaded_map_rev {
@@ -235,7 +241,9 @@ fn run_interactive_mode(
         window.set_cursor_locked(snapshot.hud.game_phase == GamePhase::Playing);
         let sim_ms = sim_start.elapsed().as_secs_f32() * 1000.0;
 
-        renderer.update_grass(&sim.world, snapshot.camera_eye, snapshot.camera_altitude);
+        if snapshot.hud.game_phase != GamePhase::Campaign {
+            renderer.update_grass(&sim.world, snapshot.camera_eye, snapshot.camera_altitude);
+        }
         let render_stats = renderer.render_frame(&snapshot);
         let frame_ms = frame_start.elapsed().as_secs_f32() * 1000.0;
 

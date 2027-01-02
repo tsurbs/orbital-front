@@ -45,6 +45,7 @@ pub const FLAG_MAP_MESHES_DIRTY: u32 = 1 << 0;
 pub const FLAG_CURSOR_LOCKED: u32 = 1 << 1;
 pub const FLAG_IN_LOBBY_TEXT_INPUT: u32 = 1 << 2;
 pub const FLAG_CONTROLS_DIRTY: u32 = 1 << 3;
+pub const FLAG_CAMPAIGN_DIRTY: u32 = 1 << 4;
 
 /// Pass indices for `of_instances_*` and `of_batch_*`.
 pub const PASS_SHADOW: u32 = 0;
@@ -559,6 +560,58 @@ pub unsafe extern "C" fn of_controls_import(ptr: *const u8, len: usize) {
     }
 }
 
+/// Serializes active or saved Galactic Campaign state into `out_ptr` (up to `cap` bytes) as pure
+/// ASCII `V1` payload. Returns the byte length written (or required length if `out_ptr` is null
+/// or `cap == 0`, or `0` when no campaign exists).
+///
+/// # Safety
+/// If `cap > 0` and `!out_ptr.is_null()`, `out_ptr` must be valid for `cap` byte writes.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn of_campaign_export(out_ptr: *mut u8, cap: usize) -> usize {
+    let guard = lock_engine();
+    let Some(eng) = guard.as_deref() else {
+        return 0;
+    };
+    let Some(state) = eng.sim.campaign_for_save() else {
+        return 0;
+    };
+    let mut buf = [0u8; crate::campaign::CAMPAIGN_SAVE_BUF_SIZE];
+    let len = crate::campaign::serialize_campaign_into(state, &mut buf);
+    if out_ptr.is_null() || cap == 0 {
+        return len;
+    }
+    let copy_len = len.min(cap);
+    unsafe {
+        ptr::copy_nonoverlapping(buf.as_ptr(), out_ptr, copy_len);
+    }
+    copy_len
+}
+
+/// Imports a serialized ASCII `V1` Galactic Campaign save string (e.g. from `localStorage`).
+/// Returns `1` on valid parse & load, or `0` on invalid/corrupt payload.
+///
+/// # Safety
+/// If `len > 0`, `ptr` must point to `len` valid readable bytes.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn of_campaign_import(ptr: *const u8, len: usize) -> u32 {
+    if ptr.is_null() || len == 0 {
+        return 0;
+    }
+    let bytes = unsafe { core::slice::from_raw_parts(ptr, len) };
+    let Ok(text) = core::str::from_utf8(bytes) else {
+        return 0;
+    };
+    let Some(parsed) = crate::campaign::parse_campaign(text) else {
+        return 0;
+    };
+    let mut guard = lock_engine();
+    if let Some(eng) = guard.as_deref_mut() {
+        eng.sim.load_saved_campaign(parsed);
+        return 1;
+    }
+    0
+}
+
 #[unsafe(no_mangle)]
 pub extern "C" fn of_wheel(dy: f32, precise: u32) {
     if !dy.is_finite() {
@@ -721,11 +774,14 @@ pub extern "C" fn of_frame(dt_sec: f32) -> u32 {
     let snap_telemetry = eng.telemetry.snapshot();
     let snapshot = eng.sim.build_snapshot(&snap_telemetry, aspect);
 
-    eng.grass_field.update(
-        &eng.sim.world,
-        snapshot.camera_eye,
-        snapshot.camera_altitude,
-    );
+    let in_campaign = snapshot.hud.game_phase == GamePhase::Campaign;
+    if !in_campaign {
+        eng.grass_field.update(
+            &eng.sim.world,
+            snapshot.camera_eye,
+            snapshot.camera_altitude,
+        );
+    }
 
     // Pack uniforms using OpenGL / WebGL2 `[-1, +1]` clip-space Z convention.
     let (mut uniforms, basis, _) = build_frame_uniforms(&snapshot, eng.width, eng.height, true);
@@ -735,14 +791,19 @@ pub extern "C" fn of_frame(dt_sec: f32) -> u32 {
     let mut total_instances =
         eng.packer
             .prepare_instance_batches(&snapshot, &basis, basis.shadow_fade > 0.01);
-    total_instances += eng
-        .packer
-        .collect_grass(&eng.grass_field, &snapshot, &basis);
-    eng.packer.pack_grass_contiguous(
-        &eng.grass_field,
-        &mut eng.grass_instances,
-        &mut eng.grass_batches,
-    );
+    if !in_campaign {
+        total_instances += eng
+            .packer
+            .collect_grass(&eng.grass_field, &snapshot, &basis);
+        eng.packer.pack_grass_contiguous(
+            &eng.grass_field,
+            &mut eng.grass_instances,
+            &mut eng.grass_batches,
+        );
+    } else {
+        eng.grass_instances.clear();
+        eng.grass_batches.clear();
+    }
     eng.packer.pack_hud(&snapshot, eng.width, eng.height);
 
     let draw_calls = (eng.packer.shadow_batches.len()
@@ -782,6 +843,9 @@ pub extern "C" fn of_frame(dt_sec: f32) -> u32 {
     }
     if eng.sim.take_controls_dirty() {
         flags |= FLAG_CONTROLS_DIRTY;
+    }
+    if eng.sim.campaign.take_dirty() {
+        flags |= FLAG_CAMPAIGN_DIRTY;
     }
     flags
 }

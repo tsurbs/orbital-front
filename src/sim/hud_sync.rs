@@ -796,6 +796,24 @@ impl Simulation {
         let right_xz = Vec3::new(-fwd_xz.z, 0.0, fwd_xz.x);
 
         let hud = &mut snap.hud;
+        hud.game_phase = self.game_phase;
+        hud.gamepad_connected = self.gamepad_connected;
+        hud.using_gamepad = self.using_gamepad;
+        hud.using_touch = self.using_touch;
+        hud.has_hardware_keyboard = self.has_hardware_keyboard;
+        hud.show_telemetry = self.show_telemetry;
+        hud.telemetry_snapshot = *telemetry;
+        hud.haptics_enabled = self.haptics_enabled;
+        hud.campaign_has_save = self.has_saved_campaign();
+        hud.warp_alpha = self.campaign.warp.alpha;
+        if self.game_phase == GamePhase::Campaign || self.campaign.active {
+            hud.campaign_hud = Some(Box::new(self.build_campaign_hud()));
+        } else {
+            hud.campaign_hud = None;
+        }
+        if self.game_phase == GamePhase::Campaign {
+            return;
+        }
         hud.vanguard_tickets = self.vanguard_tickets;
         hud.dominion_tickets = self.dominion_tickets;
         hud.max_tickets = self.starting_tickets;

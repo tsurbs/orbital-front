@@ -257,6 +257,7 @@ pub enum GamePhase {
     #[default]
     Title,
     Lobby,
+    Campaign,
     Playing,
     Paused,
     Respawn,

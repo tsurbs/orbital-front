@@ -27,6 +27,11 @@ pub use rules::{
 pub use save::{
     CAMPAIGN_SAVE_BUF_SIZE, parse_campaign, serialize_campaign, serialize_campaign_into,
 };
+#[cfg(not(target_arch = "wasm32"))]
+pub use save::{
+    load_campaign_from_path, load_native_campaign, native_campaign_path, save_campaign_to_path,
+    save_native_campaign,
+};
 
 use crate::types::{Faction, WeaponVariant};
 

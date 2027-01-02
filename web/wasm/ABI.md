@@ -48,6 +48,8 @@ Pass an `{ env: { ... } }` import object to `WebAssembly.instantiateStreaming(fe
 | `of_mouse_button` | `(btn: u32, down: u32) -> void` | Matches DOM `MouseEvent.button`: `0` = left, `1` = middle, `2` = right. |
 | `of_controls_export` | `(out_ptr: u32, cap: u32) -> u32` | Serializes active `ControlBindings` as pure ASCII into `out_ptr` (up to `cap` bytes) and returns byte length. |
 | `of_controls_import` | `(ptr: u32, len: u32) -> void` | Imports a serialized ASCII `ControlBindings` string (e.g. from `localStorage.orbital_front_controls`). |
+| `of_campaign_export` | `(out_ptr: u32, cap: u32) -> u32` | Serializes active or saved Galactic Campaign state as pure ASCII `V1` payload into `out_ptr` (up to `cap` bytes, recommended `1024`) and returns byte length (`0` if no campaign exists). |
+| `of_campaign_import` | `(ptr: u32, len: u32) -> u32` | Imports a serialized ASCII `V1` Galactic Campaign save string (e.g. from `localStorage.orbital_front_campaign`). Returns `1` on valid parse & load, `0` on invalid/corrupt payload. |
 | `of_wheel` | `(dy: f32, precise: u32) -> void` | Vertical scroll delta (`precise = 1` for trackpad pixel deltas, `0` for stepped mouse wheel). |
 | `of_gamepad` | `(connected: u32, lx: f32, ly: f32, rx: f32, ry: f32, lt: f32, rt: f32, buttons_mask: u32) -> void` | Standard Xbox/W3C gamepad poll. **`ly` and `ry` use `+1.0 = up`, `-1.0 = down`** (negate browser `gp.axes[1]` and `gp.axes[3]`). `lt`/`rt` in `[0.0, 1.0]`. See Section 6 for `buttons_mask` bits. |
 | `of_touch_move` | `(active: u32, strafe: f32, forward: f32) -> void` | Smooth analog mobile virtual-joystick movement (`strafe` in `[-1, 1]` right+, `forward` in `[-1, 1]` up+, clamped to unit disk; `active = 0` zeroes movement). Combines into `ControlBindings::move_stick` across infantry, hover tank, and starfighter while enabling `using_touch` without flipping `using_gamepad`. |
@@ -66,6 +68,7 @@ Pass an `{ env: { ... } }` import object to `WebAssembly.instantiateStreaming(fe
 - `bit 1` (`2`): **`cursor_locked`** — `1` when in `GamePhase::Playing` (canvas should request Pointer Lock on click; exit Pointer Lock when `0`).
 - `bit 2` (`4`): **`in_lobby_text_input`** — `1` when in `GamePhase::Lobby` with room-code input focused (route printable key presses to `of_text_char` and Backspace to `of_backspace`).
 - `bit 3` (`8`): **`controls_dirty`** — `1` when player modified control bindings or input tuning (call `of_controls_export` and save to `localStorage.orbital_front_controls`).
+- `bit 4` (`16`): **`campaign_dirty`** — `1` when Galactic Campaign state changed (new galaxy, purchase, battle resolution, or save & title; call `of_campaign_export` and save to `localStorage.orbital_front_campaign`).
 
 ### 2.5 Procedural PBR & Font Textures
 | Export | Signature | Format & Size |

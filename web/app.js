@@ -12,6 +12,7 @@ const MAX_DPR_HIGH = 2.0;
 const MAX_DPR_PERF = 1.25;
 const GFX_STORAGE_KEY = 'orbital_front_gfx';
 const CONTROLS_STORAGE_KEY = 'orbital_front_controls';
+const CAMPAIGN_STORAGE_KEY = 'orbital_front_campaign';
 const HTTP_TIMEOUT_MS = 10000;
 const AUDIO_CHUNK_FRAMES = 1024;
 const AUDIO_CHUNK_FLOATS = AUDIO_CHUNK_FRAMES * 2;
@@ -21,6 +22,7 @@ const FLAG_MAP_MESHES_DIRTY = 1 << 0;
 const FLAG_CURSOR_LOCKED = 1 << 1;
 const FLAG_IN_LOBBY_TEXT_INPUT = 1 << 2;
 const FLAG_CONTROLS_DIRTY = 1 << 3;
+const FLAG_CAMPAIGN_DIRTY = 1 << 4;
 
 const MESH_ID_TERRAIN = 0;
 const MESH_ID_PLANET_SPHERE = 23;
@@ -588,6 +590,45 @@ function persistControlsFromWasm() {
   if (!serialized) return;
   try {
     window.localStorage.setItem(CONTROLS_STORAGE_KEY, serialized);
+  } catch {
+    // Ignore storage access errors in restricted/private browser contexts.
+  }
+}
+
+function loadStoredCampaignIntoWasm() {
+  if (!state.exports || typeof state.exports.of_campaign_import !== 'function') return;
+  let saved = null;
+  try {
+    saved = window.localStorage.getItem(CAMPAIGN_STORAGE_KEY);
+  } catch {
+    saved = null;
+  }
+  if (!saved || saved.length === 0) return;
+  withWasmString(saved, (ptr, len) => {
+    state.exports.of_campaign_import(ptr, len);
+  });
+}
+
+function exportCampaignFromWasm() {
+  if (!state.exports || !state.memory || typeof state.exports.of_campaign_export !== 'function') {
+    return '';
+  }
+  const cap = 1024;
+  const ptr = state.exports.of_alloc(cap);
+  if (!ptr) return '';
+  try {
+    const len = state.exports.of_campaign_export(ptr, cap) >>> 0;
+    return len > 0 ? readUtf8(ptr, Math.min(len, cap)) : '';
+  } finally {
+    state.exports.of_free(ptr, cap);
+  }
+}
+
+function persistCampaignFromWasm() {
+  const serialized = exportCampaignFromWasm();
+  if (!serialized) return;
+  try {
+    window.localStorage.setItem(CAMPAIGN_STORAGE_KEY, serialized);
   } catch {
     // Ignore storage access errors in restricted/private browser contexts.
   }
@@ -1575,6 +1616,10 @@ function frameLoop(now) {
   if ((flags & FLAG_CONTROLS_DIRTY) !== 0) {
     persistControlsFromWasm();
   }
+  // Persist Galactic Campaign V1 state to localStorage whenever modified
+  if ((flags & FLAG_CAMPAIGN_DIRTY) !== 0) {
+    persistCampaignFromWasm();
+  }
 
   // Re-upload Terrain (0) and PlanetSphere (23) whenever a map swap/generation occurs
   if ((flags & FLAG_MAP_MESHES_DIRTY) !== 0) {
@@ -1626,6 +1671,18 @@ window.__orbitalFront = {
       state.exports.of_controls_import(ptr, len);
     });
     persistControlsFromWasm();
+  },
+  exportCampaign() {
+    return exportCampaignFromWasm();
+  },
+  importCampaign(text) {
+    if (!state.exports || typeof state.exports.of_campaign_import !== 'function') return 0;
+    let ok = 0;
+    withWasmString(String(text || ''), (ptr, len) => {
+      ok = state.exports.of_campaign_import(ptr, len) >>> 0;
+    });
+    if (ok) persistCampaignFromWasm();
+    return ok;
   },
   getStats() {
     return {
@@ -1691,6 +1748,7 @@ async function boot() {
       state.exports.of_touch_mode(initialTouch ? 1 : 0);
     }
     loadStoredControlsIntoWasm();
+    loadStoredCampaignIntoWasm();
     applyUrlParams();
 
     setProgress(84, 'COMPILING SHADERS & BAKING PBR TEXTURES...');
