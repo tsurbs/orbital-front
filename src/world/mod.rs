@@ -5,6 +5,7 @@ pub mod entities;
 pub mod factions;
 pub mod floorplan;
 pub mod foliage;
+pub(crate) mod geom;
 pub mod outpost;
 pub mod weather;
 
@@ -940,6 +941,87 @@ impl World {
         resolved
     }
 
+    /// Shared swept raycast against architecture, solid `structures`, `natural_obstacles`, and
+    /// optionally `dressing.colliders`. When `los_only == true`, skips low waist-high cover
+    /// (`height < 1.1 m`) and non-LOS-blocking dressing colliders.
+    #[inline(never)]
+    pub(crate) fn raycast_obstacles(
+        &self,
+        origin: Vec3,
+        dir: Vec3,
+        max_t: f32,
+        include_sills: bool,
+        los_only: bool,
+        check_dressing: bool,
+    ) -> Option<(f32, Vec3)> {
+        let mut best_t = max_t;
+        let mut best_n = Vec3::Y;
+        let mut hit = false;
+
+        if let Some((t, n)) = self.arch.raycast(origin, dir, best_t, include_sills) {
+            best_t = t;
+            best_n = n;
+            hit = true;
+        }
+        let end = origin + dir * best_t;
+        let seg_min = origin.min(end);
+        let seg_max = origin.max(end);
+        for prop in &self.structures {
+            if !prop.blocks_movement
+                || (los_only && (prop.aabb.max.y - prop.aabb.min.y) < 1.1)
+                || !geom::seg_overlaps_aabb(seg_min, seg_max, &prop.aabb)
+            {
+                continue;
+            }
+            if let Some((t, n)) = physics::structure_obb(prop).ray_intersect(origin, dir, best_t)
+                && t <= best_t
+            {
+                best_t = t;
+                best_n = n;
+                hit = true;
+            }
+        }
+        for obs in &self.natural_obstacles {
+            let r = obs.bound_radius;
+            if obs.bound_center.x + r < seg_min.x
+                || obs.bound_center.x - r > seg_max.x
+                || obs.bound_center.z + r < seg_min.z
+                || obs.bound_center.z - r > seg_max.z
+            {
+                continue;
+            }
+            if let Some((t, n)) =
+                physics::raycast_natural_obstacle(obs, origin, dir, best_t, 0.0, false)
+                && t <= best_t
+            {
+                best_t = t;
+                best_n = n;
+                hit = true;
+            }
+        }
+        if check_dressing {
+            for col in &self.dressing.colliders {
+                if los_only && !col.blocks_los {
+                    continue;
+                }
+                let oc = col.bound_center - origin;
+                let proj = clamp(oc.dot(dir), 0.0, best_t);
+                let cr = col.bound_radius + 0.25;
+                if (origin + dir * proj).distance_squared(col.bound_center) > cr * cr {
+                    continue;
+                }
+                if let Some((t, n)) = col.obb.ray_intersect(origin, dir, best_t)
+                    && t <= best_t
+                {
+                    best_t = t;
+                    best_n = n;
+                    hit = true;
+                }
+            }
+        }
+        hit.then_some((best_t, best_n))
+    }
+
     /// Fast slab ray-vs-OBB + local-OBB architecture + exact rendered terrain crest visibility test.
     #[inline(never)]
     pub fn has_line_of_sight(&self, a: Vec3, b: Vec3) -> bool {
@@ -951,62 +1033,11 @@ impl World {
         let dir = delta / dist;
 
         if a.y < 320.0 || b.y < 320.0 {
-            if self.arch.raycast(a, dir, dist - 0.05, false).is_some() {
+            if self
+                .raycast_obstacles(a, dir, dist - 0.05, false, true, true)
+                .is_some_and(|(t, _)| t < dist - 0.05)
+            {
                 return false;
-            }
-            let seg_min = a.min(b);
-            let seg_max = a.max(b);
-            for prop in &self.structures {
-                if !prop.blocks_movement || (prop.aabb.max.y - prop.aabb.min.y) < 1.1 {
-                    continue;
-                }
-                if seg_max.x < prop.aabb.min.x
-                    || seg_min.x > prop.aabb.max.x
-                    || seg_max.z < prop.aabb.min.z
-                    || seg_min.z > prop.aabb.max.z
-                    || seg_max.y < prop.aabb.min.y
-                    || seg_min.y > prop.aabb.max.y
-                {
-                    continue;
-                }
-                if let Some((t, _)) = physics::structure_obb(prop).ray_intersect(a, dir, dist)
-                    && t < dist - 0.05
-                {
-                    return false;
-                }
-            }
-            for obs in &self.natural_obstacles {
-                let r = obs.bound_radius;
-                if obs.bound_center.x + r < seg_min.x
-                    || obs.bound_center.x - r > seg_max.x
-                    || obs.bound_center.z + r < seg_min.z
-                    || obs.bound_center.z - r > seg_max.z
-                {
-                    continue;
-                }
-                if let Some((t, _)) =
-                    physics::raycast_natural_obstacle(obs, a, dir, dist - 0.05, 0.0, false)
-                    && t < dist - 0.05
-                {
-                    return false;
-                }
-            }
-            for col in &self.dressing.colliders {
-                if !col.blocks_los {
-                    continue;
-                }
-                let oc = col.bound_center - a;
-                let proj = clamp(oc.dot(dir), 0.0, dist);
-                let closest = a + dir * proj;
-                let cr = col.bound_radius + 0.25;
-                if closest.distance_squared(col.bound_center) > cr * cr {
-                    continue;
-                }
-                if let Some((t, _)) = col.obb.ray_intersect(a, dir, dist - 0.05)
-                    && t < dist - 0.05
-                {
-                    return false;
-                }
             }
             for bush in &self.foliage_bushes {
                 if !bush.blocks_los {
@@ -1020,13 +1051,12 @@ impl World {
                 let r = bush.radius * 0.82;
                 let r2 = r * r;
                 if a.distance_squared(ctr) > r2 && b.distance_squared(ctr) > r2 {
-                    let oc = ctr - a;
-                    let proj = oc.dot(dir);
-                    if proj > 0.0 && proj < dist - 0.05 {
-                        let closest = a + dir * proj;
-                        if closest.distance_squared(ctr) < r2 {
-                            return false;
-                        }
+                    let proj = (ctr - a).dot(dir);
+                    if proj > 0.0
+                        && proj < dist - 0.05
+                        && (a + dir * proj).distance_squared(ctr) < r2
+                    {
+                        return false;
                     }
                 }
             }
@@ -1068,72 +1098,8 @@ impl World {
             return None;
         }
         let dir = delta / dist;
-        let mut best_t = dist;
-        let mut best_n = Vec3::Y;
-        let mut hit = false;
-
-        if let Some((t, n)) = self.arch.raycast(a, dir, best_t, true) {
-            best_t = t;
-            best_n = n;
-            hit = true;
-        }
-        let seg_min = a.min(b);
-        let seg_max = a.max(b);
-        for prop in &self.structures {
-            if !prop.blocks_movement {
-                continue;
-            }
-            if seg_max.x < prop.aabb.min.x
-                || seg_min.x > prop.aabb.max.x
-                || seg_max.z < prop.aabb.min.z
-                || seg_min.z > prop.aabb.max.z
-                || seg_max.y < prop.aabb.min.y
-                || seg_min.y > prop.aabb.max.y
-            {
-                continue;
-            }
-            if let Some((t, n)) = physics::structure_obb(prop).ray_intersect(a, dir, best_t)
-                && t <= best_t
-            {
-                best_t = t;
-                best_n = n;
-                hit = true;
-            }
-        }
-        for obs in &self.natural_obstacles {
-            let r = obs.bound_radius;
-            if obs.bound_center.x + r < seg_min.x
-                || obs.bound_center.x - r > seg_max.x
-                || obs.bound_center.z + r < seg_min.z
-                || obs.bound_center.z - r > seg_max.z
-            {
-                continue;
-            }
-            if let Some((t, n)) = physics::raycast_natural_obstacle(obs, a, dir, best_t, 0.0, false)
-                && t <= best_t
-            {
-                best_t = t;
-                best_n = n;
-                hit = true;
-            }
-        }
-        for col in &self.dressing.colliders {
-            let oc = col.bound_center - a;
-            let proj = clamp(oc.dot(dir), 0.0, best_t);
-            let closest = a + dir * proj;
-            let cr = col.bound_radius + 0.25;
-            if closest.distance_squared(col.bound_center) > cr * cr {
-                continue;
-            }
-            if let Some((t, n)) = col.obb.ray_intersect(a, dir, best_t)
-                && t <= best_t
-            {
-                best_t = t;
-                best_n = n;
-                hit = true;
-            }
-        }
-        hit.then_some((a + dir * best_t, best_n))
+        self.raycast_obstacles(a, dir, dist, true, false, true)
+            .map(|(t, n)| (a + dir * t, n))
     }
 
     /// Spring-arm camera occlusion pullback fraction in `[0.12..1.0]` from `pivot` to `desired_eye`.
@@ -1475,84 +1441,50 @@ pub fn world_placement_clearance_flags(
 
     // 3. Static cover pieces, fortifications, ramps & boulders
     let s_pad = r + 1.5;
-    for prop in structures {
-        if x >= prop.aabb.min.x - s_pad
-            && x <= prop.aabb.max.x + s_pad
-            && z >= prop.aabb.min.z - s_pad
-            && z <= prop.aabb.max.z + s_pad
-        {
-            flags |= BLOCK_COVER_OR_STRUCTURE;
-            break;
-        }
+    if structures
+        .iter()
+        .any(|prop| geom::aabb_xz_contains(&prop.aabb, x, z, s_pad))
+    {
+        flags |= BLOCK_COVER_OR_STRUCTURE;
     }
 
     // 4. Command Post capture/plinth rings (`>= 18m + r`)
-    for cp in map.cps() {
-        let min_d = 18.0 + r;
-        let dx = x - cp.x;
-        let dz = z - cp.z;
-        if dx * dx + dz * dz < min_d * min_d {
-            flags |= BLOCK_CP_RING;
-            break;
-        }
+    let cp_r2 = (18.0 + r).powi(2);
+    if map
+        .cps()
+        .iter()
+        .any(|cp| (x - cp.x).powi(2) + (z - cp.z).powi(2) < cp_r2)
+    {
+        flags |= BLOCK_CP_RING;
     }
 
     // 5. Starfighter Landing Pads + forward takeoff runway corridors
-    for pad in &map.landing_pads {
-        let dx = x - pad.x;
-        let dz = z - pad.z;
-        if dx.hypot(dz) < pad.radius + 8.0 + r {
-            flags |= BLOCK_LANDING_PAD;
-            break;
-        }
-        let (sy, cy) = pad.yaw.sin_cos();
-        let fwd = Vec2::new(-sy, -cy);
-        let right = Vec2::new(-fwd.y, fwd.x);
-        let rel = Vec2::new(dx, dz);
-        let along = rel.dot(fwd);
-        let lat = rel.dot(right).abs();
-        if (-10.0..=66.0).contains(&along) && lat <= 16.5 + r {
-            flags |= BLOCK_LANDING_PAD;
-            break;
-        }
+    if map
+        .landing_pads
+        .iter()
+        .any(|pad| geom::pad_runway_blocked(pad, x, z, 8.0 + r, -10.0, 66.0, 16.5 + r))
+    {
+        flags |= BLOCK_LANDING_PAD;
     }
 
     // 6. Hover-tank patrol lanes & primary assault corridor centerlines
-    'tank_check: for lane in &map.tank_lanes {
-        for k in 0..lane.len() {
-            let a = lane[k];
-            let b = lane[(k + 1) % lane.len()];
-            let ab = b - a;
-            let len_sq = ab.length_squared().max(1.0);
-            let t = clamp((p - a).dot(ab) / len_sq, 0.0, 1.0);
-            if (p - (a + ab * t)).length() < 9.0 + r {
-                flags |= BLOCK_TANK_LANE;
-                break 'tank_check;
-            }
-        }
-    }
-    if (flags & BLOCK_TANK_LANE) == 0 {
-        for (ci, c) in map.corridors().iter().enumerate() {
-            let ab = c.b - c.a;
-            let len_sq = ab.length_squared().max(1.0);
-            let t = clamp((p - c.a).dot(ab) / len_sq, 0.0, 1.0);
-            let min_c = if ci < 2 { 9.5 + r } else { 5.0 + r };
-            if (p - (c.a + ab * t)).length() < min_c {
-                flags |= BLOCK_TANK_LANE;
-                break;
-            }
-        }
+    if geom::point_near_tank_lanes(map, p, 9.0 + r)
+        || map.corridors().iter().enumerate().any(|(ci, c)| {
+            geom::dist_point_to_segment_2d(p, c.a, c.b) < (if ci < 2 { 9.5 } else { 5.0 }) + r
+        })
+    {
+        flags |= BLOCK_TANK_LANE;
     }
 
     // 7. NavGraph waypoints / spawn rings
     let nav_r2 = (4.0 + r).powi(2);
-    for nd in &arch.nav.nodes {
-        let dx = x - nd.pos.x;
-        let dz = z - nd.pos.z;
-        if dx * dx + dz * dz < nav_r2 {
-            flags |= BLOCK_SPAWN_OR_NAV;
-            break;
-        }
+    if arch
+        .nav
+        .nodes
+        .iter()
+        .any(|nd| (x - nd.pos.x).powi(2) + (z - nd.pos.z).powi(2) < nav_r2)
+    {
+        flags |= BLOCK_SPAWN_OR_NAV;
     }
 
     // 8. Liquid beds
@@ -1905,21 +1837,9 @@ fn build_fortifications(
                             }
                         }
                         // Keep strictly outside hover tank lane segments & main corridor centerlines
-                        let bp = Vec2::new(bx, bz);
-                        let clear_tank = map.tank_lanes.iter().all(|lane| {
-                            (0..lane.len()).all(|li| {
-                                let la = lane[li];
-                                let lb = lane[(li + 1) % lane.len()];
-                                let ab = lb - la;
-                                let t = clamp(
-                                    (bp - la).dot(ab) / ab.length_squared().max(1.0),
-                                    0.0,
-                                    1.0,
-                                );
-                                (bp - (la + ab * t)).length() >= 16.0
-                            })
-                        }) && map.min_corridor_dist(bx, bz) >= 15.0;
-                        if !clear_tank {
+                        if geom::point_near_tank_lanes(map, Vec2::new(bx, bz), 16.0)
+                            || map.min_corridor_dist(bx, bz) < 15.0
+                        {
                             continue;
                         }
                         let before = props.len();
@@ -1950,16 +1870,8 @@ fn build_fortifications(
                 let flat_halo = [(-14.0f32, 0.0f32), (14.0, 0.0), (0.0, -14.0), (0.0, 14.0)]
                     .iter()
                     .all(|&(dx, dz)| map.terrain_normal(bx + dx, bz + dz).y >= 0.86);
-                let bp = Vec2::new(bx, bz);
-                let clear_tank = map.tank_lanes.iter().all(|lane| {
-                    (0..lane.len()).all(|li| {
-                        let la = lane[li];
-                        let lb = lane[(li + 1) % lane.len()];
-                        let ab = lb - la;
-                        let t = clamp((bp - la).dot(ab) / ab.length_squared().max(1.0), 0.0, 1.0);
-                        (bp - (la + ab * t)).length() >= 16.0
-                    })
-                }) && map.min_corridor_dist(bx, bz) >= 15.0;
+                let clear_tank = !geom::point_near_tank_lanes(map, Vec2::new(bx, bz), 16.0)
+                    && map.min_corridor_dist(bx, bz) >= 15.0;
                 if flat_halo && clear_tank && !arch.overlaps_footprint(bx, bz, 20.0) {
                     let before = props.len();
                     push_struct(map, arch, &mut props, 0, bx, bz, 0.0, &tint);
@@ -2042,17 +1954,7 @@ fn build_fortifications(
                         .landing_pads
                         .iter()
                         .all(|p| (bx - p.x).hypot(bz - p.z) >= p.radius + 14.0);
-                    let bp = Vec2::new(bx, bz);
-                    let clear_tanks = map.tank_lanes.iter().all(|lane| {
-                        (0..lane.len()).all(|li| {
-                            let la = lane[li];
-                            let lb = lane[(li + 1) % lane.len()];
-                            let ab = lb - la;
-                            let t =
-                                clamp((bp - la).dot(ab) / ab.length_squared().max(1.0), 0.0, 1.0);
-                            (bp - (la + ab * t)).length() >= 16.0
-                        })
-                    });
+                    let clear_tanks = !geom::point_near_tank_lanes(map, Vec2::new(bx, bz), 16.0);
                     let clear_props = props.iter().all(|p| {
                         let c = (p.aabb.min + p.aabb.max) * 0.5;
                         (bx - c.x).hypot(bz - c.z) >= 24.0

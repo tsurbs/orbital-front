@@ -13,6 +13,9 @@ use crate::types::MeshId;
 use super::World;
 use super::architecture::ArchitectureWorld;
 use super::entities::StructureProp;
+use super::geom::{
+    aabb_xz_contains, dist_point_to_segment_2d, pad_runway_blocked, point_near_tank_lanes, rot_xz,
+};
 
 /// Standing eye height (`1.6 m`) used by the CP-to-CP route sightline metric.
 pub const SIGHTLINE_EYE_H: f32 = 1.6;
@@ -35,46 +38,8 @@ impl World {
     #[inline(never)]
     pub fn sightline_distance(&self, eye: Vec3, dir: Vec3, max_t: f32) -> f32 {
         let mut best = max_t;
-        if let Some((t, _)) = self.arch.raycast(eye, dir, best, false) {
+        if let Some((t, _)) = self.raycast_obstacles(eye, dir, best, false, true, false) {
             best = best.min(t);
-        }
-        let end = eye + dir * best;
-        let seg_min = eye.min(end);
-        let seg_max = eye.max(end);
-        for prop in &self.structures {
-            if !prop.blocks_movement || (prop.aabb.max.y - prop.aabb.min.y) < 1.1 {
-                continue;
-            }
-            if seg_max.x < prop.aabb.min.x
-                || seg_min.x > prop.aabb.max.x
-                || seg_max.z < prop.aabb.min.z
-                || seg_min.z > prop.aabb.max.z
-                || seg_max.y < prop.aabb.min.y
-                || seg_min.y > prop.aabb.max.y
-            {
-                continue;
-            }
-            if let Some((t, _)) = crate::physics::structure_obb(prop).ray_intersect(eye, dir, best)
-                && t < best
-            {
-                best = t;
-            }
-        }
-        for obs in &self.natural_obstacles {
-            let r = obs.bound_radius;
-            if obs.bound_center.x + r < seg_min.x
-                || obs.bound_center.x - r > seg_max.x
-                || obs.bound_center.z + r < seg_min.z
-                || obs.bound_center.z - r > seg_max.z
-            {
-                continue;
-            }
-            if let Some((t, _)) =
-                crate::physics::raycast_natural_obstacle(obs, eye, dir, best, 0.0, false)
-                && t < best
-            {
-                best = t;
-            }
         }
         if let Some((t, _)) = self.terrain.raycast(&self.map, eye, dir, best, -0.35) {
             best = best.min(t);
@@ -135,49 +100,55 @@ struct CoverColors {
 }
 
 fn cover_colors(biome: BiomeId) -> CoverColors {
+    // Indexed by BiomeId as usize: [RedCanyon, CryoTundra, VolcanicAsh, VerdantHigh, DuskSaltFlat]
+    type CoverRow = ([f32; 3], [f32; 3], [f32; 3], [f32; 3], [f32; 3]);
+    const TABLE: [CoverRow; 5] = [
+        (
+            [0.68, 0.58, 0.48],
+            [0.68, 0.56, 0.42],
+            [0.58, 0.38, 0.28],
+            [0.40, 0.44, 0.48],
+            [0.66, 0.42, 0.26],
+        ),
+        (
+            [0.66, 0.72, 0.78],
+            [0.68, 0.70, 0.74],
+            [0.72, 0.78, 0.84],
+            [0.32, 0.48, 0.62],
+            [0.68, 0.46, 0.28],
+        ),
+        (
+            [0.32, 0.30, 0.32],
+            [0.38, 0.34, 0.32],
+            [0.24, 0.22, 0.23],
+            [0.44, 0.32, 0.24],
+            [0.28, 0.34, 0.40],
+        ),
+        (
+            [0.64, 0.63, 0.58],
+            [0.62, 0.56, 0.44],
+            [0.36, 0.40, 0.28],
+            [0.30, 0.42, 0.36],
+            [0.58, 0.46, 0.28],
+        ),
+        (
+            [0.66, 0.60, 0.58],
+            [0.64, 0.56, 0.50],
+            [0.56, 0.48, 0.46],
+            [0.38, 0.42, 0.48],
+            [0.62, 0.38, 0.34],
+        ),
+    ];
     let b = biome.def();
-    let rock = [b.boulder[0], b.boulder[1], b.boulder[2], 1.0];
-    match biome {
-        BiomeId::VerdantHigh => CoverColors {
-            wall: [0.64, 0.63, 0.58, 1.0],
-            sandbag: [0.62, 0.56, 0.44, 1.0],
-            berm: [0.36, 0.40, 0.28, 1.0],
-            rock,
-            crate_a: [0.30, 0.42, 0.36, 1.0],
-            crate_b: [0.58, 0.46, 0.28, 1.0],
-        },
-        BiomeId::RedCanyon => CoverColors {
-            wall: [0.68, 0.58, 0.48, 1.0],
-            sandbag: [0.68, 0.56, 0.42, 1.0],
-            berm: [0.58, 0.38, 0.28, 1.0],
-            rock,
-            crate_a: [0.40, 0.44, 0.48, 1.0],
-            crate_b: [0.66, 0.42, 0.26, 1.0],
-        },
-        BiomeId::CryoTundra => CoverColors {
-            wall: [0.66, 0.72, 0.78, 1.0],
-            sandbag: [0.68, 0.70, 0.74, 1.0],
-            berm: [0.72, 0.78, 0.84, 1.0],
-            rock,
-            crate_a: [0.32, 0.48, 0.62, 1.0],
-            crate_b: [0.68, 0.46, 0.28, 1.0],
-        },
-        BiomeId::VolcanicAsh => CoverColors {
-            wall: [0.32, 0.30, 0.32, 1.0],
-            sandbag: [0.38, 0.34, 0.32, 1.0],
-            berm: [0.24, 0.22, 0.23, 1.0],
-            rock,
-            crate_a: [0.44, 0.32, 0.24, 1.0],
-            crate_b: [0.28, 0.34, 0.40, 1.0],
-        },
-        BiomeId::DuskSaltFlat => CoverColors {
-            wall: [0.66, 0.60, 0.58, 1.0],
-            sandbag: [0.64, 0.56, 0.50, 1.0],
-            berm: [0.56, 0.48, 0.46, 1.0],
-            rock,
-            crate_a: [0.38, 0.42, 0.48, 1.0],
-            crate_b: [0.62, 0.38, 0.34, 1.0],
-        },
+    let (w, s, bm, ca, cb) = TABLE[biome as usize];
+    let rgba = |c: [f32; 3]| [c[0], c[1], c[2], 1.0];
+    CoverColors {
+        wall: rgba(w),
+        sandbag: rgba(s),
+        berm: rgba(bm),
+        rock: rgba(b.boulder),
+        crate_a: rgba(ca),
+        crate_b: rgba(cb),
     }
 }
 
@@ -195,64 +166,29 @@ fn cover_site_clear(
     allow_flank_corridor: bool,
 ) -> bool {
     let p = Vec2::new(x, z);
-    // 1. Architecture buildings (keep >= 8.5m perimeter lane so Hover Tanks flank buildings cleanly!)
-    //    + exterior doorway / BlastDoor aprons
-    if arch.overlaps_footprint(x, z, r + 8.5) {
+    if arch.overlaps_footprint(x, z, r + 8.5)
+        || arch.outposts.iter().any(|op| {
+            op.exterior_doors
+                .iter()
+                .any(|dp| (x - dp.x).hypot(z - dp.z) < r + 7.2)
+        })
+        || arch
+            .blast_doors
+            .iter()
+            .any(|d| (x - d.center.x).hypot(z - d.center.z) < r + 6.8)
+        || map
+            .cps()
+            .iter()
+            .any(|cp| (x - cp.x).hypot(z - cp.z) < 26.0 + r)
+        || map
+            .landing_pads
+            .iter()
+            .any(|pad| pad_runway_blocked(pad, x, z, r + 7.0, -10.0, 66.0, 16.0 + r))
+        || point_near_tank_lanes(map, p, 12.5 + r)
+    {
         return false;
     }
-    for op in &arch.outposts {
-        for &dp in &op.exterior_doors {
-            if (x - dp.x).hypot(z - dp.z) < r + 7.2 {
-                return false;
-            }
-        }
-    }
-    for d in &arch.blast_doors {
-        if (x - d.center.x).hypot(z - d.center.z) < r + 6.8 {
-            return false;
-        }
-    }
-    // 2. Command Post capture rings (`>= 26.0m + r`, matching foliage CP_CLEARANCE_M)
-    for cp in map.cps() {
-        if (x - cp.x).hypot(z - cp.z) < 26.0 + r {
-            return false;
-        }
-    }
-    // 3. Landing pads + forward takeoff runway corridors
-    for pad in &map.landing_pads {
-        let dx = x - pad.x;
-        let dz = z - pad.z;
-        if dx.hypot(dz) < pad.radius + r + 7.0 {
-            return false;
-        }
-        let (sy, cy) = pad.yaw.sin_cos();
-        let fwd = Vec2::new(-sy, -cy);
-        let right = Vec2::new(-fwd.y, fwd.x);
-        let rel = Vec2::new(dx, dz);
-        let along = rel.dot(fwd);
-        let lat = rel.dot(right).abs();
-        if (-10.0..=66.0).contains(&along) && lat <= 16.0 + r {
-            return false;
-        }
-    }
-    // 4. Hover tank patrol lanes & corridor centerlines
-    for lane in &map.tank_lanes {
-        for k in 0..lane.len() {
-            let a = lane[k];
-            let b = lane[(k + 1) % lane.len()];
-            let ab = b - a;
-            let len_sq = ab.length_squared().max(1.0);
-            let t = clamp((p - a).dot(ab) / len_sq, 0.0, 1.0);
-            if (p - (a + ab * t)).length() < 12.5 + r {
-                return false;
-            }
-        }
-    }
     for (ci, c) in map.corridors().iter().enumerate() {
-        let ab = c.b - c.a;
-        let len_sq = ab.length_squared().max(1.0);
-        let t = clamp((p - c.a).dot(ab) / len_sq, 0.0, 1.0);
-        let d = (p - (c.a + ab * t)).length();
         let min_c = if ci < 2 {
             8.5 + r
         } else if allow_flank_corridor {
@@ -260,26 +196,22 @@ fn cover_site_clear(
         } else {
             6.5 + r
         };
-        if d < min_c {
+        if dist_point_to_segment_2d(p, c.a, c.b) < min_c {
             return false;
         }
     }
-    // 5. NavGraph nodes
-    for nd in &arch.nav.nodes {
-        if (x - nd.pos.x).hypot(z - nd.pos.z) < 4.0 + r {
-            return false;
-        }
-    }
-    // 6. Terrain slope & liquid
-    if map.terrain_normal(x, z).y < 0.78 {
+    if arch
+        .nav
+        .nodes
+        .iter()
+        .any(|nd| (x - nd.pos.x).hypot(z - nd.pos.z) < 4.0 + r)
+        || map.terrain_normal(x, z).y < 0.78
+        || map
+            .liquid_level
+            .is_some_and(|ly| map.terrain_height(x, z) < ly + 1.0)
+    {
         return false;
     }
-    let y = map.terrain_height(x, z);
-    if map.liquid_level.is_some_and(|ly| y < ly + 1.0) {
-        return false;
-    }
-    // 7. Existing static props: wide navigation halo around Bunkers/Towers/Boulders so
-    //    infantry & hover tanks steer cleanly around every landmark with zero tight gaps
     for prop in props {
         let extra = match prop.mesh {
             MeshId::Bunker => 20.0,
@@ -287,12 +219,7 @@ fn cover_site_clear(
             MeshId::Tower => 14.5,
             _ => 1.8,
         };
-        let pad = r + extra;
-        if x >= prop.aabb.min.x - pad
-            && x <= prop.aabb.max.x + pad
-            && z >= prop.aabb.min.z - pad
-            && z <= prop.aabb.max.z + pad
-        {
+        if aabb_xz_contains(&prop.aabb, x, z, r + extra) {
             return false;
         }
     }
@@ -374,148 +301,62 @@ fn emit_cover_piece(
     cols: &CoverColors,
     rng: &mut Rng,
 ) {
-    let (sy, cy) = yaw.sin_cos();
-    let loc = |lx: f32, lz: f32| -> (f32, f32) { (cx + lx * cy + lz * sy, cz - lx * sy + lz * cy) };
-    let wall_mat = [0.32, 0.56, 0.0, 2.0];
-    let sand_mat = [0.10, 0.86, 0.0, 0.0];
-    let berm_mat = [0.06, 0.90, 0.0, 0.0];
-    let crate_mat = [0.48, 0.40, 0.0, 2.0];
-
+    // Material/color slots: 0=wall, 1=sandbag, 2=berm, 3=crate_a, 4=crate_b
+    const MATS: [[f32; 4]; 5] = [
+        [0.32, 0.56, 0.0, 2.0],
+        [0.10, 0.86, 0.0, 0.0],
+        [0.06, 0.90, 0.0, 0.0],
+        [0.48, 0.40, 0.0, 2.0],
+        [0.48, 0.40, 0.0, 2.0],
+    ];
+    let pal = [
+        cols.wall,
+        cols.sandbag,
+        cols.berm,
+        cols.crate_a,
+        cols.crate_b,
+    ];
+    // (lx, lz, dyaw, sx, sy, sz, sink, style_idx)
+    type Piece = (f32, f32, f32, f32, f32, f32, f32, u8);
+    let mut emit_pieces = |pieces: &[Piece]| {
+        for &(lx, lz, dyaw, sx, sy, sz, sink, si) in pieces {
+            let (px, pz) = rot_xz(cx, cz, lx, lz, yaw);
+            push_box_piece(
+                map,
+                props,
+                px,
+                pz,
+                yaw + dyaw,
+                Vec3::new(sx, sy, sz),
+                sink,
+                pal[si as usize],
+                MATS[si as usize],
+            );
+        }
+    };
     match kind % 7 {
-        0 => {
-            // Bold L-Corner Armored Wall
-            let (ax, az) = loc(0.0, 0.0);
-            push_box_piece(
-                map,
-                props,
-                ax,
-                az,
-                yaw,
-                Vec3::new(9.2, 2.65, 1.15),
-                0.28,
-                cols.wall,
-                wall_mat,
-            );
-            let (bx, bz) = loc(4.2, 2.25);
-            push_box_piece(
-                map,
-                props,
-                bx,
-                bz,
-                yaw + PI * 0.5,
-                Vec3::new(4.8, 2.15, 1.05),
-                0.24,
-                cols.wall,
-                wall_mat,
-            );
-        }
+        0 => emit_pieces(&[
+            (0.0, 0.0, 0.0, 9.2, 2.65, 1.15, 0.28, 0),
+            (4.2, 2.25, PI * 0.5, 4.8, 2.15, 1.05, 0.24, 0),
+        ]),
         1 => {
-            // Military Cargo Container Bay
-            let c1 = if rng.next_bool(0.5) {
-                cols.crate_a
-            } else {
-                cols.crate_b
-            };
-            let c2 = if rng.next_bool(0.5) {
-                cols.crate_b
-            } else {
-                cols.crate_a
-            };
-            let (ax, az) = loc(0.0, 0.0);
-            push_box_piece(
-                map,
-                props,
-                ax,
-                az,
-                yaw,
-                Vec3::new(8.2, 2.85, 2.65),
-                0.28,
-                c1,
-                crate_mat,
-            );
-            let (bx, bz) = loc(4.6, 2.9);
-            push_box_piece(
-                map,
-                props,
-                bx,
-                bz,
-                yaw + 1.40,
-                Vec3::new(5.8, 2.55, 2.40),
-                0.25,
-                c2,
-                crate_mat,
-            );
+            let s1 = if rng.next_bool(0.5) { 3u8 } else { 4u8 };
+            let s2 = if rng.next_bool(0.5) { 4u8 } else { 3u8 };
+            emit_pieces(&[
+                (0.0, 0.0, 0.0, 8.2, 2.85, 2.65, 0.28, s1),
+                (4.6, 2.9, 1.40, 5.8, 2.55, 2.40, 0.25, s2),
+            ]);
         }
-        2 => {
-            // Stepped Ruined Wall Stub (`3.5m` tall main masonry + `2.2m` angled broken wing)
-            let (ax, az) = loc(-1.6, 0.0);
-            push_box_piece(
-                map,
-                props,
-                ax,
-                az,
-                yaw,
-                Vec3::new(6.8, 3.55, 1.25),
-                0.32,
-                cols.wall,
-                wall_mat,
-            );
-            let (bx, bz) = loc(3.6, 1.0);
-            push_box_piece(
-                map,
-                props,
-                bx,
-                bz,
-                yaw + 0.42,
-                Vec3::new(5.2, 2.25, 1.10),
-                0.25,
-                cols.wall,
-                wall_mat,
-            );
-        }
-        3 => {
-            // Twin-Parapet Trench Revetment (`3.8m` walkable firing trench between parapets!)
-            let (ax, az) = loc(0.0, -2.2);
-            push_box_piece(
-                map,
-                props,
-                ax,
-                az,
-                yaw,
-                Vec3::new(9.0, 2.35, 1.35),
-                0.28,
-                cols.berm,
-                berm_mat,
-            );
-            let (bx, bz) = loc(0.0, 2.2);
-            push_box_piece(
-                map,
-                props,
-                bx,
-                bz,
-                yaw,
-                Vec3::new(7.4, 1.45, 1.15),
-                0.22,
-                cols.sandbag,
-                sand_mat,
-            );
-        }
-        4 => {
-            // Wide Single-Prop Earthen Berm Rampart (`12.8m` wide, `2.75m` tall!)
-            push_box_piece(
-                map,
-                props,
-                cx,
-                cz,
-                yaw,
-                Vec3::new(12.8, 2.75, 2.95),
-                0.36,
-                cols.berm,
-                berm_mat,
-            );
-        }
+        2 => emit_pieces(&[
+            (-1.6, 0.0, 0.0, 6.8, 3.55, 1.25, 0.32, 0),
+            (3.6, 1.0, 0.42, 5.2, 2.25, 1.10, 0.25, 0),
+        ]),
+        3 => emit_pieces(&[
+            (0.0, -2.2, 0.0, 9.0, 2.35, 1.35, 0.28, 2),
+            (0.0, 2.2, 0.0, 7.4, 1.45, 1.15, 0.22, 1),
+        ]),
+        4 => emit_pieces(&[(0.0, 0.0, 0.0, 12.8, 2.75, 2.95, 0.36, 2)]),
         5 => {
-            // Standalone Biome Rock Outcrop (crisp 4.4m boulder with wide open AI steering halo)
             let s1 = rng.range_f32(0.86, 1.12);
             let c1 = [
                 clamp(cols.rock[0] * s1, 0.08, 0.94),
@@ -525,33 +366,10 @@ fn emit_cover_piece(
             ];
             push_rock_piece(map, props, cx, cz, Vec3::new(4.4, 3.3, 4.0), yaw, c1);
         }
-        _ => {
-            // Angled Sandbag Firing Line + Head-High Corner Cheek Wall
-            let (ax, az) = loc(-1.0, 0.0);
-            push_box_piece(
-                map,
-                props,
-                ax,
-                az,
-                yaw,
-                Vec3::new(6.8, 1.35, 1.15),
-                0.20,
-                cols.sandbag,
-                sand_mat,
-            );
-            let (bx, bz) = loc(3.2, 1.5);
-            push_box_piece(
-                map,
-                props,
-                bx,
-                bz,
-                yaw + 0.92,
-                Vec3::new(4.4, 2.35, 1.05),
-                0.24,
-                cols.wall,
-                wall_mat,
-            );
-        }
+        _ => emit_pieces(&[
+            (-1.0, 0.0, 0.0, 6.8, 1.35, 1.15, 0.20, 1),
+            (3.2, 1.5, 0.92, 4.4, 2.35, 1.05, 0.24, 0),
+        ]),
     }
 }
 

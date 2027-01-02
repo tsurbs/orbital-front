@@ -1021,6 +1021,23 @@ pub struct MapSpec {
     pub player_faction: Faction,
 }
 
+#[inline]
+fn seg_closest_t_dist(p: Vec2, a: Vec2, b: Vec2) -> (f32, f32) {
+    let ab = b - a;
+    let t = clamp((p - a).dot(ab) / ab.length_squared().max(1.0), 0.0, 1.0);
+    (t, (p - (a + ab * t)).length())
+}
+
+#[inline]
+fn relax_cp_pair(cps: &mut [CommandPostSpec; MAX_CPS], ia: usize, ib: usize, max_dh: f32) {
+    let dh = cps[ib].target_height - cps[ia].target_height;
+    if dh.abs() > max_dh {
+        let excess = (dh.abs() - max_dh) * 0.55 * dh.signum();
+        cps[ia].target_height += excess;
+        cps[ib].target_height -= excess;
+    }
+}
+
 /// Parses either a decimal `u64` seed or a case-insensitive ASCII string seed via FNV-1a 64-bit.
 #[inline(never)]
 pub fn parse_seed_str(raw: &str) -> Option<u64> {
@@ -1742,44 +1759,34 @@ impl MapSpec {
             // skirt stays gently walkable & drivable (`slope <= 0.16`, `normal.y >= 0.85`).
             for _ in 0..10 {
                 for corr in corridors.iter().take(corridor_count) {
-                    let ia = corr.cp_a as usize;
-                    let ib = corr.cp_b as usize;
-                    let ca = command_posts[ia];
-                    let cb = command_posts[ib];
+                    let (ia, ib) = (corr.cp_a as usize, corr.cp_b as usize);
+                    let (ca, cb) = (command_posts[ia], command_posts[ib]);
                     let d = Vec2::new(ca.x - cb.x, ca.z - cb.z).length();
-                    let ramp_len = (d - ca.flat_radius - cb.flat_radius).max(22.0);
-                    let max_dh = ramp_len * 0.14;
-                    let dh = cb.target_height - ca.target_height;
-                    if dh.abs() > max_dh {
-                        let excess = (dh.abs() - max_dh) * 0.55 * dh.signum();
-                        command_posts[ia].target_height += excess;
-                        command_posts[ib].target_height -= excess;
-                    }
+                    let max_dh = (d - ca.flat_radius - cb.flat_radius).max(22.0) * 0.14;
+                    relax_cp_pair(&mut command_posts, ia, ib, max_dh);
                 }
                 let pair_relax_r = 185.0 * scale.max(0.8);
                 for i in 0..cp_count {
                     for j in (i + 1)..cp_count {
-                        let ci = command_posts[i];
-                        let cj = command_posts[j];
-                        let d = Vec2::new(ci.x - cj.x, ci.z - cj.z).length();
+                        let d = Vec2::new(
+                            command_posts[i].x - command_posts[j].x,
+                            command_posts[i].z - command_posts[j].z,
+                        )
+                        .length();
                         if d < pair_relax_r {
-                            let max_dh = ((d - 42.0).max(22.0) * 0.11).min(14.0);
-                            let dh = cj.target_height - ci.target_height;
-                            if dh.abs() > max_dh {
-                                let excess = (dh.abs() - max_dh) * 0.55 * dh.signum();
-                                command_posts[i].target_height += excess;
-                                command_posts[j].target_height -= excess;
-                            }
+                            relax_cp_pair(
+                                &mut command_posts,
+                                i,
+                                j,
+                                ((d - 42.0).max(22.0) * 0.11).min(14.0),
+                            );
                         }
                     }
                 }
                 for pad in &landing_pads {
                     let pp = Vec2::new(pad.x, pad.z);
                     for corr in corridors.iter().take(corridor_count) {
-                        let ab = corr.b - corr.a;
-                        let len_sq = ab.length_squared().max(1.0);
-                        let t = clamp((pp - corr.a).dot(ab) / len_sq, 0.0, 1.0);
-                        let d_seg = (pp - (corr.a + ab * t)).length();
+                        let (t, d_seg) = seg_closest_t_dist(pp, corr.a, corr.b);
                         if d_seg < pad.radius + 20.0 {
                             let corr_h = lerp(
                                 command_posts[corr.cp_a as usize].target_height,
@@ -1818,43 +1825,29 @@ impl MapSpec {
         }
 
         // 4. Derive smooth 4-point hover-tank patrol loops along primary assault corridors
-        let van_lane = if corridor_count >= 1 {
-            let c = corridors[0];
-            let dir = (c.b - c.a).normalize_or_zero();
-            let perp = Vec2::new(-dir.y, dir.x);
-            [
-                c.a.lerp(c.b, 0.31) - perp * 4.2,
-                c.a.lerp(c.b, 0.50) + perp * 4.2,
-                c.a.lerp(c.b, 0.69) - perp * 3.8,
-                c.a.lerp(c.b, 0.52) - perp * 5.0,
-            ]
-        } else {
-            [
-                to_world(-5.0, -home_dist * 0.69),
-                to_world(5.0, -home_dist * 0.50),
-                to_world(-4.5, -home_dist * 0.31),
-                to_world(-6.0, -home_dist * 0.48),
-            ]
+        let make_tank_lane = |idx: usize, sign: f32| -> [Vec2; 4] {
+            if corridor_count > idx {
+                let c = corridors[idx];
+                let (a, b) = if sign > 0.0 { (c.a, c.b) } else { (c.b, c.a) };
+                let dir = (c.b - c.a).normalize_or_zero();
+                let perp = Vec2::new(-dir.y, dir.x) * sign;
+                [
+                    a.lerp(b, 0.31) - perp * 4.2,
+                    a.lerp(b, 0.50) + perp * 4.2,
+                    a.lerp(b, 0.69) - perp * 3.8,
+                    a.lerp(b, 0.52) - perp * 5.0,
+                ]
+            } else {
+                let s = -sign;
+                [
+                    to_world(5.0 * s, home_dist * 0.69 * s),
+                    to_world(-5.0 * s, home_dist * 0.50 * s),
+                    to_world(4.5 * s, home_dist * 0.31 * s),
+                    to_world(6.0 * s, home_dist * 0.48 * s),
+                ]
+            }
         };
-        let dom_lane = if corridor_count >= 2 {
-            let c = corridors[1];
-            let dir = (c.b - c.a).normalize_or_zero();
-            let perp = Vec2::new(-dir.y, dir.x);
-            [
-                c.b.lerp(c.a, 0.31) + perp * 4.2,
-                c.b.lerp(c.a, 0.50) - perp * 4.2,
-                c.b.lerp(c.a, 0.69) + perp * 3.8,
-                c.b.lerp(c.a, 0.52) + perp * 5.0,
-            ]
-        } else {
-            [
-                to_world(5.0, home_dist * 0.69),
-                to_world(-5.0, home_dist * 0.50),
-                to_world(4.5, home_dist * 0.31),
-                to_world(6.0, home_dist * 0.48),
-            ]
-        };
-        let tank_lanes = [van_lane, dom_lane];
+        let tank_lanes = [make_tank_lane(0, 1.0), make_tank_lane(1, -1.0)];
 
         // 5. Seeded Orbital Arena: tighter symmetric Capital Cruiser standoff + asteroid pattern
         let orb_yaw = axis_yaw + rng_orb.range_f32(-0.48, 0.48);
@@ -1993,15 +1986,9 @@ impl MapSpec {
     #[inline(never)]
     pub fn min_corridor_dist(&self, x: f32, z: f32) -> f32 {
         let p = Vec2::new(x, z);
-        let mut best = f32::INFINITY;
-        for c in self.corridors() {
-            let ab = c.b - c.a;
-            let len_sq = ab.length_squared().max(1.0);
-            let t = clamp((p - c.a).dot(ab) / len_sq, 0.0, 1.0);
-            let closest = c.a + ab * t;
-            best = best.min((p - closest).length());
-        }
-        best
+        self.corridors().iter().fold(f32::INFINITY, |best, c| {
+            best.min(seg_closest_t_dist(p, c.a, c.b).1)
+        })
     }
 
     /// Unified deterministic analytical heightfield shared identically by `procgen`, `world`,
@@ -2072,11 +2059,7 @@ impl MapSpec {
             dist_center * inv_s,
         );
         for c in self.corridors() {
-            let ab = c.b - c.a;
-            let len_sq = ab.length_squared().max(1.0);
-            let t = clamp((p - c.a).dot(ab) / len_sq, 0.0, 1.0);
-            let closest = c.a + ab * t;
-            let d = (p - closest).length();
+            let (t, d) = seg_closest_t_dist(p, c.a, c.b);
             let mask = 1.0 - smoothstep(c.half_width, c.half_width + c.skirt, d);
             if mask > 0.0 {
                 let mut target_h = lerp(c.ha, c.hb, smoothstep(0.0, 1.0, t)) + fbm * 1.4;

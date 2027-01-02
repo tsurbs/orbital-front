@@ -3,7 +3,12 @@
 
 use crate::math::{Aabb, PI, Quat, Rng, Vec2, Vec3, Vec3Swizzles, clamp};
 use crate::terrain_math::{BiomeId, BuildingDensity, MAX_CPS, MapArchetype, MapSize, MapSpec};
-use crate::types::{Faction, FloorplanRect, MeshId, PointLight, RenderInstance};
+use crate::types::{Faction, FloorplanRect, PointLight, RenderInstance};
+
+use super::geom::{
+    ArchPalette, BoxEmitter, S_DECK, S_DECOR, S_GLOW, S_SILL, S_TRIM, S_WALL, arch_palette,
+    dist_point_to_segment_2d, footprint_height_range, point_near_tank_lanes, rot_xz,
+};
 
 pub const MAX_NAV_NODES: usize = 512;
 const MAX_MIXED_LARGE_BUILDINGS: usize = 42;
@@ -755,7 +760,7 @@ impl ArchitectureWorld {
 
     /// Swept raycast against all solid walls & roofs (and optionally waist-high `WindowSlit`s).
     /// Returns nearest `(hit_dist, world_normal)`.
-    #[inline(never)]
+    #[inline]
     pub fn raycast(
         &self,
         origin: Vec3,
@@ -763,55 +768,12 @@ impl ArchitectureWorld {
         max_t: f32,
         include_window_sills: bool,
     ) -> Option<(f32, Vec3)> {
-        let mut best_t = max_t;
-        let mut best_n = Vec3::Y;
-        let mut hit = false;
-
-        for b in &self.buildings {
-            if b.world_aabb.ray_intersect(origin, dir, best_t).is_none() {
-                continue;
-            }
-            let lo = b.inv_rot.mul_vec3(origin - b.origin);
-            let ld = b.inv_rot.mul_vec3(dir);
-            let start = b.box_start as usize;
-            let end = start + b.box_len as usize;
-            let Some(boxes) = self.boxes.get(start..end) else {
-                continue;
-            };
-            for bx in boxes {
-                if bx.kind == ArchBoxKind::HangarShield
-                    || (!include_window_sills && bx.kind == ArchBoxKind::WindowSlit)
-                {
-                    continue;
-                }
-                if let Some((t, ln)) = ray_aabb_with_normal(bx.min, bx.max, lo, ld, best_t)
-                    && t < best_t
-                {
-                    best_t = t;
-                    best_n = b.rot.mul_vec3(ln).normalize_or_zero();
-                    hit = true;
-                }
-            }
-        }
-        // Test live Blast Door leaves (blocks shots, grenades, LOS & camera while closed/cycling)
-        for door in &self.blast_doors {
-            let (aabbs, n) = door.solid_aabbs();
-            for ab in aabbs.iter().take(n) {
-                if let Some((t, wn)) = ray_aabb_with_normal(ab.min, ab.max, origin, dir, best_t)
-                    && t < best_t
-                {
-                    best_t = t;
-                    best_n = wn;
-                    hit = true;
-                }
-            }
-        }
-        hit.then_some((best_t, best_n))
+        self.raycast_inner(origin, dir, max_t, 0.0, include_window_sills, true)
     }
 
     /// Swept raycast against all solid walls & sills padded horizontally by `pad_xz`
     /// so doorway-clearance queries honor infantry shoulder width.
-    #[inline(never)]
+    #[inline]
     pub fn raycast_padded(
         &self,
         origin: Vec3,
@@ -820,27 +782,49 @@ impl ArchitectureWorld {
         pad_xz: f32,
         include_window_sills: bool,
     ) -> Option<(f32, Vec3)> {
+        self.raycast_inner(origin, dir, max_t, pad_xz, include_window_sills, false)
+    }
+
+    #[inline(never)]
+    fn raycast_inner(
+        &self,
+        origin: Vec3,
+        dir: Vec3,
+        max_t: f32,
+        pad_xz: f32,
+        include_window_sills: bool,
+        include_floors_and_doors: bool,
+    ) -> Option<(f32, Vec3)> {
         let mut best_t = max_t;
         let mut best_n = Vec3::Y;
         let mut hit = false;
         let pad_v = Vec3::new(pad_xz, 0.0, pad_xz);
 
         for b in &self.buildings {
-            let b_min = b.world_aabb.min - pad_v;
-            let b_max = b.world_aabb.max + pad_v;
-            if ray_aabb_with_normal(b_min, b_max, origin, dir, best_t).is_none() {
+            let broad_hit = if pad_xz == 0.0 {
+                b.world_aabb.ray_intersect(origin, dir, best_t).is_some()
+            } else {
+                ray_aabb_with_normal(
+                    b.world_aabb.min - pad_v,
+                    b.world_aabb.max + pad_v,
+                    origin,
+                    dir,
+                    best_t,
+                )
+                .is_some()
+            };
+            if !broad_hit {
                 continue;
             }
             let lo = b.inv_rot.mul_vec3(origin - b.origin);
             let ld = b.inv_rot.mul_vec3(dir);
             let start = b.box_start as usize;
-            let end = start + b.box_len as usize;
-            let Some(boxes) = self.boxes.get(start..end) else {
+            let Some(boxes) = self.boxes.get(start..start + b.box_len as usize) else {
                 continue;
             };
             for bx in boxes {
-                if bx.kind == ArchBoxKind::FloorDeck
-                    || bx.kind == ArchBoxKind::HangarShield
+                if bx.kind == ArchBoxKind::HangarShield
+                    || (!include_floors_and_doors && bx.kind == ArchBoxKind::FloorDeck)
                     || (!include_window_sills && bx.kind == ArchBoxKind::WindowSlit)
                 {
                     continue;
@@ -849,10 +833,24 @@ impl ArchitectureWorld {
                     ray_aabb_with_normal(bx.min - pad_v, bx.max + pad_v, lo, ld, best_t)
                 {
                     let wn = b.rot.mul_vec3(ln).normalize_or_zero();
-                    if t <= 1e-4 && dir.dot(wn) >= -0.15 {
+                    if !include_floors_and_doors && t <= 1e-4 && dir.dot(wn) >= -0.15 {
                         continue;
                     }
                     if t < best_t {
+                        best_t = t;
+                        best_n = wn;
+                        hit = true;
+                    }
+                }
+            }
+        }
+        if include_floors_and_doors {
+            for door in &self.blast_doors {
+                let (aabbs, n) = door.solid_aabbs();
+                for ab in aabbs.iter().take(n) {
+                    if let Some((t, wn)) = ray_aabb_with_normal(ab.min, ab.max, origin, dir, best_t)
+                        && t < best_t
+                    {
                         best_t = t;
                         best_n = wn;
                         hit = true;
@@ -1074,217 +1072,72 @@ impl ArchitectureWorld {
     }
 }
 
-struct Palette {
-    wall: [f32; 4],
-    trim: [f32; 4],
-    floor: [f32; 4],
-    glow: [f32; 4],
-    light_rgb: [f32; 3],
+const ARCH_MATS: [[f32; 4]; 7] = [
+    [0.28, 0.58, 0.0, 2.0],
+    [0.52, 0.42, 0.0, 2.0],
+    [0.34, 0.54, 0.0, 2.0],
+    [0.52, 0.34, 0.0, 14.0],
+    [0.32, 0.56, 0.0, 2.0],
+    [0.0, 0.9, 2.5, 3.0],
+    [0.0; 4],
+];
+
+// Color indices into `[&pal.wall, &pal.trim, &pal.floor, &pal.glow]`
+const C_WALL: u8 = 0;
+const C_TRIM: u8 = 1;
+const C_FLOOR: u8 = 2;
+const C_GLOW: u8 = 3;
+
+#[inline]
+fn biome_palette(biome: BiomeId, faction: Faction) -> ArchPalette {
+    arch_palette(biome, faction, false, false)
 }
 
-fn biome_palette(biome: BiomeId, faction: Faction) -> Palette {
-    let base = match biome {
-        BiomeId::RedCanyon => (
-            [0.74, 0.66, 0.56, 1.0],
-            [0.34, 0.33, 0.35, 1.0],
-            [0.44, 0.42, 0.40, 1.0],
-            [1.0, 0.72, 0.34, 1.0],
-        ),
-        BiomeId::CryoTundra => (
-            [0.72, 0.78, 0.84, 1.0],
-            [0.28, 0.34, 0.42, 1.0],
-            [0.40, 0.45, 0.52, 1.0],
-            [0.32, 0.88, 1.0, 1.0],
-        ),
-        BiomeId::VolcanicAsh => (
-            [0.30, 0.28, 0.30, 1.0],
-            [0.18, 0.16, 0.18, 1.0],
-            [0.24, 0.23, 0.25, 1.0],
-            [1.0, 0.48, 0.14, 1.0],
-        ),
-        BiomeId::VerdantHigh => (
-            [0.76, 0.75, 0.70, 1.0],
-            [0.36, 0.39, 0.38, 1.0],
-            [0.48, 0.49, 0.47, 1.0],
-            [0.98, 0.88, 0.54, 1.0],
-        ),
-        BiomeId::DuskSaltFlat => (
-            [0.74, 0.68, 0.66, 1.0],
-            [0.38, 0.26, 0.28, 1.0],
-            [0.46, 0.42, 0.44, 1.0],
-            [1.0, 0.54, 0.34, 1.0],
-        ),
-    };
-    let (wall_shift, glow) = match faction {
-        Faction::Vanguard => ([0.95, 1.00, 1.06], [0.28, 0.84, 1.0, 1.0]),
-        Faction::Dominion => ([1.02, 0.92, 0.94], [1.0, 0.38, 0.26, 1.0]),
-        Faction::Neutral => ([1.0, 1.0, 1.0], base.3),
-    };
-    let wall = [
-        clamp(base.0[0] * wall_shift[0], 0.12, 0.90),
-        clamp(base.0[1] * wall_shift[1], 0.12, 0.90),
-        clamp(base.0[2] * wall_shift[2], 0.12, 0.90),
-        1.0,
-    ];
-    Palette {
-        wall,
-        trim: base.1,
-        floor: base.2,
-        glow,
-        light_rgb: [glow[0], glow[1], glow[2]],
-    }
+struct BuildingTemplate {
+    parts: &'static [(u8, u8, [i16; 6])],
+    lights: &'static [([i16; 3], u8, u8)],
+    nav_pts: &'static [([i16; 3], bool)],
+    links: &'static [(u8, u8, u8)],
 }
 
-struct BuildingBuilder<'a> {
-    world: &'a mut ArchitectureWorld,
+#[inline(never)]
+fn spawn_template(
+    arch: &mut ArchitectureWorld,
     origin: Vec3,
     yaw: f32,
-    rot: Quat,
-    box_start: usize,
-    aabb_min: Vec3,
-    aabb_max: Vec3,
-    is_roofed: bool,
-}
-
-impl<'a> BuildingBuilder<'a> {
-    fn begin(world: &'a mut ArchitectureWorld, origin: Vec3, yaw: f32) -> Self {
-        Self {
-            box_start: world.boxes.len(),
-            world,
-            origin,
-            yaw,
-            rot: Quat::from_rotation_y(yaw),
-            aabb_min: Vec3::splat(f32::INFINITY),
-            aabb_max: Vec3::splat(f32::NEG_INFINITY),
-            is_roofed: false,
-        }
-    }
-
-    #[inline(never)]
-    fn add_part(
-        &mut self,
-        min: [f32; 3],
-        max: [f32; 3],
-        kind: Option<ArchBoxKind>,
-        color: [f32; 4],
-        material: [f32; 4],
-        cast_shadow: bool,
-    ) {
-        let bmin = Vec3::from_array(min);
-        let bmax = Vec3::from_array(max);
-        let lc = (bmin + bmax) * 0.5;
-        let scale = bmax - bmin;
-        let wpos = self.origin + self.rot.mul_vec3(lc);
-
-        if let Some(k) = kind {
-            if k == ArchBoxKind::FloorDeck && bmin.y >= 2.0 {
-                self.is_roofed = true;
-            }
-            self.world.boxes.push(ArchBox {
-                min: bmin,
-                max: bmax,
-                kind: k,
-            });
-            let (s, c) = self.yaw.sin_cos();
-            let (ca, sa) = (c.abs(), s.abs());
-            let half = scale * 0.5;
-            let wh = Vec3::new(ca * half.x + sa * half.z, half.y, sa * half.x + ca * half.z);
-            self.aabb_min = self.aabb_min.min(wpos - wh);
-            self.aabb_max = self.aabb_max.max(wpos + wh);
-        }
-
-        self.world.visuals.push(RenderInstance::new(
-            MeshId::Cube,
-            crate::math::Mat4::from_scale_rotation_translation(scale, self.rot, wpos),
-            color,
-            material,
-            cast_shadow,
-        ));
-    }
-
-    fn wall(&mut self, min: [f32; 3], max: [f32; 3], col: [f32; 4]) {
-        self.add_part(
-            min,
-            max,
-            Some(ArchBoxKind::SolidWall),
-            col,
-            [0.28, 0.58, 0.0, 2.0],
-            true,
+    pal: &ArchPalette,
+    tpl: &BuildingTemplate,
+) {
+    let mut b = BoxEmitter::begin(arch, origin, yaw, &ARCH_MATS, 0b001_1111, false);
+    let cols = [&pal.wall, &pal.trim, &pal.floor, &pal.glow];
+    b.emit_cm_table(0.0, 0.0, 1.0, tpl.parts, &cols);
+    for &(pos, rad, inten10) in tpl.lights {
+        b.light(
+            [
+                pos[0] as f32 * 0.01,
+                pos[1] as f32 * 0.01,
+                pos[2] as f32 * 0.01,
+            ],
+            rad as f32,
+            pal.light_rgb,
+            inten10 as f32 * 0.1,
         );
     }
-
-    fn trim_wall(&mut self, min: [f32; 3], max: [f32; 3], col: [f32; 4]) {
-        self.add_part(
-            min,
-            max,
-            Some(ArchBoxKind::SolidWall),
-            col,
-            [0.52, 0.42, 0.0, 2.0],
-            true,
+    let mut nodes = [None; 16];
+    for (i, &(pos, indoor)) in tpl.nav_pts.iter().enumerate() {
+        nodes[i] = b.nav_pt(
+            [
+                pos[0] as f32 * 0.01,
+                pos[1] as f32 * 0.01,
+                pos[2] as f32 * 0.01,
+            ],
+            indoor,
         );
     }
-
-    fn sill(&mut self, min: [f32; 3], max: [f32; 3], col: [f32; 4]) {
-        self.add_part(
-            min,
-            max,
-            Some(ArchBoxKind::WindowSlit),
-            col,
-            [0.34, 0.54, 0.0, 2.0],
-            true,
-        );
+    for &(a, c, w100) in tpl.links {
+        b.link(nodes[a as usize], nodes[c as usize], w100 as f32 * 0.01);
     }
-
-    fn deck(&mut self, min: [f32; 3], max: [f32; 3], col: [f32; 4]) {
-        self.add_part(
-            min,
-            max,
-            Some(ArchBoxKind::FloorDeck),
-            col,
-            [0.52, 0.34, 0.0, 14.0],
-            true,
-        );
-    }
-
-    fn decor(&mut self, min: [f32; 3], max: [f32; 3], col: [f32; 4], mat: [f32; 4], shadow: bool) {
-        self.add_part(min, max, None, col, mat, shadow);
-    }
-
-    fn light(&mut self, local: [f32; 3], radius: f32, rgb: [f32; 3], intensity: f32) {
-        let wp = self.origin + self.rot.mul_vec3(Vec3::from_array(local));
-        self.world
-            .lights
-            .push(PointLight::new(wp, radius, rgb, intensity));
-    }
-
-    fn nav_pt(&mut self, local: [f32; 3], indoor: bool) -> Option<u16> {
-        let wp = self.origin + self.rot.mul_vec3(Vec3::from_array(local));
-        self.world.nav.push_node(wp, None, indoor)
-    }
-
-    fn link(&mut self, a: Option<u16>, b: Option<u16>, weight_scale: f32) {
-        if let (Some(ia), Some(ib)) = (a, b) {
-            self.world.nav.push_edge(ia, ib, weight_scale);
-        }
-    }
-
-    fn finish(self) {
-        let box_len = (self.world.boxes.len() - self.box_start) as u16;
-        if box_len == 0 {
-            return;
-        }
-        self.world.buildings.push(BuildingInstance {
-            origin: self.origin,
-            yaw: self.yaw,
-            rot: self.rot,
-            inv_rot: Quat::from_rotation_y(-self.yaw),
-            world_aabb: Aabb::new(self.aabb_min, self.aabb_max),
-            box_start: self.box_start as u16,
-            box_len,
-            is_roofed: self.is_roofed,
-            is_compound: false,
-        });
-    }
+    b.finish();
 }
 
 /// Evaluates whether a footprint `(hx, hz)` at `(x, z, yaw)` is flat enough and clear of pads,
@@ -1301,61 +1154,30 @@ fn site_valid(
     hz: f32,
     check_tank_lane: bool,
 ) -> Option<f32> {
-    let r_bound = (hx * hx + hz * hz).sqrt();
-    for pad in &map.landing_pads {
-        let d = ((x - pad.x).powi(2) + (z - pad.z).powi(2)).sqrt();
-        if d < pad.radius + r_bound + 6.0 {
-            return None;
-        }
-    }
-    for cp in map.cps() {
-        let d = ((x - cp.x).powi(2) + (z - cp.z).powi(2)).sqrt();
-        if d < 22.0 + r_bound * 0.65 {
-            return None;
-        }
-    }
-    if check_tank_lane {
-        // Preserve unobstructed main hover-tank thoroughfare & clear flank corridor centerlines
-        for (ci, c) in map.corridors().iter().enumerate() {
-            let ab = c.b - c.a;
-            let len_sq = ab.length_squared().max(1.0);
-            let p = Vec2::new(x, z);
-            let t = clamp((p - c.a).dot(ab) / len_sq, 0.0, 1.0);
-            let d = (p - (c.a + ab * t)).length();
-            let min_c = if ci < 2 { 10.0 } else { 7.0 };
-            if d < min_c + hx.min(hz) {
-                return None;
-            }
-        }
-    }
-    let p_lane = Vec2::new(x, z);
-    for lane in &map.tank_lanes {
-        for k in 0..lane.len() {
-            let a = lane[k];
-            let b = lane[(k + 1) % lane.len()];
-            let ab = b - a;
-            let len_sq = ab.length_squared().max(1.0);
-            let t = clamp((p_lane - a).dot(ab) / len_sq, 0.0, 1.0);
-            if (p_lane - (a + ab * t)).length() < 11.5 + r_bound {
-                return None;
-            }
-        }
-    }
-    if arch.overlaps_rect(x, z, yaw, hx, hz, 3.0) {
+    let r_bound = hx.hypot(hz);
+    if map
+        .landing_pads
+        .iter()
+        .any(|p| (x - p.x).hypot(z - p.z) < p.radius + r_bound + 6.0)
+        || map
+            .cps()
+            .iter()
+            .any(|c| (x - c.x).hypot(z - c.z) < 22.0 + r_bound * 0.65)
+    {
         return None;
     }
-
-    let (s, c) = yaw.sin_cos();
-    let hc = map.terrain_height(x, z);
-    let mut h_min = hc;
-    let mut h_max = hc;
-    for &(lx, lz) in &[(-hx, -hz), (hx, -hz), (-hx, hz), (hx, hz)] {
-        let wx = x + lx * c + lz * s;
-        let wz = z - lx * s + lz * c;
-        let h = map.terrain_height(wx, wz);
-        h_min = h_min.min(h);
-        h_max = h_max.max(h);
+    let p = Vec2::new(x, z);
+    if check_tank_lane
+        && map.corridors().iter().enumerate().any(|(ci, c)| {
+            dist_point_to_segment_2d(p, c.a, c.b) < (if ci < 2 { 10.0 } else { 7.0 }) + hx.min(hz)
+        })
+    {
+        return None;
     }
+    if point_near_tank_lanes(map, p, 11.5 + r_bound) || arch.overlaps_rect(x, z, yaw, hx, hz, 3.0) {
+        return None;
+    }
+    let (hc, h_min, h_max) = footprint_height_range(map, x, z, yaw, hx, hz);
     if h_max - h_min > 3.2 || map.terrain_normal(x, z).y < 0.78 {
         return None;
     }
@@ -1367,14 +1189,10 @@ fn site_valid(
     if map.liquid_level.is_some_and(|ly| h_min < ly + dry_margin) {
         return None;
     }
-    // Anchor floor slightly above center/high corner (foundation plinths reach -2.0m into ground)
     Some(hc.max(h_max - 0.28))
 }
 
-/// Strict site validation for `Dense` & `Urban` procedural expansions:
-/// enforces generous landing pad approach clearance, CP capture/spawn rings, full hover-tank
-/// patrol-loop clearance, exact non-overlapping footprints with `>= 3.2 m` alley gaps, and
-/// hard building/visual caps for sustained high-FPS Metal rendering.
+/// Strict site validation for Large-map extra CQC buildings.
 #[allow(clippy::too_many_arguments)]
 #[inline(never)]
 fn site_valid_extra(
@@ -1387,80 +1205,46 @@ fn site_valid_extra(
     hz: f32,
     max_buildings: usize,
 ) -> Option<f32> {
-    if arch.buildings.len() >= max_buildings || arch.visuals.len() + 26 > MAX_ARCH_VISUALS {
-        return None;
-    }
     let bound = 280.0 * map.map_size.outdoor_scale().max(1.0);
-    if x.abs() > bound || z.abs() > bound {
+    if arch.buildings.len() >= max_buildings
+        || arch.visuals.len() + 26 > MAX_ARCH_VISUALS
+        || x.abs() > bound
+        || z.abs() > bound
+    {
         return None;
     }
-    let r_bound = (hx * hx + hz * hz).sqrt();
-    for pad in &map.landing_pads {
-        let d = ((x - pad.x).powi(2) + (z - pad.z).powi(2)).sqrt();
-        if d < pad.radius + r_bound + 9.0 {
-            return None;
-        }
-    }
+    let r_bound = hx.hypot(hz);
     let center_id = map.center_cp_idx();
-    for cp in map.cps() {
-        let d = ((x - cp.x).powi(2) + (z - cp.z).powi(2)).sqrt();
-        let min_cp = if cp.id == center_id {
-            36.0 + r_bound
-        } else {
-            21.0 + r_bound
-        };
-        if d < min_cp {
-            return None;
-        }
+    if map
+        .landing_pads
+        .iter()
+        .any(|p| (x - p.x).hypot(z - p.z) < p.radius + r_bound + 9.0)
+        || map.cps().iter().any(|c| {
+            let min_cp = if c.id == center_id {
+                36.0 + r_bound
+            } else {
+                21.0 + r_bound
+            };
+            (x - c.x).hypot(z - c.z) < min_cp
+        })
+    {
+        return None;
     }
     let p = Vec2::new(x, z);
-    // Preserve >= 24 m central main-corridor hover-tank thoroughfare & clear flank corridor centerlines
-    for (ci, c) in map.corridors().iter().enumerate() {
-        let ab = c.b - c.a;
-        let len_sq = ab.length_squared().max(1.0);
-        let t = clamp((p - c.a).dot(ab) / len_sq, 0.0, 1.0);
-        let min_clear = if ci < 2 { 13.0 } else { 8.5 };
-        if (p - (c.a + ab * t)).length() < min_clear + hx.min(hz) {
-            return None;
-        }
-    }
-    // Preserve unobstructed AI hover-tank patrol loops (`map.tank_lanes`)
-    for lane in &map.tank_lanes {
-        for k in 0..lane.len() {
-            let a = lane[k];
-            let b = lane[(k + 1) % lane.len()];
-            let ab = b - a;
-            let len_sq = ab.length_squared().max(1.0);
-            let t = clamp((p - a).dot(ab) / len_sq, 0.0, 1.0);
-            if (p - (a + ab * t)).length() < 8.5 + r_bound {
-                return None;
-            }
-        }
-    }
-    if arch.overlaps_rect(x, z, yaw, hx, hz, 3.2) {
+    if map.corridors().iter().enumerate().any(|(ci, c)| {
+        dist_point_to_segment_2d(p, c.a, c.b) < (if ci < 2 { 13.0 } else { 8.5 }) + hx.min(hz)
+    }) || point_near_tank_lanes(map, p, 8.5 + r_bound)
+        || arch.overlaps_rect(x, z, yaw, hx, hz, 3.2)
+    {
         return None;
     }
-
-    let (s, c) = yaw.sin_cos();
-    let hc = map.terrain_height(x, z);
+    let (hc, h_min, h_max) = footprint_height_range(map, x, z, yaw, hx, hz);
     let max_cp_y = map
         .cps()
         .iter()
-        .map(|cp| cp.target_height)
+        .map(|c| c.target_height)
         .fold(f32::NEG_INFINITY, f32::max);
-    if hc > max_cp_y + 14.0 {
-        return None;
-    }
-    let mut h_min = hc;
-    let mut h_max = hc;
-    for &(lx, lz) in &[(-hx, -hz), (hx, -hz), (-hx, hz), (hx, hz)] {
-        let wx = x + lx * c + lz * s;
-        let wz = z - lx * s + lz * c;
-        let h = map.terrain_height(wx, wz);
-        h_min = h_min.min(h);
-        h_max = h_max.max(h);
-    }
-    if h_max - h_min > 1.85 || map.terrain_normal(x, z).y < 0.87 {
+    if hc > max_cp_y + 14.0 || h_max - h_min > 1.85 || map.terrain_normal(x, z).y < 0.87 {
         return None;
     }
     let dry_margin = if map.liquid_kind == crate::terrain_math::LiquidKind::Lava {
@@ -1474,689 +1258,277 @@ fn site_valid_extra(
     Some(hc.max(h_max - 0.25))
 }
 
-/// Module 1: Walk-In Command Bunker (`18m x 14m`, ceiling `4.6m`) with front firing embrasure,
-/// 3 wide blast doorways, interior corner pillar, roof shelter, and interior lighting.
-#[inline(never)]
-fn spawn_walk_in_bunker(arch: &mut ArchitectureWorld, origin: Vec3, yaw: f32, pal: &Palette) {
-    let mut b = BuildingBuilder::begin(arch, origin, yaw);
-    let glow_mat = [0.0, 0.9, 2.5, 3.0];
+const TPL_WALK_IN_BUNKER: BuildingTemplate = BuildingTemplate {
+    parts: &[
+        (S_DECK, C_FLOOR, [-920, -320, -720, 920, 12, 720]),
+        (S_DECK, C_TRIM, [-940, 460, -740, 940, 518, 740]),
+        (S_WALL, C_WALL, [-900, 0, -680, -480, 460, -590]),
+        (S_WALL, C_WALL, [480, 0, -680, 900, 460, -590]),
+        (S_TRIM, C_TRIM, [-60, 0, -680, 60, 460, -590]),
+        (S_SILL, C_WALL, [-480, 0, -670, 480, 118, -600]),
+        (S_TRIM, C_TRIM, [-920, 268, -700, 920, 460, -590]),
+        (S_WALL, C_WALL, [-900, 0, -600, -810, 460, -200]),
+        (S_WALL, C_WALL, [-900, 0, 200, -810, 460, 600]),
+        (S_TRIM, C_TRIM, [-900, 355, -210, -810, 460, 210]),
+        (S_WALL, C_WALL, [810, 0, -600, 900, 460, -200]),
+        (S_WALL, C_WALL, [810, 0, 200, 900, 460, 600]),
+        (S_TRIM, C_TRIM, [810, 355, -210, 900, 460, 210]),
+        (S_WALL, C_WALL, [-900, 0, 590, -210, 460, 680]),
+        (S_WALL, C_WALL, [210, 0, 590, 900, 460, 680]),
+        (S_TRIM, C_TRIM, [-220, 355, 580, 220, 460, 690]),
+        (S_TRIM, C_TRIM, [-135, 0, 30, 135, 460, 200]),
+        (S_DECOR, C_WALL, [-920, 518, -720, 920, 585, -650]),
+        (S_DECOR, C_WALL, [-920, 518, 650, 920, 585, 720]),
+        (S_GLOW, C_GLOW, [-560, 446, -150, -220, 458, -110]),
+        (S_GLOW, C_GLOW, [220, 446, -150, 560, 458, -110]),
+        (S_GLOW, C_GLOW, [-190, 345, 672, 190, 360, 695]),
+    ],
+    lights: &[([0, 385, -80], 24, 36)],
+    nav_pts: &[
+        ([0, 12, -200], true),
+        ([0, 12, 440], true),
+        ([0, 0, 920], false),
+        ([-580, 12, 0], true),
+        ([-1140, 0, 0], false),
+        ([580, 12, 0], true),
+        ([1140, 0, 0], false),
+    ],
+    links: &[
+        (0, 3, 90),
+        (0, 5, 90),
+        (3, 1, 90),
+        (5, 1, 90),
+        (1, 2, 90),
+        (3, 4, 90),
+        (5, 6, 90),
+    ],
+};
 
-    // Floor slab & overhanging armored roof deck (deep -3.2m foundation embeds cleanly on slopes)
-    b.deck([-9.2, -3.2, -7.2], [9.2, 0.12, 7.2], pal.floor);
-    b.deck([-9.4, 4.6, -7.4], [9.4, 5.18, 7.4], pal.trim);
+const TPL_COVERED_PASSAGE: BuildingTemplate = BuildingTemplate {
+    parts: &[
+        (S_DECK, C_FLOOR, [-420, -200, -1520, 420, 12, 1520]),
+        (S_DECK, C_TRIM, [-430, 460, -1540, 430, 515, -520]),
+        (S_DECK, C_TRIM, [-430, 460, -340, 430, 515, 340]),
+        (S_DECK, C_TRIM, [-430, 460, 520, 430, 515, 1540]),
+        (S_DECOR, C_TRIM, [-430, 472, -474, 430, 505, -446]),
+        (S_DECOR, C_TRIM, [-430, 472, -414, 430, 505, -386]),
+        (S_DECOR, C_TRIM, [-430, 472, 386, 430, 505, 414]),
+        (S_DECOR, C_TRIM, [-430, 472, 446, 430, 505, 474]),
+        (S_WALL, C_WALL, [-410, 0, -1500, -330, 460, -220]),
+        (S_WALL, C_WALL, [-410, 0, 220, -330, 460, 1500]),
+        (S_TRIM, C_TRIM, [-410, 355, -230, -330, 460, 230]),
+        (S_WALL, C_WALL, [330, 0, -1500, 410, 460, -1140]),
+        (S_SILL, C_WALL, [330, 0, -1140, 410, 118, -780]),
+        (S_TRIM, C_TRIM, [330, 268, -1150, 410, 460, -770]),
+        (S_WALL, C_WALL, [330, 0, -780, 410, 460, -220]),
+        (S_WALL, C_WALL, [330, 0, 220, 410, 460, 780]),
+        (S_SILL, C_WALL, [330, 0, 780, 410, 118, 1140]),
+        (S_TRIM, C_TRIM, [330, 268, 770, 410, 460, 1150]),
+        (S_WALL, C_WALL, [330, 0, 1140, 410, 460, 1500]),
+        (S_TRIM, C_TRIM, [330, 355, -230, 410, 460, 230]),
+        (S_TRIM, C_TRIM, [-420, 0, -1530, -220, 460, -1430]),
+        (S_TRIM, C_TRIM, [220, 0, -1530, 420, 460, -1430]),
+        (S_TRIM, C_TRIM, [-420, 360, -1530, 420, 520, -1430]),
+        (S_GLOW, C_GLOW, [-200, 348, -1535, 200, 362, -1505]),
+        (S_TRIM, C_TRIM, [-420, 0, 1430, -220, 460, 1530]),
+        (S_TRIM, C_TRIM, [220, 0, 1430, 420, 460, 1530]),
+        (S_TRIM, C_TRIM, [-420, 360, 1430, 420, 520, 1530]),
+        (S_GLOW, C_GLOW, [-200, 348, 1505, 200, 362, 1535]),
+        (S_TRIM, C_TRIM, [-330, 0, -740, -15, 460, -650]),
+        (S_TRIM, C_TRIM, [15, 0, 650, 330, 460, 740]),
+        (S_GLOW, C_GLOW, [-22, 446, -1280, 22, 458, -840]),
+        (S_GLOW, C_GLOW, [-22, 446, -240, 22, 458, 240]),
+        (S_GLOW, C_GLOW, [-22, 446, 840, 22, 458, 1280]),
+    ],
+    lights: &[([0, 385, -980], 22, 34), ([0, 385, 980], 22, 34)],
+    nav_pts: &[
+        ([0, 0, -1820], false),
+        ([0, 12, -1200], true),
+        ([160, 12, -690], true),
+        ([0, 12, 0], true),
+        ([-680, 0, 0], false),
+        ([680, 0, 0], false),
+        ([-160, 12, 690], true),
+        ([0, 12, 1200], true),
+        ([0, 0, 1820], false),
+    ],
+    links: &[
+        (0, 1, 85),
+        (1, 2, 85),
+        (2, 3, 85),
+        (3, 4, 90),
+        (3, 5, 90),
+        (3, 6, 85),
+        (6, 7, 85),
+        (7, 8, 85),
+    ],
+};
 
-    // Front wall (-Z) with twin wide firing embrasures (`WindowSlit`)
-    b.wall([-9.0, 0.0, -6.8], [-4.8, 4.6, -5.9], pal.wall);
-    b.wall([4.8, 0.0, -6.8], [9.0, 4.6, -5.9], pal.wall);
-    b.trim_wall([-0.6, 0.0, -6.8], [0.6, 4.6, -5.9], pal.trim);
-    b.sill([-4.8, 0.0, -6.7], [4.8, 1.18, -6.0], pal.wall);
-    b.trim_wall([-9.2, 2.68, -7.0], [9.2, 4.6, -5.9], pal.trim);
+const TPL_ALLEY_COMPOUND: BuildingTemplate = BuildingTemplate {
+    parts: &[
+        (S_DECK, C_FLOOR, [-1120, -200, -1020, -220, 12, -220]),
+        (S_DECK, C_TRIM, [-1130, 440, -1030, -210, 495, -210]),
+        (S_WALL, C_WALL, [-1100, 0, -1000, -240, 440, -920]),
+        (S_WALL, C_WALL, [-1100, 0, -920, -1020, 440, -240]),
+        (S_WALL, C_WALL, [-1020, 0, -320, -820, 440, -240]),
+        (S_WALL, C_WALL, [-460, 0, -320, -240, 440, -240]),
+        (S_TRIM, C_TRIM, [-830, 345, -320, -450, 440, -240]),
+        (S_WALL, C_WALL, [-320, 0, -920, -240, 440, -780]),
+        (S_WALL, C_WALL, [-320, 0, -420, -240, 440, -240]),
+        (S_TRIM, C_TRIM, [-320, 345, -790, -240, 440, -410]),
+        (S_GLOW, C_GLOW, [-800, 428, -630, -520, 438, -590]),
+        (S_DECK, C_FLOOR, [220, -200, 220, 1120, 12, 1020]),
+        (S_DECK, C_TRIM, [210, 440, 210, 1130, 495, 1030]),
+        (S_WALL, C_WALL, [240, 0, 920, 1100, 440, 1000]),
+        (S_WALL, C_WALL, [1020, 0, 240, 1100, 440, 920]),
+        (S_WALL, C_WALL, [240, 0, 240, 460, 440, 320]),
+        (S_WALL, C_WALL, [820, 0, 240, 1020, 440, 320]),
+        (S_TRIM, C_TRIM, [450, 345, 240, 830, 440, 320]),
+        (S_WALL, C_WALL, [240, 0, 240, 320, 440, 420]),
+        (S_WALL, C_WALL, [240, 0, 780, 320, 440, 920]),
+        (S_TRIM, C_TRIM, [240, 345, 410, 320, 440, 790]),
+        (S_GLOW, C_GLOW, [520, 428, 590, 800, 438, 630]),
+        (S_DECK, C_FLOOR, [260, -200, -980, 1040, 12, -260]),
+        (S_DECK, C_TRIM, [250, 430, -990, 1050, 482, -250]),
+        (S_WALL, C_WALL, [260, 0, -980, 1040, 430, -900]),
+        (S_WALL, C_WALL, [960, 0, -900, 1040, 430, -260]),
+        (S_TRIM, C_TRIM, [270, 0, -350, 360, 430, -260]),
+        (S_WALL, C_WALL, [-1040, 0, 260, -260, 260, 340]),
+        (S_WALL, C_WALL, [-1040, 0, 340, -960, 260, 960]),
+        (S_SILL, C_TRIM, [-580, 0, 560, -380, 130, 760]),
+    ],
+    lights: &[([-660, 370, -610], 18, 28), ([660, 370, 610], 18, 28)],
+    nav_pts: &[
+        ([0, 0, 0], false),
+        ([0, 0, -1260], false),
+        ([0, 0, 1260], false),
+        ([-1320, 0, 0], false),
+        ([1320, 0, 0], false),
+        ([-640, 12, -600], true),
+        ([-640, 0, -80], false),
+        ([-80, 0, -600], false),
+        ([640, 12, 600], true),
+        ([640, 0, 80], false),
+        ([80, 0, 600], false),
+    ],
+    links: &[
+        (0, 1, 90),
+        (0, 2, 90),
+        (0, 3, 90),
+        (0, 4, 90),
+        (5, 6, 92),
+        (5, 7, 92),
+        (6, 3, 92),
+        (6, 0, 92),
+        (7, 1, 92),
+        (7, 0, 92),
+        (8, 9, 92),
+        (8, 10, 92),
+        (9, 4, 92),
+        (9, 0, 92),
+        (10, 2, 92),
+        (10, 0, 92),
+    ],
+};
 
-    // Left & Right side walls with wide 4.0m breach doorways (`z in -2.0..+2.0`)
-    for &sx in &[-1.0f32, 1.0] {
-        let (x0, x1) = if sx < 0.0 { (-9.0, -8.1) } else { (8.1, 9.0) };
-        b.wall([x0, 0.0, -6.0], [x1, 4.6, -2.0], pal.wall);
-        b.wall([x0, 0.0, 2.0], [x1, 4.6, 6.0], pal.wall);
-        b.trim_wall([x0, 3.55, -2.1], [x1, 4.6, 2.1], pal.trim);
-    }
+const TPL_CORNER_BASTION: BuildingTemplate = BuildingTemplate {
+    parts: &[
+        (S_DECK, C_FLOOR, [-660, -200, -520, 660, 12, 520]),
+        (S_DECK, C_TRIM, [-680, 450, -540, 680, 505, 540]),
+        (S_WALL, C_WALL, [-640, 0, -500, -320, 450, -420]),
+        (S_WALL, C_WALL, [320, 0, -500, 640, 450, -420]),
+        (S_SILL, C_WALL, [-320, 0, -490, 320, 118, -430]),
+        (S_TRIM, C_TRIM, [-660, 268, -510, 660, 450, -420]),
+        (S_WALL, C_WALL, [-640, 0, 420, -190, 450, 500]),
+        (S_WALL, C_WALL, [190, 0, 420, 640, 450, 500]),
+        (S_TRIM, C_TRIM, [-200, 350, 420, 200, 450, 500]),
+        (S_WALL, C_WALL, [-640, 0, -420, -560, 450, -180]),
+        (S_WALL, C_WALL, [-640, 0, 180, -560, 450, 420]),
+        (S_TRIM, C_TRIM, [-640, 350, -190, -560, 450, 190]),
+        (S_WALL, C_WALL, [560, 0, -420, 640, 450, -180]),
+        (S_WALL, C_WALL, [560, 0, 180, 640, 450, 420]),
+        (S_TRIM, C_TRIM, [560, 350, -190, 640, 450, 190]),
+        (S_GLOW, C_GLOW, [-280, 438, -40, 280, 448, 0]),
+    ],
+    lights: &[([0, 370, 0], 20, 30)],
+    nav_pts: &[
+        ([0, 12, 0], true),
+        ([0, 0, 760], false),
+        ([-880, 0, 0], false),
+        ([880, 0, 0], false),
+    ],
+    links: &[(0, 1, 90), (0, 2, 90), (0, 3, 90)],
+};
 
-    // Rear wall (+Z) with 4.2m blast doorway (`x in -2.1..+2.1`)
-    b.wall([-9.0, 0.0, 5.9], [-2.1, 4.6, 6.8], pal.wall);
-    b.wall([2.1, 0.0, 5.9], [9.0, 4.6, 6.8], pal.wall);
-    b.trim_wall([-2.2, 3.55, 5.8], [2.2, 4.6, 6.9], pal.trim);
+const TPL_BREACH_GATE: BuildingTemplate = BuildingTemplate {
+    parts: &[
+        (S_TRIM, C_TRIM, [-1360, -180, -240, -1100, 760, 240]),
+        (S_TRIM, C_TRIM, [1100, -180, -240, 1360, 760, 240]),
+        (S_DECK, C_WALL, [-1380, 640, -260, 1380, 780, 260]),
+        (S_GLOW, C_GLOW, [-1040, 626, -25, 1040, 638, 25]),
+    ],
+    lights: &[],
+    nav_pts: &[],
+    links: &[],
+};
 
-    // Central interior corner-break cover column
-    b.trim_wall([-1.35, 0.0, 0.3], [1.35, 4.6, 2.0], pal.trim);
+const TPL_COURTYARD_HOUSE: BuildingTemplate = BuildingTemplate {
+    parts: &[
+        (S_DECK, C_FLOOR, [-600, -280, -500, 600, 12, 500]),
+        (S_DECK, C_TRIM, [-620, 420, -520, 620, 472, 520]),
+        (S_WALL, C_WALL, [-590, 0, -490, -180, 420, -420]),
+        (S_WALL, C_WALL, [180, 0, -490, 590, 420, -420]),
+        (S_TRIM, C_TRIM, [-190, 335, -490, 190, 420, -420]),
+        (S_WALL, C_WALL, [-590, 0, 420, -180, 420, 490]),
+        (S_WALL, C_WALL, [180, 0, 420, 590, 420, 490]),
+        (S_TRIM, C_TRIM, [-190, 335, 420, 190, 420, 490]),
+        (S_WALL, C_WALL, [-590, 0, -420, -520, 420, 420]),
+        (S_WALL, C_WALL, [520, 0, -420, 590, 420, -200]),
+        (S_WALL, C_WALL, [520, 0, 200, 590, 420, 420]),
+        (S_SILL, C_WALL, [525, 0, -200, 585, 118, 200]),
+        (S_TRIM, C_TRIM, [520, 265, -210, 590, 420, 210]),
+        (S_TRIM, C_TRIM, [-160, 0, -40, 120, 420, 40]),
+        (S_DECOR, C_WALL, [-600, 472, -500, 600, 532, -445]),
+        (S_DECOR, C_WALL, [-600, 472, 445, 600, 532, 500]),
+        (S_GLOW, C_GLOW, [-220, 408, -220, 220, 418, -185]),
+    ],
+    lights: &[([0, 355, -140], 16, 25)],
+    nav_pts: &[
+        ([260, 12, 0], true),
+        ([0, 0, -740], false),
+        ([0, 0, 740], false),
+    ],
+    links: &[(1, 0, 90), (0, 2, 90)],
+};
 
-    // Rooftop crenelated parapet visual trim + glowing ceiling & doorway strips
-    b.decor(
-        [-9.2, 5.18, -7.2],
-        [9.2, 5.85, -6.5],
-        pal.wall,
-        [0.32, 0.56, 0.0, 2.0],
-        true,
-    );
-    b.decor(
-        [-9.2, 5.18, 6.5],
-        [9.2, 5.85, 7.2],
-        pal.wall,
-        [0.32, 0.56, 0.0, 2.0],
-        true,
-    );
-    b.decor(
-        [-5.6, 4.46, -1.5],
-        [-2.2, 4.58, -1.1],
-        pal.glow,
-        glow_mat,
-        false,
-    );
-    b.decor(
-        [2.2, 4.46, -1.5],
-        [5.6, 4.58, -1.1],
-        pal.glow,
-        glow_mat,
-        false,
-    );
-    b.decor(
-        [-1.9, 3.45, 6.72],
-        [1.9, 3.60, 6.95],
-        pal.glow,
-        glow_mat,
-        false,
-    );
-    b.light([0.0, 3.85, -0.8], 24.0, pal.light_rgb, 3.6);
-
-    // NavGraph doorway portals & interior corner waypoints
-    let c_in = b.nav_pt([0.0, 0.12, -2.0], true);
-    let r_in = b.nav_pt([0.0, 0.12, 4.4], true);
-    let r_out = b.nav_pt([0.0, 0.0, 9.2], false);
-    let l_in = b.nav_pt([-5.8, 0.12, 0.0], true);
-    let l_out = b.nav_pt([-11.4, 0.0, 0.0], false);
-    let rt_in = b.nav_pt([5.8, 0.12, 0.0], true);
-    let rt_out = b.nav_pt([11.4, 0.0, 0.0], false);
-    b.link(c_in, l_in, 0.9);
-    b.link(c_in, rt_in, 0.9);
-    b.link(l_in, r_in, 0.9);
-    b.link(rt_in, r_in, 0.9);
-    b.link(r_in, r_out, 0.9);
-    b.link(l_in, l_out, 0.9);
-    b.link(rt_in, rt_out, 0.9);
-
-    b.finish();
+#[inline]
+fn spawn_walk_in_bunker(arch: &mut ArchitectureWorld, origin: Vec3, yaw: f32, pal: &ArchPalette) {
+    spawn_template(arch, origin, yaw, pal, &TPL_WALK_IN_BUNKER);
 }
 
-/// Module 2: Covered Tactical Passageway (`30m x 8m`, ceiling `4.6m`) with twin staggered 90-deg
-/// interior bulkhead baffles, side breach exits, skylit roof ribs, and glowing guide strips.
-#[inline(never)]
-fn spawn_covered_passage(arch: &mut ArchitectureWorld, origin: Vec3, yaw: f32, pal: &Palette) {
-    let mut b = BuildingBuilder::begin(arch, origin, yaw);
-    let glow_mat = [0.0, 0.9, 2.5, 3.0];
-
-    // Embedded floor deck across full 30m length
-    b.deck([-4.2, -2.0, -15.2], [4.2, 0.12, 15.2], pal.floor);
-
-    // Skylit 3-segment roof deck (2 narrow 1.8m sunlight louver slots over interior corners!)
-    b.deck([-4.3, 4.6, -15.4], [4.3, 5.15, -5.2], pal.trim);
-    b.deck([-4.3, 4.6, -3.4], [4.3, 5.15, 3.4], pal.trim);
-    b.deck([-4.3, 4.6, 5.2], [4.3, 5.15, 15.4], pal.trim);
-    // Overhead structural louver ribs across the two skylight gaps
-    for &rz in &[-4.6f32, -4.0, 4.0, 4.6] {
-        b.decor(
-            [-4.3, 4.72, rz - 0.14],
-            [4.3, 5.05, rz + 0.14],
-            pal.trim,
-            [0.5, 0.4, 0.0, 2.0],
-            true,
-        );
-    }
-
-    // Left & Right corridor walls with twin 4.4m central side breach exits (`z in -2.2..+2.2`)
-    for &sx in &[-1.0f32, 1.0] {
-        let (x0, x1) = if sx < 0.0 { (-4.1, -3.3) } else { (3.3, 4.1) };
-        if sx > 0.0 {
-            // Battlefield-facing side gets firing embrasure windows between solid piers
-            b.wall([x0, 0.0, -15.0], [x1, 4.6, -11.4], pal.wall);
-            b.sill([x0, 0.0, -11.4], [x1, 1.18, -7.8], pal.wall);
-            b.trim_wall([x0, 2.68, -11.5], [x1, 4.6, -7.7], pal.trim);
-            b.wall([x0, 0.0, -7.8], [x1, 4.6, -2.2], pal.wall);
-            b.wall([x0, 0.0, 2.2], [x1, 4.6, 7.8], pal.wall);
-            b.sill([x0, 0.0, 7.8], [x1, 1.18, 11.4], pal.wall);
-            b.trim_wall([x0, 2.68, 7.7], [x1, 4.6, 11.5], pal.trim);
-            b.wall([x0, 0.0, 11.4], [x1, 4.6, 15.0], pal.wall);
-        } else {
-            b.wall([x0, 0.0, -15.0], [x1, 4.6, -2.2], pal.wall);
-            b.wall([x0, 0.0, 2.2], [x1, 4.6, 15.0], pal.wall);
-        }
-        b.trim_wall([x0, 3.55, -2.3], [x1, 4.6, 2.3], pal.trim);
-    }
-
-    // End blast-portal arch frames (`4.4m` clear portal opening at z = +-15)
-    for &sz in &[-1.0f32, 1.0] {
-        let (z0, z1) = if sz < 0.0 {
-            (-15.3, -14.3)
-        } else {
-            (14.3, 15.3)
-        };
-        b.trim_wall([-4.2, 0.0, z0], [-2.2, 4.6, z1], pal.trim);
-        b.trim_wall([2.2, 0.0, z0], [4.2, 4.6, z1], pal.trim);
-        b.trim_wall([-4.2, 3.6, z0], [4.2, 5.2, z1], pal.trim);
-        b.decor(
-            [-2.0, 3.48, sz * 15.05],
-            [2.0, 3.62, sz * 15.35],
-            pal.glow,
-            glow_mat,
-            false,
-        );
-    }
-
-    // Two staggered 90-degree interior bulkhead baffles (eliminates long sniping; creates corners!)
-    b.trim_wall([-3.3, 0.0, -7.4], [-0.15, 4.6, -6.5], pal.trim);
-    b.trim_wall([0.15, 0.0, 6.5], [3.3, 4.6, 7.4], pal.trim);
-
-    // Interior ceiling glow bars + 2 warm/faction point lights
-    b.decor(
-        [-0.22, 4.46, -12.8],
-        [0.22, 4.58, -8.4],
-        pal.glow,
-        glow_mat,
-        false,
-    );
-    b.decor(
-        [-0.22, 4.46, -2.4],
-        [0.22, 4.58, 2.4],
-        pal.glow,
-        glow_mat,
-        false,
-    );
-    b.decor(
-        [-0.22, 4.46, 8.4],
-        [0.22, 4.58, 12.8],
-        pal.glow,
-        glow_mat,
-        false,
-    );
-    b.light([0.0, 3.85, -9.8], 22.0, pal.light_rgb, 3.4);
-    b.light([0.0, 3.85, 9.8], 22.0, pal.light_rgb, 3.4);
-
-    // NavGraph: full sheltered flank traversal + side exits (0.85x tactical preference weight!)
-    let s_out = b.nav_pt([0.0, 0.0, -18.2], false);
-    let s_in = b.nav_pt([0.0, 0.12, -12.0], true);
-    let b1 = b.nav_pt([1.6, 0.12, -6.9], true);
-    let mid = b.nav_pt([0.0, 0.12, 0.0], true);
-    let side_l = b.nav_pt([-6.8, 0.0, 0.0], false);
-    let side_r = b.nav_pt([6.8, 0.0, 0.0], false);
-    let b2 = b.nav_pt([-1.6, 0.12, 6.9], true);
-    let n_in = b.nav_pt([0.0, 0.12, 12.0], true);
-    let n_out = b.nav_pt([0.0, 0.0, 18.2], false);
-    b.link(s_out, s_in, 0.85);
-    b.link(s_in, b1, 0.85);
-    b.link(b1, mid, 0.85);
-    b.link(mid, side_l, 0.90);
-    b.link(mid, side_r, 0.90);
-    b.link(mid, b2, 0.85);
-    b.link(b2, n_in, 0.85);
-    b.link(n_in, n_out, 0.85);
-
-    b.finish();
+#[inline]
+fn spawn_covered_passage(arch: &mut ArchitectureWorld, origin: Vec3, yaw: f32, pal: &ArchPalette) {
+    spawn_template(arch, origin, yaw, pal, &TPL_COVERED_PASSAGE);
 }
 
-/// Module 3: Urban Alley Compound (`22m x 20m`) — 2 walk-in corner rooms + open-corner pavilion
-/// + L-wall courtyard around a crisp 4-way intersecting street alley (`5.0m` wide).
-#[inline(never)]
-fn spawn_alley_compound(arch: &mut ArchitectureWorld, origin: Vec3, yaw: f32, pal: &Palette) {
-    let mut b = BuildingBuilder::begin(arch, origin, yaw);
-    let glow_mat = [0.0, 0.9, 2.5, 3.0];
-
-    // NW Walk-In Corner Room (`x: -11..-2.4, z: -10..-2.4`) with S & E street doorways
-    b.deck([-11.2, -2.0, -10.2], [-2.2, 0.12, -2.2], pal.floor);
-    b.deck([-11.3, 4.4, -10.3], [-2.1, 4.95, -2.1], pal.trim);
-    b.wall([-11.0, 0.0, -10.0], [-2.4, 4.4, -9.2], pal.wall); // N solid
-    b.wall([-11.0, 0.0, -9.2], [-10.2, 4.4, -2.4], pal.wall); // W solid
-    // S wall with 3.6m door (`x: -8.2..-4.6`)
-    b.wall([-10.2, 0.0, -3.2], [-8.2, 4.4, -2.4], pal.wall);
-    b.wall([-4.6, 0.0, -3.2], [-2.4, 4.4, -2.4], pal.wall);
-    b.trim_wall([-8.3, 3.45, -3.2], [-4.5, 4.4, -2.4], pal.trim);
-    // E wall with 3.6m alley door (`z: -7.8..-4.2`)
-    b.wall([-3.2, 0.0, -9.2], [-2.4, 4.4, -7.8], pal.wall);
-    b.wall([-3.2, 0.0, -4.2], [-2.4, 4.4, -2.4], pal.wall);
-    b.trim_wall([-3.2, 3.45, -7.9], [-2.4, 4.4, -4.1], pal.trim);
-    b.decor(
-        [-8.0, 4.28, -6.3],
-        [-5.2, 4.38, -5.9],
-        pal.glow,
-        glow_mat,
-        false,
-    );
-    b.light([-6.6, 3.7, -6.1], 18.0, pal.light_rgb, 2.8);
-
-    // SE Walk-In Corner Room (`x: +2.4..+11.0, z: +2.4..+10.0`) with N & W street doorways
-    b.deck([2.2, -2.0, 2.2], [11.2, 0.12, 10.2], pal.floor);
-    b.deck([2.1, 4.4, 2.1], [11.3, 4.95, 10.3], pal.trim);
-    b.wall([2.4, 0.0, 9.2], [11.0, 4.4, 10.0], pal.wall); // S solid
-    b.wall([10.2, 0.0, 2.4], [11.0, 4.4, 9.2], pal.wall); // E solid
-    // N wall with 3.6m alley door (`x: +4.6..+8.2`)
-    b.wall([2.4, 0.0, 2.4], [4.6, 4.4, 3.2], pal.wall);
-    b.wall([8.2, 0.0, 2.4], [10.2, 4.4, 3.2], pal.wall);
-    b.trim_wall([4.5, 3.45, 2.4], [8.3, 4.4, 3.2], pal.trim);
-    // W wall with 3.6m street door (`z: +4.2..+7.8`)
-    b.wall([2.4, 0.0, 2.4], [3.2, 4.4, 4.2], pal.wall);
-    b.wall([2.4, 0.0, 7.8], [3.2, 4.4, 9.2], pal.wall);
-    b.trim_wall([2.4, 3.45, 4.1], [3.2, 4.4, 7.9], pal.trim);
-    b.decor(
-        [5.2, 4.28, 5.9],
-        [8.0, 4.38, 6.3],
-        pal.glow,
-        glow_mat,
-        false,
-    );
-    b.light([6.6, 3.7, 6.1], 18.0, pal.light_rgb, 2.8);
-
-    // NE Covered Corner Pavilion (open L-arch framing the northeast alley corner)
-    b.deck([2.6, -2.0, -9.8], [10.4, 0.12, -2.6], pal.floor);
-    b.deck([2.5, 4.3, -9.9], [10.5, 4.82, -2.5], pal.trim);
-    b.wall([2.6, 0.0, -9.8], [10.4, 4.3, -9.0], pal.wall);
-    b.wall([9.6, 0.0, -9.0], [10.4, 4.3, -2.6], pal.wall);
-    b.trim_wall([2.7, 0.0, -3.5], [3.6, 4.3, -2.6], pal.trim); // corner column
-
-    // SW L-shaped Defensive Street Wall + corner crate cover
-    b.wall([-10.4, 0.0, 2.6], [-2.6, 2.6, 3.4], pal.wall);
-    b.wall([-10.4, 0.0, 3.4], [-9.6, 2.6, 9.6], pal.wall);
-    b.sill([-5.8, 0.0, 5.6], [-3.8, 1.3, 7.6], pal.trim);
-
-    // Street alley NavGraph + corner-room shortcut paths
-    let hub = b.nav_pt([0.0, 0.0, 0.0], false);
-    let n_st = b.nav_pt([0.0, 0.0, -12.6], false);
-    let s_st = b.nav_pt([0.0, 0.0, 12.6], false);
-    let w_st = b.nav_pt([-13.2, 0.0, 0.0], false);
-    let e_st = b.nav_pt([13.2, 0.0, 0.0], false);
-    let nw_rm = b.nav_pt([-6.4, 0.12, -6.0], true);
-    let nw_s = b.nav_pt([-6.4, 0.0, -0.8], false);
-    let nw_e = b.nav_pt([-0.8, 0.0, -6.0], false);
-    let se_rm = b.nav_pt([6.4, 0.12, 6.0], true);
-    let se_n = b.nav_pt([6.4, 0.0, 0.8], false);
-    let se_w = b.nav_pt([0.8, 0.0, 6.0], false);
-    for &st in &[n_st, s_st, w_st, e_st] {
-        b.link(hub, st, 0.90);
-    }
-    b.link(nw_rm, nw_s, 0.92);
-    b.link(nw_rm, nw_e, 0.92);
-    b.link(nw_s, w_st, 0.92);
-    b.link(nw_s, hub, 0.92);
-    b.link(nw_e, n_st, 0.92);
-    b.link(nw_e, hub, 0.92);
-    b.link(se_rm, se_n, 0.92);
-    b.link(se_rm, se_w, 0.92);
-    b.link(se_n, e_st, 0.92);
-    b.link(se_n, hub, 0.92);
-    b.link(se_w, s_st, 0.92);
-    b.link(se_w, hub, 0.92);
-
-    b.finish();
+#[inline]
+fn spawn_alley_compound(arch: &mut ArchitectureWorld, origin: Vec3, yaw: f32, pal: &ArchPalette) {
+    spawn_template(arch, origin, yaw, pal, &TPL_ALLEY_COMPOUND);
 }
 
-/// Module 4A: Corner Walk-In Bastion Room (`13m x 10m`, ceiling `4.6m`) used to ring CP 2 keeps.
-#[inline(never)]
-fn spawn_corner_bastion(arch: &mut ArchitectureWorld, origin: Vec3, yaw: f32, pal: &Palette) {
-    let mut b = BuildingBuilder::begin(arch, origin, yaw);
-    let glow_mat = [0.0, 0.9, 2.5, 3.0];
-
-    b.deck([-6.6, -2.0, -5.2], [6.6, 0.12, 5.2], pal.floor);
-    b.deck([-6.8, 4.5, -5.4], [6.8, 5.05, 5.4], pal.trim);
-
-    // Courtyard-facing (-Z) firing embrasure + wide open flank doorways (x = +-6.2)
-    b.wall([-6.4, 0.0, -5.0], [-3.2, 4.5, -4.2], pal.wall);
-    b.wall([3.2, 0.0, -5.0], [6.4, 4.5, -4.2], pal.wall);
-    b.sill([-3.2, 0.0, -4.9], [3.2, 1.18, -4.3], pal.wall);
-    b.trim_wall([-6.6, 2.68, -5.1], [6.6, 4.5, -4.2], pal.trim);
-
-    // Rear wall (+Z) with 3.8m breach door
-    b.wall([-6.4, 0.0, 4.2], [-1.9, 4.5, 5.0], pal.wall);
-    b.wall([1.9, 0.0, 4.2], [6.4, 4.5, 5.0], pal.wall);
-    b.trim_wall([-2.0, 3.5, 4.2], [2.0, 4.5, 5.0], pal.trim);
-
-    // Side walls with 3.6m doorways
-    for &sx in &[-1.0f32, 1.0] {
-        let (x0, x1) = if sx < 0.0 { (-6.4, -5.6) } else { (5.6, 6.4) };
-        b.wall([x0, 0.0, -4.2], [x1, 4.5, -1.8], pal.wall);
-        b.wall([x0, 0.0, 1.8], [x1, 4.5, 4.2], pal.wall);
-        b.trim_wall([x0, 3.5, -1.9], [x1, 4.5, 1.9], pal.trim);
-    }
-
-    b.decor(
-        [-2.8, 4.38, -0.4],
-        [2.8, 4.48, 0.0],
-        pal.glow,
-        glow_mat,
-        false,
-    );
-    b.light([0.0, 3.7, 0.0], 20.0, pal.light_rgb, 3.0);
-
-    let inside = b.nav_pt([0.0, 0.12, 0.0], true);
-    let rear = b.nav_pt([0.0, 0.0, 7.6], false);
-    let left = b.nav_pt([-8.8, 0.0, 0.0], false);
-    let right = b.nav_pt([8.8, 0.0, 0.0], false);
-    b.link(inside, rear, 0.90);
-    b.link(inside, left, 0.90);
-    b.link(inside, right, 0.90);
-
-    b.finish();
+#[inline]
+fn spawn_corner_bastion(arch: &mut ArchitectureWorld, origin: Vec3, yaw: f32, pal: &ArchPalette) {
+    spawn_template(arch, origin, yaw, pal, &TPL_CORNER_BASTION);
 }
 
-/// Module 4B: High-Clearance Monumental Breach Gate (`22m` wide clear span, `6.4m` tall underpass)
-/// framing primary hover-tank & infantry approaches into CP 2 without blocking tanks.
-#[inline(never)]
-fn spawn_breach_gate(arch: &mut ArchitectureWorld, origin: Vec3, yaw: f32, pal: &Palette) {
-    let mut b = BuildingBuilder::begin(arch, origin, yaw);
-    let glow_mat = [0.0, 0.9, 2.5, 3.0];
-
-    // Twin armored gatehouse pylons leaving 22.0m clear center span for hover tanks
-    b.trim_wall([-13.6, -1.8, -2.4], [-11.0, 7.6, 2.4], pal.trim);
-    b.trim_wall([11.0, -1.8, -2.4], [13.6, 7.6, 2.4], pal.trim);
-    // High overhead bridge beam (`y = 6.4..7.8m`, strictly >= 6.4m vehicle clearance)
-    b.deck([-13.8, 6.4, -2.6], [13.8, 7.8, 2.6], pal.wall);
-    b.decor(
-        [-10.4, 6.26, -0.25],
-        [10.4, 6.38, 0.25],
-        pal.glow,
-        glow_mat,
-        false,
-    );
-
-    b.finish();
+#[inline]
+fn spawn_breach_gate(arch: &mut ArchitectureWorld, origin: Vec3, yaw: f32, pal: &ArchPalette) {
+    spawn_template(arch, origin, yaw, pal, &TPL_BREACH_GATE);
 }
 
-/// Module 4C: Caldera Reactor Vault Canopy (4 tall perimeter columns + split overhead canopy at
-/// `y = 6.6m` sheltering CP 2 while keeping `r < 20m` open and tank-accessible).
-#[inline(never)]
-fn spawn_reactor_canopy(arch: &mut ArchitectureWorld, origin: Vec3, yaw: f32, pal: &Palette) {
-    let mut b = BuildingBuilder::begin(arch, origin, yaw);
-    let glow_mat = [0.0, 0.9, 2.5, 3.0];
-
-    for &(px, pz) in &[
-        (-22.0f32, -22.0f32),
-        (22.0, -22.0),
-        (-22.0, 22.0),
-        (22.0, 22.0),
-    ] {
-        b.trim_wall(
-            [px - 2.0, -1.8, pz - 2.0],
-            [px + 2.0, 7.6, pz + 2.0],
-            pal.trim,
-        );
-    }
-    // Split high canopy wings leaving central skybeam open over the CP plinth!
-    b.deck([-24.5, 6.6, -24.5], [-9.5, 7.4, 24.5], pal.trim);
-    b.deck([9.5, 6.6, -24.5], [24.5, 7.4, 24.5], pal.trim);
-    b.deck([-9.5, 6.6, -24.5], [9.5, 7.4, -14.5], pal.wall);
-    b.deck([-9.5, 6.6, 14.5], [9.5, 7.4, 24.5], pal.wall);
-    b.decor(
-        [-16.5, 6.46, -16.0],
-        [-15.8, 6.58, 16.0],
-        pal.glow,
-        glow_mat,
-        false,
-    );
-    b.decor(
-        [15.8, 6.46, -16.0],
-        [16.5, 6.58, 16.0],
-        pal.glow,
-        glow_mat,
-        false,
-    );
-    b.light([-15.0, 5.4, 0.0], 26.0, pal.light_rgb, 3.2);
-    b.light([15.0, 5.4, 0.0], 26.0, pal.light_rgb, 3.2);
-
-    b.finish();
-}
-
-/// Module 5: Compact Urban Courtyard House (`12m x 10m`, ceiling `4.2m`) with opposing 3.6m
-/// street doors, firing embrasure window, interior corner-break cover, and rooftop parapet perch.
-#[inline(never)]
-fn spawn_courtyard_house(arch: &mut ArchitectureWorld, origin: Vec3, yaw: f32, pal: &Palette) {
-    let mut b = BuildingBuilder::begin(arch, origin, yaw);
-    let glow_mat = [0.0, 0.9, 2.5, 3.0];
-
-    b.deck([-6.0, -2.8, -5.0], [6.0, 0.12, 5.0], pal.floor);
-    b.deck([-6.2, 4.2, -5.2], [6.2, 4.72, 5.2], pal.trim);
-
-    // North (-Z) & South (+Z) walls with wide 3.6m walk-through doorways (`x in -1.8..+1.8`)
-    for &sz in &[-1.0f32, 1.0] {
-        let (z0, z1) = if sz < 0.0 { (-4.9, -4.2) } else { (4.2, 4.9) };
-        b.wall([-5.9, 0.0, z0], [-1.8, 4.2, z1], pal.wall);
-        b.wall([1.8, 0.0, z0], [5.9, 4.2, z1], pal.wall);
-        b.trim_wall([-1.9, 3.35, z0], [1.9, 4.2, z1], pal.trim);
-    }
-
-    // West solid wall (-X) & East firing embrasure wall (+X)
-    b.wall([-5.9, 0.0, -4.2], [-5.2, 4.2, 4.2], pal.wall);
-    b.wall([5.2, 0.0, -4.2], [5.9, 4.2, -2.0], pal.wall);
-    b.wall([5.2, 0.0, 2.0], [5.9, 4.2, 4.2], pal.wall);
-    b.sill([5.25, 0.0, -2.0], [5.85, 1.18, 2.0], pal.wall);
-    b.trim_wall([5.2, 2.65, -2.1], [5.9, 4.2, 2.1], pal.trim);
-
-    // Interior CQC corner-break bulkhead
-    b.trim_wall([-1.6, 0.0, -0.4], [1.2, 4.2, 0.4], pal.trim);
-
-    // Rooftop jetpack perch parapet trim + ceiling light strip
-    b.decor(
-        [-6.0, 4.72, -5.0],
-        [6.0, 5.32, -4.45],
-        pal.wall,
-        [0.32, 0.56, 0.0, 2.0],
-        true,
-    );
-    b.decor(
-        [-6.0, 4.72, 4.45],
-        [6.0, 5.32, 5.0],
-        pal.wall,
-        [0.32, 0.56, 0.0, 2.0],
-        true,
-    );
-    b.decor(
-        [-2.2, 4.08, -2.2],
-        [2.2, 4.18, -1.85],
-        pal.glow,
-        glow_mat,
-        false,
-    );
-    b.light([0.0, 3.55, -1.4], 16.0, pal.light_rgb, 2.5);
-
-    let inside = b.nav_pt([2.6, 0.12, 0.0], true);
-    let n_out = b.nav_pt([0.0, 0.0, -7.4], false);
-    let s_out = b.nav_pt([0.0, 0.0, 7.4], false);
-    b.link(n_out, inside, 0.90);
-    b.link(inside, s_out, 0.90);
-
-    b.finish();
-}
-
-/// Module 6: Urban Covered Arcade (`18m x 7.2m`, ceiling `4.4m`) — colonnaded street gallery
-/// with wide open street bays, rear breach exit, rooftop perch deck, and central peek pillar.
-#[inline(never)]
-fn spawn_urban_arcade(arch: &mut ArchitectureWorld, origin: Vec3, yaw: f32, pal: &Palette) {
-    let mut b = BuildingBuilder::begin(arch, origin, yaw);
-    let glow_mat = [0.0, 0.9, 2.5, 3.0];
-
-    b.deck([-3.6, -2.8, -9.0], [3.6, 0.12, 9.0], pal.floor);
-    b.deck([-3.8, 4.4, -9.2], [3.8, 4.95, 9.2], pal.trim);
-
-    // Rear solid wall (-X) with central 3.8m breach doorway (`z in -1.9..+1.9`)
-    b.wall([-3.6, 0.0, -8.8], [-2.9, 4.4, -1.9], pal.wall);
-    b.wall([-3.6, 0.0, 1.9], [-2.9, 4.4, 8.8], pal.wall);
-    b.trim_wall([-3.6, 3.45, -2.0], [-2.9, 4.4, 2.0], pal.trim);
-
-    // Street-facing (+X) open colonnade piers + upper fascia beam
-    for &pz in &[-8.2f32, -3.0, 3.0, 8.2] {
-        b.trim_wall([2.7, 0.0, pz - 0.55], [3.6, 4.4, pz + 0.55], pal.trim);
-    }
-    b.trim_wall([2.7, 3.45, -8.8], [3.6, 4.4, 8.8], pal.wall);
-
-    // Central interior corner-peek pillar
-    b.trim_wall([-0.55, 0.0, -0.55], [0.55, 4.4, 0.55], pal.trim);
-
-    // Rooftop jetpack perch parapet blocks + glowing arcade strip
-    b.decor(
-        [-3.6, 4.95, -8.6],
-        [-2.8, 5.55, 8.6],
-        pal.wall,
-        [0.32, 0.56, 0.0, 2.0],
-        true,
-    );
-    b.decor(
-        [-0.2, 4.28, -6.2],
-        [0.2, 4.38, -2.2],
-        pal.glow,
-        glow_mat,
-        false,
-    );
-    b.decor(
-        [-0.2, 4.28, 2.2],
-        [0.2, 4.38, 6.2],
-        pal.glow,
-        glow_mat,
-        false,
-    );
-    b.light([0.0, 3.7, 0.0], 20.0, pal.light_rgb, 2.8);
-
-    let s_end = b.nav_pt([0.0, 0.0, -11.4], false);
-    let mid = b.nav_pt([1.5, 0.12, 0.0], true);
-    let n_end = b.nav_pt([0.0, 0.0, 11.4], false);
-    let w_out = b.nav_pt([-5.8, 0.0, 0.0], false);
-    b.link(s_end, mid, 0.88);
-    b.link(mid, n_end, 0.88);
-    b.link(mid, w_out, 0.90);
-
-    b.finish();
-}
-
-/// Module 7: Multi-Room Gatehouse Compound (`16m x 12m`, ceiling `4.5m`) — twin interconnected
-/// CQC chambers joined by a 3.6m interior doorway, 3 exterior doors, and firing embrasure.
-#[inline(never)]
-fn spawn_gatehouse_compound(arch: &mut ArchitectureWorld, origin: Vec3, yaw: f32, pal: &Palette) {
-    let mut b = BuildingBuilder::begin(arch, origin, yaw);
-    let glow_mat = [0.0, 0.9, 2.5, 3.0];
-
-    b.deck([-8.0, -2.8, -6.0], [8.0, 0.12, 6.0], pal.floor);
-    b.deck([-8.2, 4.5, -6.2], [8.2, 5.05, 6.2], pal.trim);
-
-    // North wall (-Z): West firing embrasure (`x: -5.4..-2.0`), East 3.8m doorway (`x: 2.0..5.8`)
-    b.wall([-7.9, 0.0, -5.9], [-5.4, 4.5, -5.2], pal.wall);
-    b.sill([-5.4, 0.0, -5.85], [-2.0, 1.18, -5.25], pal.wall);
-    b.trim_wall([-5.5, 2.68, -5.9], [-1.9, 4.5, -5.2], pal.trim);
-    b.wall([-2.0, 0.0, -5.9], [2.0, 4.5, -5.2], pal.wall);
-    b.trim_wall([1.9, 3.45, -5.9], [5.9, 4.5, -5.2], pal.trim);
-    b.wall([5.8, 0.0, -5.9], [7.9, 4.5, -5.2], pal.wall);
-
-    // South wall (+Z): West 3.8m doorway (`x: -5.8..-2.0`), East solid wall
-    b.wall([-7.9, 0.0, 5.2], [-5.8, 4.5, 5.9], pal.wall);
-    b.trim_wall([-5.9, 3.45, 5.2], [-1.9, 4.5, 5.9], pal.trim);
-    b.wall([-2.0, 0.0, 5.2], [7.9, 4.5, 5.9], pal.wall);
-
-    // West solid wall (-X) & East wall (+X) with 3.6m side doorway (`z: -1.8..+1.8`)
-    b.wall([-7.9, 0.0, -5.2], [-7.2, 4.5, 5.2], pal.wall);
-    b.wall([7.2, 0.0, -5.2], [7.9, 4.5, -1.8], pal.wall);
-    b.wall([7.2, 0.0, 1.8], [7.9, 4.5, 5.2], pal.wall);
-    b.trim_wall([7.2, 3.45, -1.9], [7.9, 4.5, 1.9], pal.trim);
-
-    // Interior dividing bulkhead with 3.6m connecting doorway (`z: -1.8..+1.8`)
-    b.trim_wall([-0.38, 0.0, -5.2], [0.38, 4.5, -1.8], pal.trim);
-    b.trim_wall([-0.38, 0.0, 1.8], [0.38, 4.5, 5.2], pal.trim);
-    b.trim_wall([-0.38, 3.45, -1.9], [0.38, 4.5, 1.9], pal.trim);
-
-    // Rooftop watch parapet + interior ceiling strips
-    b.decor(
-        [-8.0, 5.05, -6.0],
-        [8.0, 5.65, -5.4],
-        pal.wall,
-        [0.32, 0.56, 0.0, 2.0],
-        true,
-    );
-    b.decor(
-        [-5.4, 4.38, -0.2],
-        [-2.2, 4.48, 0.2],
-        pal.glow,
-        glow_mat,
-        false,
-    );
-    b.decor(
-        [2.2, 4.38, -0.2],
-        [5.4, 4.48, 0.2],
-        pal.glow,
-        glow_mat,
-        false,
-    );
-    b.light([0.0, 3.8, 0.0], 22.0, pal.light_rgb, 3.0);
-
-    let w_rm = b.nav_pt([-3.9, 0.12, 0.0], true);
-    let e_rm = b.nav_pt([3.9, 0.12, 0.0], true);
-    let s_out = b.nav_pt([-3.9, 0.0, 8.6], false);
-    let n_out = b.nav_pt([3.9, 0.0, -8.6], false);
-    b.link(s_out, w_rm, 0.90);
-    b.link(w_rm, e_rm, 0.88);
-    b.link(e_rm, n_out, 0.90);
-
-    b.finish();
-}
-
-/// Module 8: Paired Urban City-Block Cluster (`16m x 14m`, ceiling `4.4m`) — twin facing
-/// walk-in street buildings framing a 4.4m central alley spanned by an overhead sky-lintel bridge.
-#[inline(never)]
-fn spawn_urban_block_cluster(arch: &mut ArchitectureWorld, origin: Vec3, yaw: f32, pal: &Palette) {
-    let mut b = BuildingBuilder::begin(arch, origin, yaw);
-    let glow_mat = [0.0, 0.9, 2.5, 3.0];
-
-    for &sx in &[-1.0f32, 1.0] {
-        let (x_out, x_in) = if sx < 0.0 { (-8.0, -2.2) } else { (2.2, 8.0) };
-        let (xo0, xo1) = if sx < 0.0 { (-8.0, -7.3) } else { (7.3, 8.0) };
-        let (xi0, xi1) = if sx < 0.0 { (-2.9, -2.2) } else { (2.2, 2.9) };
-
-        b.deck([x_out, -2.8, -7.0], [x_in, 0.12, 7.0], pal.floor);
-        b.deck([x_out - 0.1, 4.4, -7.1], [x_in + 0.1, 4.92, 7.1], pal.trim);
-
-        // N/S solid end walls
-        b.wall([x_out, 0.0, -7.0], [x_in, 4.4, -6.3], pal.wall);
-        b.wall([x_out, 0.0, 6.3], [x_in, 4.4, 7.0], pal.wall);
-
-        // Outer & alley-facing walls each with aligned 3.8m cut-through doorway (`z: -1.9..+1.9`)
-        for &(wx0, wx1) in &[(xo0, xo1), (xi0, xi1)] {
-            b.wall([wx0, 0.0, -6.3], [wx1, 4.4, -1.9], pal.wall);
-            b.wall([wx0, 0.0, 1.9], [wx1, 4.4, 6.3], pal.wall);
-            b.trim_wall([wx0, 3.45, -2.0], [wx1, 4.4, 2.0], pal.trim);
-        }
-    }
-
-    // Shadowed overhead sky-lintel bridge spanning the 4.4m pedestrian alley (`y: 4.4..5.1m`)
-    b.deck([-2.2, 4.4, -2.4], [2.2, 5.1, 2.4], pal.wall);
-    b.decor(
-        [-1.8, 4.26, -0.25],
-        [1.8, 4.38, 0.25],
-        pal.glow,
-        glow_mat,
-        false,
-    );
-    b.light([0.0, 3.85, 0.0], 20.0, pal.light_rgb, 2.8);
-
-    let alley_n = b.nav_pt([0.0, 0.0, -9.4], false);
-    let alley_mid = b.nav_pt([0.0, 0.0, 0.0], false);
-    let alley_s = b.nav_pt([0.0, 0.0, 9.4], false);
-    let e_out = b.nav_pt([10.4, 0.0, 0.0], false);
-    b.link(alley_n, alley_mid, 0.88);
-    b.link(alley_mid, alley_s, 0.88);
-    b.link(alley_mid, e_out, 0.92);
-
-    b.finish();
-}
-
-/// Spawns one of the 4 compact urban CQC modules based on `variant % 4` when `site_valid_extra` passes.
-#[allow(clippy::too_many_arguments)]
-#[inline(never)]
-fn try_spawn_urban_module(
-    map: &MapSpec,
-    arch: &mut ArchitectureWorld,
-    x: f32,
-    z: f32,
-    yaw: f32,
-    variant: usize,
-    pal: &Palette,
-    max_buildings: usize,
-) -> bool {
-    let (hx, hz) = match variant % 4 {
-        0 => (6.2, 5.2),
-        1 => (3.8, 9.2),
-        2 => (8.2, 6.2),
-        _ => (8.2, 7.2),
-    };
-    let Some(y) = site_valid_extra(map, arch, x, z, yaw, hx, hz, max_buildings) else {
-        return false;
-    };
-    let origin = Vec3::new(x, y, z);
-    match variant % 4 {
-        0 => spawn_courtyard_house(arch, origin, yaw, pal),
-        1 => spawn_urban_arcade(arch, origin, yaw, pal),
-        2 => spawn_gatehouse_compound(arch, origin, yaw, pal),
-        _ => spawn_urban_block_cluster(arch, origin, yaw, pal),
-    }
-    true
+#[inline]
+fn spawn_courtyard_house(arch: &mut ArchitectureWorld, origin: Vec3, yaw: f32, pal: &ArchPalette) {
+    spawn_template(arch, origin, yaw, pal, &TPL_COURTYARD_HOUSE);
 }
 
 /// Builds all seeded single-level indoor compounds, covered passageways, urban alleys,
@@ -2180,10 +1552,7 @@ pub fn build_architecture(map: &MapSpec, _rng: &mut Rng) -> ArchitectureWorld {
     let pal_van = biome_palette(map.biome, Faction::Vanguard);
     let pal_dom = biome_palette(map.biome, Faction::Dominion);
 
-    let rot_uv = |cx: f32, cz: f32, u: f32, v: f32, yaw: f32| -> (f32, f32) {
-        let (s, c) = yaw.sin_cos();
-        (cx + u * c + v * s, cz - u * s + v * c)
-    };
+    let rot_uv = rot_xz;
 
     // Register all active Command Post nodes (0..cp_count) and corridor road stops FIRST;
     // explicit unobstructed corridor edges are verified right before global NavGraph stitching.
@@ -2526,32 +1895,14 @@ pub fn build_architecture(map: &MapSpec, _rng: &mut Rng) -> ArchitectureWorld {
                         .cps()
                         .iter()
                         .all(|c| (bx - c.x).hypot(bz - c.z) >= 18.0 + r_bound);
-                    let p2 = Vec2::new(bx, bz);
-                    let tanks_ok = map.tank_lanes.iter().all(|lane| {
-                        (0..lane.len()).all(|k| {
-                            let a = lane[k];
-                            let b = lane[(k + 1) % lane.len()];
-                            let ab = b - a;
-                            let t =
-                                clamp((p2 - a).dot(ab) / ab.length_squared().max(1.0), 0.0, 1.0);
-                            (p2 - (a + ab * t)).length() >= 6.5 + r_bound
-                        })
-                    });
                     if !pads_ok
                         || !cps_ok
-                        || !tanks_ok
+                        || point_near_tank_lanes(map, Vec2::new(bx, bz), 6.5 + r_bound)
                         || arch.overlaps_rect(bx, bz, byaw, 6.2, 5.2, 2.5)
                     {
                         return;
                     }
-                    let hc = map.terrain_height(bx, bz);
-                    let mut hmin = hc;
-                    let mut hmax = hc;
-                    for &(dx, dz) in &[(-5.5f32, -4.5f32), (5.5, -4.5), (-5.5, 4.5), (5.5, 4.5)] {
-                        let h = map.terrain_height(bx + dx, bz + dz);
-                        hmin = hmin.min(h);
-                        hmax = hmax.max(h);
-                    }
+                    let (hc, hmin, hmax) = footprint_height_range(map, bx, bz, 0.0, 5.5, 4.5);
                     if hmax - hmin > 5.2 || map.terrain_normal(bx, bz).y < 0.72 {
                         return;
                     }
@@ -2635,15 +1986,16 @@ pub fn build_architecture(map: &MapSpec, _rng: &mut Rng) -> ArchitectureWorld {
                     let yaw = if side > 0.0 { dir_yaw + PI } else { dir_yaw };
                     let pt = c.a.lerp(c.b, t) + perp * (side * 22.0);
                     if map.terrain_normal(pt.x, pt.y).y >= 0.90
-                        && try_spawn_urban_module(map, &mut arch, pt.x, pt.y, yaw, 0, pal, cap)
+                        && let Some(y) =
+                            site_valid_extra(map, &arch, pt.x, pt.y, yaw, 6.2, 5.2, cap)
                     {
+                        spawn_courtyard_house(&mut arch, Vec3::new(pt.x, y, pt.y), yaw, pal);
                         extra_n += 1;
                     }
                 }
             }
         }
     }
-    let _ = (spawn_reactor_canopy as fn(&mut ArchitectureWorld, Vec3, f32, &Palette),);
 
     // -------------------------------------------------------------------------
     // 5. Stitch Global NavGraph: link verified unobstructed corridor road chains + nearby nodes
